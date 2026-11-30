@@ -547,6 +547,22 @@ jobs:
           fi
           last_wal=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select last_archived_wal from pg_stat_archiver')
           archived_file="/var/backups/tbot/wal/${last_wal}.gpg"
+          # Сначала — тишина на носителе, и только потом осмотр. Одиночный снимок каталога сразу
+          # после прироста счётчика — гонка: `pg_switch_wal()` закрывает один сегмент, а в очереди
+          # archiver'а мог стоять второй (стартовый, накопленный до наведения прав), его запись как
+          # раз идёт, и `.tmp.<сегмент>.XXXXXXXX` — нормальное промежуточное состояние, которое
+          # исчезает после `mv`. Требовать «временных файлов нет» по одному снимку нельзя: первый же
+          # прогон это и поймал (CI 46475360760, красный без всякой порчи). Если же временный файл
+          # живёт дольше паузы — это отказ: trap не убрал мусор или процесс завис.
+          for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+            in_flight=$($COMPOSE exec -T -u postgres postgres bash -c 'ls -1A /var/backups/tbot/wal | grep "^\.tmp\." || true')
+            [ -z "$in_flight" ] && break
+            sleep 2
+          done
+          if [ -n "$in_flight" ]; then
+            state=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select archived_count, failed_count, last_archived_wal, last_failed_wal, last_archived_time, last_failed_time from pg_stat_archiver')
+            echo "архивация не успокоилась за 60 с, на носителе висят незавершённые записи: $in_flight ($state)"; exit 1
+          fi
           # Носитель осматривается изнутри контейнера тем же пользователем, который пишет: владение
           # и права значимы ровно так же, как на площадке.
           listing=$($COMPOSE exec -T -u postgres postgres bash -c 'ls -1A /var/backups/tbot/wal')
@@ -554,7 +570,7 @@ jobs:
           foreign=$(printf '%s\n' "$listing" | grep -v '\.gpg$' || true)
           [ -z "$foreign" ] || { echo "в каталоге архива появились файлы не архива: $foreign"; exit 1; }
           leftovers=$(printf '%s\n' "$listing" | grep '^\.tmp\.' || true)
-          [ -z "$leftovers" ] || { echo "в каталоге остались временные файлы конвейера: $leftovers"; exit 1; }
+          [ -z "$leftovers" ] || { echo "в каталоге остались временные файлы конвейера: $leftovers (после ожидания тишины — значит trap не работает)"; exit 1; }
           # «Похоже на шифртекст» — разбор пакетов gpg: симметричный контейнер и именно AES256
           # (идентификатор шифра 9), как у копии дампа. `--list-packets` отвечает кодом ошибки, когда
           # ключ не предъявлен, поэтому `|| true`: иначе `set -e` обрывает шаг до сообщения.
@@ -617,17 +633,21 @@ jobs:
           COMPOSE="docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml"
           ARCHIVER=/etc/postgresql/wal-archive-command.sh
           archived_name=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select last_archived_wal from pg_stat_archiver')
-          count_files() {
-            $COMPOSE exec -T -u postgres postgres bash -c 'ls -1 /var/backups/tbot/wal | wc -l'
+          # Сравнение идёт по списку имён, а не по числу файлов: счётчик через `wc -l` не различает
+          # «появился лишний файл» и «архиватор дописал сегмент из очереди», то есть давал бы то
+          # красный, то зелёный результат на одном и том же коде. `ls -1A` замечает и служебные
+          # имена, начинающиеся с точки.
+          name_list() {
+            $COMPOSE exec -T -u postgres postgres bash -c 'ls -1A /var/backups/tbot/wal'
           }
-          before=$(count_files)
+          before=$(name_list)
           # Положительная база отрицательных проб: без неё пробы умели бы «отказывать всегда».
           # Повторный вызов для уже принятого сегмента обязан вернуть 0, хотя путь к источнику
           # назван несуществующий: Postgres повторяет archive_command после сбоя, и второй вызов
           # не имеет права ни ругаться, ни менять принятый шифртекст.
           $COMPOSE exec -T -u postgres postgres bash "$ARCHIVER" "$archived_name" /var/lib/postgresql/data/этого-файла-нет
-          now=$(count_files)
-          [ "$now" = "$before" ] || { echo "повторный вызов добавил файл в архив ($before → $now)"; exit 1; }
+          now=$(name_list)
+          [ "$now" = "$before" ] || { echo "повторный вызов изменил архив: было <$before>, стало <$now>"; exit 1; }
           # Имя вне грамматики WAL: отказ обязан случиться до того, как имя станет частью пути на
           # носителе, иначе `../../..` стал бы записью вне каталога архива.
           if $COMPOSE exec -T -u postgres postgres bash "$ARCHIVER" '../../../etc/passwd' /dev/null; then
@@ -650,9 +670,9 @@ jobs:
             echo "каталог архива 777 принят — проверка прав каталога не работает"; exit 1
           fi
           $COMPOSE exec -T -u root postgres chmod 770 /var/backups/tbot/wal
-          now=$(count_files)
-          [ "$now" = "$before" ] || { echo "отказы оставили файлы в архиве ($before → $now)"; exit 1; }
-          leftovers=$($COMPOSE exec -T -u postgres postgres bash -c 'ls -1a /var/backups/tbot/wal' | grep '^\.tmp\.' || true)
+          now=$(name_list)
+          [ "$now" = "$before" ] || { echo "отказы изменили архив: было <$before>, стало <$now>"; exit 1; }
+          leftovers=$(printf '%s\n' "$now" | grep '^\.tmp\.' || true)
           [ -z "$leftovers" ] || { echo "в каталоге остались временные файлы: $leftovers"; exit 1; }
           # Ни одного открытого сегмента: первые байты каждого файла архива сравниваются с эталоном
           # WAL-страницы из pg_wal — полная проверка, а не только «файл с расширением .gpg».
@@ -660,7 +680,7 @@ jobs:
           reference=$($COMPOSE exec -T -u postgres postgres bash -c 'od -An -tx1 -N4 "/var/lib/postgresql/data/pg_wal/$1"' _ "$current_wal")
           plain=$($COMPOSE exec -T -u postgres postgres bash -c 'for f in /var/backups/tbot/wal/*; do printf "%s|%s\n" "$(basename "$f")" "$(od -An -tx1 -N4 "$f")"; done' | grep -F "$reference" || true)
           [ -z "$plain" ] || { echo "на носителе найден открытый сегмент WAL: $plain"; exit 1; }
-          echo "отказы различимы, носитель чист: файлов $now, открытых сегментов нет"
+          echo "отказы различимы, носитель чист: файлов $(printf '%s\n' "$now" | wc -l), открытых сегментов нет"
       # Дамп + шифрование + манифест и ретенция (TZ §14.10, `ADR-002` п. 2 и п. 5, `ADR-029`,
       # задача `T-702` срез `R1`). Репетиция на развёрнутом стенде: `pg_dump` исполняется внутри
       # образа базы (на хосте его нет — замер 2026-11-30), шифрует `gpg`, имена копии и разбор
