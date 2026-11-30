@@ -1,0 +1,360 @@
+"""Контракт носителя резервных копий: скрипт, реестр контрольных запросов, CI-репетиция (`T-702` R1).
+
+Почему это контракт, а не детали скрипта. Половина дефектов этого среза не видна ни `mypy`, ни
+юнит-тестам:
+
+* `pg_dump` есть только в образе базы (замер 2026-11-30: на хосте `pg_dump` отсутствует, в образе
+  `postgres:16.4` — `/usr/bin/pg_dump`), а `age` нет ни там, ни там: скрипт обязан звать `gpg` и
+  обязан звать утилиты базы внутри контейнера, иначе прогон падает на площадке, а не на стенде;
+* открытый дамп на диске — нарушение `ADR-029` п. 3, и выглядит оно как успех;
+* реестр контрольных запросов живёт рядом со схемой: таблица появилась, а контрольного значения нет —
+  `restore-verify` молча «не заметил» потерянную таблицу;
+* шаги CI, которые «репетируют бэкап», но не проверяют отказ, неотличимы от шага `echo ok`.
+
+Здесь проверяются текст скрипта (что он делает), coupling с compose-составом и со схемой,
+регистрация команды в dev-CLI и наличие обеих проб в job'е `compose-smoke`.
+"""
+
+from __future__ import annotations
+
+import importlib
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from packages.storage.base import Base
+from tests.paths import (
+    COMPOSE_BASE,
+    COMPOSE_OVERRIDE,
+    COMPOSE_PROD,
+    ROOT,
+    load_compose_yaml,
+    load_script,
+)
+
+BACKUP_DIR = ROOT / "deploy" / "backup"
+SCRIPT = BACKUP_DIR / "backup.sh"
+REGISTRY = BACKUP_DIR / "control_queries.toml"
+TOOL = ROOT / "scripts" / "backup_catalog.py"
+CI_FILE = ROOT / ".github" / "workflows" / "ci.yml"
+DEV_CLI = ROOT / "scripts" / "dev.py"
+
+module = load_script("backup_catalog")
+
+BASH = shutil.which("bash")
+GIT = shutil.which("git")
+
+#: Инструменты, которые есть в образе базы (`postgres:16.4`, замеры на стенде и на площадке).
+CONTAINER_TOOLS: frozenset[str] = frozenset({"pg_isready", "pg_dump", "psql", "pg_restore"})
+
+
+def _script_text() -> str:
+    return SCRIPT.read_text(encoding="utf-8")
+
+
+def _script_code() -> str:
+    """Скрипт без строк-комментариев: шапка описывает конвейер словами, и искать в ней `>` —
+    значит искать смысл там, где его нет."""
+    return "\n".join(
+        line
+        for line in _script_text().splitlines()
+        if not line.lstrip().startswith("#") and line.strip()
+    )
+
+
+def _ci_smoke_steps() -> list[dict[str, Any]]:
+    payload = yaml.safe_load(CI_FILE.read_text(encoding="utf-8"))
+    steps = payload["jobs"]["compose-smoke"]["steps"]
+    assert isinstance(steps, list), "в job`е compose-smoke шаги должны быть списком"
+    return [step for step in steps if isinstance(step, dict)]
+
+
+def _ci_run_texts() -> list[str]:
+    return [str(step["run"]) for step in _ci_smoke_steps() if step.get("run")]
+
+
+# ─── артефакты среза ──────────────────────────────────────────────────────────────────────────
+
+
+def test_артефакты_носителя_существуют() -> None:
+    for path in (SCRIPT, REGISTRY, TOOL):
+        assert path.is_file(), f"нет файла {path}"
+        assert path.read_text(encoding="utf-8").strip(), f"{path.name} пуст"
+
+
+@pytest.mark.skipif(BASH is None, reason="bash недоступен (Windows без Git Bash)")
+def test_скрипт_разбирается_оболочкой_без_запуска() -> None:
+    """Синтаксис оболочки ни `ruff`, ни `mypy` не видят: ошибка всплывает только на прогоне.
+
+    На площадке это команда хозяйского доступа, и падать она должна до дампа, а не посреди
+    конвейера `pg_dump | gpg`.
+    """
+    assert BASH is not None
+    completed = subprocess.run(
+        [BASH, "-n", str(SCRIPT)], capture_output=True, text=True, check=False
+    )
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_скрипт_обязан_останавливаться_при_первой_ошибке_и_писать_в_своих_правах() -> None:
+    """`set -Eeuo pipefail` и `umask 077` — не стилилизация.
+
+    Без `pipefail` обрыв `pg_dump` внутри конвейера с `gpg` дал бы «успешный» пустой шифртекст, а
+    без `umask 077` файлы копии создавались бы с правами раздела: `ADR-005` вырос именно из
+    «выглядит зелёным, а права неверные».
+    """
+    text = _script_text()
+    assert "set -Eeuo pipefail" in text
+    assert "umask 077" in text
+    assert "trap cleanup EXIT" in text, "временный каталог обязан сниматься и по отказу"
+    assert 'mktemp -d "$DUMPS_DIR/.tmp.' in text
+    assert "flock -n" in text, "параллельные прогоны дампа должны отказывать, а не смешиваться"
+    assert "--check" in text, "режим «только предпосылки» обязателен"
+    assert "preflight" in text
+
+
+def test_открытый_дамп_на_диск_не_пишется_а_шифрует_gpg_с_ключом_из_файла() -> None:
+    """`ADR-029` п. 3 и `TZ` §8.4: дамп шифруется до записи, ключ не попадает ни в argv, ни в вывод.
+
+    Проверка текстовая, потому что «мы же шифруем» из зелёного прогона не выводится: один символ `>`
+    после `pg_dump` превращает носитель в открытый дамп на разделе базы.
+    """
+    text = _script_code()
+    assert re.search(r"pg_dump[\s\S]{0,600}\|\s*gpg", text), "дамп обязан уходить в gpg конвейером"
+    assert not re.search(r"pg_dump[^|]*>", text), "вывод pg_dump не перенаправляется в файл"
+    assert "--file" not in text, "у pg_dump не должно быть --file: это открытый дамп на диске"
+    assert "--format custom" in text, "формат дампа — custom (`pg_restore -l` на срезе R3)"
+    assert "--symmetric --cipher-algo AES256" in text, "шифр обязан быть AES256 (TZ §8.4)"
+    assert "--passphrase-file" in text
+    assert "--passphrase " not in text, "значение ключа запрещено передавать в argv"
+    assert 'cat "$TBOT_BACKUP_KEY_FILE"' not in text, "содержимое ключа нельзя поднимать в вывод"
+    assert "secrets-setup.sh" in text, "источник файла ключа — ADR-004, а не руки оператора"
+
+
+def test_наружу_о_файле_ключа_сообщаются_только_имя_режим_владелец_и_размер() -> None:
+    """`ADR-005` и `ADR-004`: и агент, и журналы видят права и размер, но не значение.
+
+    Ровно этот набор выводит `--check`. Если вместо `stat` появится `cat`, «диагностика» вынесет
+    значение ключа в вывод площадки и в логи CI.
+    """
+    text = _script_text()
+    assert re.search(r"stat -c '%a %U:%G %s' \"\$TBOT_BACKUP_KEY_FILE\"", text)
+    assert "stat -c '%a' \"$DUMPS_DIR\"" in text, "режим каталога дампов тоже проверяется явно"
+
+
+def test_утилиты_базы_вызываются_внутри_контейнера_а_не_на_хосте() -> None:
+    """На хосте `pg_dump` нет (замер 2026-11-30), а в образе базы нет `python3` и нет записи на диск.
+
+    Единственный набор, который работает на обоих берегах: утилиты базы — внутри контейнера,
+    шифрование и инструмент каталога — на хосте (файловая система контейнера — только для чтения,
+    `ADR-029` п. 1). Проверка вытаскивает все места, где скрипт заходит в контейнер, и сверяет
+    список инструментов: `exec -T postgres gpg` или `exec -T postgres python3` падает здесь, до
+    прогона на стенде.
+    """
+    text = _script_text()
+    used = set(re.findall(r"exec -T postgres\s+([a-z0-9_]+)", text))
+    assert used, "скрипт ни разу не заходит в контейнер базы"
+    assert (
+        used <= CONTAINER_TOOLS
+    ), f"в образе базы нет этих инструментов: {sorted(used - CONTAINER_TOOLS)}"
+
+
+def test_инструмент_каталога_вызывается_для_имён_запросов_манифеста_и_ретенции() -> None:
+    """Единый источник имён и политики: склеить суффикс в скрипте — значит разойтись с политикой.
+
+    Имя, которое выдаёт инструмент, и имя, которое удаляет ретенция, обязаны совпадать; иначе копия
+    лежит на разделе, а политика её не видит.
+    """
+    text = _script_text()
+    for tool_call in ("--tool name", "--tool queries", "--tool meta", "--tool retention"):
+        assert tool_call in text, f"скрипт не вызывает «{tool_call}»"
+    assert "--apply" in text, "ретенция применяется, а не только печатается"
+    assert "sha256sum -c" in text, "чек-сумма проверяется совместимым инструментом"
+
+
+# ─── реестр контрольных значений ↔ схема ──────────────────────────────────────────────────────
+
+
+def test_реестр_накрывает_все_таблицы_схемы_и_оба_яруса() -> None:
+    """Новая таблица без контрольного значения — это «дамп восстановился, таблицы нет».
+
+    Реестр и ORM обязаны сходиться: сверка идёт по метаданным `Base`, а не по переписанному вручную
+    списку, иначе список устареет ровно в тот момент, когда станет важным.
+    """
+    # Модели импортируются ради побочного эффекта: без них таблицы на Base не зарегистрированы,
+    # а «список таблиц, переписанный в тесте» — это то, что устаревает молча.
+    importlib.import_module("packages.storage.models")
+    tables = sorted(Base.metadata.tables)
+    assert len(tables) >= 10, "модели не зарегистрированы: импорт models не принёс таблиц"
+    queries = module.load_registry(REGISTRY)
+    sql = " ".join(query.sql for query in queries).lower()
+    uncovered = [table for table in tables if table not in sql]
+    assert not uncovered, f"в реестре нет контрольных значений для таблиц: {uncovered}"
+    assert "audit_log" in tables, "журнал audit_log не в метаданных: по ним сверяется реестр"
+    assert "web_audit_outbox" in tables, "журнал web_audit_outbox не в метаданных"
+
+    tiers = {query.tier for query in queries}
+    assert tiers == set(module.TIERS), "ярусная модель реестра замкнулась на одном ярусе"
+    hard = {query.name for query in queries if query.is_hard}
+    for guard in ("alembic_head", "chain_guard_indexes", "outbox_checks", "schema_baseline"):
+        assert guard in hard, f"страховка структуры {guard} не в жёстком ярусе"
+
+
+def test_имена_контрольных_значений_уникальны_а_запросы_одним_оператором() -> None:
+    """Пачка исполняется одним `psql -c`: оператор внутри запроса — это второй результат и
+    рассинхрон имён со значениями, то есть манифест с чужими числами."""
+    queries = module.load_registry(REGISTRY)
+    names = [query.name for query in queries]
+    assert len(names) == len(set(names))
+    for query in queries:
+        assert re.fullmatch(r"[a-z][a-z0-9_]{2,40}", query.name), query.name
+        assert module.stray_operator(query.sql) is None, f"{query.name}: в запросе два оператора"
+
+
+# ─── coupling с составом и правами ────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "path", [COMPOSE_BASE, COMPOSE_OVERRIDE, COMPOSE_PROD], ids=lambda path: path.name
+)
+def test_ключ_шифрования_дампов_не_смонтирован_ни_одной_службе_среза_r1(path: Path) -> None:
+    """Срез `R1` держит ключ у хоста (`ADR-029` п. 3): дамп снимает хозяйский скрипт.
+
+    Как только в compose появится монтирование `backup_key` службе, отличной от `postgres`,
+    «ключ есть у контейнера» станет фактом — и тогда состав пересматривается вместе с ADR, а не
+    молча.
+    """
+    data = load_compose_yaml(path)
+    services: dict[str, Any] = data.get("services", {})
+    assert services, f"{path.name}: нет служб"
+    for name, spec in services.items():
+        volumes = spec.get("volumes") or []
+        text = " ".join(
+            item if isinstance(item, str) else str(item.get("source", "")) for item in volumes
+        )
+        assert (
+            "backup_key" not in text
+        ), f"{path.name}: служба {name} получила файл ключа шифрования"
+
+
+@pytest.mark.skipif(GIT is None, reason="git недоступен")
+def test_каталог_дампов_вне_репозитория_и_его_файлы_не_попадают_в_git() -> None:
+    """Репозиторий публичный (`ADR-019`): шифртекст копии, чек-сумма и манифест не коммитятся.
+
+    `*.dump` в `.gitignore` троицу не накрывает: суффиксы `.dump.gpg`, `.dump.sha256` и `.dump.meta`
+    с ним не совпадают. Проверка идёт `git check-ignore` — тем же правилом, которым пользуется git,
+    а не поиском подстроки в файле правил.
+    """
+    sample = [
+        "tbot-20261130T030000Z-daily.dump.gpg",
+        "tbot-20261130T030000Z-daily.dump.sha256",
+        "tbot-20261130T030000Z-daily.dump.meta",
+    ]
+    assert GIT is not None
+    for name in sample:
+        completed = subprocess.run(
+            [GIT, "check-ignore", "-q", name],
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=str(ROOT),
+        )
+        assert (
+            completed.returncode == 0
+        ), f"git не считает {name} игнорируемым: файл копии попадёт в публичный репозиторий"
+
+
+# ─── регистрация команды и коды возврата ──────────────────────────────────────────────────────
+
+
+def test_команды_дампа_и_проверки_восстановления_остаются_gated_до_срезов_r2_r3() -> None:
+    """`make backup` и `make restore-verify` закрыты до своего среза, но закрыты честно.
+
+    Открыть `backup` сейчас — значит обещать носитель без WAL-архива и без проверки восстановления
+    (`ADR-002` п. 5 требует и того, и другого). Заодно проверяется, что гейт ссылается на задачу
+    `T-702`, а не на несуществующую `T-601`: расхождение «команда есть, а задачи такой нет» всплывает
+    только на приёмке.
+    """
+    completed = subprocess.run(
+        [sys.executable, str(DEV_CLI), "backup"], capture_output=True, text=True, check=False
+    )
+    assert completed.returncode == 2, completed.stdout + completed.stderr
+    printed = completed.stdout + completed.stderr
+    assert "T-702" in printed, printed
+    assert "backup" in printed
+
+
+def test_коды_возврата_инструмента_замкнуты_и_описаны_в_шапке_скрипта() -> None:
+    """Коды `0/2/3/4` — часть контракта: `1` занят `audit_verify` («находки»), и различать их должен
+    cron. Замкнутость набора проверяется здесь, перечень в шапке скрипта — тоже."""
+    codes = {module.EXIT_OK, module.EXIT_USAGE, module.EXIT_ALERT, module.EXIT_UNEXPECTED}
+    assert codes == {0, 2, 3, 4}, "набор кодов возврата инструмента расширился молча"
+    header = _script_text()
+    for marker in ("0 —", "2 —", "3 —", "4 —"):
+        assert marker in header, f"в шапке скрипта не описан код {marker}"
+
+
+# ─── пробы в CI ───────────────────────────────────────────────────────────────────────────────
+
+
+def test_job_compose_smoke_репетирует_дамп_на_настоящей_базе_стенда() -> None:
+    """Дамп среза `R1` обязан сниматься с настоящей базы, а не «по правилам на бумаге».
+
+    Стенд в job'е `compose-smoke` — единственное место, где есть и схема, и контейнер базы, и Linux
+    с правами POSIX. Без этого шага `pg_dump` из образа, права каталога и формат манифеста остаются
+    непроверенными до площадки.
+    """
+    texts = _ci_run_texts()
+    positive = [text for text in texts if "deploy/backup/backup.sh" in text and "--kind" in text]
+    assert positive, "в job`е compose-smoke нет репетиции дампа"
+    step = positive[0]
+    for needed in (
+        "--check",
+        "--kind pre-deploy",
+        "sha256sum -c",
+        "list-packets",
+        "--tool queries",
+    ):
+        assert needed in step, f"в репетиции дампа пропала проверка {needed}"
+    assert "continue-on-error" not in step, "репетиция не имеет права быть справочной"
+
+
+def test_job_compose_smoke_репетирует_и_отказ_предпосылок() -> None:
+    """Отрицательная проба дороже положительной: неверные права каталога и ключа должны отказывать.
+
+    Без неё проверка прав вырождается в «корень сам разберётся»: скрипт принял бы каталог 777,
+    и на площадке шифртексты легли бы в общедоступный каталог без единого красного шага.
+    """
+    texts = _ci_run_texts()
+    negative = [
+        text
+        for text in texts
+        if "deploy/backup/backup.sh" in text and "chmod 777" in text and "chmod 644" in text
+    ]
+    assert negative, "в CI нет пробы «неверные права — отказ»"
+    assert (
+        "if bash deploy/backup/backup.sh" in negative[0]
+    ), "отказ обязан проверяться, а не печататься"
+
+
+def test_репетиция_дампа_в_ci_не_выдаётся_за_боевой_прогон() -> None:
+    """Флаг `--allow-non-root` существует только для раннера: он снимает проверку root, а не право
+    писать в каталог площадки.
+
+    Боевой прогон обязан запускаться от root (иначе проверка владельца файла ключа теряет смысл),
+    поэтому в CI-шагах флаг должен быть, а в документации скрипта — оставаться пометка, что на
+    площадке он не применяется.
+    """
+    for text in _ci_run_texts():
+        if "deploy/backup/backup.sh" in text:
+            assert (
+                "--allow-non-root" in text
+            ), "репетиция на раннере обязана снимать только root-проверку"
+    header = _script_text()
+    assert "На площадке они не применяются" in header

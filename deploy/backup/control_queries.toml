@@ -1,0 +1,125 @@
+# Реестр контрольных запросов дампа (TZ §14.10 «контрольные суммы», TZ §13 приёмка 6,
+# `ADR-002` п. 5, `ADR-029` п. 5, задача `T-702`).
+#
+# Это единственный перечень того, чем измеряется «восстановленная копия действительно та».
+# Значения снимаются в момент дампа (одной пачкой, `psql -c` — все операторы в одном имплицитном
+# транзакте, то есть с одного снимка) и кладутся в манифест `*.dump.meta`; `restore-verify` снимает
+# тот же перечень против восстановленной во временном контейнере базы и сверяет.
+#
+# Ярусы (`tier`) — не украшение, а способ не соврать в вердикте:
+#   * `hard` — структура схемы и отпечатки колонок, которые меняются только церемониями
+#     администратора. Расхождение = копия восстановлена не та или испорчена; прогон ломается.
+#   * `advisory` — счётчики и головы журналов. Между дампом и снятием значений (секунды) могли
+#     войти законные строки, поэтому отличие печатается, но прогон валить не может. Обратный
+#     дефект — «уронить проверку из-за одной новой строки журнала» — уже уводил CI в красный
+#     пять раз (`docs/HANDOFF.md §1.61` п. 6), и чинить его надо было бы подавлением проверки.
+#
+# Что в отпечатки НЕ входит принципиально: `password_hash`, `token_hash`, `code_hash`,
+# `secret_enc`, `dedup_key`, значения `ip` и `user_agent`. Отпечаток — не доказательство
+# содержания, а контроль воспроизводимости (§8.4 «красное правило»: секреты и шифртексты не
+# копируются в производные артефакты; хэш секрета при маленьком множестве значений перебирается).
+#
+# Правка перечня = изменение политики приёмки дампа (TZ §15.5), поэтому имена и ярусы меняются
+# только вместе с записью в `tasks/todo.md`. Новые таблицы появятся в M2/M3 (свечи, заявки,
+# позиции) — реестр растёт вместе с ними, и контрактный тест требует, чтобы у каждой таблицы
+# схемы здесь был хотя бы один запрос.
+
+[[query]]
+name = "alembic_head"
+tier = "hard"
+sql = "select version_num from alembic_version limit 1"
+
+[[query]]
+name = "schema_baseline"
+tier = "hard"
+sql = "select value from app_meta where key = 'schema_baseline'"
+
+[[query]]
+name = "public_tables"
+tier = "hard"
+sql = "select count(*) from information_schema.tables where table_schema = 'public'"
+
+[[query]]
+name = "chain_guard_indexes"
+tier = "hard"
+sql = "select count(*) from pg_indexes where schemaname = 'public' and indexname in ('ix_audit_log_hash_prev_linked', 'ix_web_audit_outbox_dedup_key')"
+
+[[query]]
+name = "outbox_checks"
+tier = "hard"
+sql = "select count(*) from pg_constraint where conname like 'ck_web_audit_outbox%'"
+
+[[query]]
+name = "users_fingerprint"
+tier = "hard"
+sql = "select md5(string_agg(login || '|' || role || '|' || state, ';' order by login)) from users"
+
+[[query]]
+name = "invitations_fingerprint"
+tier = "hard"
+sql = "select md5(string_agg(coalesce(login, '-') || ':' || role || ':' || state, ';' order by id)) from invitations"
+
+[[query]]
+name = "totp_fingerprint"
+tier = "hard"
+sql = "select md5(string_agg(issuer || ':' || verify_window::text || ':' || coalesce(last_used_step::text, '-'), ';' order by id)) from totp_enrollments"
+
+[[query]]
+name = "backup_codes_fingerprint"
+tier = "hard"
+sql = "select md5(string_agg(case when used_at is null then 'free' else 'used' end, ';' order by id)) from backup_codes"
+
+[[query]]
+name = "users_count"
+tier = "advisory"
+sql = "select count(*) from users"
+
+[[query]]
+name = "sessions_count"
+tier = "advisory"
+sql = "select count(*) from sessions"
+
+[[query]]
+name = "sessions_live_count"
+tier = "advisory"
+sql = "select count(*) from sessions where revoked_at is null"
+
+[[query]]
+name = "backup_codes_free_count"
+tier = "advisory"
+sql = "select count(*) from backup_codes where used_at is null"
+
+[[query]]
+name = "totp_failures_count"
+tier = "advisory"
+sql = "select count(*) from totp_failures"
+
+[[query]]
+name = "ip_allowlist_count"
+tier = "advisory"
+sql = "select count(*) from ip_allowlist"
+
+[[query]]
+name = "rate_buckets_count"
+tier = "advisory"
+sql = "select count(*) from rate_buckets"
+
+[[query]]
+name = "audit_log_count"
+tier = "advisory"
+sql = "select count(*) from audit_log"
+
+[[query]]
+name = "audit_chain_head"
+tier = "advisory"
+sql = "select hash from audit_log order by id desc limit 1"
+
+[[query]]
+name = "web_audit_outbox_count"
+tier = "advisory"
+sql = "select count(*) from web_audit_outbox"
+
+[[query]]
+name = "web_audit_outbox_max_id"
+tier = "advisory"
+sql = "select coalesce(max(id), 0) from web_audit_outbox"
