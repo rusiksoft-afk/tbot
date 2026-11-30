@@ -13,7 +13,7 @@
 # в `gpg` хоста. Открытая копия на раздел не попадает вообще: существует только конвейер
 # `pg_basebackup --pgdata=- | gpg --output <шифртекст>` (`ADR-029` п. 3, п. 24).
 #
-# `--no-wal` — сознательно: WAL в самой копии не нужен, когда есть архив, а его объём на носителе
+# `--wal-method=none` — сознательно: WAL в самой копии не нужен, когда есть архив, а его объём на носителе
 # 2 vCPU / 3.8 ГиБ / 72 ГиБ — это ещё одна копия всего `pg_wal` на каждую копию-основу. Отказ
 # платит связностью: копия без архива сегментов не воспроизводится **вовсе**, и именно поэтому
 # предпосылки здесь жёстче, чем у дампа: `archive_mode = off` для дампа — предупреждение, для копии-
@@ -467,9 +467,11 @@ COPY_SECONDS=$SECONDS
 # `--batch --no-tty --lock-never --pinentry-mode loopback --homedir`: без них `gpg` не отвечает
 # ошибкой, а встаёт в ожидание фразы (замер `gpg 2.4.9`, CI `46418204788`), а под cron это висящий
 # процесс с удержанным замком. `--output` обязан стоять ДО `--decrypt`/списков операндов: после
-# операнда `--output` не считается опцией (замер CI `46471675469`).
+# операнда `--output` не считается опцией (замер CI `46471675469`). Имя опции отказа от WAL —
+# `--wal-method=none`: `--no-wal` у `pg_basebackup` не существует (замер CI `46500248182`:
+# `unrecognized option '--no-wal'`), и «похожий флаг» здесь читается как намерение, а не как ошибка.
 if ! $TBOT_BACKUP_COMPOSE exec -T postgres pg_basebackup \
-    --pgdata=- --format=tar --compress=none --no-wal --target=server-tar \
+    --pgdata=- --format=tar --compress=none --wal-method=none --target=server-tar \
     --checkpoint="$CHECKPOINT" --label="$COPY_LABEL" --no-password \
     --username "$TBOT_BACKUP_DB_USER" --dbname "$TBOT_BACKUP_DB" "${MAX_RATE_ARGS[@]}" |
     gpg --batch --no-tty --lock-never --homedir "$GNUPG_HOME" \

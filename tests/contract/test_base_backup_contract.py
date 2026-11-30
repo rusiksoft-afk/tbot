@@ -101,9 +101,14 @@ def test_копия_основы_уходит_в_шифртекст_трубой
     assert "--format=tar" in script
     assert "--compress=none" in script
     assert "--target=server-tar" in script
-    # `--no-wal`: копия не дублирует сегменты внутри себя. Цена — копия требует архива, и предпосылка
+    # `--wal-method=none`: копия не дублирует сегменты внутри себя. Цена — копия требует архива, и предпосылка
     # обязана это проверять (см. следующий тест).
-    assert "--no-wal" in script
+    assert "--wal-method=none" in script
+    # Такого флага у `pg_basebackup` нет (замер CI 46500248182: `unrecognized option '--no-wal'`),
+    # а в комментарии он выглядит как намерение: проверятся только исполняемые строки.
+    assert (
+        "--no-wal" not in _code_only(BASE_BACKUP)
+    ), "`--no-wal` — несуществующая опция `pg_basebackup`: отказ от WAL называется `--wal-method=none`"
     assert "--symmetric --cipher-algo AES256" in script
     block = re.search(r"pg_basebackup(?:.*\\n)*.*?gpg[^\n]*", script, re.S)
     assert block is not None, "между `pg_basebackup` и `gpg` нет конвейера: копия пишется в файл"
@@ -369,7 +374,7 @@ def test_цель_доигрывания_доказывает_ся_маркер�
     """`recovery_target_time` без маркеров ничего не значит: «поднялось» ≠ «остановилось там, где просили».
 
     Маркер, записанный после копии и до цели, обязан вернуться (доказывает, что replay архива был: в
-    копии с `--no-wal` сегментов нет), маркер после цели — исчезнуть. Отказ — отдельный вердикт
+    копии с `--wal-method=none` сегментов нет), маркер после цели — исчезнуть. Отказ — отдельный вердикт
     `RECOVERY_TARGET_MISMATCH` и код 3 (`ADR-029` п. 27).
     """
     script = _code_only(PITR_REHEARSE)

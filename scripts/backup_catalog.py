@@ -1535,7 +1535,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--wal-included",
         default="no",
-        help="вошёл ли WAL в архив копии (ожидалось no: копия снимается с --no-wal)",
+        help="вошёл ли WAL в архив копии (ожидалось no: копия снимается с --wal-method=none)",
     )
     parser.add_argument("--pg-version", default="", help="версия сервера, снятая дампом")
     parser.add_argument("--gpg-version", default="", help="версия gpg, которая шифровала")

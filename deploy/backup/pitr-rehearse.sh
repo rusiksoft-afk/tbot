@@ -26,7 +26,7 @@
 #   6. цель PITR выдержана: маркер, записанный ПОСЛЕ копии и ДО цели, в восстановленной базе есть;
 #      маркер, записанный ПОСЛЕ цели, его нет — вердикт `RECOVERY_TARGET_MISMATCH`, код 3. Первый
 #      маркер заодно доказывает, что replay архива действительно был (в копии `pg_wal` пуст: копия
-#      снята с `--no-wal`);
+#      снята с `--wal-method=none`);
 #   7. тот же реестр `deploy/backup/control_queries.toml` против восстановленной базы и сверка с
 #      манифестом копии (`--tool compare`): расхождение жёсткого яруса — `CONTROL_MISMATCH`, код 3;
 #      отличие счётчиков — `CONTROL_ADVISED`, код 0. Счётчики здесь отличаются по физике: доигранный
@@ -474,7 +474,7 @@ if ! "$TBOT_BACKUP_DOCKER" exec "$TBOT_PITR_CONTAINER" test -f "$TBOT_PITR_PGDAT
     echo "не готово: разложенный каталог не похож на кластер (нет global/pg_control)" >&2
     exit 4
 fi
-# С `--no-wal` копия приходит без содержимого `pg_wal`: весь диапазон обязана дать архивная цепочка.
+# С `--wal-method=none` копия приходит без содержимого `pg_wal`: весь диапазон обязана дать архивная цепочка.
 # Именно поэтому каталог создаётся здесь явно, а «если он есть» — не проверка, а условие старта.
 "$TBOT_BACKUP_DOCKER" exec "$TBOT_PITR_CONTAINER" mkdir -m 700 -p "$TBOT_PITR_PGDATA/pg_wal"
 "$TBOT_BACKUP_DOCKER" exec "$TBOT_PITR_CONTAINER" rm -f "$TBOT_PITR_PGDATA/postmaster.pid"
