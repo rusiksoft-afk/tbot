@@ -621,6 +621,19 @@ def test_проба_restore_command_разделяет_идемпотентно�
         r"/^[0-9A-Fa-f]{24}\.gpg$/ {print}" in step
     ), "среди имён архива не выбирается открытый сегмент: проба обязана расшифровывать именно его"
 
+    # Цели проб — внутри pg_wal: `restore_command` вызывается postmaster, и `%p` — путь назначения
+    # внутри каталога данных (docs/19.5.5). Цель вне pg_wal проверяла бы сценарий, которого
+    # восстановление не делает (замер 46534478728).
+    assert (
+        "mkdir -p /var/lib/postgresql/data/pg_wal/restore-probe" in step
+    ), "каталог проб в pg_wal не заводится: цели restore_command уехали бы в /tmp"
+    assert (
+        "/var/lib/postgresql/data/pg_wal/restore-probe/seg-a.out" in step
+    ), "расшифровка сегмента проверяется вне pg_wal — там, где postmaster её не делает"
+    assert (
+        "rm -rf /var/lib/postgresql/data/pg_wal/restore-probe" in step
+    ), "каталог проб с расшифрованными сегментами остаётся в каталоге данных"
+
 
 def test_репетиция_PITR_доказывает_точку_остановки_двумя_маркерами() -> None:
     """Без пары «маркер до цели обязан вернуться / маркер после цели обязан исчезнуть» прогон

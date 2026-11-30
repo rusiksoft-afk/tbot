@@ -1154,6 +1154,13 @@ jobs:
           host_sha=$(sha256sum deploy/postgres/wal-restore-command.sh | awk '{print $1}')
           in_sha=$($COMPOSE exec -T postgres sha256sum /tmp/wal-restore-command.sh | awk '{print $1}')
           [ "$host_sha" = "$in_sha" ] || { echo "в контейнер базы попал не тот скрипт restore_command"; exit 1; }
+          # Цели проб — внутри `pg_wal`, а не в `/tmp`: `restore_command` вызывается postmaster,
+          # и `%p` — путь назначения внутри каталога данных (docs/19.5.5). Проба вне `pg_wal`
+          # проверяла бы сценарий, которого восстановление не делает, и молчала бы о настоящем
+          # (замер CI 46534478728: скрипт требовал абсолютный путь и отвергал `pg_wal/<сегмент>`).
+          # Каталог заводится под штатным пользователем образа (uid 999) и убирается в конце шага:
+          # расшифрованные сегменты не имеют права оставаться в каталоге данных.
+          $COMPOSE exec -T postgres bash -c 'mkdir -p /var/lib/postgresql/data/pg_wal/restore-probe'
           probe() {
             local want="$1"; shift
             local label="$1"; shift
@@ -1175,29 +1182,29 @@ jobs:
             awk '/^[0-9A-Fa-f]{24}\.gpg$/ {print}' | sort | tail -1)
           [ -n "$last" ] || { echo "в архиве нет ни одного заархивированного сегмента — пробывать нечего"; exit 1; }
           last=${last%.gpg}
-          $COMPOSE exec -T postgres bash /tmp/wal-restore-command.sh "$last" /tmp/seg-a.out
+          $COMPOSE exec -T postgres bash /tmp/wal-restore-command.sh "$last" /var/lib/postgresql/data/pg_wal/restore-probe/seg-a.out
           # Повторный вызов обязан доложить, что сегмент уже на месте, и не трогать его: база зовёт
           # `restore_command` повторно (например после отката к точке восстановления).
-          again=$($COMPOSE exec -T postgres bash /tmp/wal-restore-command.sh "$last" /tmp/seg-a.out 2>&1)
+          again=$($COMPOSE exec -T postgres bash /tmp/wal-restore-command.sh "$last" /var/lib/postgresql/data/pg_wal/restore-probe/seg-a.out 2>&1)
           case "$again" in
             *уже*) ;;
             *) echo "повторный вызов не сообщил, что сегмент уже на месте: <$again>"; exit 1 ;;
           esac
-          $COMPOSE exec -T postgres bash /tmp/wal-restore-command.sh "$last" /tmp/seg-b.out
-          sha_a=$($COMPOSE exec -T postgres sha256sum /tmp/seg-a.out | awk '{print $1}')
-          sha_b=$($COMPOSE exec -T postgres sha256sum /tmp/seg-b.out | awk '{print $1}')
+          $COMPOSE exec -T postgres bash /tmp/wal-restore-command.sh "$last" /var/lib/postgresql/data/pg_wal/restore-probe/seg-b.out
+          sha_a=$($COMPOSE exec -T postgres sha256sum /var/lib/postgresql/data/pg_wal/restore-probe/seg-a.out | awk '{print $1}')
+          sha_b=$($COMPOSE exec -T postgres sha256sum /var/lib/postgresql/data/pg_wal/restore-probe/seg-b.out | awk '{print $1}')
           [ "$sha_a" = "$sha_b" ] || { echo "две расшифровки одного сегмента разошлись — читается не тот файл"; exit 1; }
           # Размер — 16 МиБ: это настоящий сегмент WAL, а не «что-то расшифровалось до нуля».
-          size=$($COMPOSE exec -T postgres stat -c '%s' /tmp/seg-a.out)
+          size=$($COMPOSE exec -T postgres stat -c '%s' /var/lib/postgresql/data/pg_wal/restore-probe/seg-a.out)
           [ "$size" = "16777216" ] || { echo "размер расшифрованного сегмента $size Б, ожидалось 16777216 Б"; exit 1; }
           # Разные коды для разных причин: имя вне грамматики — отказ инструмента (2), сегмент с
           # корректным именем, которого в архиве нет — «ещё нет» (1). Оба проверяются, потому что
           # перепутанные местами они выглядят как работающее восстановление.
-          probe 2 "имя с путевыми сегментами принято" /tmp/wal-restore-command.sh '../../../etc/passwd' /tmp/x.out
-          probe 2 "усечённое имя сегмента принято" /tmp/wal-restore-command.sh 00000001000000000000 /tmp/x.out
-          probe 2 "назначение в несуществующем каталоге принято" /tmp/wal-restore-command.sh 0000000100000000000000aa /tmp/нет-каталога/x.out
-          probe 1 "отсутствие сегмента не отличено от сбоя" /tmp/wal-restore-command.sh 0000000100000000deadbeef /tmp/y.out
-          probe 1 "имя истории принято грамматикой, но файла нет" /tmp/wal-restore-command.sh 00000002.history /tmp/z.out
+          probe 2 "имя с путевыми сегментами принято" /tmp/wal-restore-command.sh '../../../etc/passwd' /var/lib/postgresql/data/pg_wal/restore-probe/x.out
+          probe 2 "усечённое имя сегмента принято" /tmp/wal-restore-command.sh 00000001000000000000 /var/lib/postgresql/data/pg_wal/restore-probe/x.out
+          probe 2 "назначение в несуществующем каталоге принято" /tmp/wal-restore-command.sh 0000000100000000000000aa /var/lib/postgresql/data/pg_wal/restore-probe-нет/x.out
+          probe 1 "отсутствие сегмента не отличено от сбоя" /tmp/wal-restore-command.sh 0000000100000000deadbeef /var/lib/postgresql/data/pg_wal/restore-probe/y.out
+          probe 1 "имя истории принято грамматикой, но файла нет" /tmp/wal-restore-command.sh 00000002.history /var/lib/postgresql/data/pg_wal/restore-probe/z.out
           # Открытый сегмент на носителе — нарушение инварианта, и оно обязано быть заметным:
           # файловый адрес архива — имя Postgres плюс `.gpg`, поэтому открытый сегмент (без `.gpg`)
           # для восстановления недостижим, и это не «файла нет» в обычном смысле.
@@ -1205,8 +1212,8 @@ jobs:
           # Имя метки копии линии времени (`<сегмент>.<tli>`) грамматикой принято — и отвечает оно
           # кодом 1 («достать нечем»), а не 2: шифртекста с таким именем в архиве нет, а «имя неверное»
           # было бы ложным обвинением (метки копии архиватор принимает именно в этой форме).
-          probe 1 "имя метки копии принято грамматикой, но шифртекста нет" /tmp/wal-restore-command.sh 0000000100000000deadbee1.99999999 /tmp/w.out
-          if $COMPOSE exec -T postgres bash /tmp/wal-restore-command.sh 0000000100000000deadbee0 /tmp/v.out; then
+          probe 1 "имя метки копии принято грамматикой, но шифртекста нет" /tmp/wal-restore-command.sh 0000000100000000deadbee1.99999999 /var/lib/postgresql/data/pg_wal/restore-probe/w.out
+          if $COMPOSE exec -T postgres bash /tmp/wal-restore-command.sh 0000000100000000deadbee0 /var/lib/postgresql/data/pg_wal/restore-probe/v.out; then
             echo "открытый сегмент без .gpg принят как исходник восстановления"; exit 1
           fi
           # Файл истории читается обратно так же, как был записан: без него кластер не переживает
@@ -1217,8 +1224,8 @@ jobs:
             'printf bogus-history | gpg --batch --no-tty --lock-never --pinentry-mode loopback \
                --passphrase-file /run/secrets/backup_key --symmetric --cipher-algo AES256 \
                --output /var/backups/tbot/wal/00000003.history.gpg'
-          probe 0 "файл истории не дошёл до расшифровки" /tmp/wal-restore-command.sh 00000003.history /tmp/h.out
-          history_body=$($COMPOSE exec -T postgres cat /tmp/h.out)
+          probe 0 "файл истории не дошёл до расшифровки" /tmp/wal-restore-command.sh 00000003.history /var/lib/postgresql/data/pg_wal/restore-probe/h.out
+          history_body=$($COMPOSE exec -T postgres cat /var/lib/postgresql/data/pg_wal/restore-probe/h.out)
           [ "$history_body" = "bogus-history" ] || \
             { echo "файл истории вернулся не с тем содержимым: <$history_body>"; exit 1; }
           # Метка копии из настоящего прогона (её записал архиватор на шаге снятия копии): читаем её обратно,
@@ -1227,8 +1234,8 @@ jobs:
             awk '/\.backup\.gpg$/ {print; exit}')
           [ -n "$label_cipher" ] || { echo "в архиве нет метки копии (*.backup.gpg) — архиватор её не принял"; exit 1; }
           label_name=${label_cipher%.gpg}
-          probe 0 "метка копии читается из архива так же, как сегмент" /tmp/wal-restore-command.sh "$label_name" /tmp/label.out
-          label_size=$($COMPOSE exec -T postgres stat -c '%s' /tmp/label.out)
+          probe 0 "метка копии читается из архива так же, как сегмент" /tmp/wal-restore-command.sh "$label_name" /var/lib/postgresql/data/pg_wal/restore-probe/label.out
+          label_size=$($COMPOSE exec -T postgres stat -c '%s' /var/lib/postgresql/data/pg_wal/restore-probe/label.out)
           [ "$label_size" -gt 0 ] || { echo "метка копии $label_name расшифровалась пустым"; exit 1; }
           $COMPOSE exec -T -u root postgres bash -c 'rm -f /var/backups/tbot/wal/0000000100000000deadbee0 /var/backups/tbot/wal/0000000100000000deadbee1.99999999 /var/backups/tbot/wal/00000003.history.gpg'
           # Открытого сегмента в архиве не появляется: лишние имена (не `.gpg`) в каталоге архива —
@@ -1236,6 +1243,9 @@ jobs:
           plain=$($COMPOSE exec -T -u root postgres sh -c 'ls -1A /var/backups/tbot/wal' |
             awk '$0 !~ /\.gpg$/ && $0 !~ /^\.tmp\./ {print}')
           [ -z "$plain" ] || { echo "в архиве появились файлы не шифртекста: $plain"; exit 1; }
+          # Расшифрованные копии сегментов из проб не остаются в каталоге данных: pg_wal чистится
+          # при любом исходе шага (файлы принадлежат uid 999, каталог заведен им же).
+          $COMPOSE exec -T postgres bash -c 'rm -rf /var/lib/postgresql/data/pg_wal/restore-probe'
       # PITR-репетиция (`ADR-002` п. 5, `ADR-029` п. 27, задача `T-702` срез `R2b`): копия-основа
       # раскладывается во временном кластере на tmpfs и доигрывается архивом до целевой минуты.
       # Маркеры вокруг цели — единственное доказательство, что остановка по времени настоящая: без
