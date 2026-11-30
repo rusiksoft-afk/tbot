@@ -970,11 +970,42 @@ jobs:
           # означает «полукопия легла на носитель» (`ADR-029` пп. 21, 24).
           bash deploy/backup/base-backup.sh --check --allow-non-root
           bash deploy/backup/base-backup.sh --dry-run --allow-non-root
+          # Диагностика обязательна: `pg_basebackup` без `-v` молчит всё время, пока ждёт чекпойнт,
+          # и зависшая копия стоит до предела job'а, не оставив ни одной строки в журнале.
+          copy_diag() {
+            $COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -x -c \
+              "select * from pg_stat_archiver" || true
+            $COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -x -c \
+              "select * from pg_stat_progress_basebackup" || true
+            $COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c \
+              "select count(*), pg_size_pretty(sum(size)) from pg_ls_waldir()" || true
+            $COMPOSE logs --tail 40 postgres || true
+          }
+          # Разбор «кто именно не даёт сняться» начинается с пробы самого инструмента: та же команда,
+          # но без оболочки, без замка и без `gpg`. Если встаёт `pg_basebackup` — это видно здесь и
+          # через конечное время, а не через двадцать минут тишины в конвейере с шифрованием.
+          if ! timeout --preserve-status -k 20 180 bash -c \
+              "$COMPOSE exec -T postgres pg_basebackup --pgdata=- --format=tar --compress=none \
+               --wal-method=none --checkpoint=fast --label=tbot-smoke --no-password --verbose \
+               --username tbot --dbname 'dbname=tbot' | tar -t > /tmp/tbot-smoke-list.txt"; then
+            echo "копию-основу нельзя снять даже без шифрования: pg_basebackup не завершился за 180 с"
+            copy_diag
+            exit 1
+          fi
+          tail -3 /tmp/tbot-smoke-list.txt
+          # Ожидание архивации ограничено явно: в стенде сегмент закрывается принудительным
+          # `pg_switch_wal()`, и на это хватает минуты; зависший ожидатель не держит job.
+          export TBOT_BASE_ARCHIVE_WAIT=60
           # Сам прогон копии: `--skip-retention`, чтобы первый снимок не начал убирать архив — уборку
           # разбирает отдельный шаг, ей же принадлежит и проверка порядка «сначала копии, потом WAL».
           # `--checkpoint fast` назван явно: это тот режим, которым копия снимается на площадке (полный
           # чекпойнт на живой ВМ — ожидание следующей записи WAL), и его разбор обязан быть проверен.
-          bash deploy/backup/base-backup.sh --allow-non-root --skip-retention --checkpoint fast
+          if ! timeout --preserve-status -k 20 600 \
+              bash deploy/backup/base-backup.sh --allow-non-root --skip-retention --checkpoint fast; then
+            echo "копия-основа не состоялась (отказ инструмента или 600 с без завершения) — состояние базы выше"
+            copy_diag
+            exit 1
+          fi
           bases=("$TBOT_BACKUP_DIR"/bases/*.base.tar.gpg)
           shas=("$TBOT_BACKUP_DIR"/bases/*.base.tar.sha256)
           metas=("$TBOT_BACKUP_DIR"/bases/*.base.tar.meta)

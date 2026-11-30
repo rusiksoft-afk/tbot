@@ -479,10 +479,13 @@ COPY_SECONDS=$SECONDS
 # (conninfo), а не имя базы: «просто имя» отвергает libpq ещё до соединения (замер CI `46504237638`:
 # `missing "=" after "tbot" in connection info string`), при этом само имя базы `pg_basebackup`
 # игнорирует (`docs/16`: снимок берётся отдельным соединением), так что форма `dbname=…` здесь —
-# единственная честная, а не украшение.
+# единственная честная, а не украшение. `--verbose` — не украшение тоже: сообщения о фазах
+# («initiating base backup, waiting for checkpoint to complete», «backup end point») идут в stderr,
+# и без них копия, застрявшая на чекпойнте, неотличима от копии, которая идёт (замер CI `46507841130`:
+# 22 минуты тишины вместо отказа).
 if ! $TBOT_BACKUP_COMPOSE exec -T postgres pg_basebackup \
     --pgdata=- --format=tar --compress=none --wal-method=none \
-    --checkpoint="$CHECKPOINT" --label="$COPY_LABEL" --no-password \
+    --checkpoint="$CHECKPOINT" --label="$COPY_LABEL" --no-password --verbose \
     --username "$TBOT_BACKUP_DB_USER" --dbname "dbname=$TBOT_BACKUP_DB" "${MAX_RATE_ARGS[@]}" |
     gpg --batch --no-tty --lock-never --homedir "$GNUPG_HOME" \
         --pinentry-mode loopback --passphrase-file "$TBOT_BACKUP_KEY_FILE" \
@@ -534,7 +537,8 @@ done
 if [ "$archived_ok" -ne 1 ]; then
     # Отдельный вердикт и отдельный код: копия на носителе остаётся (её сняли честно), но она не
     # доигрывается до своего конца, и убирать сегменты под неё нельзя.
-    echo "не готово: сегмент $STOP_WAL не заархивирован за $TBOT_BASE_ARCHIVE_WAIT с (последний заархивированный ${last_archived:-нет}) — копия $BASE_NAME лежит на носителе, ретенция WAL в этом прогоне не применяется (WAL_NOT_ARCHIVED)" >&2
+    failed_info=$(psql_out -c "select 'сбой на ' || coalesce(last_failed_wal, 'нет') || ', всего неудач ' || failed_count || ', последний сбой — ' || coalesce(last_failed_time::text, 'нет') from pg_stat_archiver")
+    echo "не готово: сегмент $STOP_WAL не заархивирован за $TBOT_BASE_ARCHIVE_WAIT с (последний заархивированный ${last_archived:-нет}; $failed_info) — копия $BASE_NAME лежит на носителе, ретенция WAL в этом прогоне не применяется (WAL_NOT_ARCHIVED)" >&2
     exit 3
 fi
 

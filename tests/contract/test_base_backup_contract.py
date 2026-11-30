@@ -641,3 +641,26 @@ def test_ретенция_WAL_разбирается_пробой_на_гран�
     # Имя копии — снова из glob'а по шифртексту (тот же дефект, что в пробе подлога): «последняя
     # строка каталога» — это `.sha256`, а не копия.
     assert 'BASE_NAME=$(basename "$TBOT_BACKUP_DIR"/bases/*.base.tar.gpg)' in step
+
+
+def test_копия_в_пробе_ограничена_по_времени_и_её_фазы_видны_в_журнале() -> None:
+    """Зависший `pg_basebackup` не имеет права выглядеть как работающая копия.
+
+    Замер CI 46507841130: шаг копии стоял 22 минуты и не оставил в журнале ни одной строки — без
+    `--verbose` фазы («initiating base backup, waiting for checkpoint to complete») не печатаются, а
+    job CI стоит до своего предела, и прогон не различает «идёт» и «встал». Поэтому проба ограничена
+    `timeout`, отдельно проверяется сам инструмент (копия без оболочки и без шифрования), а при
+    отказе печатается состояние архиватора, прогресса копии и размер `pg_wal`.
+    """
+    step = _step("копия-основа: pg_basebackup уходит")
+    for token in (
+        "timeout --preserve-status",
+        "--label=tbot-smoke",
+        "pg_stat_progress_basebackup",
+        "pg_stat_archiver",
+        "TBOT_BASE_ARCHIVE_WAIT=60",
+    ):
+        assert token in step, f"в пробе копии нет {token!r}"
+    assert (
+        "--verbose" in _code_only(BASE_BACKUP)
+    ), "без `-v` копия, застрявшая на чекпойнте, неотличима от идущей: сообщения о фазах уходят в stderr"

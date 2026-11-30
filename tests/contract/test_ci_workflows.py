@@ -110,6 +110,39 @@ def test_порог_покрытия_в_конфиге_не_ниже_обеща�
     assert float(match.group(1)) >= 80.0, "порог покрытия ниже обещанного в TZ §4"
 
 
+def _inside_base(script: str) -> list[str]:
+    """Команды, которые исполняются ВНУТРИ контейнера базы (всё, что идёт после `exec -T postgres`).
+
+    Запрет отсутствующих в образе инструментов относится к тому, что исполняется внутри образа, а не
+    ко всему шагу: хостовые пробы правомерно зовут `python3` (на раннере он есть), а контейнер базы —
+    нет. Фрагмент продолжается до конца строки оболочки, включая строки, склеенные обратным слешем.
+    """
+    fragments: list[str] = []
+    lines = script.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        marker = line.find("exec -T postgres")
+        if marker >= 0:
+            fragment = line[marker:]
+            while fragment.rstrip().endswith("\\") and index + 1 < len(lines):
+                index += 1
+                fragment += "\n" + lines[index]
+            # Здесь heredoc: то, что в нём, исполняется внутри базы, и пропускать тело нельзя —
+            # именно так в него мог бы вернуться `python3`.
+            heredoc = re.search(r"<<[-]?\s*([A-Za-z_][A-Za-z_0-9]*)", fragment)
+            if heredoc is not None and index + 1 < len(lines):
+                word = heredoc.group(1)
+                while index + 1 < len(lines):
+                    index += 1
+                    fragment += "\n" + lines[index]
+                    if lines[index].strip() == word:
+                        break
+            fragments.append(fragment)
+        index += 1
+    return fragments
+
+
 def test_пробы_внутри_контейнера_базы_не_требуют_инструментов_которых_в_нём_нет() -> None:
     """В образе postgres нет python3 — debian-slim без recommends, пакетов Python там нет.
 
@@ -127,14 +160,23 @@ def test_пробы_внутри_контейнера_базы_не_требую
     # проверка восстановления `psql`). Требовать `bash` у всех — значило бы требовать его там, где
     # внутри базы вызывается только утилита образа; замер на площадке 2026-11-30: `psql`, `pg_dump`,
     # `pg_restore`, `gpg` в образе есть, `python3` и `age` — нет. Поэтому «должен запускать bash»
-    # закреплено за пробой, которая исполняет внутри базы скрипт (`bash -s`), а перечень отсутствующих
-    # инструментов по-прежнему запрещён во всех таких шагах.
+    # Закреплено за пробой, которая исполняет внутри базы скрипт (`bash -s`), а перечень отсутствующих
+    # инструментов запрещён во всём, что исполняется внутри контейнера (фрагменты после `exec -T postgres`):
+    # шаг копии-основы правомерно зовёт `python3` на хосте и одновременно заходит в базу за состоянием
+    # архиватора, и проверять весь текст шага — значило бы запретить хостовые пробы.
     assert any(
         "bash -s" in script for script in probes
     ), "проба внутри базы должна запускать bash: в образе есть только bash и coreutils"
     for script in probes:
-        for missing in ("python3", "curl", "wget", "nc "):
-            assert missing not in script, f"в образе postgres нет {missing.strip()}"
+        inside = _inside_base(script)
+        assert (
+            inside
+        ), "шаг заходит в контейнер базы, но что именно там исполняется — не разбирается"
+        for fragment in inside:
+            for missing in ("python3", "curl", "wget", "nc "):
+                assert (
+                    missing not in fragment
+                ), f"в образе postgres нет {missing.strip()}: проба внутри базы зовёт его ({fragment[:80]})"
 
 
 def test_приёмка_стенда_требует_readyz_у_web_и_engine() -> None:
