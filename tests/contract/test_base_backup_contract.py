@@ -664,3 +664,33 @@ def test_копия_в_пробе_ограничена_по_времени_и_е
     assert (
         "--verbose" in _code_only(BASE_BACKUP)
     ), "без `-v` копия, застрявшая на чекпойнте, неотличима от идущей: сообщения о фазах уходят в stderr"
+
+
+def test_проба_копии_видит_метку_копии_в_архиве_и_её_возврат() -> None:
+    """Метка копии — часть архива, и прогон обязан показывать её след в обе стороны.
+
+    Чекпойнт, который принудительно делает `pg_basebackup`, заводит `<сегмент>.<смещение>.backup`, и
+    при `archive_mode = on` база не выпускает копию, пока метка не заархивирована (замер CI
+    46514686095: фаза `waiting for wal archiving to finish`, `failed_count = 16`). Проверять только
+    сегменты границы (`start_wal_file`, `stop_wal_file`) недостаточно: копия с принятой границей и
+    непревзойдённым archiver'ом выглядит снятой, а доигрывается до своего конца не она.
+
+    Поэтому шаг копии ждёт появления `*.backup.gpg` и требует, чтобы archiver не кончал неудачей
+    (`last_failed_wal is null` — колонка не очищается успехом, то есть пропущенная метка отравляет и
+    все прогоны дальше по job'y), а проба `restore_command` читает метку обратно: именно её база
+    запрашивает при восстановлении из копии.
+    """
+    copy_step = _step("копия-основа: pg_basebackup уходит")
+    for token in (
+        '"$TBOT_WAL_ARCHIVE_DIR/*.backup.gpg"',
+        "label_seen",
+        "select (last_failed_wal is null)::text from pg_stat_archiver",
+    ):
+        assert token in copy_step, f"в пробе копии нет {token!r}"
+    restore_step = _step("restore_command: повтор вызова")
+    for token in (
+        r"/\.backup\.gpg$/ {print; exit}",
+        "label_name",
+        "метка копии читается из архива так же, как сегмент",
+    ):
+        assert token in restore_step, f"в пробе возврата нет {token!r}"

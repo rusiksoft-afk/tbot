@@ -43,6 +43,7 @@ from tests.paths import (
 
 CI = ROOT / ".github" / "workflows" / "ci.yml"
 ARCHIVER = ROOT / "deploy" / "postgres" / "wal-archive-command.sh"
+RESTORER = ROOT / "deploy" / "postgres" / "wal-restore-command.sh"
 BACKUP_TOOL = ROOT / "deploy" / "backup" / "backup.sh"
 OVERRIDE = ROOT / "deploy" / "compose.override.yaml"
 ADR = ROOT / "docs" / "adr" / "ADR-029-backup-dump-carrier.md"
@@ -186,6 +187,10 @@ def test_имя_сегмента_проходит_грамматику_до_то
     assert "[[ ! $WAL_NAME =~" in code, "грамматика имени перестала проверяться оператором bash"
     assert "[0-9A-Fa-f]{24}" in code
     assert ".history" in code
+    assert r"(\.[0-9A-Fa-f]{8}(\.backup)?)?" in code, (
+        "метка копии `<сегмент>.<смещение>.backup` выпала из грамматики: при `archive_mode = on` база "
+        "не выпускает копию, пока её метка не ушла в архив (замер CI 46514686095)"
+    )
     assert code.index("[[ ! $WAL_NAME =~") < code.index(
         "ARCHIVE_DEST="
     ), "имя обязано пройти грамматику до того, как из него построен путь на носителе"
@@ -556,3 +561,35 @@ def test_документация_держит_очерёдность_срезо
     assert (
         "не воспроизводит" in adr
     ), "физическая причина, по которой дамп + WAL не дают RPO без копии-основы, в ADR не записана"
+
+
+def test_метка_копии_не_выпадает_из_грамматики_ни_на_запись_ни_на_возврат() -> None:
+    """Отказ имени, которое база выдаёт легитимно, превращает снятие копии в вечное ожидание.
+
+    Замер CI 46514686095: `pg_basebackup` — даже с `--wal-method=none` — встал в фазе
+    `waiting for wal archiving to finish`. Принудительный чекпойнт заводит в `pg_wal` файл
+    `000000010000000000000004.00000028.backup`, и при `archive_mode = on` база ждёт, пока метка копии
+    уйдёт в архив. Прежняя грамматика принимала `24hex` и `24hex.8hex`, но имя с суффиксом `.backup`
+    отвергала кодом 2, и archiver ушёл в бесконечный повтор: `failed_count = 16`,
+    `WARNING: archiving write-ahead log file "…backup" failed too many times`. Копия стояла бы до
+    предела job'а, а `last_failed_wal` (успехом не очищается) навечно ломала бы предпроверку
+    `base-backup.sh`: каждая следующая копия отказывала бы по причине, которой уже нет.
+
+    Ветка закреплена и в архиваторе, и в `restore_command`: при восстановлении из копии база спрашивает
+    у `restore_command` именно это имя, поэтому «принять на запись, но не отдать обратно» — та же дыра,
+    что и отказ.
+    """
+    archiver = ARCHIVER.read_text(encoding="utf-8")
+    restorer = RESTORER.read_text(encoding="utf-8")
+    grammar = r"^([0-9A-Fa-f]{24}(\.[0-9A-Fa-f]{8}(\.backup)?)?|[0-9A-Fa-f]{8}\.history)$"
+    for script, name in ((archiver, "архиватор"), (restorer, "restore_command")):
+        assert grammar in script, f"{name}: грамматика имени перестала принимать метку копии"
+    assert (
+        "waiting for wal archiving to finish" in archiver
+    ), "причина, по которой метка копии обязана архивироваться, вымарана из скрипта"
+    assert (
+        "46514686095" in archiver
+    ), "замер, из которого выросла ветка `.backup`, исчез из объяснения"
+    assert (
+        "restore_command" in restorer or "архиватор" in restorer
+    ), "обязанность читать обратно те же имена, что принимает архиватор, исчезла из объяснения"

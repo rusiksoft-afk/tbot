@@ -82,11 +82,20 @@ fi
 WAL_NAME=$1
 WAL_SOURCE=$2
 
-# Грамматика имени сегмента WAL: 24 hex-символа (сегмент), у backup history — дополнительно
-# '.’ + 8 hex, у файла истории — 8 hex + '.history'. Проверка регуляркой bash, а не через pipe
-# с grep: `printf | grep -q` под `set -o pipefail` даёт ложный отказ из-за SIGPIPE у писателя.
-if [[ ! $WAL_NAME =~ ^([0-9A-Fa-f]{24}(\.[0-9A-Fa-f]{8})?|[0-9A-Fa-f]{8}\.history)$ ]]; then
-    reject "имя «$WAL_NAME» не по грамматике WAL (24 hex, опционально .8hex или 8hex.history)"
+# Грамматика имени: сегмент WAL (24 hex), метка копии (24 hex + '.' + 8 hex, у современной метки —
+# дополнительно '.backup') и файл истории (8 hex + '.history'). Проверка регуляркой bash, а не через
+# pipe с grep: `printf | grep -q` под `set -o pipefail` даёт ложный отказ из-за SIGPIPE у писателя.
+#
+# Ветку `.backup` сюда принёс не каприз, а прогон: замер CI 46514686095. `pg_basebackup` — даже с
+# `--wal-method=none` — останавливается в фазе `waiting for wal archiving to finish`: принудительный
+# чекпойнт создаёт `000000010000000000000004.00000028.backup`, а при `archive_mode = on` база ждёт,
+# чтобы метка копии ушла в архив. Прежняя грамматика отвергала это имя кодом 2, archiver уходил
+# в бесконечный повтор (`failed_count = 16`, `WARNING: archiving ... failed too many times`), копия
+# стояла до предела, а `last_failed_wal` навечно ломала предпроверку `base-backup.sh`.
+# Отвергать имя безопасно только для имён, которых база не выдаёт: имя вне грамматики — попытка
+# записать за пределы архива, а метка копии — легитимный объект архива без неё копия не доигрывается.
+if [[ ! $WAL_NAME =~ ^([0-9A-Fa-f]{24}(\.[0-9A-Fa-f]{8}(\.backup)?)?|[0-9A-Fa-f]{8}\.history)$ ]]; then
+    reject "имя «$WAL_NAME» не по грамматике WAL (24 hex, опционально .8hex и у метки копии ещё .backup, или 8hex.history)"
 fi
 
 ARCHIVE_DEST="$TBOT_WAL_ARCHIVE_DIR/$WAL_NAME.gpg"

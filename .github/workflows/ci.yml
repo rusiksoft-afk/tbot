@@ -1040,6 +1040,30 @@ jobs:
             [ -s "$TBOT_WAL_ARCHIVE_DIR/$needed.gpg" ] || \
               { echo "граница $needed не легла в архив — копия не воспроизводится до своего конца"; exit 1; }
           done
+          # Метка копии — такой же объект архива, как сегмент: принудительный чекпойнт `pg_basebackup` заводит
+          # в `pg_wal` файл `<сегмент>.<смещение>.backup`, и при `archive_mode = on` база не выпускает копию,
+          # пока метка не уйдёт в архив. Прежняя грамматика архиватора отвергала это имя кодом 2 — замер CI
+          # 46514686095: фаза `waiting for wal archiving to finish`, `failed_count = 16`,
+          # `WARNING: archiving ... failed too many times`, копия стоит до предела job'а, а `last_failed_wal`
+          # навечно ломает предпроверку следующего прогона. След метки проверяется здесь же, где след сегментов.
+          label_seen=0
+          for _ in $(seq 1 30); do
+            sync_archive
+            if compgen -G "$TBOT_WAL_ARCHIVE_DIR/*.backup.gpg" > /dev/null; then label_seen=1; break; fi
+            sleep 2
+          done
+          [ "$label_seen" -eq 1 ] || {
+            echo "метки копии (*.backup.gpg) в архиве нет — архиватор её отвергает, копия не доигрываемая"
+            copy_diag
+            exit 1
+          }
+          archiver_clean=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c \
+            "select (last_failed_wal is null)::text from pg_stat_archiver")
+          [ "$archiver_clean" = "true" ] || {
+            echo "archiver кончил неудачей: имя метки копии снова вне грамматики"
+            copy_diag
+            exit 1
+          }
           # `--skip-retention` обязана была оставить архив в покое, и сверка — списком имён, а не
           # счётчиком: счётчик не различает «лишний файл» и «дописан сегмент из очереди» (CI 46475360760).
           archived=$(ls -1A "$TBOT_WAL_ARCHIVE_DIR" | sort)
@@ -1133,6 +1157,15 @@ jobs:
           history_body=$($COMPOSE exec -T postgres cat /tmp/h.out)
           [ "$history_body" = "bogus-history" ] || \
             { echo "файл истории вернулся не с тем содержимым: <$history_body>"; exit 1; }
+          # Метка копии из настоящего прогона (её записал архиватор на шаге снятия копии): читаем её обратно,
+          # потому что при восстановлении из копии база спрашивает у `restore_command` именно это имя.
+          label_cipher=$($COMPOSE exec -T -u root postgres sh -c 'ls -1A /var/backups/tbot/wal' |
+            awk '/\.backup\.gpg$/ {print; exit}')
+          [ -n "$label_cipher" ] || { echo "в архиве нет метки копии (*.backup.gpg) — архиватор её не принял"; exit 1; }
+          label_name=${label_cipher%.gpg}
+          probe 0 "метка копии читается из архива так же, как сегмент" /tmp/wal-restore-command.sh "$label_name" /tmp/label.out
+          label_size=$($COMPOSE exec -T postgres stat -c '%s' /tmp/label.out)
+          [ "$label_size" -gt 0 ] || { echo "метка копии $label_name расшифровалась пустым"; exit 1; }
           $COMPOSE exec -T -u root postgres bash -c 'rm -f /var/backups/tbot/wal/0000000100000000deadbee0 /var/backups/tbot/wal/0000000100000000deadbee1.99999999 /var/backups/tbot/wal/00000003.history.gpg'
           # Открытого сегмента в архиве не появляется: лишние имена (не `.gpg`) в каталоге архива —
           # отказ пробы. Список имён, а не счётчик: `.tmp.*` архиватора — нормальное состояние.
