@@ -910,6 +910,404 @@ jobs:
             bash deploy/backup/restore-verify.sh --allow-non-root
           rm -rf "$broken"
           rm -rf "$TBOT_BACKUP_DIR" "$TBOT_BACKUP_KEY_FILE"
+      # Подготовка к срезке `R2b`: стол пробы создаётся ДО копии-основы. Жёсткий штамп `public_tables`
+      # из `deploy/backup/control_queries.toml` обязан совпасть у манифеста копии и у восстановленной
+      # базы, поэтому стол, заведённый после копии, отказывал бы репетицию PITR по сверке — не из-за
+      # восстановления, а из-за самой пробы (`ADR-029` пп. 12, 25).
+      - name: 'подготовка PITR: стол пробы заведён до снятия копии-основы (ADR-029 пп. 12, 25, 27, T-702 R2b)'
+        run: |
+          set -euo pipefail
+          COMPOSE="docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml"
+          $COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -v ON_ERROR_STOP=1 -c \
+            "drop table if exists tbot_pitr_probe; create table tbot_pitr_probe (token text not null, marker_at timestamptz not null default now());"
+          $COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c \
+            "select count(*) from information_schema.tables where table_name = 'tbot_pitr_probe'"
+      # Копия-основа (`TZ` §14.10, `ADR-002` пп. 2, 5, `ADR-029` пп. 24–26, задача `T-702` срез `R2b`).
+      # До этого шага «бэкап есть» означало «логический дамп лежит»: физическая копия каталога данных
+      # без архива WAL не восстанавливается вообще, а `pg_dump` WAL не воспроизводит физически — то
+      # есть контрактный RPO ≤15 мин (`TZ` §4.13) появляется только здесь.
+      - name: 'копия-основа: pg_basebackup уходит на носитель зашифрованным, а манифест отвечает, какой WAL ей нужен (TZ §14.10, ADR-002 пп. 2, 5, ADR-029 пп. 24–26, T-702 R2b)'
+        run: |
+          set -euo pipefail
+          COMPOSE="docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml"
+          # Носитель одного среза: `bases/` и `wal/` лежат под одним корнем — копия-основа и её
+          # сегменты обязаны уезжать с одного носителя и уходить с него одним движением (`ADR-002` п. 5).
+          # Каталог фиксированный, а не `mktemp -d`: у каждого шага свой shell, и следующая проба
+          # (restore_command, PITR, ретенция) читает тот же носитель, что снял этот шаг.
+          export TBOT_BACKUP_DIR=/tmp/tbot-carrier-r2b
+          export TBOT_BACKUP_KEY_FILE=/tmp/tbot-carrier-r2b.key
+          export TBOT_WAL_ARCHIVE_DIR=$TBOT_BACKUP_DIR/wal
+          export TBOT_BACKUP_COMPOSE="$COMPOSE"
+          # Порог свободного места на площадке — 2 ГиБ; раннер меньше, и для пробы он сознательно
+          # снижен: проверяется сам факт проверки, а не объём носителя.
+          export TBOT_BASE_MIN_FREE_KIB=262144
+          rm -rf "$TBOT_BACKUP_DIR" "$TBOT_BACKUP_KEY_FILE"
+          mkdir -p "$TBOT_BACKUP_DIR/bases" "$TBOT_WAL_ARCHIVE_DIR"
+          chmod 700 "$TBOT_BACKUP_DIR" "$TBOT_BACKUP_DIR/bases"
+          chmod 750 "$TBOT_WAL_ARCHIVE_DIR"
+          # Ключ — тот же, которым стенд шифрует сегменты архива: иначе PITR-репетиция проверяла бы
+          # восстановление на ключе, которого на площадке нет.
+          cp deploy/secrets/backup_key "$TBOT_BACKUP_KEY_FILE"
+          chmod 400 "$TBOT_BACKUP_KEY_FILE"
+          # Снимок тома архива на хозяйский путь: правилу уборки и PITR-репетиции нужен путь на хосте,
+          # а стенд пишет в именованный том (`compose.override.yaml`). Переносятся только шифртексты
+          # `.gpg`, открытого сегмента на носитель не попадает вообще (`ADR-029` п. 3).
+          sync_archive() {
+            local cid image volume
+            cid=$($COMPOSE ps -q postgres)
+            volume=$(docker inspect --format \
+              '{{range .Mounts}}{{if eq .Destination "/var/backups/tbot/wal"}}{{.Name}}{{end}}{{end}}' "$cid")
+            [ -n "$volume" ] || { echo "том wal_archive не приложен к контейнеру базы — стенд не тот"; exit 1; }
+            image=$(docker inspect --format '{{.Config.Image}}' "$cid")
+            docker run --rm --user 0 --entrypoint sh -e DST_UID="$(id -u)" -e DST_GID="$(id -g)" \
+              -v "$volume":/src -v "$TBOT_WAL_ARCHIVE_DIR":/dst "$image" -c \
+              'set -eu; for f in /src/*.gpg; do [ -e "$f" ] || continue; cp -f "$f" "/dst/${f#/src/}"; done; \
+               chown "$DST_UID:$DST_GID" /dst/*.gpg; chmod 600 /dst/*.gpg'
+          }
+          sync_archive
+          # Предпосылки обязаны отказать там, где копия невозможна в принципе: архив выключен, ключ с
+          # мировыми битами, каталог архива — симлинк. «Попробуем и посмотрим» в этом инструменте
+          # означает «полукопия легла на носитель» (`ADR-029` пп. 21, 24).
+          bash deploy/backup/base-backup.sh --check --allow-non-root
+          bash deploy/backup/base-backup.sh --dry-run --allow-non-root
+          # Сам прогон копии: `--skip-retention`, чтобы первый снимок не начал убирать архив — уборку
+          # разбирает отдельный шаг, ей же принадлежит и проверка порядка «сначала копии, потом WAL».
+          # `--checkpoint fast` назван явно: это тот режим, которым копия снимается на площадке (полный
+          # чекпойнт на живой ВМ — ожидание следующей записи WAL), и его разбор обязан быть проверен.
+          bash deploy/backup/base-backup.sh --allow-non-root --skip-retention --checkpoint fast
+          bases=("$TBOT_BACKUP_DIR"/bases/*.base.tar.gpg)
+          shas=("$TBOT_BACKUP_DIR"/bases/*.base.tar.sha256)
+          metas=("$TBOT_BACKUP_DIR"/bases/*.base.tar.meta)
+          [ ${#bases[@]} -eq 1 ] || { echo "ожидалась одна копия-основа, найдено ${#bases[@]}"; exit 1; }
+          [ ${#shas[@]} -eq 1 ] && [ ${#metas[@]} -eq 1 ] || { echo "нарушена тройка файлов копии-основы"; exit 1; }
+          (cd "$TBOT_BACKUP_DIR/bases" && sha256sum -c ./*.base.tar.sha256 >/dev/null)
+          # Открытый tar на разделе не появляется ни при снятии, ни после: в каталоге нет ни `.tar`,
+          # ни `.part`, ни `.tmp.*` (ADR-029 п. 3 — шифрование до появления файла на носителе).
+          leftovers=$(find "$TBOT_BACKUP_DIR" -mindepth 1 \
+            \( -name '*.tar' -o -name '*.part' -o -name '.tmp.*' -o -name '*.base.tar' \))
+          [ -z "$leftovers" ] || { echo "на носителе остались файлы конвейера: $leftovers"; exit 1; }
+          # Манифест обязан отвечать, какой WAL нужен копии: обе границы в грамматике сегмента, конец
+          # не раньше начала, идентификатор кластера — число (`ADR-029` п. 25).
+          facts=$(python3 scripts/backup_catalog.py --tool base-facts \
+            --bases-dir "$TBOT_BACKUP_DIR/bases" --base-name "$(basename "${bases[0]}")")
+          start_wal=$(printf '%s\n' "$facts" | awk -F'\t' '$1 == "start_wal_file" {print $2}')
+          stop_wal=$(printf '%s\n' "$facts" | awk -F'\t' '$1 == "stop_wal_file" {print $2}')
+          sys_id=$(printf '%s\n' "$facts" | awk -F'\t' '$1 == "system_identifier" {print $2}')
+          wal_name_re='^[0-9A-Fa-f]{24}$'
+          [[ $start_wal =~ $wal_name_re ]] || { echo "start_wal_file манифеста вне грамматики: <$start_wal>"; exit 1; }
+          [[ $stop_wal =~ $wal_name_re ]] || { echo "stop_wal_file манифеста вне грамматики: <$stop_wal>"; exit 1; }
+          [ "$((16#$stop_wal))" -ge "$((16#$start_wal))" ] || { echo "границы копии перевёрнуты"; exit 1; }
+          case "$sys_id" in
+            '' | *[!0-9]*) echo "идентификатор кластера в манифеста не число: <$sys_id>"; exit 1 ;;
+          esac
+          # сверка идентичности с живой базой и подлог манифеста проверяются шагом PITR: там кластер
+          # поднимается по-настоящему, и `IDENTITY_MISMATCH` можно увидеть как отказ, а не как цифру.
+          # Копия не доигрывается без своих границ в архиве: отсутствие любого из двух сегментов — это
+          # уже дырка в архиве, а не «копия чуть старше».
+          sync_archive
+          for needed in "$start_wal" "$stop_wal"; do
+            [ -s "$TBOT_WAL_ARCHIVE_DIR/$needed.gpg" ] || \
+              { echo "граница $needed не легла в архив — копия не воспроизводится до своего конца"; exit 1; }
+          done
+          # `--skip-retention` обязана была оставить архив в покое, и сверка — списком имён, а не
+          # счётчиком: счётчик не различает «лишний файл» и «дописан сегмент из очереди» (CI 46475360760).
+          archived=$(ls -1A "$TBOT_WAL_ARCHIVE_DIR" | sort)
+          [ -n "$archived" ] || { echo "архив WAL пуст — копия снята в обход архивации"; exit 1; }
+          # Копия обязана быть шифртекстом, а не «файлом, похожим на архив»: пакеты `gpg` читаются без
+          # ключа и без расшифровки.
+          homedir=$(mktemp -d); chmod 700 "$homedir"
+          packets=$(gpg --batch --no-tty --lock-never --homedir "$homedir" --pinentry-mode loopback \
+            --list-packets "${bases[0]}" 2>/dev/null || true)
+          case "$packets" in
+            *':symkey enc packet:'*) ;;
+            *) echo "в шифртексте копии нет пакета симметричного ключа: ${packets:0:120}"; exit 1 ;;
+          esac
+          # Манифест обязан нести полный перечень реестра: копия, снятая до правки реестра, не даёт
+          # сверить восстановление (`ADR-029` пп. 12, 25).
+          expected=$(python3 scripts/backup_catalog.py --tool queries | wc -l)
+          recorded=$(python3 -c "import json,sys; print(len(json.load(open(sys.argv[1]))['control']))" "${metas[0]}")
+          [ "$expected" = "$recorded" ] || { echo "в манифесте $recorded значений, реестр ждёт $expected"; exit 1; }
+          python3 scripts/backup_catalog.py --tool base-verify \
+            --bases-dir "$TBOT_BACKUP_DIR/bases" --base-name "$(basename "${bases[0]}")"
+      # `restore_command` (`ADR-029` п. 27, задача `T-702` срез `R2b`). Обратная половина архиватора:
+      # та же грамматика имён, та же атомарная запись, но семантика отказа другая — «сегмента ещё нет»
+      # это код 1 (Postgres понимает его как «подождать»), а не код 3. Если эти два кода смешать,
+      # восстановление либо встанет на ровном месте, либо пройдёт мимо дыры в архиве.
+      - name: 'restore_command: повтор вызова идемпотентен, имя вне грамматики и отсутствие сегмента разбираются по-разному (ADR-005, ADR-029 пп. 20, 27, T-702 R2b)'
+        run: |
+          set -euo pipefail
+          COMPOSE="docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml"
+          # Проба идёт внутри контейнера базы: там и настоящий архив (том `wal_archive`, права
+          # `root:999 770` из шага архивации), и настоящий ключ (`/run/secrets/backup_key`), и тот же
+          # uid 999, под каким `restore_command` вызовет postmaster.
+          $COMPOSE cp deploy/postgres/wal-restore-command.sh postgres:/tmp/wal-restore-command.sh
+          probe() {
+            local want="$1"; shift
+            local label="$1"; shift
+            local out rc=0
+            set +e
+            out=$($COMPOSE exec -T postgres bash "$@" 2>&1)
+            rc=$?
+            set -e
+            if [ "$rc" -ne "$want" ]; then
+              echo "$label: код $rc, ожидался $want"; printf '%s\n' "$out"; exit 1
+            fi
+          }
+          last=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c \
+            "select last_archived_wal from pg_stat_archiver")
+          [ -n "$last" ] || { echo "archiver не доставил ни одного сегмента — пробывать нечего"; exit 1; }
+          $COMPOSE exec -T postgres bash /tmp/wal-restore-command.sh "$last" /tmp/seg-a.out
+          # Повторный вызов обязан доложить, что сегмент уже на месте, и не трогать его: база зовёт
+          # `restore_command` повторно (например после отката к точке восстановления).
+          again=$($COMPOSE exec -T postgres bash /tmp/wal-restore-command.sh "$last" /tmp/seg-a.out 2>&1)
+          case "$again" in
+            *уже*) ;;
+            *) echo "повторный вызов не сообщил, что сегмент уже на месте: <$again>"; exit 1 ;;
+          esac
+          $COMPOSE exec -T postgres bash /tmp/wal-restore-command.sh "$last" /tmp/seg-b.out
+          sha_a=$($COMPOSE exec -T postgres sha256sum /tmp/seg-a.out | awk '{print $1}')
+          sha_b=$($COMPOSE exec -T postgres sha256sum /tmp/seg-b.out | awk '{print $1}')
+          [ "$sha_a" = "$sha_b" ] || { echo "две расшифровки одного сегмента разошлись — читается не тот файл"; exit 1; }
+          # Размер — 16 МиБ: это настоящий сегмент WAL, а не «что-то расшифровалось до нуля».
+          size=$($COMPOSE exec -T postgres stat -c '%s' /tmp/seg-a.out)
+          [ "$size" = "16777216" ] || { echo "размер расшифрованного сегмента $size Б, ожидалось 16777216 Б"; exit 1; }
+          # Разные коды для разных причин: имя вне грамматики — отказ инструмента (2), сегмент с
+          # корректным именем, которого в архиве нет — «ещё нет» (1). Оба проверяются, потому что
+          # перепутанные местами они выглядят как работающее восстановление.
+          probe 2 "имя с путевыми сегментами принято" /tmp/wal-restore-command.sh '../../../etc/passwd' /tmp/x.out
+          probe 2 "усечённое имя сегмента принято" /tmp/wal-restore-command.sh 00000001000000000000 /tmp/x.out
+          probe 2 "назначение в несуществующем каталоге принято" /tmp/wal-restore-command.sh 0000000100000000000000aa /tmp/нет-каталога/x.out
+          probe 1 "отсутствие сегмента не отличено от сбоя" /tmp/wal-restore-command.sh 0000000100000000deadbeef /tmp/y.out
+          probe 1 "имя истории принято грамматикой, но файла нет" /tmp/wal-restore-command.sh 00000002.history /tmp/z.out
+          # Открытый сегмент на носителе — нарушение инварианта, и оно обязано быть заметным:
+          # файловый адрес архива — имя Postgres плюс `.gpg`, поэтому открытый сегмент (без `.gpg`)
+          # для восстановления недостижим, и это не «файла нет» в обычном смысле.
+          $COMPOSE exec -T -u root postgres bash -c 'printf bogus > /var/backups/tbot/wal/0000000100000000deadbee0; printf bogus > /var/backups/tbot/wal/0000000100000000deadbee1.99999999'
+          probe 2 "метка копии линии времени принята грамматикой" /tmp/wal-restore-command.sh 0000000100000000deadbee1.99999999 /tmp/w.out
+          if $COMPOSE exec -T postgres bash /tmp/wal-restore-command.sh 0000000100000000deadbee0 /tmp/v.out; then
+            echo "открытый сегмент без .gpg принят как исходник восстановления"; exit 1
+          fi
+          # Файл истории читается обратно так же, как был записан: без него кластер не переживает
+          # перевод линии времени, поэтому грамматика обязана пропускать его к шифртексту.
+          $COMPOSE exec -T -u root postgres bash -c 'printf bogus-history > /var/backups/tbot/wal/00000003.history.gpg'
+          probe 0 "файл истории не дошёл до расшифровки" /tmp/wal-restore-command.sh 00000003.history /tmp/h.out
+          $COMPOSE exec -T -u root postgres bash -c 'rm -f /var/backups/tbot/wal/0000000100000000deadbee0 /var/backups/tbot/wal/0000000100000000deadbee1.99999999 /var/backups/tbot/wal/00000003.history.gpg'
+          # Открытого сегмента в архиве не появляется: лишние имена (не `.gpg`) в каталоге архива —
+          # отказ пробы. Список имён, а не счётчик: `.tmp.*` архиватора — нормальное состояние.
+          plain=$($COMPOSE exec -T -u root postgres sh -c 'ls -1A /var/backups/tbot/wal' |
+            awk '$0 !~ /\.gpg$/ && $0 !~ /^\.tmp\./ {print}')
+          [ -z "$plain" ] || { echo "в архиве появились файлы не шифртекста: $plain"; exit 1; }
+      # PITR-репетиция (`ADR-002` п. 5, `ADR-029` п. 27, задача `T-702` срез `R2b`): копия-основа
+      # раскладывается во временном кластере на tmpfs и доигрывается архивом до целевой минуты.
+      # Маркеры вокруг цели — единственное доказательство, что остановка по времени настоящая: без
+      # них «восстановление получилось» означало бы «кластер поднялся».
+      - name: 'PITR: копия-основа доигрывается архивом во временном кластере и останавливается на целевом времени (TZ §14.10, ADR-002 п. 5, ADR-029 п. 27, T-702 R2b)'
+        run: |
+          set -euo pipefail
+          COMPOSE="docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml"
+          export TBOT_BACKUP_DIR=/tmp/tbot-carrier-r2b
+          export TBOT_BACKUP_KEY_FILE=/tmp/tbot-carrier-r2b.key
+          export TBOT_WAL_ARCHIVE_DIR=$TBOT_BACKUP_DIR/wal
+          export TBOT_BACKUP_COMPOSE="$COMPOSE"
+          # Форма прав носителя та же, что на площадки (`ADR-029` п. 19): групповое чтение
+          # архива и ключа — ровно gid 999, мировых бит нет. Без этого `restore_command` внутри
+          # временного контейнера (uid 999) не прочитал бы ни сегменты, ни ключ, и отказ был бы
+          # неотличим от дыры в архиве.
+          sudo chgrp 999 "$TBOT_WAL_ARCHIVE_DIR" "$TBOT_BACKUP_KEY_FILE"
+          chmod 750 "$TBOT_WAL_ARCHIVE_DIR"
+          chmod 640 "$TBOT_BACKUP_KEY_FILE"
+          sync_archive() {
+            local cid image volume
+            cid=$($COMPOSE ps -q postgres)
+            volume=$(docker inspect --format \
+              '{{range .Mounts}}{{if eq .Destination "/var/backups/tbot/wal"}}{{.Name}}{{end}}{{end}}' "$cid")
+            [ -n "$volume" ] || { echo "том wal_archive не приложен к контейнеру базы — стенд не тот"; exit 1; }
+            image=$(docker inspect --format '{{.Config.Image}}' "$cid")
+            docker run --rm --user 0 --entrypoint sh -e DST_GID=999 \
+              -v "$volume":/src -v "$TBOT_WAL_ARCHIVE_DIR":/dst "$image" -c \
+              'set -eu; for f in /src/*.gpg; do [ -e "$f" ] || continue; cp -f "$f" "/dst/${f#/src/}"; \
+               chgrp "$DST_GID" "/dst/${f#/src/}"; chmod 644 "/dst/${f#/src/}"; done'
+          }
+          # Свежий снимок архива: с шага копии ушло ещё несколько сегментов, а репетиция обязана видеть
+          # ровно то, что лежит на носителе в момент восстановления.
+          sync_archive
+          ls -1A "$TBOT_WAL_ARCHIVE_DIR" | wc -l
+          bash deploy/backup/pitr-rehearse.sh --check --allow-non-root
+          # Маркеры: `A` — после копии и до цели (обязан вернуться), `B` — после цели (его быть не
+          # должно). Пауза между ними нужна, чтобы у транзакций были разные метки времени: иначе
+          # «включительная» граница цели могла бы захватить оба маркера, и проба стала бы
+          # невоспроизводимой (тот же класс дефекта, что CI 46475360760).
+          $COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -v ON_ERROR_STOP=1 -c \
+            "insert into tbot_pitr_probe (token) values ('A')"
+          sleep 3
+          target=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select clock_timestamp()')
+          sleep 3
+          $COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -v ON_ERROR_STOP=1 -c \
+            "insert into tbot_pitr_probe (token) values ('B')"
+          # Оба маркера должны успеть уйти в архив ДО репетиции: иначе «маркера B нет» получилось бы
+          # из дыры в архиве, а не из остановки на цели.
+          before=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select archived_count from pg_stat_archiver')
+          $COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select pg_switch_wal()' >/dev/null
+          for _ in $(seq 60); do
+            after=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select archived_count from pg_stat_archiver')
+            [ "$after" -gt "$before" ] && break
+            sleep 1
+          done
+          [ "$after" -gt "$before" ] || { echo "архивация не добавила ни одного сегмента за 60 с"; exit 1; }
+          # «Ломается сейчас» отличается от «когда-то падало»: та же логика ярусов, что у предпосылок
+          # дампа (`deploy/backup/backup.sh`) — неудачная попытка свежее удачной.
+          failing=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c \
+            "select case when last_failed_time is not null and (last_archived_time is null or last_failed_time > last_archived_time) then 'yes' else 'no' end from pg_stat_archiver")
+          if [ "$failing" = "yes" ]; then
+            echo "архивация падает прямо сейчас — репетировать восстановление не на чем"
+            exit 1
+          fi
+          sync_archive
+          pitr_out=$(bash deploy/backup/pitr-rehearse.sh --allow-non-root \
+            --target-time "$target" --probe-table tbot_pitr_probe --expect-present A --expect-absent B 2>&1)
+          printf '%s\n' "$pitr_out" | awk '/цель выдержана|replay подтверждён|вердикт/'
+          printf '%s\n' "$pitr_out" | grep -q 'цель выдержана' || { echo "цель PITR не подтверждена выводом инструмента"; exit 1; }
+          printf '%s\n' "$pitr_out" | grep -q 'replay подтверждён' || { echo "факт доигрывания архива не подтверждён выводом инструмента"; exit 1; }
+          # Тот же прогон без цели: доигрывание до конца архива обязано состояться (маркеры при этом
+          # не сверяются, и инструмент обязан сам сказать об этом).
+          bash deploy/backup/pitr-rehearse.sh --allow-non-root --probe-table tbot_pitr_probe \
+            --expect-present B
+          # Отрицательная проба цели: заявить маркер, который на самом деле присутствует, как
+          # «его быть не должно». Если сверка маркеров — декорация, этот прогон станет зелёным.
+          if out=$(bash deploy/backup/pitr-rehearse.sh --allow-non-root --target-time "$target" \
+              --probe-table tbot_pitr_probe --expect-present A --expect-absent A 2>&1); then
+            echo "RECOVERY_TARGET_MISMATCH не сработал: маркер, записанный после цели, принят как отсутствующий"
+            printf '%s\n' "$out"; exit 1
+          fi
+          printf '%s\n' "$out" | grep -q 'RECOVERY_TARGET_MISMATCH' || { echo "отказ оформлен без вердикта RECOVERY_TARGET_MISMATCH: см. выше"; printf '%s\n' "$out"; exit 1; }
+          # Дырка в архиве обязана отличаться от «копия не читается»: без покрытия границ восстановления
+          # не состоится, и инструмент обязан сказать это кодом 3 и словом `ARCHIVE_GAP`.
+          empty=$(mktemp -d); chmod 750 "$empty"
+          if out=$(TBOT_WAL_ARCHIVE_DIR="$empty" bash deploy/backup/pitr-rehearse.sh --allow-non-root 2>&1); then
+            echo "пустой архив принят — копией-основой нельзя восстановиться"; exit 1
+          fi
+          printf '%s\n' "$out" | grep -q 'ARCHIVE_GAP' || { echo "отказ по пустому архиву оформлен без вердикта ARCHIVE_GAP"; printf '%s\n' "$out"; exit 1; }
+          rm -rf "$empty"
+          # После репетиции: временного контейнера не осталось (он `--rm`, но имя обязано быть свободно —
+          # иначе следующий прогон получит коллизию), на носителе нет разложенного тара, архив не
+          # пополнился открытыми сегментами (он монтировался `:ro`).
+          [ -z "$(docker ps -a --filter name=tbot-pitr -q)" ] || { echo "временный контейнер PITR остался"; exit 1; }
+          leftovers=$(find "$TBOT_BACKUP_DIR" -mindepth 1 \( -name '*.tar' -o -name '*.part' -o -name '.tmp.*' \))
+          [ -z "$leftovers" ] || { echo "на носителе остались файлы разложения копии: $leftovers"; exit 1; }
+          extra=$(ls -1A "$TBOT_WAL_ARCHIVE_DIR" | awk '$0 !~ /\.gpg$/ {print}')
+          [ -z "$extra" ] || { echo "в архиве появились файлы не шифртекста: $extra"; exit 1; }
+          bases=("$TBOT_BACKUP_DIR"/bases/*.base.tar.gpg)
+          [ ${#bases[@]} -eq 1 ] || { echo "репетиция изменила набор копий-основ: ${#bases[@]}"; exit 1; }
+      # Отрицательные пробы PITR (`ADR-029` пп. 25–27): поддельный манифест обязан отказывать, а не
+      # «восстанавливаться до конца». Манифест копии — единственный источник и границ WAL, и
+      # идентичности кластера; без отказа на подлоге копия чужого кластера выглядела бы как наша.
+      - name: 'PITR: подмена идентичности кластера и кривая граница в манифеста копии обязаны отказывать (ADR-029 пп. 25–27, T-702 R2b)'
+        run: |
+          set -euo pipefail
+          CARRIER=/tmp/tbot-carrier-r2b
+          export TBOT_WAL_ARCHIVE_DIR=$CARRIER/wal
+          export TBOT_BACKUP_KEY_FILE=/tmp/tbot-carrier-r2b.key
+          fake=$(mktemp -d); chmod 700 "$fake"; mkdir -p "$fake/bases"; chmod 700 "$fake/bases"
+          BASE_NAME=$(ls -1 "$CARRIER/bases" | awk 'END {print}')
+          cp "$CARRIER/bases/$BASE_NAME"* "$fake/bases/"
+          META="$fake/bases/${BASE_NAME%.gpg}.meta"
+          # 1. кривая граница: манифест перестаёт быть читаемым политикой — отказ до контейнера, по
+          #    вердикту `COPY_UNUSABLE` (копию нельзя ни проверить, ни очистить по ней архив).
+          python3 - "$META" <<'PY'
+          import json, sys
+          path = sys.argv[1]
+          meta = json.load(open(path, encoding='utf-8'))
+          meta['start_wal_file'] = 'не-сегмент'
+          json.dump(meta, open(path, 'w', encoding='utf-8'))
+          PY
+          if out=$(TBOT_BACKUP_DIR="$fake" bash deploy/backup/pitr-rehearse.sh --allow-non-root 2>&1); then
+            echo "манифест с кривой границей принят — копия не проверяется"; exit 1
+          fi
+          printf '%s\n' "$out" | grep -q 'COPY_UNUSABLE' || { echo "отказ по кривой границе оформлен без COPY_UNUSABLE"; printf '%s\n' "$out"; exit 1; }
+          # 2. подменённая идентичность кластера: копия другого кластера поднимается так же успешно,
+          #    если сверки `system_identifier` нет, — и восстановление «получается» на чужих данных.
+          cp "$CARRIER/bases/$BASE_NAME"* "$fake/bases/"
+          python3 - "$META" <<'PY'
+          import json, sys
+          path = sys.argv[1]
+          meta = json.load(open(path, encoding='utf-8'))
+          meta['system_identifier'] = str(int(meta['system_identifier']) + 1)
+          json.dump(meta, open(path, 'w', encoding='utf-8'))
+          PY
+          if out=$(TBOT_BACKUP_DIR="$fake" bash deploy/backup/pitr-rehearse.sh --allow-non-root 2>&1); then
+            echo "подменённый идентификатор кластера принят — копия чужого кластера прошла бы как наша"
+            printf '%s\n' "$out"; exit 1
+          fi
+          printf '%s\n' "$out" | grep -q 'IDENTITY_MISMATCH' || { echo "отказ по идентичности оформлен без IDENTITY_MISMATCH"; printf '%s\n' "$out"; exit 1; }
+          rm -rf "$fake"
+          # Ни одна из отклонённых копий не оставила после себя временного контейнера: коллизия имени
+          # превратила бы следующий прогон в «не готово», неотличимое от дефекта восстановления.
+          [ -z "$(docker ps -a --filter name=tbot-pitr -q)" ] || { echo "временный контейнер остался после отказа"; exit 1; }
+      # Ретенция архива WAL (`ADR-029` п. 28, задача `T-702` срез `R2b`): нижняя граница берётся из
+      # манифеста копии-основы, а не из возраста сегментов: возраст сегмента здесь не аргумент —
+      # нужный самой старой хранимой копии, остаётся даже «старым».
+      - name: 'ретенция WAL: граница задаётся копией-основой, метки копии и история не удаляются, открытого сегмента на носителе нет (TZ §14.10, ADR-002 п. 5, ADR-029 п. 28, T-702 R2b)'
+        run: |
+          set -euo pipefail
+          export TBOT_BACKUP_DIR=/tmp/tbot-carrier-r2b
+          export TBOT_WAL_ARCHIVE_DIR=$TBOT_BACKUP_DIR/wal
+          BASE_NAME=$(ls -1 "$TBOT_BACKUP_DIR/bases" | awk 'END {print}')
+          facts=$(python3 scripts/backup_catalog.py --tool base-facts \
+            --bases-dir "$TBOT_BACKUP_DIR/bases" --base-name "$BASE_NAME")
+          start_wal=$(printf '%s\n' "$facts" | awk -F'\t' '$1 == "start_wal_file" {print $2}')
+          # Копия обязана остаться в архиве со своими границами: ретенция не имеет права срезать
+          # диапазон, нужный той копии, из которой она сама же и считает границу.
+          boundary=$(python3 scripts/backup_catalog.py --tool base-boundary \
+            --bases-dir "$TBOT_BACKUP_DIR/bases" 2>/dev/null | awk 'END {print}')
+          [ "$boundary" = "$start_wal" ] || { echo "граница $boundary не совпала с началом копии $start_wal"; exit 1; }
+          # До снимка каталога — тишина архиватора: один снимок ловит `.tmp.<сегмент>…` файла того
+          # сегмента, который пишется из очереди прямо сейчас, и ровный список превращается в «лишний
+          # файл» (CI 46475360760).
+          wait_quiet() {
+            for _ in $(seq 60); do
+              [ -z "$(ls -1A "$TBOT_WAL_ARCHIVE_DIR" | awk '/^\.tmp\./ {print}')" ] && return 0
+              sleep 1
+            done
+            echo "архиватор не стих за 60 с: в каталоге остаётся .tmp.* — сравнивать список нельзя"
+            exit 1
+          }
+          wait_quiet
+          untouched=$(ls -1A "$TBOT_WAL_ARCHIVE_DIR" | sort)
+          # Граница не вычислилась — удалять нельзя ничего: каталог обязан остаться список-в-список.
+          empty_bases=$(mktemp -d)
+          if out=$(python3 scripts/wal_catalog.py --archive-dir "$TBOT_WAL_ARCHIVE_DIR" \
+              --bases-dir "$empty_bases" --apply 2>&1); then
+            echo "уборка без копии-основы прошла — политики границы нет"; exit 1
+          fi
+          printf '%s\n' "$out" | grep -q 'NO_BASE_COPY' || { echo "отказ без копии-основы оформлен без NO_BASE_COPY"; printf '%s\n' "$out"; exit 1; }
+          wait_quiet
+          after=$(ls -1A "$TBOT_WAL_ARCHIVE_DIR" | sort)
+          [ "$untouched" = "$after" ] || { echo "при невычислимой границе из архива что-то пропало"; exit 1; }
+          rm -rf "$empty_bases"
+          # Метки копий, история линии времени и подставной сегмент ниже границы: первые двое обязаны
+          # пережить уборку, третий — уйти. Имена подбираются так, чтобы все трое лежали строго ниже
+          # границы, иначе проба не различала бы «не удалили» и «не за что удалять».
+          below=$(printf '%024X' "$((0x$start_wal - 2))")
+          touch "$TBOT_WAL_ARCHIVE_DIR/$below.gpg"
+          touch "$TBOT_WAL_ARCHIVE_DIR/$below.00000020.backup.gpg"
+          touch "$TBOT_WAL_ARCHIVE_DIR/00000002.history.gpg"
+          python3 scripts/wal_catalog.py --archive-dir "$TBOT_WAL_ARCHIVE_DIR" \
+            --bases-dir "$TBOT_BACKUP_DIR/bases" --keep-segments 0 --apply
+          [ ! -e "$TBOT_WAL_ARCHIVE_DIR/$below.gpg" ] || { echo "сегмент ниже границы не убран"; exit 1; }
+          [ -e "$TBOT_WAL_ARCHIVE_DIR/$below.00000020.backup.gpg" ] || { echo "метка копии удалена — разбирать диапазон уборки нечем"; exit 1; }
+          [ -e "$TBOT_WAL_ARCHIVE_DIR/00000002.history.gpg" ] || { echo "файл истории линии времени удалён"; exit 1; }
+          [ -s "$TBOT_WAL_ARCHIVE_DIR/$start_wal.gpg" ] || { echo "граница копии вырезана — копия не доигрывается"; exit 1; }
+          # Открытый сегмент на носителе — уже нарушенный инвариант (`ADR-029` п. 3): молча убирать в
+          # таком каталоге нельзя, вместе с сегментом уйдёт и улика. Отдельный вердикт и код 3.
+          printf 'plain' > "$TBOT_WAL_ARCHIVE_DIR/000000010000000000fffffe"
+          if out=$(python3 scripts/wal_catalog.py --archive-dir "$TBOT_WAL_ARCHIVE_DIR" \
+              --bases-dir "$TBOT_BACKUP_DIR/bases" --keep-segments 0 --apply 2>&1); then
+            echo "открытый сегмент принят как обычный файл — инвариант шифрования до записи нарушен"; exit 1
+          fi
+          printf '%s\n' "$out" | grep -q 'PLAIN_SEGMENT_ON_CARRIER' || { echo "отказ по открытому сегменту оформлен без PLAIN_SEGMENT_ON_CARRIER"; printf '%s\n' "$out"; exit 1; }
+          rm -f "$TBOT_WAL_ARCHIVE_DIR/000000010000000000fffffe"
+          # Разбор содержимого архива остаётся разборным: `--list` печатает вид каждого имени.
+          python3 scripts/wal_catalog.py --archive-dir "$TBOT_WAL_ARCHIVE_DIR" --list | awk 'END {print}'
       - name: корень НУЦ установлен в системный набор доверия образа
         run: |
           # Половинка AC-broker-gateway-02 «с установленным корнем соединение обязано состояться»,

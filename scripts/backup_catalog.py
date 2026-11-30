@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Каталог дампов: имена, манифест, контрольные запросы и ретенция (TZ §14.10, `ADR-002`, `ADR-029`, `T-702` R1).
+"""Каталог копий: имена, манифесты, контрольные запросы и ретенция дампов и копий-основ
+(TZ §14.10, `ADR-002`, `ADR-029`, `T-702` R1/R2b).
 
-Модуль — единый источник истины про содержимое `/var/backups/tbot/dumps`: какую копию считать
-ежедневной, как она называется, что записано в манифесте и какие копии удаляет ретенция. Оркестратор
-`deploy/backup/backup.sh` имена не вычисляет и файлы не выбирает — он спрашивает здесь. Причина ровно
+Модуль — единый источник истины про содержимое носителя `/var/backups/tbot`: какую копию считать
+ежедневной, как называется копия-основа `pg_basebackup`, что записано в манифестах, какие копии
+удаляет ретенция и **до какой позиции нельзя убирать архив WAL** (границу задаёт копия-основа,
+`ADR-029` пп. 24–29). Оркестраторы `deploy/backup/backup.sh`, `deploy/backup/base-backup.sh` и
+`scripts/wal_catalog.py` имена не вычисляют и файлы не выбирают — они спрашивают здесь. Причина ровно
 та же, что с `scripts/ca_policy.py`: значение или правило, продублированные в двух местах, расходятся
-при первой же правке, а расхождение здесь означает «удалили не ту копию».
+при первой же правке, а расхождение здесь означает «удалили не ту копию» или «вырезали WAL, который
+нужен оставшейся копии».
 
 Модуль исполняется **штатным `python3` хоста площадки** (замер 2026-11-30: Python 3.12.3) и потому не
 импортирует `packages.*` и не тянет `_bootstrap`: зависимостей приложения на хосте нет, состав
@@ -99,6 +103,50 @@ _NAME_RE: Final = re.compile(
 _NAME_FMT: Final = "tbot-{utc}-{kind}"
 _UTC_FMT: Final = "%Y%m%dT%H%M%SZ"
 
+# ─── копия-основа (`pg_basebackup`) и граница WAL (срез `R2b`, `ADR-029` пп. 24–29) ────────────
+
+#: Класс «копия-основа» — вне `KINDS` сознательно. Физика другая: это файлы кластера плюс replay
+#: WAL, а не логический снимок; и ретенция другая: глубина копий-основ контрактом не задана, а WAL
+#: режется относительно них. Смешать их с daily/weekly/pre-deploy в одном перечне — значит когда-
+#: нибудь удалить копию-основу правилом для дампов (или наоборот).
+KIND_BASE: Final = "base"
+#: Подкласс копии-основы. Единственный: копия-основа снимается по расписанию полных копий, и `TZ`
+#: §14.10 не вводит для неё отдельного класса «перед деплоем» (pre-deploy остаётся дампом).
+BASE_CLASS_FULL: Final = "full"
+BASE_CLASSES: Final[tuple[str, ...]] = (BASE_CLASS_FULL,)
+#: Сколько копий-основ храним. Одна — рабочая; вторая — страховка: если свежая окажется нечитаемой
+#: (шифртекст испорчен, ключ подменён), единственная копия означает «восстанавливать нечем», а WAL
+#: под неё уже вырезан. Число 2 — компромисс объёма и этой страховки; контракт (`TZ` §14.10,
+#: `ADR-002` п. 3) задаёт глубину только для дампов, поэтому число предложено срезом и правится
+#: решением заказчика (`ADR-029` п. 29), а не кодом.
+BASE_KEEP_DEFAULT: Final = 2
+
+_BASE_SUFFIX: Final = ".base.tar.gpg"
+_BASE_SHA_SUFFIX: Final = ".base.tar.sha256"
+_BASE_META_SUFFIX: Final = ".base.tar.meta"
+
+#: Грамматика копии-основы отличается от дампа намеренно: `tbot-<UTC>-daily.dump.gpg` и
+#: `tbot-base-<UTC>-full.base.tar.gpg` не перепутает ни политика удаления, ни человек. Тот же смысл,
+#: что с боковыми файлами дампа: имя, которого политика не знает, не удаляется, а «похожее, но из
+#: другого яруса» имя — уже удалённая копия.
+_BASE_NAME_RE: Final = re.compile(
+    r"^tbot-base-(?P<utc>\d{8}T\d{6}Z)-(?P<cls>full)\.base\.tar\.(?P<ext>gpg|sha256|meta)$"
+)
+_BASE_NAME_FMT: Final = "tbot-base-{utc}-{cls}"
+
+#: Имя сегмента WAL — 24 hex-символа: таймлайн (8) + номер журнала (10) + смещение в журнале (6).
+#: Лексикографический порядок по всей строке совпадает с порядком LSN внутри кластера, поэтому
+#: сравнение «сегмент ниже границы» делается по имени, а не по разбору трёх частей.
+#: Грамматика живёт здесь, а не в `wal_catalog.py`, потому что её же фиксирует манифест копии-
+#: основы (`start_wal_file`): правило «что записано в манифест» и правило «что удаляет ретенция»
+#: обязаны читать один и тот же источник, иначе граница разъедется с именами на носителе.
+SEGMENT_RE: Final = re.compile(r"[0-9A-Fa-f]{24}")
+#: Имена, которые архиватор принимает, но ретенция не трогает никогда: файл истории таймлайна и
+#: файл истории резервной копии (`ADR-029` п. 28 — их удаление ломает разбор таймлайнов, а места
+#: они не занимают).
+HISTORY_RE: Final = re.compile(r"[0-9A-Fa-f]{8}\.history")
+BACKUP_HISTORY_RE: Final = re.compile(r"[0-9A-Fa-f]{24}\.[0-9A-Fa-f]{8}")
+
 
 class CatalogError(RuntimeError):
     """Штатный отказ с объяснением; код возврата держится в атрибуте `code`."""
@@ -179,6 +227,72 @@ def parse_dump_name(name: str) -> DumpName | None:
     return None if parsed is None or parsed[1] != "gpg" else parsed[0]
 
 
+def parse_base_class(raw: str) -> str:
+    if raw not in BASE_CLASSES:
+        raise CatalogError(
+            EXIT_USAGE,
+            f"подкласс копии-основы должен быть одним из {', '.join(BASE_CLASSES)}; "
+            f"получено {raw!r}",
+        )
+    return raw
+
+
+@dataclass(frozen=True)
+class BaseName:
+    """Имя копии-основы: тройка файлов с общей основой (шифртекст, чек-сумма, манифест)."""
+
+    cls: str
+    when: datetime
+
+    @classmethod
+    def new(cls, when: datetime, base_class: str = BASE_CLASS_FULL) -> BaseName:
+        return cls(cls=parse_base_class(base_class), when=_utc_of(when))
+
+    @property
+    def stem(self) -> str:
+        return _BASE_NAME_FMT.format(utc=self.when.strftime(_UTC_FMT), cls=self.cls)
+
+    @property
+    def base_file(self) -> str:
+        return self.stem + _BASE_SUFFIX
+
+    @property
+    def sha_file(self) -> str:
+        return self.stem + _BASE_SHA_SUFFIX
+
+    @property
+    def meta_file(self) -> str:
+        return self.stem + _BASE_META_SUFFIX
+
+
+def parse_base_name(name: str) -> BaseName | None:
+    """Разобрать имя **копии-основы** (шифртекст). Боковые файлы разбирает `parse_base_artifact_name`."""
+    parsed = parse_base_artifact_name(name)
+    return None if parsed is None or parsed[1] != "gpg" else parsed[0]
+
+
+def parse_base_artifact_name(name: str) -> tuple[BaseName, str] | None:
+    match = _BASE_NAME_RE.match(name)
+    if match is None:
+        return None
+    try:
+        when = datetime.strptime(match.group("utc"), _UTC_FMT).replace(tzinfo=UTC)
+    except ValueError:
+        return None
+    return BaseName(cls=match.group("cls"), when=when), match.group("ext")
+
+
+def segment_of(name: str) -> str | None:
+    """Имя сегмента WAL из имени файла архива (`<сегмент>.gpg`); `None` — если это не сегмент.
+
+    Имена истории сюда не попадают намеренно: их удалять нечем и не за чем (`ADR-029` п. 28).
+    """
+    if not name.endswith(".gpg"):
+        return None
+    stem = name[: -len(".gpg")]
+    return stem if SEGMENT_RE.fullmatch(stem) else None
+
+
 def parse_artifact_name(name: str) -> tuple[DumpName, str] | None:
     match = _NAME_RE.match(name)
     if match is None:
@@ -223,7 +337,7 @@ class Snapshot:
 
 
 def scan_catalog(catalog: Path) -> Snapshot:
-    """Один проход по каталогу дампов. Подкаталоги не обходятся: `wal/` и `base/` — другие ярусы."""
+    """Один проход по каталогу дампов. Подкаталоги не обходятся: `wal/` и `bases/` — другие ярусы."""
     if not catalog.exists():
         raise CatalogError(EXIT_USAGE, f"каталог {catalog} не существует")
     if not catalog.is_dir():
@@ -403,6 +517,210 @@ def apply_plan(plan: Plan) -> int:
     Вместе с дампом удаляются его чек-сумма и манифест: осиротевший манифест без дампа выглядит
     как «копия была», и следующий разбор каталога тратит время на призрак.
     """
+    removed = 0
+    for removal in plan.remove:
+        for side in reversed(removal.entry.sidecars):
+            side.unlink()
+            removed += 1
+        removal.entry.path.unlink()
+        removed += 1
+    return removed
+
+
+# ─── каталог копий-основ и их ретенция (срез `R2b`) ────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class BaseEntry:
+    path: Path
+    name: str
+    cls: str
+    when: datetime
+    size: int
+    sidecars: tuple[Path, ...] = ()
+    #: Первый сегмент WAL, нужный этой копии (`ADR-029` пп. 25, 28). Читается из манифеста сразу при
+    #: сканировании: правилу уборки архива граница нужна для каждой **хранимой** копии, и читать её
+    #: повторно по одному манифесту значило бы иметь два разных взгляда на тот же каталог.
+    start_wal_file: str | None = None
+
+
+@dataclass(frozen=True)
+class BaseSnapshot:
+    """Снимок каталога `bases`: копии-основы, имена вне грамматики, симлинки, сироты.
+
+    Разбор тот же, что у дампов, и по той же причине: имя, которого политика не знает, не удаляется
+    никогда, а симлинк не удаляется вовсе (удаление по симлинку удаляет цель вне каталога).
+    """
+
+    entries: tuple[BaseEntry, ...]
+    unknown: tuple[str, ...]
+    links: tuple[str, ...]
+    orphans: tuple[Orphan, ...] = ()
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(entry.size for entry in self.entries)
+
+
+def scan_bases(bases_dir: Path) -> BaseSnapshot:
+    """Один проход по каталогу копий-основ. Файлы дампов сюда не попадают: другая грамматика."""
+    if not bases_dir.exists():
+        raise CatalogError(EXIT_USAGE, f"каталог копий-основ {bases_dir} не существует")
+    if not bases_dir.is_dir():
+        raise CatalogError(EXIT_USAGE, f"{bases_dir} не является каталогом")
+    artifacts: dict[str, dict[str, Path]] = {}
+    unknown: list[str] = []
+    links: list[str] = []
+    entries: list[BaseEntry] = []
+    for item in sorted(bases_dir.iterdir(), key=lambda p: p.name):
+        if item.is_symlink():
+            links.append(item.name)
+            continue
+        if not item.is_file():
+            continue
+        parsed = parse_base_artifact_name(item.name)
+        if parsed is None:
+            unknown.append(item.name)
+            continue
+        name, ext = parsed
+        artifacts.setdefault(name.stem, {})[ext] = item
+        if ext != "gpg":
+            continue
+        entries.append(
+            BaseEntry(
+                path=item,
+                name=item.name,
+                cls=name.cls,
+                when=name.when,
+                size=item.stat().st_size,
+            )
+        )
+    enriched: list[BaseEntry] = []
+    orphans: list[Orphan] = []
+    for entry in entries:
+        stem = entry.name.removesuffix(_BASE_SUFFIX)
+        sides = artifacts.get(stem, {})
+        boundary: str | None = None
+        if "meta" in sides:
+            try:
+                raw = str(read_meta(sides["meta"], BASE_META_KEYS).get("start_wal_file", ""))
+            except CatalogError as error:
+                orphans.append(Orphan(name=entry.name, why=str(error.detail)))
+            else:
+                boundary = raw if SEGMENT_RE.fullmatch(raw) else None
+                if boundary is None:
+                    orphans.append(
+                        Orphan(
+                            name=entry.name,
+                            why=(
+                                "`start_wal_file` манифеста не разбирается как имя сегмента WAL: "
+                                f"{raw!r} — нижняя граница архива WAL по этой копии не вычисляется"
+                            ),
+                        )
+                    )
+        enriched.append(
+            replace(
+                entry,
+                sidecars=tuple(sides[ext] for ext in sorted(sides) if ext != "gpg"),
+                start_wal_file=boundary,
+            )
+        )
+        for ext in ("sha256", "meta"):
+            if ext not in sides:
+                orphans.append(
+                    Orphan(name=entry.name, why=f"нет файла {ext} — копию-основу нельзя проверить")
+                )
+    for _stem, sides in artifacts.items():
+        if "gpg" not in sides:
+            for item in sides.values():
+                orphans.append(Orphan(name=item.name, why="боковой файл без самой копии-основы"))
+    ordered = sorted(enriched, key=lambda e: (e.when, e.name), reverse=True)
+    return BaseSnapshot(
+        entries=tuple(ordered),
+        unknown=tuple(unknown),
+        links=tuple(links),
+        orphans=tuple(orphans),
+    )
+
+
+@dataclass(frozen=True)
+class BaseRemoval:
+    entry: BaseEntry
+    reason: str
+
+
+@dataclass(frozen=True)
+class BasePlan:
+    keep: tuple[BaseEntry, ...]
+    remove: tuple[BaseRemoval, ...]
+    kept_bytes: int
+    freed_bytes: int
+    alert: str | None
+    notes: tuple[str, ...]
+
+    @property
+    def verdict(self) -> str:
+        base = (
+            f"копий-основ: храним {len(self.keep)}, удаляем {len(self.remove)}, "
+            f"объём хранимых {self.kept_bytes} Б"
+        )
+        if self.alert == "NO_BASE_COPY":
+            base += "; АЛЕРТ NO_BASE_COPY: на носителе нет ни одной копии-основы"
+        elif self.alert:
+            base += f"; АЛЕРТ {self.alert}"
+        return base
+
+
+def plan_base_retention(snapshot: BaseSnapshot, keep: int = BASE_KEEP_DEFAULT) -> BasePlan:
+    """Свежие `keep` копий-основ храним, старейшие сверх — снимаем.
+
+    Порядок «свежие вперёд» здесь не косметика: ретенция WAL берёт нижнюю границу по **самой старой
+    из хранимых** копий-основ (`ADR-029` п. 28). Срезать свежую вместо старой означало бы поднять
+    границу и вырезать сегменты, которые нужды оставшейся копии, — то есть молча потерять RPO.
+    Одна копия не удаляется никогда: без копии-основы граница не вычисляется вовсе, и следующая
+    уборка WAL обязана отказаться что-либо удалять.
+    """
+    if keep < 1:
+        raise CatalogError(EXIT_USAGE, f"--keep обязан быть не меньше 1; получено {keep}")
+    notes: list[str] = []
+    alert: str | None = None
+    entries = snapshot.entries
+    if not entries:
+        alert = "NO_BASE_COPY"
+        notes.append(
+            "копий-основ нет: нижняя граница WAL не вычисляется, убирать сегменты нечем "
+            "(ADR-029 п. 23)"
+        )
+        return BasePlan(
+            keep=(), remove=(), kept_bytes=0, freed_bytes=0, alert=alert, notes=tuple(notes)
+        )
+    kept = list(entries[:keep])
+    removed = [
+        BaseRemoval(entry=e, reason=f"копия-основа сверх {keep} хранимых") for e in entries[keep:]
+    ]
+    if len(kept) < 2:
+        notes.append(
+            "на носителе одна копия-основа: страховки от нечитаемой свежей копии нет, а WAL под неё "
+            "уже вырезан по её же границе"
+        )
+    for entry in snapshot.links:
+        notes.append(f"{entry}: симлинк в каталоге копий-основ — политика его не трогает (ADR-005)")
+    for entry in snapshot.unknown:
+        notes.append(f"{entry}: имя вне грамматики копии-основы — не удаляется")
+    kept_bytes = sum(entry.size for entry in kept)
+    freed = sum(r.entry.size for r in removed)
+    return BasePlan(
+        keep=tuple(kept),
+        remove=tuple(removed),
+        kept_bytes=kept_bytes,
+        freed_bytes=freed,
+        alert=alert,
+        notes=tuple(notes),
+    )
+
+
+def apply_base_plan(plan: BasePlan) -> int:
+    """Удалить копии-основы вместе с их чек-суммой и манифестом: список уже собран политикой."""
     removed = 0
     for removal in plan.remove:
         for side in reversed(removal.entry.sidecars):
@@ -593,8 +911,104 @@ def build_meta(
     }
 
 
-def write_meta(path: Path, meta: dict[str, object]) -> None:
-    missing = [key for key in _META_KEYS if key not in meta]
+#: Манифест копии-основы: те же поля целости, что у дампа, плюс три вещи, которых у дампа нет.
+#: `start_wal_file` — нижняя граница WAL, вычисленная ДО запуска `pg_basebackup` (значит она заведомо
+#: не выше реальной точки воспроизведения копии: `--checkpoint=fast` даёт точку REDO не раньше этого
+#: момента); `stop_wal_file` — сегмент, открытое начало которого закрыл `pg_switch_wal()` после снятие
+#: копии (без него копия не воспроизводится до своего конца); `system_identifier` — идентичность
+#: кластера, чтобы восстановление могло доказать, что поднялась копия этого кластера, а не соседнего.
+BASE_META_KEYS: Final[tuple[str, ...]] = (
+    "meta_version",
+    "kind",
+    "class",
+    "utc",
+    "base_file",
+    "plain_bytes",
+    "cipher_bytes",
+    "cipher_sha256",
+    "plain_sha256",
+    "pg_version",
+    "pgbb_version",
+    "gpg_version",
+    "control",
+    "start_wal_file",
+    "stop_wal_file",
+    "system_identifier",
+    "label",
+    "checkpoint",
+    "wal_included",
+    "notes",
+)
+
+
+def build_base_meta(
+    *,
+    name: BaseName,
+    plain_bytes: int,
+    cipher_bytes: int,
+    cipher_sha256: str,
+    plain_sha256: str,
+    pg_version: str,
+    pgbb_version: str,
+    gpg_version: str,
+    control: dict[str, str],
+    start_wal_file: str,
+    stop_wal_file: str,
+    system_identifier: str,
+    label: str,
+    checkpoint: str = "fast",
+    wal_included: str = "no",
+    notes: tuple[str, ...] = (),
+) -> dict[str, object]:
+    """Собрать манифест копии-основы. Границы WAL проверяются здесь, а не в оркестраторе.
+
+    Кривое имя сегмента в манифесте — это будущая граница ретенции, по которой инструмент либо
+    вырежет нужный сегмент, либо не вырежет ничего. Поэтому грамматика проверяется до записи файла:
+    плохой манифест обязан появиться сломанным, а не «потом разобраться на восстановлении».
+    """
+    for key, value in (("start_wal_file", start_wal_file), ("stop_wal_file", stop_wal_file)):
+        if not SEGMENT_RE.fullmatch(value):
+            raise CatalogError(
+                EXIT_USAGE, f"{key} = {value!r} не является именем сегмента WAL (24 hex-символа)"
+            )
+    if int(stop_wal_file, 16) < int(start_wal_file, 16):
+        raise CatalogError(
+            EXIT_USAGE,
+            f"{stop_wal_file} < {start_wal_file}: конец копии раньше её начала — границы перепутаны "
+            "местами или копию сняли на другом кластере",
+        )
+    if not re.fullmatch(r"[0-9]{1,20}", system_identifier):
+        raise CatalogError(
+            EXIT_USAGE, f"system_identifier = {system_identifier!r} не в форме числа идентификатора"
+        )
+    if checkpoint not in ("fast", "spread"):
+        raise CatalogError(EXIT_USAGE, f"checkpoint = {checkpoint!r}: ожидались fast или spread")
+    return {
+        "meta_version": META_VERSION,
+        "kind": KIND_BASE,
+        "class": name.cls,
+        "utc": name.when.strftime(_UTC_FMT),
+        "base_file": name.base_file,
+        "plain_bytes": plain_bytes,
+        "cipher_bytes": cipher_bytes,
+        "cipher_sha256": cipher_sha256,
+        "plain_sha256": plain_sha256,
+        "pg_version": pg_version,
+        "pgbb_version": pgbb_version,
+        "gpg_version": gpg_version,
+        "control": dict(control),
+        "start_wal_file": start_wal_file,
+        "stop_wal_file": stop_wal_file,
+        "system_identifier": system_identifier,
+        "label": label,
+        "checkpoint": checkpoint,
+        "wal_included": wal_included,
+        "notes": list(notes),
+    }
+
+
+def write_meta(path: Path, meta: dict[str, object], keys: Sequence[str] = _META_KEYS) -> None:
+    missing = [key for key in keys if key not in meta]
     if missing:
         raise CatalogError(EXIT_UNEXPECTED, "в манифесте не хватает полей: " + ", ".join(missing))
     for key in ("cipher_sha256", "plain_sha256"):
@@ -608,7 +1022,7 @@ def write_meta(path: Path, meta: dict[str, object]) -> None:
     tmp.replace(path)
 
 
-def read_meta(path: Path) -> dict[str, object]:
+def read_meta(path: Path, keys: Sequence[str] = _META_KEYS) -> dict[str, object]:
     try:
         meta = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
@@ -620,7 +1034,7 @@ def read_meta(path: Path) -> dict[str, object]:
         raise CatalogError(
             EXIT_UNEXPECTED, f"манифест {path} имеет версию {version!r}, ожидается {META_VERSION}"
         )
-    missing = [key for key in _META_KEYS if key not in meta]
+    missing = [key for key in keys if key not in meta]
     if missing:
         raise CatalogError(EXIT_UNEXPECTED, "в манифесте не хватает полей: " + ", ".join(missing))
     return meta
@@ -711,6 +1125,9 @@ def verify_copy(
     *,
     plain_bytes: int | None = None,
     plain_sha256: str | None = None,
+    triplet: DumpName | BaseName | None = None,
+    meta_keys: Sequence[str] = _META_KEYS,
+    cipher_field: str = "dump_file",
 ) -> VerifyReport:
     """Собрать все находки по копии одним прогоном: файлы, хэши, размеры, перечень значений.
 
@@ -718,17 +1135,24 @@ def verify_copy(
     с дампом), затем манифест (он источник ожиданий), затем шифртекст против ожиданий. Значения
     круговой расшифровки (`plain_bytes`/`plain_sha256`) передаёт оркестратор: посчитать их здесь
     нечем — расшифровывает `gpg`, а процессов модуль не запускает.
+
+    `triplet`/`meta_keys`/`cipher_field` — то, чем копия-основа отличается от логического дампа: имя
+    тройки, набор полей манифеста и имя шифртекста в манифесте. Проверки при этом одни и те же, и
+    это сознательно: «снимок контрольных значений`, `sha256` шифртекста и осиротевший манифест обязаны
+    значить одно и то же для обоих видов копии (`ADR-002` п. 6, `ADR-029` п. 12).
     """
     if (plain_bytes is None) != (plain_sha256 is None):
         raise CatalogError(
             EXIT_USAGE, "размер и sha256 расшифрованного дампа передаются только парой"
         )
-    parsed = parse_dump_name(dump_name)
-    if parsed is None:
-        raise CatalogError(EXIT_USAGE, f"имя {dump_name!r} не соответствует грамматике копии")
+    if triplet is None:
+        parsed_name = parse_dump_name(dump_name)
+        if parsed_name is None:
+            raise CatalogError(EXIT_USAGE, f"имя {dump_name!r} не соответствует грамматике копии")
+        triplet = parsed_name
     cipher = catalog / dump_name
-    sha_path = catalog / parsed.sha_file
-    meta_path = catalog / parsed.meta_file
+    sha_path = catalog / triplet.sha_file
+    meta_path = catalog / triplet.meta_file
     notes: list[str] = []
 
     for path, label in ((cipher, "шифртекст"), (sha_path, "чек-сумма"), (meta_path, "манифест")):
@@ -745,9 +1169,9 @@ def verify_copy(
             dump_file=dump_name, cipher_bytes=cipher_bytes, control_total=0, notes=tuple(notes)
         )
 
-    meta = read_meta(meta_path)
-    if str(meta["dump_file"]) != dump_name:
-        notes.append(f"в манифесте имя {str(meta['dump_file'])!r}, проверяется {dump_name!r}")
+    meta = read_meta(meta_path, meta_keys)
+    if str(meta[cipher_field]) != dump_name:
+        notes.append(f"в манифесте имя {str(meta[cipher_field])!r}, проверяется {dump_name!r}")
 
     hashes: dict[str, str] = {}
     for key in ("cipher_sha256", "plain_sha256"):
@@ -824,6 +1248,202 @@ def verify_copy(
     )
 
 
+# ─── проверка и границы копии-основы ─────────────────────────────────────────────────────────
+
+
+def verify_base(
+    bases_dir: Path,
+    base_name: str,
+    queries: Sequence[ControlQuery],
+    *,
+    plain_bytes: int | None = None,
+    plain_sha256: str | None = None,
+) -> VerifyReport:
+    """Проверить копию-основу: та же проверка, что у логической копии, плюс границы WAL.
+
+    Границы — единственное, чем копия-основа отличается при проверке: их наличие и грамматика значат
+    для неё столько же, сколько `sha256` (`ADR-029` п. 25). Без них копия — просто архив каталога
+    данных: непонятно, с какого момента её доигрывать, и нижнюю границу уборки архива WAL по такой
+    копии не вывести, а значит и решить, какие сегменты можно удалить, нечем.
+    """
+    parsed_base = parse_base_artifact_name(base_name)
+    if parsed_base is None:
+        raise CatalogError(
+            EXIT_USAGE, f"имя {base_name!r} не соответствует грамматике копии-основы"
+        )
+    bname = parsed_base[0]
+    report = verify_copy(
+        bases_dir,
+        base_name,
+        queries,
+        plain_bytes=plain_bytes,
+        plain_sha256=plain_sha256,
+        triplet=bname,
+        meta_keys=BASE_META_KEYS,
+        cipher_field="base_file",
+    )
+    notes: list[str] = list(report.notes)
+    if not notes:
+        meta = read_meta(bases_dir / bname.meta_file, BASE_META_KEYS)
+        for key in ("start_wal_file", "stop_wal_file"):
+            value = str(meta[key])
+            if SEGMENT_RE.fullmatch(value) is None:
+                notes.append(
+                    f"{key} в манифесте копии-основы не разбирается как имя сегмента WAL: "
+                    f"{value!r} — копия не доигрывается и нижняя граница архива по ней не "
+                    "вычисляется (`ADR-029` п. 25)"
+                )
+        start, stop = str(meta["start_wal_file"]), str(meta["stop_wal_file"])
+        if (
+            SEGMENT_RE.fullmatch(start)
+            and SEGMENT_RE.fullmatch(stop)
+            and int(stop, 16) < int(start, 16)
+        ):
+            notes.append(
+                f"границы копии перевёрнуты: конец {stop} раньше начала {start} — метаданные сняты "
+                "вразноброс, доигрывать по ним нечего"
+            )
+        if str(meta["system_identifier"]).strip() == "":
+            notes.append(
+                "в манифесте копии-основы пустой system_identifier — репетиция восстановления не "
+                "сможет отличить копию нашей базы от любой другой (`ADR-029` п. 25)"
+            )
+        if str(meta["wal_included"]) != "no":
+            notes.append(
+                f"wal_included = {str(meta['wal_included'])!r}, а не no: копия снята с WAL внутри "
+                "архива — либо дублирует сегменты на носителе, либо вообще не требует архива, и "
+                "тогда правило уборки WAL читает про неё неверно"
+            )
+    return VerifyReport(
+        dump_file=report.dump_file,
+        cipher_bytes=report.cipher_bytes,
+        control_total=report.control_total,
+        notes=tuple(notes),
+    )
+
+
+#: Факты манифеста копии-основы, которые нужны оркестратору в оболочке. Список замкнут и печатается
+#: парами «ключ<TAB>значение», потому что иначе bash начинает разбирать JSON: `ADR-029` п. 17
+#: запрещает вычислять в оболочке то, для чего есть каталожная программа, а разбор JSON на площадке
+#: нечем (`jq` нет ни в образе, ни на хосте).
+BASE_FACT_KEYS: Final[tuple[str, ...]] = (
+    "start_wal_file",
+    "stop_wal_file",
+    "system_identifier",
+    "plain_bytes",
+    "cipher_bytes",
+    "cipher_sha256",
+    "plain_sha256",
+    "pg_version",
+    "wal_included",
+    "label",
+)
+
+
+def base_facts(bases_dir: Path, base_name: str) -> dict[str, str]:
+    """Вынуть из манифеста копии-основы закрытый набор фактов для оркестратора."""
+    parsed_base = parse_base_artifact_name(base_name)
+    if parsed_base is None:
+        raise CatalogError(
+            EXIT_USAGE, f"имя {base_name!r} не соответствует грамматике копии-основы"
+        )
+    meta = read_meta(bases_dir / parsed_base[0].meta_file, BASE_META_KEYS)
+    facts: dict[str, str] = {}
+    for key in BASE_FACT_KEYS:
+        value = str(meta[key])
+        if key in ("start_wal_file", "stop_wal_file") and SEGMENT_RE.fullmatch(value) is None:
+            raise CatalogError(
+                EXIT_ALERT,
+                f"{key} в манифесте {parsed_base[0].meta_file} не является именем сегмента WAL: "
+                f"{value!r}",
+            )
+        facts[key] = value
+    return facts
+
+
+@dataclass(frozen=True)
+class BoundaryReport:
+    """Нижняя граница архива WAL по хранимым копиям-основам.
+
+    `alert` — различимый код причины, по которой границы нет: «копий вообще нет» и «границу не удалось
+    разобрать из манифеста» для оркестратора значат разное (первое — нужно снять копию, второе —
+    править манифест), и оба они суть «человек нужен», но не один и тот же.
+    """
+
+    boundary: str | None
+    kept: tuple[str, ...]
+    notes: tuple[str, ...]
+    alert: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.boundary is not None
+
+    @property
+    def verdict(self) -> str:
+        if self.boundary is None:
+            return (
+                f"вердикт: BOUNDARY_UNKNOWN ({len(self.notes)}) — нижняя граница архива WAL не "
+                "вычисляется, удалять сегменты нельзя; код 3"
+            )
+        return (
+            f"вердикт: нижняя граница архива WAL — {self.boundary}, хранимых копий-основ "
+            f"{len(self.kept)}: " + ", ".join(self.kept)
+        )
+
+
+def wal_boundary(bases_dir: Path, keep: int = BASE_KEEP_DEFAULT) -> BoundaryReport:
+    """Нижняя граница уборки архива WAL — по хранимым копиям-основам, а не по возрасту сегментов.
+
+    Замысел в том, что ни один сегмент не удалится, пока не вычислено, какой WAL нужен самой старой
+    из хранимых копий-основ (`ADR-029` п. 28). Граница берётся не из `stop_wal_file`, а из
+    `start_wal_file`: доигрывание нужно копии с её первой же записи, поэтому самый ранний нужный
+    сегмент среди копий, которые переживут ретенцию, и есть нижняя граница.
+
+    `keep` — та же глубина, которую применит `plan_base_retention`: граница обязана считаться по тому
+    же набору копий, который останется после уборки. Иначе ретенция копий и уборка архива разойдутся,
+    и архив потеряет диапазон, нужный оставшейся копии, — то есть молча потеряет RPO.
+    """
+    snapshot = scan_bases(bases_dir)
+    if not snapshot.entries:
+        return BoundaryReport(
+            boundary=None,
+            kept=(),
+            notes=(
+                "в каталоге нет ни одной копии-основы: нижняя граница архива WAL не вычисляется, "
+                "ни один сегмент не удаляется (`ADR-029` п. 23)",
+            ),
+            alert="NO_BASE_COPY",
+        )
+    plan = plan_base_retention(snapshot, keep=keep)
+    kept_names = tuple(entry.name for entry in plan.keep)
+    notes: list[str] = []
+    lowest: str | None = None
+    for entry in plan.keep:
+        start = entry.start_wal_file
+        if start is None:
+            notes.append(
+                f"{entry.name}: в манифесте нет пригодного `start_wal_file` — граница по всей "
+                "совокупности копий считается только когда она есть у каждой хранимой копии"
+            )
+            continue
+        if SEGMENT_RE.fullmatch(start) is None:
+            notes.append(f"{entry.name}: `start_wal_file` {start!r} вне грамматики сегмента")
+            continue
+        if lowest is None or int(start, 16) < int(lowest, 16):
+            lowest = start
+    if lowest is None:
+        if not notes:
+            notes.append(
+                "ни у одной из хранимых копий-основ нет пригодного `start_wal_file` — граница не "
+                "вычисляется (`ADR-029` п. 23)"
+            )
+        return BoundaryReport(
+            boundary=None, kept=kept_names, notes=tuple(notes), alert="BOUNDARY_UNKNOWN"
+        )
+    return BoundaryReport(boundary=lowest, kept=kept_names, notes=())
+
+
 # ─── вывод ────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -862,6 +1482,13 @@ def build_parser() -> argparse.ArgumentParser:
             "list",
             "retention",
             "compare",
+            "base-name",
+            "base-meta",
+            "base-verify",
+            "base-facts",
+            "base-list",
+            "base-retention",
+            "base-boundary",
         ),
         help="какую часть политики исполнить",
     )
@@ -890,6 +1517,25 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cipher-sha256", help="sha256 шифртекста в hex")
     parser.add_argument(
         "--plain-sha256", help="sha256 открытого дампа в hex (после круговой расшифровки на месте)"
+    )
+    # Копия-основа (`ADR-029` пп. 24–29): свой каталог, своё имя, свои границы WAL. `--class`
+    # разводится в `base_class`, потому что `args.class` — зарезервированное слово. `--keep` — и
+    # глубина ретенции копий-основ, и сколько копий учитывать при вычислении границы WAL: это одно и
+    # то же число, и развести его на два аргумента значило бы получить две границы.
+    parser.add_argument("--bases-dir", type=Path, help="каталог копий-основ (`bases`)")
+    parser.add_argument("--base-name", help="имя шифртекста копии-основы")
+    parser.add_argument("--class", dest="base_class", help="подкласс копии-основы: full")
+    parser.add_argument("--keep", type=int, help="сколько копий-основ хранить (по умолчанию 2)")
+    parser.add_argument("--start-wal-file", help="первый сегмент WAL, нужный копии")
+    parser.add_argument("--stop-wal-file", help="последний сегмент WAL, закрытый pg_switch_wal()")
+    parser.add_argument("--system-identifier", help="идентификатор кластера из pg_control_system()")
+    parser.add_argument("--pgbb-version", default="", help="версия pg_basebackup, снявшая копию")
+    parser.add_argument("--label", default="", help="метка копии, переданная pg_basebackup")
+    parser.add_argument("--checkpoint", default="fast", help="режим чекпойнта копии: fast/spread")
+    parser.add_argument(
+        "--wal-included",
+        default="no",
+        help="вошёл ли WAL в архив копии (ожидалось no: копия снимается с --no-wal)",
     )
     parser.add_argument("--pg-version", default="", help="версия сервера, снятая дампом")
     parser.add_argument("--gpg-version", default="", help="версия gpg, которая шифровала")
@@ -1038,6 +1684,165 @@ def run(args: argparse.Namespace) -> int:
         if not snapshot.entries:
             print("в каталоге нет ни одной копии по грамматике", file=sys.stderr)
             return EXIT_ALERT
+        return EXIT_OK
+
+    # ─── копия-основа: имена, манифест, проверка, границы WAL (`ADR-029` пп. 24–29) ────────
+    if args.tool == "base-name":
+        bname = BaseName.new(parse_moment(args.utc), args.base_class or BASE_CLASS_FULL)
+        print(bname.base_file)
+        print(bname.sha_file)
+        print(bname.meta_file)
+        return EXIT_OK
+
+    if args.tool == "base-meta":
+        if not (args.out and args.base_name and args.control_tsv):
+            raise CatalogError(
+                EXIT_USAGE,
+                "--tool base-meta требует --out, --base-name и --control-tsv (`ADR-029` п. 25)",
+            )
+        absent = [
+            flag
+            for flag, value in (
+                ("--plain-bytes", args.plain_bytes),
+                ("--cipher-bytes", args.cipher_bytes),
+                ("--cipher-sha256", args.cipher_sha256),
+                ("--plain-sha256", args.plain_sha256),
+                ("--start-wal-file", args.start_wal_file),
+                ("--stop-wal-file", args.stop_wal_file),
+                ("--system-identifier", args.system_identifier),
+            )
+            if value is None or value == ""
+        ]
+        if absent:
+            raise CatalogError(
+                EXIT_USAGE,
+                "--tool base-meta требует " + ", ".join(absent) + ": манифест копии-основы без "
+                "границ WAL и без круговой проверки шифртекста бесполезен — именно по нему "
+                "инструмент решает, какой WAL нельзя удалять (`ADR-029` п. 25)",
+            )
+        parsed_base = parse_base_artifact_name(args.base_name)
+        if parsed_base is None:
+            raise CatalogError(
+                EXIT_USAGE,
+                f"имя {args.base_name!r} не соответствует грамматике копии-основы "
+                "(tbot-base-<UTC>-full.base.tar.gpg)",
+            )
+        expect = BaseName.new(parse_moment(args.utc), parsed_base[0].cls)
+        if expect.base_file != args.base_name:
+            # Тот же контроль, что у дампа: имя — не украшение, а ключ ретенции и ключ границы WAL.
+            raise CatalogError(
+                EXIT_USAGE,
+                f"имя копии-основы {args.base_name!r} не соответствует классу/метке "
+                f"({expect.base_file})",
+            )
+        queries = load_registry(registry)
+        values = control_from_tsv(_read_text(args.control_tsv), queries)
+        meta = build_base_meta(
+            name=expect,
+            plain_bytes=args.plain_bytes,
+            cipher_bytes=args.cipher_bytes,
+            cipher_sha256=args.cipher_sha256,
+            plain_sha256=args.plain_sha256,
+            pg_version=args.pg_version,
+            pgbb_version=args.pgbb_version,
+            gpg_version=args.gpg_version,
+            control=values,
+            start_wal_file=args.start_wal_file,
+            stop_wal_file=args.stop_wal_file,
+            system_identifier=args.system_identifier,
+            label=args.label,
+            checkpoint=args.checkpoint,
+            wal_included=args.wal_included,
+            notes=tuple(args.note),
+        )
+        write_meta(args.out, meta, BASE_META_KEYS)
+        return EXIT_OK
+
+    if args.tool == "base-verify":
+        if not (args.bases_dir and args.base_name):
+            raise CatalogError(EXIT_USAGE, "--tool base-verify требует --bases-dir и --base-name")
+        queries = load_registry(registry)
+        bverify = verify_base(
+            args.bases_dir,
+            args.base_name,
+            queries,
+            plain_bytes=args.plain_bytes,
+            plain_sha256=args.plain_sha256,
+        )
+        for note in bverify.notes:
+            print(f"замечание: {note}")
+        print(bverify.verdict)
+        if not bverify.ok:
+            print(
+                "вердикт: копия-основа не годится для восстановления (COPY_UNUSABLE); код 3",
+                file=sys.stderr,
+            )
+            return EXIT_ALERT
+        return EXIT_OK
+
+    if args.tool == "base-facts":
+        if not (args.bases_dir and args.base_name):
+            raise CatalogError(EXIT_USAGE, "--tool base-facts требует --bases-dir и --base-name")
+        facts = base_facts(args.bases_dir, args.base_name)
+        # Пары «ключ<TAB>значение» в закрытом порядке: оркестратор вытаскивает нужное `awk`-ом и не
+        # разбирает JSON (`ADR-029` п. 17).
+        for key in BASE_FACT_KEYS:
+            print(f"{key}\t{facts[key]}")
+        return EXIT_OK
+
+    if args.tool == "base-list":
+        if args.bases_dir is None:
+            raise CatalogError(EXIT_USAGE, "--tool base-list требует --bases-dir")
+        bsnapshot = scan_bases(args.bases_dir)
+        for bentry in bsnapshot.entries:
+            print(
+                f"{bentry.when.strftime(_UTC_FMT)}\t{bentry.cls}\t{bentry.name}\t"
+                f"{bentry.size}\t{bentry.start_wal_file or ''}",
+                file=sys.stdout,
+            )
+        for orphan in bsnapshot.orphans:
+            print(f"сирота: {orphan.name}: {orphan.why}", file=sys.stderr)
+        for foreign in bsnapshot.unknown:
+            print(f"имя вне грамматики: {foreign}", file=sys.stderr)
+        for link in bsnapshot.links:
+            print(f"симлинк: {link}: не удаляется (`ADR-005`)", file=sys.stderr)
+        if not bsnapshot.entries:
+            print("в каталоге нет ни одной копии-основы по грамматике", file=sys.stderr)
+            return EXIT_ALERT
+        return EXIT_OK
+
+    if args.tool == "base-retention":
+        if args.bases_dir is None:
+            raise CatalogError(EXIT_USAGE, "--tool base-retention требует --bases-dir")
+        blimit = BASE_KEEP_DEFAULT if args.keep is None else args.keep
+        bsnapshot = scan_bases(args.bases_dir)
+        bplan = plan_base_retention(bsnapshot, keep=blimit)
+        for bentry in bplan.keep:
+            print(f"храним\t{bentry.name}\t{bentry.size}")
+        for removal in bplan.remove:
+            print(
+                f"удаляем\t{removal.entry.name}\t{removal.entry.size}\t{removal.reason}",
+                file=sys.stdout,
+            )
+        for note in bplan.notes:
+            print(f"замечание: {note}", file=sys.stderr)
+        print(bplan.verdict)
+        if args.apply and bplan.remove:
+            removed = apply_base_plan(bplan)
+            print(f"удалено файлов: {removed}, освобождено байт: {bplan.freed_bytes}")
+        return EXIT_ALERT if bplan.alert else EXIT_OK
+
+    if args.tool == "base-boundary":
+        if args.bases_dir is None:
+            raise CatalogError(EXIT_USAGE, "--tool base-boundary требует --bases-dir")
+        blimit = BASE_KEEP_DEFAULT if args.keep is None else args.keep
+        bnd = wal_boundary(args.bases_dir, keep=blimit)
+        for bnote in bnd.notes:
+            print(f"замечание: {bnote}", file=sys.stderr)
+        print(bnd.verdict, file=sys.stderr)
+        if bnd.boundary is None:
+            return EXIT_ALERT
+        print(bnd.boundary)
         return EXIT_OK
 
     # --tool retention

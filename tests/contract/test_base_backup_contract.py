@@ -1,0 +1,573 @@
+"""Контракт копии-основы и доигрывания архива: скрипты, каталожные программы, пробы CI (`T-702` R2b).
+
+Почему это контракт, а не детали скриптов. Срез `R2b` добавляет то, чего в дампах нет физически:
+физический слепок каталога данных плюс архив WAL, без которого этот слепок — просто архив каталога.
+Ни `mypy`, ни юнит-тесты не видят половину дефектов этого среза:
+
+* `pg_basebackup` есть только в образе базы (замер 2026-11-30: на хосте его нет), поэтому копия
+  снимается внутри контейнера, а шифрование делает хозяйский `gpg` — конвейер между ними обязан быть
+  трубкой: открытый tar на разделе нарушение `ADR-029` п. 3, и выглядит оно как успех;
+* копия-основа без WAL-архива не воспроизводится вообще: `pg_dump` WAL не воспроизводит физически,
+  и контрактный RPO ≤15 мин (`TZ` §4.13) появляется только вместе с парой «копия + архив сегментов»;
+* нижняя граница уборки архива берётся из манифеста копии, а не из возраста сегментов: возрастная
+  граница режет нужный копии диапазон и тихо уменьшает RPO (`ADR-029` п. 28);
+* `restore_command` отличается от архиватора семантикой отказа: «сегмента ещё нет» для Postgres —
+  штатная пауза, а не сбой, и смешать эти кода значит потерять либо восстановление, либо дыру в архиве;
+* PITR без цели («кластер поднялся») ничего не доказывает: цель доказывает маркер, записанный после
+  копии и до цели, и отсутствие маркера, записанного после цели.
+
+Здесь проверяются тексты скриптов, coupling с каталожными программами (имена, манифест, границы —
+один источник) и наличие проб в job'е `compose-smoke`, включая отрицательные.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from tests.paths import COMPOSE_OVERRIDE, POSTGRES_CONF, ROOT
+
+CI_FILE = ROOT / ".github" / "workflows" / "ci.yml"
+BASE_BACKUP = ROOT / "deploy" / "backup" / "base-backup.sh"
+PITR_REHEARSE = ROOT / "deploy" / "backup" / "pitr-rehearse.sh"
+WAL_RESTORE = ROOT / "deploy" / "postgres" / "wal-restore-command.sh"
+WAL_ARCHIVE = ROOT / "deploy" / "postgres" / "wal-archive-command.sh"
+CATALOG_TOOL = ROOT / "scripts" / "backup_catalog.py"
+WAL_TOOL = ROOT / "scripts" / "wal_catalog.py"
+MAKEFILE = ROOT / "Makefile"
+DEV_CLI = ROOT / "scripts" / "dev.py"
+
+
+def _text(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def _steps() -> list[dict[str, object]]:
+    data = yaml.safe_load(CI_FILE.read_text(encoding="utf-8"))
+    return list(data["jobs"]["compose-smoke"]["steps"])
+
+
+def _step(name_part: str) -> str:
+    """Текст шага `compose-smoke` по фрагменту имени: шаг обязан существовать."""
+    matches = [
+        str(step.get("run", "")) for step in _steps() if name_part in str(step.get("name", ""))
+    ]
+    assert matches, f"в job'e `compose-smoke` нет шага, содержащего «{name_part}»"
+    assert (
+        len(matches) == 1
+    ), f"шагов, содержащих «{name_part}», больше одного: непонятно, что проверять"
+    return matches[0]
+
+
+def _code_only(path: Path) -> str:
+    """Скрипт без шапки-документации: то, что действительно исполняется.
+
+    Шапка этого среза объясняет решения и обязана упоминать запрещённые варианты («так не делаем»),
+    поэтому запрещённую конструкцию искать по всему файлу — значит проверять, что комментарий
+    написан правильно. Проверяется тело.
+    """
+    lines = _text(path).splitlines()
+    body = [line for line in lines if not line.lstrip().startswith("#")]
+    return "\n".join(body)
+
+
+# ─── копия-основа: как она снимается и что обязана знать о себе ────────────────────────────────
+
+
+def test_копия_основы_снимается_внутри_контейнера_базы_и_не_требует_утилит_хоста() -> None:
+    script = _text(BASE_BACKUP)
+    assert "exec -T postgres pg_basebackup" in script
+    # Версия инструмента читается вызовом из образа: если бинарника нет, предпосылка отказывает, а не
+    # «попробуем и посмотрим».
+    assert "pg_basebackup --version" in script
+    for tool in ("pg_dump",):
+        assert tool not in _code_only(BASE_BACKUP).replace(
+            "pg_basebackup", ""
+        ), f"копия-основа не должна звать {tool}: это другой вид копии, у него своя программа"
+
+
+def test_копия_основы_уходит_в_шифртекст_трубой_а_не_через_открытый_tar() -> None:
+    """Открытый tar на разделе не появляется ни на секунду: `pg_basebackup` → `gpg` конвейером.
+
+    Это то место, где «работает» и «нарушает контракт» выглядят одинаково, если смотреть на код
+    возврата: `--pgdata=<файл>` дал бы валидную копию и открытое содержимое базы на носителе.
+    """
+    script = _text(BASE_BACKUP)
+    assert "--pgdata=-" in script, "копия обязана писаться на stdout, иначе tar ложится на раздел"
+    assert "--format=tar" in script
+    assert "--compress=none" in script
+    assert "--target=server-tar" in script
+    # `--no-wal`: копия не дублирует сегменты внутри себя. Цена — копия требует архива, и предпосылка
+    # обязана это проверять (см. следующий тест).
+    assert "--no-wal" in script
+    assert "--symmetric --cipher-algo AES256" in script
+    block = re.search(r"pg_basebackup(?:.*\\n)*.*?gpg[^\n]*", script, re.S)
+    assert block is not None, "между `pg_basebackup` и `gpg` нет конвейера: копия пишется в файл"
+    assert "|" in block.group(0), "конвейер между снятием копии и шифрованием потерян"
+    body = _code_only(BASE_BACKUP)
+    assert not re.search(
+        r"--pgdata=(?!-)[\"']?[^\s|]+", body
+    ), "`pg_basebackup` пишет tar на раздел: открытый слепок каталога данных (`ADR-029` п. 3)"
+
+
+def test_копия_основы_не_снимается_без_архива_WAL_и_без_свежей_архивации() -> None:
+    """`archive_mode = off` — отказ копии-основы, а не предупреждение дампа.
+
+    Логический дамп самодостаточен и без архива; физическая копия без сегментов WAL не поднимается
+    вообще, поэтому та же настройка для неё обязана означать разное (`ADR-029` пп. 21, 24).
+    """
+    script = _text(BASE_BACKUP)
+    assert "archive_mode" in script
+    assert "always" in script
+    assert "archive_command" in script
+    assert (
+        "last_failed_wal" in script
+    ), "текущий сбой архивации обязан отказывать, а не предупреждать"
+    assert "archive_timeout" in script
+    assert "pg_settings" in script, (
+        "единичный `show archive_timeout` отвечает значение в единицах настройки (`10min`) — "
+        "числовая проверка на такой строке не сравнивает ничего (CI 46471675469)"
+    )
+
+
+def test_копия_не_считается_готовой_пока_её_последний_сегмент_не_ушёл_в_архив() -> None:
+    """Без закрытого сегмента копия не воспроизводится до своего конца: нужен `pg_switch_wal()` и ожидание archiver'а."""
+    script = _text(BASE_BACKUP)
+    assert "pg_switch_wal()" in script
+    assert "last_archived_wal" in script
+    assert "WAL_NOT_ARCHIVED" in script
+
+
+def test_границы_WAL_копии_снимаются_до_и_после_и_уходят_в_манифест_через_программу() -> None:
+    script = _text(BASE_BACKUP)
+    assert "pg_current_wal_lsn()" in script, "начало копии берётся до снятие: точка REDO не раньше"
+    assert "pg_current_wal_insert_lsn()" in script, "конец копии берётся после снятие"
+    assert "system_identifier" in script
+    assert "--tool base-meta" in script
+    assert "--start-wal-file" in script
+    assert "--stop-wal-file" in script
+
+
+def test_имена_и_суффиксы_копии_даёт_каталожная_программа_а_не_оболочка() -> None:
+    script = _text(BASE_BACKUP)
+    assert "--tool base-name" in script
+    # Оболочка не собирает имя сама: рассинхрон имени записи с именем, которое удаляет ретенция, —
+    # это «копия лежит, а политика её не видит».
+    assert "_base.tar." not in _code_only(
+        BASE_BACKUP
+    ), "суффиксы копии-основы дописываются в оболочке: их должен давать `--tool base-name`"
+
+
+def test_план_уборки_собирается_программой_и_в_порядке_сначала_копии_потом_архив() -> None:
+    script = _text(BASE_BACKUP)
+    base_call = script.index("--tool base-retention")
+    # Сравниваются места ВЫЗОВОВ, а не упоминаний: путь к инструменту объявляется в шапке скрипта,
+    # и искать по имени файла — значит получить «архив убирается раньше копий» из-за строки `WAL_TOOL=`.
+    archive_call = script.index('"$WAL_TOOL" --archive-dir')
+    boundary_call = script.index("--tool base-boundary")
+    assert base_call < archive_call, (
+        "архив WAL убирается раньше ретенции копий: граница считается по копии, которую уже сняли "
+        "(`ADR-029` п. 28)"
+    )
+    # Порядок внутри одного прогона задаёт не порядок строк в файле, а момент вызова: граница
+    # печатается до `show_plan`, то есть до того как удалён хоть один сегмент.
+    show_plan_call = script.index('show_plan "--apply"')
+    assert boundary_call < show_plan_call, (
+        "граница не напечатана до уборки архива: в журнале прогона не видно, по какой копии она "
+        "вычислена"
+    )
+    assert "--keep-bases" in script
+    assert "--keep-segments" in script
+
+
+def test_права_носителя_и_ключа_читаются_по_норме_площадки_без_их_исправления() -> None:
+    for script_path in (BASE_BACKUP, PITR_REHEARSE):
+        script = _text(script_path)
+        assert "ADR-005" in script or "миров" in script
+        assert "999" in script, "групповое чтение ключа разрешено только gid 999 (`ADR-029` п. 19)"
+        assert not re.search(
+            r"chmod[^\n]*BACKUP_KEY", _code_only(script_path)
+        ), "инструмент правит права файла секрета: режим ставит только `deploy/vps/secrets-setup.sh`"
+
+
+@pytest.mark.parametrize("path", [BASE_BACKUP, PITR_REHEARSE])
+def test_коды_возврата_хозяина_замкнуты_и_единица_не_занята(path: Path) -> None:
+    """Коды замкнуты `{0, 2, 3, 4}`: `1` занят `scripts/audit_verify.py`.
+
+    У `wal-restore-command.sh` своя семантика (Postgres), он здесь исключён сознательно: там `1` —
+    «сегмента ещё нет», и это часть протокола `restore_command`, а не код хозяйского инструмента.
+    """
+    body = _code_only(path)
+    assert "exit 1" not in body, f"{path.name}: код 1 занят другим инструментом"
+    header = _text(path)
+    for code in ("2", "3", "4"):
+        assert re.search(rf"\bкод {code}\b", header) or re.search(
+            rf"\b{code}\b\s*[—-]", header
+        ), f"{path.name}: код {code} не описан в шапке — прогон читается как «что-то упало»"
+
+
+def test_ключ_шифрования_копии_не_монтируется_прикладным_службам() -> None:
+    """`backup_key` нужен архиватору внутри контейнера базы и хозяйским скриптам; прикладным службам
+    он не монтируется (`ADR-029` п. 10). В YAML лишнее монтирование выглядит как «удобно».
+    """
+    data: dict[str, Any] = yaml.safe_load(COMPOSE_OVERRIDE.read_text(encoding="utf-8"))
+    services: dict[str, Any] = data["services"]
+
+    def _names(service: dict[str, Any]) -> list[str]:
+        return [
+            item if isinstance(item, str) else str(item.get("source", ""))
+            for item in service.get("secrets") or []
+        ]
+
+    assert "backup_key" in _names(
+        services["postgres"]
+    ), "копия-основа закрывается сегментами архива, а архиватор исполняется внутри базы"
+    for name, spec in services.items():
+        if name == "postgres":
+            continue
+        assert "backup_key" not in _names(spec), f"служба {name} получила ключ шифрования копий"
+
+
+# ─── обратная половина архиватора: `restore_command` ─────────────────────────────────────
+
+
+def test_имя_сегмента_разбирается_до_того_как_скрипт_дотронулся_до_файловой_системы() -> None:
+    """`restore_command` вызывается строкой из конфигурации базы: первым делом — разбор имени.
+
+    Имя попадает в путь назначения, и проверка «файла нет в архиве» раньше грамматики означала бы,
+    что кривое имя (`../../etc/passwd`) уже участвовало в разборе пути.
+    """
+    script = _code_only(WAL_RESTORE)
+    grammar = script.index("=~ ^([0-9A-Fa-f]{24}")
+    first_fs_touch = min(script.index('! -d "$TARGET_DIR"'), script.index('ARCHIVE_SOURCE="'))
+    assert grammar < first_fs_touch, "грамматика имени после обращения к файловой системе"
+    assert (
+        ".history" in script[grammar : grammar + 120]
+    ), "файлы истории линии времени — часть грамматики архиватора: обратно они обязаны читаться"
+
+
+def test_повтор_вызова_не_трогает_уже_лежащий_на_месте_сегмент() -> None:
+    """`restore_command` вызывается повторно (откат к точке, повторная попытка) — идемпотентность.
+
+    Перезапись уже принятого сегмента означала бы гонку с читающим его postmaster'ом.
+    """
+    script = _code_only(WAL_RESTORE)
+    assert '-s "$WAL_TARGET"' in script or '[ -s "$WAL_TARGET" ]' in script
+    assert "уже" in script
+
+
+def test_сегмент_расшифровывается_в_временный_файл_и_переходит_на_место_после_sync() -> None:
+    """Атомарность та же, что у архиватора: `.tmp.*` → `sync` → `mv` (`ADR-029` п. 15).
+
+    Успешный возврат `restore_command` значит для postmaster «сегмент доступен»: halfway-файл с
+    нулями посередине читается как настоящий WAL.
+    """
+    script = _code_only(WAL_RESTORE)
+    tmp_at = script.index(".tmp.$WAL_NAME.")
+    sync_at = script.index("\nsync\n")
+    mv_at = script.index('mv "$TMP_TARGET" "$WAL_TARGET"')
+    assert tmp_at < sync_at < mv_at, "порядок записи сегмента нарушен"
+    assert (
+        "chmod 600" in script
+    ), "сегмент в pg_wal обязан иметь права сегмента, а не umask вызывающего"
+    for flag in ("--batch", "--no-tty", "--lock-never", "--homedir", "--pinentry-mode loopback"):
+        assert flag in script, f"неинтерактивный вызов gpg потерял {flag} (CI 46471675469)"
+    assert "--passphrase-file" in script, "фраза не должна попадать в argv"
+
+
+def test_коды_возврата_restore_command_разделяют_дыру_в_архиве_и_сбой_инструмента() -> None:
+    """Код 1 — «достать нечем» (Postgres ставит восстановление на паузу), 2 — аргументы/путь.
+
+    Если оба случая уйти в один код, Postgres будет вечно ждать сегмент там, где криво настроен
+    `restore_command`, и наоборот: настоящая дыра в архиве станет «ошибкой настройки».
+    """
+    script = _code_only(WAL_RESTORE)
+    assert re.search(r"reject\(\)\s*\{[^}]*exit 2", script, re.S)
+    assert re.search(r"missing\(\)\s*\{[^}]*exit 1", script, re.S)
+    header = _text(WAL_RESTORE)
+    assert "restore_command" in header
+    assert "пауза" in header
+
+
+# ─── PITR: копия плюс архив должны давить в проверяемую точку ────────────────────────────
+
+
+def test_копия_основы_раскладывается_во_временном_кластере_без_сети_и_без_записи_на_раздел() -> (
+    None
+):
+    script = _code_only(PITR_REHEARSE)
+    assert "recovery.signal" in script, "без файла-сигнала копия поднялась бы как первичный кластер"
+    assert "restore_command=bash /etc/postgresql/wal-restore-command.sh" in script
+    assert (
+        "archive_mode=off" in script
+    ), "репетиции нельзя писать в архив: иначе проба начнёт сама себе готовить сегменты"
+    assert "--network none" in script
+    assert "--read-only" in script
+    assert "--tmpfs" in script
+    assert "/var/lib/postgresql/data" in script
+    assert (
+        ":/var/backups/tbot/wal:ro" in script
+    ), "репетиционный кластер не имеет права писать в архив"
+    assert ":/run/secrets/backup_key:ro" in script
+
+
+def test_расшифрованный_tar_не_ложится_на_раздел_а_идёт_трубой_в_контейнер() -> None:
+    script = _code_only(PITR_REHEARSE)
+    block = re.search(r"gpg[^\n]*(?:.*\\\n)*?.*tar -x", script, re.S)
+    assert block is not None, "между расшифровкой и раскладкой тара нет конвейера"
+    assert "|" in block.group(0)
+    assert "exec -i" in script, "тар раскладывается внутри временного контейнера (tmpfs)"
+    assert not re.search(
+        r"--output\s+[^|\n]+\.tar", script
+    ), "разложенный tar сохраняется на разделе в открытом виде (`ADR-029` п. 3)"
+
+
+def test_прежде_чем_что_то_поднимать_репетиция_проверяет_копию_и_покрытие_архива() -> None:
+    script = _code_only(PITR_REHEARSE)
+    assert script.index("--tool base-verify") < script.index("docker") or "run -d" in script
+    assert (
+        "--tool base-facts" in script
+    ), "границы читаются из манифеста программой, а не jq в оболочке"
+    assert "ARCHIVE_GAP" in script, "дырка в архиве обязана отличаться от «копия не читается»"
+    assert (
+        "IDENTITY_MISMATCH" in script
+    ), "без сверки идентичности кластера копия соседнего кластера выглядит как наша"
+
+
+def test_цель_доигрывания_доказывает_ся_маркерами_а_не_фактом_что_кластер_поднялся() -> None:
+    """`recovery_target_time` без маркеров ничего не значит: «поднялось» ≠ «остановилось там, где просили».
+
+    Маркер, записанный после копии и до цели, обязан вернуться (доказывает, что replay архива был: в
+    копии с `--no-wal` сегментов нет), маркер после цели — исчезнуть. Отказ — отдельный вердикт
+    `RECOVERY_TARGET_MISMATCH` и код 3 (`ADR-029` п. 27).
+    """
+    script = _code_only(PITR_REHEARSE)
+    assert "recovery_target_action=promote" in script
+    assert "RECOVERY_TARGET_MISMATCH" in script
+    assert "--expect-present" in script
+    assert "--expect-absent" in script
+    assert "recovery_target_time" in script
+    assert (
+        "CONTROL_MISMATCH" in script
+    ), "сверка контрольных значений восстановленной базы обязательна"
+
+
+def test_временный_кластер_не_может_занять_имя_боевого_контейнера() -> None:
+    script = _code_only(PITR_REHEARSE)
+    assert "TBOT_PITR_CONTAINER" in script
+    assert "tbot-pitr" in script
+    assert re.search(
+        r"(уже существует|не будет удалён|colli)", _text(PITR_REHEARSE)
+    ), "коллизия имени временного контейнера обязана быть отказом, а не перезапуском чужого контейнера"
+
+
+# ─── каталожные программы остаются одним источником ────────────────────────────────
+
+
+def test_граница_архива_не_дублируется_в_инструменте_уборки_и_в_оболочке() -> None:
+    wal = _text(WAL_TOOL)
+    assert (
+        "wal_boundary" in wal
+    ), "правило границы живёт в `backup_catalog.py`, инструмент уборки его читает"
+    assert "from backup_catalog import" in wal
+    # Граница не выводится из возраста файлов: возраст — единственный аргумент, который здесь неверен.
+    body = _code_only(WAL_TOOL)
+    assert "getmtime" not in body
+    assert (
+        "st_mtime" not in body
+    ), "ретенция WAL смотрит на время файла: нижняя граница задаётся копиями-основами (`ADR-029` п. 28)"
+    assert (
+        "CARRIER_SUFFIX" in body
+    ), "грамматика носителя — имя Postgres плюс .gpg: без этого архив пуст"
+
+
+def test_грамматики_дампа_и_копии_основы_не_перекрываются_в_программе() -> None:
+    catalog = _text(CATALOG_TOOL)
+    assert "KIND_BASE" in catalog
+    assert "BASE_CLASSES" in catalog
+    assert catalog.index("_BASE_NAME_RE") > 0
+    for name in (
+        "base-name",
+        "base-meta",
+        "base-verify",
+        "base-facts",
+        "base-list",
+        "base-retention",
+        "base-boundary",
+    ):
+        assert (
+            f'"{name}"' in catalog
+        ), f"у инструмента нет подкоманды {name} — оркестратору нечем её вычислить"
+
+
+def test_носитель_один_и_тот_же_для_копий_и_для_архива() -> None:
+    """`bases/` и `wal/` — один носитель: копия и её WAL уходят и возвращаются вместе (`ADR-002` п. 5)."""
+    for path in (BASE_BACKUP, PITR_REHEARSE):
+        script = _code_only(path)
+        assert "$TBOT_BACKUP_DIR/bases" in script or "TBOT_BACKUP_DIR}/bases" in script, path.name
+        assert (
+            "$TBOT_BACKUP_DIR/wal" in script
+            or "TBOT_WAL_ARCHIVE_DIR:=$TBOT_BACKUP_DIR/wal" in _text(path)
+        ), path.name
+
+
+def test_срез_не_включает_архивацию_в_общем_конфиге_базы_и_не_открывает_боевых_команд() -> None:
+    conf = _text(POSTGRES_CONF)
+    assert (
+        "archive_mode = off" in conf
+    ), "общий конфиг базы включил бы архивацию на живой ВМ без каталога, ключа и ретенции"
+    make = _text(MAKEFILE)
+    for target in ("base-backup", "pitr-rehearse", "base-backup.sh", "pitr-rehearse.sh"):
+        assert target not in make, f"цель `make {target}` открыта раньше среза R2c"
+    dev = _text(DEV_CLI)
+    assert "pitr" not in dev, "dev-CLI не знает про команды R2b до R2c"
+    assert "base-backup" not in dev
+
+
+# ─── пробы в job'е `compose-smoke`: срез проверяется поведением, а не текстом скриптов ─────
+
+
+def test_копия_основы_снимается_в_пробе_и_оставляет_на_носителе_только_триплет() -> None:
+    """Прогон обязан видеть и отрицательные исходы: «скрипт отработал» ничего не доказывает.
+
+    Заодно проверяется главное условие носителя: после снятие копии на ней нет ни открытого тара,
+    ни части тар-архива, ни временного файла — иначе резервная копия базы читается как обычный архив.
+    """
+    step = _step("копия-основа: pg_basebackup")
+    for token in (
+        "--check",
+        "--dry-run",
+        "--checkpoint fast",
+        "--skip-retention",
+        "--tool base-verify",
+        "--tool base-facts",
+        "sha256sum -c",
+        "--list-packets",
+        "*.base.tar.gpg",
+        "*.base.tar.sha256",
+        "*.base.tar.meta",
+    ):
+        assert token in step, f"в пробе копии-основы нет {token!r}"
+    # откат по открытому остатку конвейера: ни tar, ни .part, ни .tmp.* на носителе не остаётся
+    for leftover in ("'*.tar'", "'*.part'", "'.tmp.*'", "'*.base.tar'"):
+        assert leftover in step, f"проба копии-основы не ищет открытый остаток {leftover!r}"
+    # Границы обязан читать и CI, иначе «копия есть» не отвечает на вопрос «какой WAL ей нужен».
+    for token in ("start_wal_file", "stop_wal_file", "system_identifier"):
+        assert token in step, f"проба копии-основы не сверяет поле манифеста {token!r}"
+    assert "16#$stop_wal" in step, "порядок границ копии проверяется численно, по основанию 16"
+    # Ключ пробы — тот же, что у стенда: иначе репетиция проверяла бы восстановление на ключе,
+    # которого на площадке нет.
+    assert "deploy/secrets/backup_key" in step
+
+
+def test_проба_копии_основы_не_снимает_копию_с_выключенным_архивом_и_проверяет_предпосылки() -> (
+    None
+):
+    step = _step("копия-основа: pg_basebackup")
+    assert "--check" in step
+    assert "--dry-run" in step
+    assert "TBOT_WAL_ARCHIVE_DIR" in step
+
+
+def test_проба_restore_command_разделяет_идемпотентность_кривое_имя_и_отсутствие_сегмента() -> None:
+    """Именно здесь всплывает «тихая зелёность»: без разбора единиц и без разных кодов пробы зелёные,
+    пока восстановление не начали по-настоящему.
+    """
+    step = _step("restore_command: повтор вызова")
+    for token in (
+        "bash /tmp/wal-restore-command.sh",
+        "last_archived_wal",
+        "уже",
+        "16777216",
+        "probe 2",
+        "probe 1",
+        'probe 2 "имя с путевыми сегментами принято',
+        'probe 1 "отсутствие сегмента не отличено от сбоя',
+        'probe 0 "файл истории не дошёл до расшифровки',
+        "открытый сегмент без .gpg принят как исходник восстановления",
+    ):
+        assert token in step, f"в пробе restore_command нет {token!r}"
+    # Внутри контейнера нет python3/curl/wget — пробы это bash и утилиты образа (`test_ci_workflows`).
+    assert "python3" not in step, "проба внутри контейнера базы зовёт python3: в образе его нет"
+    assert (
+        "в архиве появились файлы не шифртекста" in step
+    ), "проба не сверяет грамматику архива: сегменты обязаны лежать на носителе только зашифрованными"
+    assert (
+        "ls -1A /var/backups/tbot/wal" in step
+    ), "список имён архива, а не счётчик: только список различает лишний файл и дописанный сегмент"
+
+
+def test_репетиция_PITR_доказывает_точку_остановки_двумя_маркерами() -> None:
+    """Без пары «маркер до цели обязан вернуться / маркер после цели обязан исчезнуть» прогон
+    подтверждает лишь то, что кластер поднялся.
+
+    Отдельно проверяется, что архив живой на момент репетиции (`last_failed_time`), иначе PITR
+    доигрывает архив, который стенд уже не успевает закрыть, и это выглядит как успех.
+    """
+    step = _step("PITR: копия-основа доигрывается архивом")
+    for token in (
+        "pitr-rehearse.sh --check",
+        "--target-time",
+        "--expect-present A",
+        "--expect-absent B",
+        "--expect-present B",
+        "clock_timestamp()",
+        "pg_switch_wal()",
+        "RECOVERY_TARGET_MISMATCH",
+        "ARCHIVE_GAP",
+        "last_failed_time",
+        "docker ps -a --filter name=tbot-pitr",
+    ):
+        assert token in step, f"в пробе PITR нет {token!r}"
+    # Маркер и цель разделяются паузой: иначе «маркер раньше цели» зависит от того, как база
+    # проставила метку времени транзакции, и прогон становится плавающим (CI 46475360760).
+    assert "sleep 3" in step, "между маркером и целью обязана быть пауза, различимая replay'ем"
+
+
+def test_подмена_манифеста_копии_разбирается_как_отказ_а_не_как_иная_база() -> None:
+    """Отрицательные пробы обязательны: `COPY_UNUSABLE` и `IDENTITY_MISMATCH` — разные вердикты.
+
+    Без них подправленный манифест (или копия соседнего кластера) проходит как обычная копия, и
+    «восстановление» проверяется на данных, которых в бою нет.
+    """
+    step = _step("подмена идентичности кластера")
+    for token in (
+        "COPY_UNUSABLE",
+        "IDENTITY_MISMATCH",
+        "не-сегмент",
+        'TBOT_BACKUP_DIR="$fake"',
+        "system_identifier",
+        "не-сегмент",
+    ):
+        assert token in step, f"в пробе подлога манифеста нет {token!r}"
+    assert (
+        "docker ps -a --filter name=tbot-pitr" in step
+    ), "после отказа временный контейнер обязан быть удалён: иначе следующий прогон поднимет чужой"
+
+
+def test_ретенция_WAL_разбирается_пробой_на_границе_и_на_метках_копии() -> None:
+    """Нижняя граница — из манифеста копии; `.backup`/`.history`/`.historybackup` не удаляются.
+
+    Отсутствие копий-основ — отказ, а не «ничего не удалили, зелёный». Открытый сегмент на носителе
+    останавливает уборку целиком.
+    """
+    step = _step("ретенция WAL: граница задаётся копией-основой")
+    for token in (
+        "--tool base-boundary",
+        "NO_BASE_COPY",
+        "--keep-segments 0",
+        "PLAIN_SEGMENT_ON_CARRIER",
+        "00000002.history.gpg",
+        ".backup.gpg",
+    ):
+        assert token in step, f"в пробе ретенции WAL нет {token!r}"
+    # Ожидание тишины архиватора перед сверкой списка имён: `.tmp.*` пишущего очередь сегмента —
+    # нормальное состояние, и снимок каталога в этот момент невоспроизводим (CI 46475360760).
+    assert (
+        "wait_quiet" in step
+    ), "сверка архива без ожидания тишины archiver'а даёт плавающий прогон"
+    assert "ls -1A" in step, "список имён, а не счётчик"

@@ -769,3 +769,311 @@ def test_несовпадение_имени_дампа_с_классом_и_м�
         ]
     )
     assert code == module.EXIT_USAGE
+
+
+# ─── копия-основа: имена, манифест, границы WAL (`T-702` R2b, `ADR-029` пп. 24–29) ─────────────
+
+#: Копия-основа — физический слепок каталога данных (`pg_basebackup`). У неё свой каталог и своя
+#: грамматика именно поэтому: путаница «дамп ↔ копия» означает, что политика удаляет не то, а
+#: репетиция восстановления читает не ту копию.
+
+
+def _base_name(day: int, hour: int = 3) -> str:
+    return f"tbot-base-202612{day:02d}T{hour:02d}0000Z-full.base.tar.gpg"
+
+
+def _segment(index: int) -> str:
+    return f"0000000100000000{index:08x}"
+
+
+def _base_trio(
+    bases: Path,
+    day: int,
+    start: str,
+    stop: str,
+    size: int = 12,
+) -> str:
+    """Собрать тройку файлов копии-основы так же, как делает оркестратор."""
+    bases.mkdir(parents=True, exist_ok=True)
+    when = datetime(2026, 12, day, 3, 0, 0, tzinfo=UTC)
+    name = module.BaseName.new(when)
+    cipher = bases / name.base_file
+    cipher.write_bytes(b"x" * size)
+    queries = module.load_registry(REGISTRY)
+    values = module.control_from_tsv("\n".join(f"{query.name}\t7" for query in queries), queries)
+    meta = module.build_base_meta(
+        name=name,
+        plain_bytes=size,
+        cipher_bytes=size,
+        cipher_sha256=hashlib.sha256(cipher.read_bytes()).hexdigest(),
+        plain_sha256="b" * 64,
+        pg_version="postgres 16.4",
+        pgbb_version="pg_basebackup 16.4",
+        gpg_version="gpg 2.4",
+        control=values,
+        start_wal_file=start,
+        stop_wal_file=stop,
+        system_identifier="7451234567890123456",
+        label="tbot-base",
+    )
+    module.write_meta(bases / name.meta_file, meta, module.BASE_META_KEYS)
+    (bases / name.sha_file).write_text(
+        f"{meta['cipher_sha256']}  {name.base_file}\n", encoding="utf-8"
+    )
+    return str(name.base_file)
+
+
+def _base_plan(bases: Path, keep: int) -> _PlanLike:
+    return module.plan_base_retention(module.scan_bases(bases), keep=keep)
+
+
+def test_копия_основы_имеет_свою_грамматику_и_не_разбирается_как_дамп() -> None:
+    name = module.parse_base_name(_base_name(1))
+    assert name is not None
+    assert name.base_file == _base_name(1)
+    assert name.sha_file == _base_name(1).removesuffix(".gpg") + ".sha256"
+    assert name.meta_file == _base_name(1).removesuffix(".gpg") + ".meta"
+    # Дамп и копия-основа не разбираются друг другом: иначе ретенция одного каталога начнёт видеть
+    # копии другого, а это ровно тот класс дефекта, где проверка зелёная, а копия цела не та.
+    assert module.parse_dump_name(_base_name(1)) is None
+    assert module.parse_base_name(_dump_name("daily", 10)) is None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "tbot-base-20261201T030000Z-full.tar.gpg",
+        "tbot-base-20261201T030000Z-incr.base.tar.gpg",
+        "tbot-base-20261201T030000-full.base.tar.gpg",
+        "tbot-20261201T030000Z-daily.base.tar.gpg",
+        "tbot-base-20261201T030000Z-full.base.tar.gpg.tmp",
+    ],
+)
+def test_кривое_имя_копии_основы_грамматике_не_соответствует(bad: str) -> None:
+    assert module.parse_base_name(bad) is None
+
+
+def test_боковые_файлы_копии_основы_разбираются_и_копией_не_считаются() -> None:
+    stem = _base_name(2).removesuffix(".gpg")
+    for ext in ("sha256", "meta"):
+        assert module.parse_base_artifact_name(f"{stem}.{ext}") is not None
+    assert module.parse_base_name(f"{stem}.sha256") is None
+
+
+def _base_kwargs(**overrides: object) -> dict[str, object]:
+    common: dict[str, object] = {
+        "plain_bytes": 1,
+        "cipher_bytes": 1,
+        "cipher_sha256": "a" * 64,
+        "plain_sha256": "b" * 64,
+        "pg_version": "postgres 16.4",
+        "pgbb_version": "16.4",
+        "gpg_version": "gpg 2.4",
+        "control": {},
+        "start_wal_file": _segment(4),
+        "stop_wal_file": _segment(6),
+        "system_identifier": "7451234567890123456",
+        "label": "tbot-base",
+    }
+    common.update(overrides)
+    return common
+
+
+def test_границы_копии_основы_проверяются_до_записи_манифеста() -> None:
+    # Граница в манифесте — это будущая нижняя граница уборки архива WAL. Кривая граница значит либо
+    # вырезанный нужный сегмент, либо невырезанный ничего; оба варианта тихие, поэтому разбор — здесь.
+    name = module.BaseName.new(MOMENT)
+    with pytest.raises(module.CatalogError) as bad_start:
+        module.build_base_meta(name=name, **_base_kwargs(start_wal_file="не-сегмент"))
+    assert bad_start.value.code == module.EXIT_USAGE
+    with pytest.raises(module.CatalogError) as inverted:
+        module.build_base_meta(
+            name=name, **_base_kwargs(start_wal_file=_segment(9), stop_wal_file=_segment(4))
+        )
+    assert "раньше её начала" in str(inverted.value.detail)
+    with pytest.raises(module.CatalogError) as bad_id:
+        module.build_base_meta(name=name, **_base_kwargs(system_identifier="7451abc"))
+    assert bad_id.value.code == module.EXIT_USAGE
+
+
+def test_каталог_копий_основ_разбирается_на_копии_сироты_чужие_имена_и_границы(
+    tmp_path: Path,
+) -> None:
+    bases = tmp_path / "bases"
+    _base_trio(bases, 1, _segment(4), _segment(6))
+    _write_catalog(
+        bases,
+        [("README.txt", 3), ("tbot-base-20261202T030000Z-full.base.tar.sha256", 4)],
+    )
+    snapshot = module.scan_bases(bases)
+    assert [entry.name for entry in snapshot.entries] == [_base_name(1)]
+    assert snapshot.entries[0].start_wal_file == _segment(4)
+    assert "README.txt" in snapshot.unknown
+    assert any("без самой копии-основы" in orphan.why for orphan in snapshot.orphans)
+
+
+def test_манифест_копии_основы_без_границы_виден_как_сирота_а_граница_пустая(
+    tmp_path: Path,
+) -> None:
+    bases = tmp_path / "bases"
+    _base_trio(bases, 1, _segment(4), _segment(6))
+    meta_path = bases / f"{_base_name(1).removesuffix('.gpg')}.meta"
+    meta = module.read_meta(meta_path, module.BASE_META_KEYS)
+    meta["start_wal_file"] = ""
+    module.write_meta(meta_path, meta, module.BASE_META_KEYS)
+    snapshot = module.scan_bases(bases)
+    assert snapshot.entries[0].start_wal_file is None
+    assert any("start_wal_file" in orphan.why for orphan in snapshot.orphans)
+    report = module.wal_boundary(bases)
+    assert report.boundary is None
+    assert report.alert == "BOUNDARY_UNKNOWN"
+
+
+def test_граница_берётся_по_старейшей_хранимой_копии_и_учитывает_глубину(tmp_path: Path) -> None:
+    # `keep` обязан совпадать с глубиной ретенции копий: иначе граница считается по копии, которую
+    # уборка копий уже сняла, и архив теряет диапазон, нужный оставшейся копии (то есть RPO).
+    bases = tmp_path / "bases"
+    _base_trio(bases, 1, _segment(4), _segment(6))
+    _base_trio(bases, 2, _segment(9), _segment(11))
+    assert module.wal_boundary(bases, keep=module.BASE_KEEP_DEFAULT).boundary == _segment(4)
+    assert module.wal_boundary(bases, keep=1).boundary == _segment(9)
+
+
+def test_без_копии_основы_граница_не_вычисляется_это_алерт(tmp_path: Path) -> None:
+    bases = tmp_path / "bases"
+    bases.mkdir()
+    report = module.wal_boundary(bases)
+    assert report.alert == "NO_BASE_COPY"
+    assert report.boundary is None
+    assert "не вычисляется" in report.verdict
+
+
+# ─── ретенция копий-основ ──────────────────────────────────────────────────────────────────────
+
+
+def test_ретенция_копий_основ_снимает_старейшие_сверх_глубины(tmp_path: Path) -> None:
+    bases = tmp_path / "bases"
+    for day in (1, 2, 3, 4):
+        _base_trio(bases, day, _segment(day), _segment(day + 2))
+    plan = _base_plan(bases, keep=2)
+    assert [entry.name for entry in plan.keep] == [_base_name(4), _base_name(3)]
+    assert [removal.entry.name for removal in plan.remove] == [_base_name(2), _base_name(1)]
+    assert plan.alert is None
+    assert plan.freed_bytes == 24
+
+
+def test_последняя_копия_основа_не_удаляется_никогда(tmp_path: Path) -> None:
+    # Без копии-основы нижняя граница архива WAL не вычисляется вовсе, а «восстанавливать нечем» —
+    # это не ретенция, а потеря данных. Поэтому глубина не может утащить последнюю копию.
+    bases = tmp_path / "bases"
+    only = _base_trio(bases, 3, _segment(4), _segment(6))
+    assert _base_plan(bases, keep=1).remove == ()
+    tight = _base_plan(bases, keep=5)
+    assert tight.remove == ()
+    assert [entry.name for entry in tight.keep] == [only]
+
+
+def test_пустой_каталог_копий_основ_это_алерт_а_не_зелёный_прогон(tmp_path: Path) -> None:
+    bases = tmp_path / "bases"
+    bases.mkdir()
+    plan = _base_plan(bases, keep=2)
+    assert plan.alert == "NO_BASE_COPY"
+    assert "NO_BASE_COPY" in plan.verdict
+
+
+def test_ретенция_снимает_копию_основу_вместе_с_боковыми_файлами_а_чужие_не_трогает(
+    tmp_path: Path,
+) -> None:
+    bases = tmp_path / "bases"
+    oldest = _base_trio(bases, 1, _segment(1), _segment(3))
+    _base_trio(bases, 2, _segment(5), _segment(7))
+    stem = oldest.removesuffix(".gpg")
+    _write_catalog(bases, [("README.txt", 2), (f"{stem}.base.tar.gpg.sig", 2)])
+    plan = _base_plan(bases, keep=1)
+    assert module.apply_base_plan(plan) == 3
+    assert not (bases / oldest).exists()
+    assert not (bases / f"{stem}.base.tar.sha256").exists()
+    assert not (bases / f"{stem}.base.tar.meta").exists()
+    assert (bases / "README.txt").exists()
+    assert (bases / f"{stem}.base.tar.gpg.sig").exists()
+
+
+def test_глубина_хранения_копий_основ_не_нулевая_а_подкласс_замкнут() -> None:
+    # Число 2 предложено срезом R2b и правится решением заказчика, а не кодом прогона: 0 ломает саму
+    # идею границы WAL, «все» — потолок объёма на носителе (`ADR-002` п. 3).
+    assert module.BASE_KEEP_DEFAULT >= 1
+    assert module.BASE_CLASSES == ("full",)
+
+
+# ─── факты манифеста и само-проверка копии ─────────────────────────────────────────────────────
+
+
+def test_факты_манифеста_копии_основы_выдаются_закрытым_списком(tmp_path: Path) -> None:
+    bases = tmp_path / "bases"
+    name = _base_trio(bases, 1, _segment(4), _segment(6))
+    facts = module.base_facts(bases, name)
+    assert facts["start_wal_file"] == _segment(4)
+    assert facts["stop_wal_file"] == _segment(6)
+    assert facts["system_identifier"] == "7451234567890123456"
+    assert facts["wal_included"] == "no"
+    # Оркестратор вытаскивает эти пары `awk`-ом: список замкнут, иначе bash начнёт разбирать JSON
+    # (`ADR-029` п. 17), а `jq` на площадке нечем.
+    assert module.BASE_FACT_KEYS[0] == "start_wal_file"
+
+
+def test_факты_из_чужого_имени_или_с_кривой_границей_отказываются(tmp_path: Path) -> None:
+    bases = tmp_path / "bases"
+    _base_trio(bases, 1, _segment(4), _segment(6))
+    with pytest.raises(module.CatalogError) as foreign:
+        module.base_facts(bases, _dump_name("daily", 10))
+    assert foreign.value.code == module.EXIT_USAGE
+    meta_path = bases / f"{_base_name(1).removesuffix('.gpg')}.meta"
+    meta = module.read_meta(meta_path, module.BASE_META_KEYS)
+    meta["start_wal_file"] = "мусор"
+    module.write_meta(meta_path, meta, module.BASE_META_KEYS)
+    with pytest.raises(module.CatalogError) as bad:
+        module.base_facts(bases, _base_name(1))
+    assert bad.value.code == module.EXIT_ALERT
+
+
+def test_проверка_копии_основы_ловит_подменённый_шифртекст_и_потерянную_границу(
+    tmp_path: Path,
+) -> None:
+    bases = tmp_path / "bases"
+    name = _base_trio(bases, 1, _segment(4), _segment(6))
+    report = module.verify_base(bases, name, module.load_registry(REGISTRY))
+    assert report.ok, report.notes
+    (bases / name).write_bytes(b"y" * 12)
+    tampered = module.verify_base(bases, name, module.load_registry(REGISTRY))
+    assert not tampered.ok
+    assert any("sha256" in note for note in tampered.notes)
+    (bases / name).write_bytes(b"x" * 12)
+    meta_path = bases / f"{name.removesuffix('.gpg')}.meta"
+    meta = module.read_meta(meta_path, module.BASE_META_KEYS)
+    meta["start_wal_file"] = "не-сегмент"
+    module.write_meta(meta_path, meta, module.BASE_META_KEYS)
+    boundary_lost = module.verify_base(bases, name, module.load_registry(REGISTRY))
+    assert not boundary_lost.ok
+    assert any("start_wal_file" in note for note in boundary_lost.notes)
+
+
+def test_cli_копии_основы_печатает_границу_и_различает_пустой_каталог(tmp_path: Path) -> None:
+    bases = tmp_path / "bases"
+    _base_trio(bases, 1, _segment(4), _segment(6))
+    _base_trio(bases, 2, _segment(9), _segment(11))
+    assert module.main(["--tool", "base-boundary", "--bases-dir", str(bases)]) == module.EXIT_OK
+    assert (
+        module.main(["--tool", "base-boundary", "--bases-dir", str(bases), "--keep", "1"])
+        == module.EXIT_OK
+    )
+    empty = tmp_path / "пусто"
+    empty.mkdir()
+    assert module.main(["--tool", "base-boundary", "--bases-dir", str(empty)]) == module.EXIT_ALERT
+    assert module.main(["--tool", "base-list", "--bases-dir", str(empty)]) == module.EXIT_ALERT
+    assert module.main(["--tool", "base-facts", "--bases-dir", str(bases)]) == module.EXIT_USAGE
+    assert (
+        module.main(
+            ["--tool", "base-meta", "--bases-dir", str(bases), "--base-name", _base_name(1)]
+        )
+        == module.EXIT_USAGE
+    )
