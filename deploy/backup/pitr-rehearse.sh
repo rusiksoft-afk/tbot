@@ -476,11 +476,6 @@ if ! "$TBOT_BACKUP_DOCKER" exec "$TBOT_PITR_CONTAINER" test -f "$TBOT_PITR_PGDAT
 fi
 # С `--wal-method=none` копия приходит без содержимого `pg_wal`: весь диапазон обязана дать архивная цепочка.
 # Именно поэтому каталог создаётся здесь явно, а «если он есть» — не проверка, а условие старта.
-"$TBOT_BACKUP_DOCKER" exec "$TBOT_PITR_CONTAINER" mkdir -m 700 -p "$TBOT_PITR_PGDATA/pg_wal"
-"$TBOT_BACKUP_DOCKER" exec "$TBOT_PITR_CONTAINER" rm -f "$TBOT_PITR_PGDATA/postmaster.pid"
-# Флаг восстановления: без него `postgres` открыл бы кластер как основной, и копия поехала бы вперёд
-# без replay (а заодно начала бы писать свою линию времени в архив, которого у неё нет).
-"$TBOT_BACKUP_DOCKER" exec "$TBOT_PITR_CONTAINER" touch "$TBOT_PITR_PGDATA/recovery.signal"
 
 # Свой `pg_hba` — см. шапку: пароль из копии этот прогон читать не вправе, сети у контейнера нет.
 if ! printf 'local all all trust\n' |

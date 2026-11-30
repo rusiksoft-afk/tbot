@@ -117,6 +117,12 @@ def test_копия_основы_уходит_в_шифртекст_трубой
     assert (
         "--no-wal" not in _code_only(BASE_BACKUP)
     ), "`--no-wal` — несуществующая опция `pg_basebackup`: отказ от WAL называется `--wal-method=none`"
+    # `-d`/`--dbname` у `pg_basebackup` — строка соединения (conninfo), а не имя базы: «просто имя»
+    # отвергает libpq до соединения (замер CI 46504237638: `missing "=" after "tbot" in connection
+    # info string`), а само имя базы инструментом игнорируется (`docs/16`).
+    assert (
+        '--dbname "dbname=' in script
+    ), "`--dbname` обязан быть conninfo (`dbname=…`), а не «именем базы»: libpq требует `=`"
     assert "--symmetric --cipher-algo AES256" in script
     block = re.search(r"pg_basebackup(?:.*\\n)*.*?gpg[^\n]*", script, re.S)
     assert block is not None, "между `pg_basebackup` и `gpg` нет конвейера: копия пишется в файл"

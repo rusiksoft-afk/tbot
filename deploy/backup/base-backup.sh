@@ -475,11 +475,15 @@ COPY_SECONDS=$SECONDS
 # CI `46501204909`: `cannot specify both format and backup target`, и `46502179441`: `cannot specify
 # both output directory and backup target`), а перечень target'ов страницы `docs/16` знает только
 # `client`, `server:<путь>` и `blackhole` — формы `server-tar` в ней нет. `--compress=none` — явный
-# несжатый поток: шифрует его `gpg`, а не tar (`ADR-029` п. 3).
+# несжатый поток: шифрует его `gpg`, а не tar (`ADR-029` п. 3). `--dbname` — строка соединения
+# (conninfo), а не имя базы: «просто имя» отвергает libpq ещё до соединения (замер CI `46504237638`:
+# `missing "=" after "tbot" in connection info string`), при этом само имя базы `pg_basebackup`
+# игнорирует (`docs/16`: снимок берётся отдельным соединением), так что форма `dbname=…` здесь —
+# единственная честная, а не украшение.
 if ! $TBOT_BACKUP_COMPOSE exec -T postgres pg_basebackup \
     --pgdata=- --format=tar --compress=none --wal-method=none \
     --checkpoint="$CHECKPOINT" --label="$COPY_LABEL" --no-password \
-    --username "$TBOT_BACKUP_DB_USER" --dbname "$TBOT_BACKUP_DB" "${MAX_RATE_ARGS[@]}" |
+    --username "$TBOT_BACKUP_DB_USER" --dbname "dbname=$TBOT_BACKUP_DB" "${MAX_RATE_ARGS[@]}" |
     gpg --batch --no-tty --lock-never --homedir "$GNUPG_HOME" \
         --pinentry-mode loopback --passphrase-file "$TBOT_BACKUP_KEY_FILE" \
         --symmetric --cipher-algo AES256 --output "$CIPHER"; then
