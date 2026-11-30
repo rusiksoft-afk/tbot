@@ -627,10 +627,17 @@ jobs:
             # probe <ожидается-код> <текст-ошибки> <аргументы команды>
             expected=$1; why=$2; shift 2
             rc=0
-            "$@" >/dev/null 2>&1 || rc=$?
+            out=$("$@" 2>&1) || rc=$?
             if [ "$rc" -ne "$expected" ]; then
-              echo "$why: ожидался код $expected, получено $rc"; exit 1
+              echo "$why: ожидался код $expected, получено $rc"
+              echo "$out"
+              exit 1
             fi
+            # Причина отказа печатается: равность кода не доказывает, что отказ появился по
+            # своей причине. В журнале шага обязаны читаться восемь разных диагнозов, иначе
+            # «копию нечем прочитать» и «копия восстановилась не та» слились бы в одно число.
+            reason=$(echo "$out" | awk 'NR==1')
+            echo "отказ кодом $rc, как ожидалось; причина: $reason"
           }
           chmod 777 "$TBOT_BACKUP_DIR/dumps"
           probe 3 "каталог 777 принят" bash deploy/backup/restore-verify.sh --check --allow-non-root
