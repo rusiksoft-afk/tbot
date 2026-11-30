@@ -1,0 +1,497 @@
+"""Контракт WAL-архивации: архиватор, форма прав, границы среза и репетиции в `compose-smoke`
+(`T-702` срез `R2a`, `ADR-029` пп. 18–22, `ADR-002` п. 4, `TZ` §14.10 «Копии WAL»).
+
+Почему это контракт, а не детали скрипта. `archive_command` живёт в конфиге базы и вызывается без
+человека, поэтому его дефекты тихие и оплачиваются в момент восстановления:
+
+* сегмент обязан шифроваться **до** появления на носителе (`TZ` §14.10: «и дампы, и WAL шифруются
+  до записи»). Достаточно `cp "%p" "$ARCHIVE_DIR/%f"` — и открытые сегменты всего потока изменений
+  лежат в архиве, а «шифрование» превращается в постобработку, которую никто не запускает;
+* `%f` приходит извне: без грамматики имени это путь, и `../../..` пишет за пределы архивного
+  каталога;
+* Postgres повторяет `archive_command` после сбоя: без идемпотентности каталог заполняется
+  дублями, а без атомарной записи (`tmp` в том же каталоге → `sync` → `mv`) в архиве остаётся
+  полусегмент, и будущая точка восстановления читает дыру как нормальный WAL;
+* `gpg` без `--pinentry-mode loopback --passphrase-file` не отказывает, а встаёт в ожидание фразы
+  (замер: >120 с) — под archiver'ом это висящий процесс и молча остановленная архивация (урок
+  среза `R3`, CI `46418204788`);
+* права каталога и ключа — часть модели секретов: мировой доступ к каталогу или ключу обнуляет
+  `ADR-005`, а «владелец 999» на площадке выдал бы запись в архив сервисному аккаунту туннеля
+  (замер: `tbot-tunnel:x:999:988`);
+* архивация без копии-основы и правила уборки — не бекап, а растущий каталог: `pg_dump` WAL не
+  воспроизводит физически, поэтому общий конфиг базы обязан оставаться с `archive_mode = off`,
+  пока не готовы `R2b` (копия-основа + ретенция) и `R2c` (площадка).
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+from typing import Any, cast
+
+import pytest
+import yaml
+
+from tests.paths import (
+    COMPOSE_BASE,
+    COMPOSE_PROD,
+    POSTGRES_CONF,
+    ROOT,
+    load_compose_yaml,
+)
+
+CI = ROOT / ".github" / "workflows" / "ci.yml"
+ARCHIVER = ROOT / "deploy" / "postgres" / "wal-archive-command.sh"
+BACKUP_TOOL = ROOT / "deploy" / "backup" / "backup.sh"
+OVERRIDE = ROOT / "deploy" / "compose.override.yaml"
+ADR = ROOT / "docs" / "adr" / "ADR-029-backup-dump-carrier.md"
+GIT = shutil.which("git")
+BASH = shutil.which("bash")
+
+# Путь внутри контейнера базы: его называет `archive_command`, его же задаёт монтирование.
+CONTAINER_SCRIPT = "/etc/postgresql/wal-archive-command.sh"
+ARCHIVE_TARGET = "/var/backups/tbot/wal"
+
+
+def _override() -> dict[str, Any]:
+    data = load_compose_yaml(OVERRIDE)
+    assert isinstance(data, dict)
+    return data
+
+
+def _postgres_service() -> dict[str, Any]:
+    services = _override()["services"]
+    return cast(dict[str, Any], services["postgres"])
+
+
+def _postgres_command() -> list[str]:
+    command = _postgres_service()["command"]
+    assert isinstance(command, list)
+    return [str(item) for item in command]
+
+
+def _wal_steps() -> list[dict[str, Any]]:
+    data = yaml.safe_load(CI.read_text(encoding="utf-8"))
+    steps = data["jobs"]["compose-smoke"]["steps"]
+    return [
+        step
+        for step in steps
+        if isinstance(step, dict) and str(step.get("name", "")).startswith("wal-архив:")
+    ]
+
+
+def _gpg_command_blocks(code: str) -> list[str]:
+    """Команды `gpg` вместе с продолжениями (строки, оканчивающиеся на `\\`)."""
+    blocks: list[str] = []
+    raw = code.splitlines()
+    for index, line in enumerate(raw):
+        stripped = line.strip()
+        if not re.match(r"^(?:if ! )?gpg\s", stripped):
+            continue
+        block = stripped
+        cursor = index
+        while block.endswith("\\") and cursor + 1 < len(raw):
+            cursor += 1
+            block += " " + raw[cursor].strip()
+        blocks.append(re.sub(r"\\\s*", " ", block))
+    return blocks
+
+
+@pytest.mark.skipif(BASH is None, reason="bash недоступен")
+def test_архиватор_разбирается_оболочкой_и_справка_печатает_всю_шапку() -> None:
+    """Синтаксическая ошибка в archiver'е — это сорванная архивация, а не отказ при запуске.
+
+    Справка обязана печатать шапку целиком: обрезанная шапка теряет объяснение того, почему ретенции
+    здесь нет и чем заполняется `pg_wal` при отказе архивации.
+    """
+    assert ARCHIVER.is_file()
+    code = ARCHIVER.read_text(encoding="utf-8")
+    assert BASH is not None
+    parsed = subprocess.run(
+        [BASH, "-n", str(ARCHIVER)], capture_output=True, text=True, encoding="utf-8", check=False
+    )
+    assert parsed.returncode == 0, parsed.stderr
+
+    match = re.search(r"sed -n '2,(\d+)p'", code)
+    assert match is not None, "у архиватора нет окна справки"
+    window_end = int(match.group(1))
+    lines = code.splitlines()
+    first_code = next(i for i, line in enumerate(lines, start=1) if line.startswith("set -Eeuo"))
+    last_header = max(
+        i for i, line in enumerate(lines[: first_code - 1], start=1) if line.startswith("#")
+    )
+    assert window_end == last_header, (
+        f"справка печатает строки 2..{window_end}, а шапка кончается на {last_header}: "
+        "часть объяснений наружу не печатается"
+    )
+
+
+def test_архиватор_шифрует_до_записи_и_не_выводит_открытый_сегмент_на_носитель() -> None:
+    """`TZ` §14.10: «WAL-сегменты шифруются до записи» (`ADR-002` п. 4).
+
+    Глазами дефект не виден: `cp "%p" "$ARCHIVE_DIR/%f"` короче, «работает», и архив наполняется
+    открытыми сегментами — то есть всей историей изменений базы на разделе без шифрования.
+    """
+    code = ARCHIVER.read_text(encoding="utf-8")
+    assert "--symmetric" in code
+    assert "--cipher-algo AES256" in code
+    for forbidden in (
+        'cp "$WAL_SOURCE"',
+        'cp "%p"',
+        '--output "$ARCHIVE_DEST"',
+        'cat "$WAL_SOURCE"',
+        'dd if="$WAL_SOURCE"',
+    ):
+        assert forbidden not in code, f"архиватор переписывает открытый сегмент: {forbidden}"
+    assert 'rm -f "$TMP_DEST"' in code, "убрать за собой tmp-шифртекст нечем"
+
+
+def test_вызов_gpg_один_и_на_нём_весь_набор_нечитаемого_режима() -> None:
+    """Архиватор вызывается из postmaster'а, терминала у него нет.
+
+    `gpg` без `--batch --no-tty --lock-never --homedir --pinentry-mode loopback --passphrase-file`
+    не отвечает ошибкой, а ждёт фразу (замер `gpg 2.4.9` на dev-машине: >120 с; в образе базы
+    `gpg 2.2.40` — те же правила). Для archiver'а это висящий процесс, остановленный отток WAL и
+    растущая `pg_wal`. Второй, «попроще», вызов gpg — типовой способ потерять эти флаги.
+    """
+    code = ARCHIVER.read_text(encoding="utf-8")
+    blocks = _gpg_command_blocks(code)
+    assert len(blocks) == 1, f"вызовов gpg должно быть один, найдено {len(blocks)}: {blocks}"
+    invocation = blocks[0]
+    for flag in (
+        "--batch",
+        "--no-tty",
+        "--lock-never",
+        "--homedir",
+        "--pinentry-mode loopback",
+        '--passphrase-file "$TBOT_WAL_KEY_FILE"',
+        "--symmetric",
+        "--cipher-algo AES256",
+        '--output "$TMP_DEST"',
+    ):
+        assert flag in invocation, f"в вызове gpg нет {flag}: {invocation}"
+    assert '--output "$ARCHIVE_DEST"' not in invocation
+
+
+def test_имя_сегмента_проходит_грамматику_до_того_как_стать_путём() -> None:
+    """`%f` приходит извне: без грамматики имени это путь, и `../../..` пишет вне архива.
+
+    Грамматика — имя сегмента WAL (24 hex, опционально `.8hex`) и файл истории (`8hex.history`).
+    Проверка делается оператором bash, а не конвейером с `grep -q`: под `set -o pipefail`
+    `grep -q` закрывает канал после первого совпадения, писатель ловит SIGPIPE, и отказ становится
+    ложным.
+    """
+    code = ARCHIVER.read_text(encoding="utf-8")
+    assert "[[ ! $WAL_NAME =~" in code, "грамматика имени перестала проверяться оператором bash"
+    assert "[0-9A-Fa-f]{24}" in code
+    assert ".history" in code
+    assert code.index("[[ ! $WAL_NAME =~") < code.index(
+        "ARCHIVE_DEST="
+    ), "имя обязано пройти грамматику до того, как из него построен путь на носителе"
+
+
+def test_запись_атомарна_а_повторный_вызов_не_плодит_дублей() -> None:
+    """Postgres повторяет `archive_command` после сбоя, и дыра в архиве стоит точки восстановления.
+
+    Порядок: сначала проверка «уже в архиве», потом шифрование; запись — в `mktemp` внутри того же
+    каталога (переезд между разделами не атомарен), затем `sync`, и только потом `mv`: успешный
+    возврат `archive_command` для Postgres означает «сегмент можно выбросить из `pg_wal`».
+    """
+    code = ARCHIVER.read_text(encoding="utf-8")
+    idempotent = code.index("уже в архиве")
+    gpg_at = code.index("if ! gpg ")
+    sync_at = code.index("\nsync\n")
+    move_at = code.index('mv "$TMP_DEST"')
+    assert idempotent < gpg_at, "идемпотентность обязана проверяться до шифрования"
+    assert gpg_at < sync_at < move_at, "порядок записи: шифрование → sync → mv"
+    assert (
+        'mktemp "$TBOT_WAL_ARCHIVE_DIR/.tmp.$WAL_NAME.XXXXXXXX"' in code
+    ), "временный файл обязан лежать в архивном каталоге: mv между разделами не атомарен"
+    assert "trap cleanup EXIT" in code
+    assert "umask 077" in code
+
+
+def test_правила_прав_точные_и_учитывают_gid_999() -> None:
+    """Ключ — `640 root:gid 999`, каталог — `0770`, владельцем 999 быть не должен (`ADR-029` п. 19).
+
+    Замер площадки 2026-11-30: uid 999 занят сервисным аккаунтом туннеля
+    (`tbot-tunnel:x:999:988`), gid 999 — группой `systemd-journal` без членов. Поэтому доступ
+    процессу контейнера базы даёт группа 999, а владельцем каталога остаётся root: «владелец 999»
+    выдал бы архив на запись чужой учётной записи хоста. Правило в скрипте точное: мировые биты
+    запрещены вовсе, групповое чтение ключа допустимо ровно для gid 999.
+    """
+    code = ARCHIVER.read_text(encoding="utf-8")
+    for guard in (
+        "8#$DIR_MODE & 8#007",
+        "8#$KEY_MODE & 8#007",
+        "8#$KEY_MODE & 8#7000",
+        "8#$KEY_MODE & 8#070",
+    ):
+        assert guard in code, f"исчезла проверка прав: {guard}"
+    assert (
+        '$KEY_GID" -ne 999' in code
+    ), "групповое чтение ключа перестало быть привязанным к gid 999"
+    assert (
+        "tbot-tunnel:x:999:988" in code
+    ), "причина, по которой владельцем не может быть 999, вымарана"
+    assert "режим `0770`" in code, "форма прав каталога исчезла из объяснения скрипта"
+    assert "640 root:gid 999" in code, "форма прав ключа исчезла из объяснения скрипта"
+
+
+def test_общий_и_боевой_состав_ещё_не_включают_архивацию() -> None:
+    """Активация на площадке — срез `R2c`, и он обязан идти после `R2b` (`ADR-029` п. 21).
+
+    До копии-основы (`pg_basebackup`) и правила уборки WAL нечем воспроизвести и нечем урезать:
+    это не ускорение восстановления, а растущий каталог шифртекста на разделе 72 ГиБ (замер
+    площадки: 15 ГиБ занято из 72). Поэтому в общем и боевом compose нет ни ключа в контейнере базы,
+    ни тома архива, ни `archive_command`.
+    """
+    for path in (COMPOSE_BASE, COMPOSE_PROD):
+        data = load_compose_yaml(path)
+        services: dict[str, Any] = data.get("services", {})
+        secrets = data.get("secrets") or {}
+        volumes = data.get("volumes") or {}
+        assert "backup_key" not in secrets, f"{path.name}: ключ в контейнере раньше среза `R2c`"
+        assert "wal_archive" not in volumes, f"{path.name}: том архива раньше среза `R2c`"
+        for name, spec in services.items():
+            text = repr(spec)
+            assert "wal-archive-command.sh" not in text, f"{path.name}: {name} знает про архиватор"
+            assert "archive_command" not in text, f"{path.name}: {name} получает archive_command"
+            assert ARCHIVE_TARGET not in text, f"{path.name}: {name} получает каталог архива"
+
+
+def test_общий_конфиг_базы_остаётся_без_архивации() -> None:
+    """`deploy/postgres/tbot.conf` читают и стенд, и площадка: активация там включила бы прод.
+
+    Единственный безопасный способ включить архивацию в стенде — аргументы `postgres -c` в
+    dev-дополнении (приоритет командной строки выше файла). `archive_mode` — уровень postmaster:
+    на площадке её включение стоит рестарта контейнера базы, и это отдельный прод-срез.
+    """
+    conf = POSTGRES_CONF.read_text(encoding="utf-8")
+    values = {
+        match.group(1): match.group(2)
+        for match in re.finditer(r"(?m)^\s*([a-z_]+)\s*=\s*(.+?)\s*(?:#.*)?$", conf)
+    }
+    assert values["archive_mode"] == "off", (
+        "общий конфиг обязан держать archive_mode = off до среза `R2c`: вместе с активацией на "
+        "площадке появляются каталог /var/backups/tbot/wal, ключ с gid 999 и ретенция WAL"
+    )
+    assert values["wal_level"] == "replica", "архивации нужен wal_level не ниже replica"
+
+
+def test_команда_базы_в_стенде_собрана_по_грамматике_и_включает_архивацию() -> None:
+    """Список `command` compose заменяет целиком, а не дополняет.
+
+    Лишний `-c` (например оставленный рядом с комментарием) превращается в аргумент postgres
+    `-c -c`: параметр не разобран, база не стартует, и вся репетиция стенда падает по причине,
+    далёкой от бэкапов. Поэтому проверяется сама форма списка, а не только наличие настроек.
+    """
+    command = _postgres_command()
+    assert command[0] == "postgres"
+    tail = command[1:]
+    assert len(tail) % 2 == 0, f"пары `-c <параметр>` нарушены: {command}"
+    flags = tail[0::2]
+    settings = tail[1::2]
+    assert all(flag == "-c" for flag in flags), f"ожидались пары -c: {command}"
+    assert (
+        "config_file=/etc/postgresql/tbot.conf" in settings
+    ), "dev-дополнение заменяет команду целиком: без повторного config_file конфиг базы не читается"
+    assert "archive_mode=on" in settings, "в стенде архивация не включена"
+    timeouts = [item for item in settings if item.startswith("archive_timeout=")]
+    assert len(timeouts) == 1, f"archive_timeout объявлен один раз: {timeouts}"
+    value = int(timeouts[0].split("=", 1)[1])
+    assert 0 < value <= 600, (
+        f"archive_timeout = {value}: контрактный RPO ≤15 мин (TZ §4.13) требует незаполненный "
+        "сегмент в архиве не реже 900 с, а 0 означает «таймера нет»"
+    )
+    archive_command = [item for item in settings if item.startswith("archive_command=")]
+    assert archive_command == [f"archive_command=bash {CONTAINER_SCRIPT} %f %p"], archive_command
+
+
+def test_архиватор_смонтирован_туда_же_куда_его_вызывает_archive_command() -> None:
+    """Строка `archive_command` и монтирование обязаны называть один и тот же путь.
+
+    Расхождение — это «архивация работает в стенде и красная на площадке» (или наоборот): база
+    зовёт скрипт, которого в контейнере нет, а `archive_command` падает, и Postgres молча копит WAL.
+    """
+    volumes = [str(item) for item in _postgres_service()["volumes"]]
+    mounts = {item.split(":")[1]: item for item in volumes if len(item.split(":")) in (2, 3)}
+    assert f"./postgres/wal-archive-command.sh:{CONTAINER_SCRIPT}:ro" in volumes, volumes
+    assert (
+        volumes.count(f"wal_archive:{ARCHIVE_TARGET}") == 1
+    ), f"каталог архива обязан быть ровно одним монтированием {ARCHIVE_TARGET}"
+    assert ARCHIVE_TARGET in mounts, "архивный каталог не примонтирован вовсе"
+    # Именованный том, а не хостовый путь: тот же приём, что у тома дампов — права хоста настоящие.
+    assert not any(item.startswith("./") and item.endswith(ARCHIVE_TARGET) for item in volumes)
+
+
+def test_ключ_дампов_видит_только_база_и_только_в_стенде() -> None:
+    """Тот же `backup_key`, что шифрует дампы (`ADR-029` п. 10 и п. 19, ask `33b4a4bb…`).
+
+    Archiver исполняется внутри контейнера базы, поэтому ключ выдаётся базе. Ни `web`, ни `engine`,
+    ни `jobs`, ни `migrate`, ни `tgbot` его не получают. В стенде ключ объявлен файлом
+    `./secrets/backup_key` — это пустышка, а не боевое значение, и лежит она вне пути площадки.
+    """
+    data = _override()
+    postgres = _postgres_service()
+    secrets = [
+        item if isinstance(item, str) else str(item.get("source", ""))
+        for item in postgres.get("secrets") or []
+    ]
+    assert "backup_key" in secrets
+    for name, spec in data["services"].items():
+        if name == "postgres":
+            continue
+        own = spec.get("secrets") or []
+        names = [item if isinstance(item, str) else str(item.get("source", "")) for item in own]
+        assert "backup_key" not in names, f"служба {name} получила ключ шифрования копий"
+    declared = data["secrets"]["backup_key"]
+    assert declared == {
+        "file": "./secrets/backup_key"
+    }, "dev-ключ обязан быть файлом вне боевого пути: репетиция не подменяет площадочный файл"
+    assert "wal_archive" in data["volumes"]
+
+
+@pytest.mark.skipif(GIT is None, reason="git недоступен")
+def test_dev_ключ_закрыт_правилом_git() -> None:
+    """Репозиторий публичный (`ADR-019`): файл ключа не имеет права попасть в историю.
+
+    Проверка идёт `git check-ignore` — тем же правилом, которым пользуется git, а не поиском
+    подстроки в файле правил.
+    """
+    assert GIT is not None
+    for probe in ("deploy/secrets/backup_key", "deploy/secrets/db_password"):
+        result = subprocess.run(
+            [GIT, "check-ignore", "-q", probe],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, f"{probe} не закрыт правилом git"
+
+
+def test_ci_репетирует_архивацию_и_её_отказы() -> None:
+    """Без прогона «WAL шифруется» — обещание, а не факт: локально ни Docker, ни archiver'а нет.
+
+    Позитивная репетиция обязана видеть настройки живой базы (а не compose-файла), рост счётчика
+    archiver'а, отсутствие новых сбоев, AES256 в пакете gpg, сравнение с эталоном из `pg_wal` и
+    отсутствие открытого сегмента на носителе. Негативная — что скрипт отказывает на имени вне
+    грамматики, отсутствующем ключе, ключе с мировыми битами и каталоге с мировыми битами, а
+    повторный вызов для уже принятого сегмента возвращает 0 и ничего не добавляет.
+    """
+    steps = _wal_steps()
+    assert len(steps) == 2, f"ожидались две репетиции WAL-архивации, найдено {len(steps)}"
+    positive = next(s for s in steps if "уходит на носитель" in str(s["name"]))
+    negative = next(s for s in steps if "обязаны отказывать" in str(s["name"]))
+
+    for token in (
+        "show archive_mode",
+        "show archive_command",
+        "pg_switch_wal()",
+        "archived_count from pg_stat_archiver",
+        "before_failed",
+        "last_failed_wal",
+        "chown root:999 " + ARCHIVE_TARGET,
+        "chmod 770 " + ARCHIVE_TARGET,
+        f"ls -1A {ARCHIVE_TARGET}",
+        ":symkey",
+        "wal_segment_size",
+        CONTAINER_SCRIPT,
+    ):
+        assert token in positive["run"], f"в позитивной репетиции WAL нет {token!r}"
+
+    for token in (
+        "bash \"$ARCHIVER\" '../../../etc/passwd'",
+        "TBOT_WAL_KEY_FILE=/no-such-key",
+        "chmod 644 deploy/secrets/backup_key",
+        f"chmod 777 {ARCHIVE_TARGET}",
+        f"chmod 770 {ARCHIVE_TARGET}",
+        "grep '^\\.tmp\\.'",
+    ):
+        assert token in negative["run"], f"в негативной репетиции WAL нет {token!r}"
+
+
+def test_пробы_wal_не_зовут_инструментов_которых_нет_в_образе_базы() -> None:
+    """Отдельно от общего гейта `test_ci_workflows.py`: шаги WAL новые, и именно в них проще всего
+    написать то, чего в `postgres:16.4` нет (`python3`, `age`, `jq`, `perl`).
+
+    Проверка сделана запретом отсутствующих инструментов, а не белым списком вызываемых: белый
+    список обязан разбирать shell-синтаксис (`;`, конвейеры, `$( )`, `-u postgres postgres bash`),
+    и на первом же варианте даёт ложный отказ вместо диагноза. Запрет ловит ровно тот класс дефекта,
+    из которого вырос общий гейт: шаг «выглядит зелёным», а проба внутри базы не исполнялась вовсе.
+    Список запрещённых подстрок совпадает с общим гейтом плюс то, чего тоже в образе нет.
+    """
+    forbidden = ("python3", "python ", "curl", "wget", "nc ", " age ", "perl ", "jq ", "pip ")
+    steps = _wal_steps()
+    assert len(steps) == 2
+    for step in steps:
+        run = str(step["run"])
+        for missing in forbidden:
+            assert missing not in run, f"{step['name']}: в образе базы нет {missing.strip()}"
+        assert "exec -T" in run, f"{step['name']}: проба перестала заходить в контейнер базы"
+        assert "bash" in run, f"{step['name']}: внутри базы вызывается bash — он в образе есть"
+
+
+def test_ключ_стенда_заводится_группой_999_и_без_мировых_бит() -> None:
+    """Права dev-ключа совпадают с площадочной нормой: `640 root:gid 999` (`ADR-029` п. 19).
+
+    Если оставить `600 root:root`, архиватор в контейнере (gid 999) ключ не читает, и стенд
+    «не архивирует» по причине, которой на площадке нет. Если `644`, как у строковых секретов выше
+    по шагам, — проверка прав ключа обходилась бы прямо в репетиции. `chgrp` требует sudo: группа
+    999 раннёр-пользователю не принадлежит.
+    """
+    text = CI.read_text(encoding="utf-8")
+    assert "printf 'ci-stand-backup-key-not-a-secret' > deploy/secrets/backup_key" in text
+    assert "chmod 640 deploy/secrets/backup_key" in text
+    assert "sudo chgrp 999 deploy/secrets/backup_key" in text
+
+
+def test_предпосылки_дампа_отвечают_за_состояние_архивации() -> None:
+    """Сломанная архивация копит WAL в `pg_wal` и съедает раздел: `--check` обязан это видеть.
+
+    Разделение ярусов — контракт, а не вкусовщина: `archive_mode = off` сегодня есть норма
+    (площадку активируют срезом `R2c`), поэтому это предупреждение, а не отказ. А неудачная попытка
+    новее удачной — активный отказ: «готовая копия» в такой момент не тянет обещанный RPO, и молча
+    переполняется раздел 72 ГиБ.
+    """
+    code = BACKUP_TOOL.read_text(encoding="utf-8")
+    assert "pg_stat_archiver" in code
+    assert "last_failed_wal" in code, "у представления колонка называется last_failed_wal"
+    assert (
+        'note "внимание: archive_mode = off' in code
+    ), "выключенная архивация не имеет права валить предпосылки дампа: её включает срез `R2c`"
+    assert 'fail_line "WAL-архивация ломается сейчас' in code
+    assert "pg_ls_waldir()" in code
+    assert "pg_monitor" in code
+    for guard in ("8#$key_perms & 8#007", "8#$key_perms & 8#070", '"$key_group" -ne 999'):
+        assert guard in code, f"в предпосылках дампа исчезла проверка прав ключа: {guard}"
+    assert (
+        '[ "$key_perms" -gt 600 ]' not in code
+    ), "прежнее правило «не шире 600» отказало бы ключу площадки формы 640 root:gid 999"
+
+
+def test_документация_держит_очерёдность_срезов_форму_прав_и_физическую_дыру() -> None:
+    """Решение «сначала копия-основа и ретенция, потом активация на площадке» — письменно.
+
+    Иначе следующий срез видит «архивация уже есть в стенде» и заводит её на площадке без
+    `pg_basebackup` и без правила уборки, а контрактный RPO ≤15 мин при этом по-прежнему не
+    исполняется: `pg_dump` не воспроизводит WAL физически, и об этом обязано быть сказано прямо.
+    """
+    adr = ADR.read_text(encoding="utf-8")
+    for token in (
+        "archive_command",
+        "pg_basebackup",
+        "pg_archivecleanup",
+        "gid 999",
+        "0770",
+        "R2b",
+        "R2c",
+        "tbot-tunnel",
+        "pg_stat_archiver",
+    ):
+        assert token in adr, f"в `ADR-029` нет описания {token!r}"
+    assert (
+        "не воспроизводит" in adr
+    ), "физическая причина, по которой дамп + WAL не дают RPO без копии-основы, в ADR не записана"

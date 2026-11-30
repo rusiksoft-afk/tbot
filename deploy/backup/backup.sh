@@ -27,6 +27,28 @@
 #   sudo bash deploy/backup/backup.sh --kind daily             # ночной прогон (03:00 UTC, срез R4)
 #   sudo bash deploy/backup/backup.sh --kind weekly --dry-run  # разбор решения ретенции без правок
 #
+# Состояние WAL-архивации читается в `--check` (срез `R2a`): RPO ≤15 мин (TZ §4.13) держит архив,
+# а не дамп, и молча сломанная архивация — это не «копия чуть старше», а заполненный сегментами
+# раздел (`ADR-002` «Последствия»: 72 ГиБ кончаются на WAL, а не на данных). Берётся состояние из
+# живой базы, а не из файла конфигурации: «в файле написано» ещё не значит «postmaster принял».
+# Если архивации нет вовсе (`archive_mode = off`), это не отказ дампа, а предупреждение: копия
+# всё равно нужна, но отвечать за RPO ≤15 мин она не может.
+#
+# Сам этот скрипт архивацию не включает: `archive_mode` — уровень postmaster (нужен рестарт
+# контейнера базы, отдельный допуск заказчика), а правило «какие сегменты уже можно вырезать»
+# задаёт копия-основа `pg_basebackup`, которой ещё нет — вырезанные до неё сегменты означали бы
+# молча потерянный RPO. Порядок срезов держит `ADR-029` п. 21: `R2a` (скрипт архивации + стенд),
+# `R2b` (base backup + ретенция WAL), `R2c` (площадка: каталог, ключ, рестарт базы).
+#
+# Счётчик `pg_wal` читается функцией `pg_ls_waldir()`, которой нужна роль с `pg_monitor` (в
+# составе это владелец схемы `tbot`, под ним же идёт и `pg_dump`): если роль дампа когда-нибудь
+# станет `tbot_app`, счётчик надо отдавать отдельной выдачей права, а не молча терять.
+#
+# Права файла ключа проверяются точно, а не «не шире 600»: мировые биты запрещены вовсе,
+# групповое чтение допустимо ровно для `gid 999` — пользователя контейнера базы, которому тот же
+# ключ выдаёт compose (`ADR-029` п. 19). Прежнее правило отказало бы ключу площадки после
+# активации WAL-архивации, хотя именно такую форму задаёт `ADR-005` для монтируемых секретов.
+#
 # Каталог дампов скрипт не создаёт: он обязан существовать и быть 700/750 (`ADR-002` п. 1 — его
 # заводит хозяйский порядок, и «каталог появился сам с umask раннера» — не тот случай).
 #
@@ -84,7 +106,7 @@ while [ $# -gt 0 ]; do
         --allow-non-root) ALLOW_NON_ROOT=1 ;;
         --allow-perms) ALLOW_PERMS=1 ;;
         -h | --help)
-            sed -n '2,40p' "${BASH_SOURCE[0]}"
+            sed -n '2,60p' "${BASH_SOURCE[0]}"
             exit 0
             ;;
         *) die "неизвестный аргумент $1" ;;
@@ -127,10 +149,15 @@ preflight() {
     else
         key_perms=$(stat -c '%a' "$TBOT_BACKUP_KEY_FILE")
         key_owner=$(stat -c '%u' "$TBOT_BACKUP_KEY_FILE")
+        key_group=$(stat -c '%g' "$TBOT_BACKUP_KEY_FILE")
         key_size=$(stat -c '%s' "$TBOT_BACKUP_KEY_FILE")
         if [ "$ALLOW_PERMS" -ne 1 ]; then
-            if [ "$key_perms" -gt 600 ]; then
-                fail_line "права файла ключа $TBOT_BACKUP_KEY_FILE = $key_perms (норма 400/600, ADR-005: наружу — только имя, размер и режим)"
+            if [ "$((8#$key_perms & 8#7000))" -ne 0 ]; then
+                fail_line "на файле ключа $TBOT_BACKUP_KEY_FILE есть setuid/setgid/sticky бит ($key_perms)"
+            elif [ "$((8#$key_perms & 8#007))" -ne 0 ]; then
+                fail_line "права файла ключа $TBOT_BACKUP_KEY_FILE = $key_perms: мировые биты запрещены (ADR-005: наружу — только имя, размер и режим)"
+            elif [ "$((8#$key_perms & 8#070))" -ne 0 ] && [ "$key_group" -ne 999 ]; then
+                fail_line "права файла ключа $TBOT_BACKUP_KEY_FILE = $key_perms при gid $key_group: групповое чтение разрешено только gid 999 — пользователю контейнера базы (ADR-029 п. 19)"
             fi
         fi
         if [ "$ALLOW_NON_ROOT" -ne 1 ] && [ "$key_owner" -ne 0 ]; then
@@ -146,6 +173,55 @@ preflight() {
     done
     if ! $TBOT_BACKUP_COMPOSE exec -T postgres pg_isready -U "$TBOT_BACKUP_DB_USER" -d "$TBOT_BACKUP_DB" >/dev/null 2>&1; then
         fail_line "база не отвечает через «$TBOT_BACKUP_COMPOSE exec -T postgres pg_isready»"
+    fi
+
+    # ─── WAL-архивация: за счёт чего этот контур вообще держит RPO ≤15 мин (TZ §4.13, ADR-002) ───
+    # Один вызов `psql` с тремя операторами: `archive_mode`, `archive_timeout` и строка
+    # `pg_stat_archiver`. Отдельно читается `pg_ls_waldir()` — она требует `pg_monitor`, и её
+    # недоступность не имеет права превращать проверку архивации в отказ дампа.
+    archive_state=$($TBOT_BACKUP_COMPOSE exec -T postgres psql \
+        --username "$TBOT_BACKUP_DB_USER" --dbname "$TBOT_BACKUP_DB" --no-psqlrc -At \
+        -c "select current_setting('archive_mode')" \
+        -c "select current_setting('archive_timeout')" \
+        -c "select archived_count, failed_count, coalesce(last_failed_time > last_archived_time, false), coalesce(last_failed_wal, '-'), coalesce(extract(epoch from (now() - last_failed_time))::int, -1) from pg_stat_archiver" \
+        2>/dev/null) || archive_state=""
+    if [ -z "$archive_state" ]; then
+        fail_line "не прочитано состояние WAL-архивации (pg_stat_archiver): без него прогон не отвечает за RPO (TZ §4.13)"
+    else
+        mapfile -t ARCHIVE_LINES <<<"$archive_state"
+        archive_mode=${ARCHIVE_LINES[0]:-?}
+        archive_timeout=${ARCHIVE_LINES[1]:-?}
+        IFS='|' read -r archived_count failed_count failed_is_latest failed_wal failed_age \
+            <<<"${ARCHIVE_LINES[2]:-0|0|f|-|-1}"
+        case "$archive_mode" in
+            on | always)
+                # Разница между «падало когда-то и уже починилось» и «ломается сейчас» — по порядку
+                # последних попыток: failed_count растёт и у исправленной поломки, а вечный красный
+                # отказ из-за истории обесценивает проверку.
+                if [ "$failed_is_latest" = "t" ]; then
+                    fail_line "WAL-архивация ломается сейчас: неудачная попытка новее удачной (failed_count=$failed_count, последний сбой — сегмент $failed_wal, $failed_age с назад) — Postgres копит WAL в PGDATA, и раздел 72 ГиБ кончится раньше, чем закончится RPO (ADR-002 «Последствия»)"
+                fi
+                ;;
+            off)
+                note "внимание: archive_mode = off — RPO этого контура равен возрасту ночного дампа (до 24 ч), а не 15 мин (TZ §4.13). Архивацию включает прод-срез после копии-основы и правила ретенции WAL (ADR-029 п. 21)."
+                ;;
+            *)
+                fail_line "archive_mode = $archive_mode: ожидались on, always или off"
+                ;;
+        esac
+        if [ "${failed_count:-0}" -gt 0 ] && [ "$failed_is_latest" != "t" ]; then
+            note "внимание: в pg_stat_archiver есть $failed_count когда-либо неудачных попыток архивации (сейчас последняя попытка удачнее неудачной — разбор нужен наблюдению, а не этому прогону)"
+        fi
+        note "WAL: режим $archive_mode, archive_timeout ${archive_timeout} с, заархивировано $archived_count, неудачных попыток $failed_count"
+    fi
+
+    waldir_counters=$($TBOT_BACKUP_COMPOSE exec -T postgres psql \
+        --username "$TBOT_BACKUP_DB_USER" --dbname "$TBOT_BACKUP_DB" --no-psqlrc -At \
+        -c "select count(*), coalesce(sum(size), 0) from pg_ls_waldir()" 2>/dev/null) || waldir_counters=""
+    if [ -n "$waldir_counters" ]; then
+        note "WAL на месте базы: ${waldir_counters%%|*} файл(ов), ${waldir_counters##*|} Б (копить их начинает именно сломанная архивация)"
+    else
+        note "внимание: pg_ls_waldir() недоступна роли $TBOT_BACKUP_DB_USER — счётчик сегментов на месте базы пропущен (нужен pg_monitor)"
     fi
 
     free_kb=$(df -Pk "$TBOT_BACKUP_DIR" 2>/dev/null | awk 'NR==2 {print $4}')

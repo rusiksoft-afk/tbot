@@ -186,9 +186,20 @@ preflight() {
     else
         key_perms=$(stat -c '%a' "$TBOT_BACKUP_KEY_FILE")
         key_owner=$(stat -c '%u' "$TBOT_BACKUP_KEY_FILE")
+        key_group=$(stat -c '%g' "$TBOT_BACKUP_KEY_FILE")
         key_size=$(stat -c '%s' "$TBOT_BACKUP_KEY_FILE")
-        if [ "$ALLOW_PERMS" -ne 1 ] && [ "$key_perms" -gt 600 ]; then
-            fail_line "права файла ключа $TBOT_BACKUP_KEY_FILE = $key_perms (норма 400/600, ADR-005: наружу — только имя, размер и режим)"
+        if [ "$ALLOW_PERMS" -ne 1 ]; then
+            # Правило точное, как в `backup.sh` и в архиваторе WAL (`ADR-029` п. 19): мировые биты
+            # запрещены вовсе, групповое чтение ключа допустимо ровно для `gid 999` — пользователя
+            # контейнера базы, которому тот же ключ выдаёт compose. Прежнее «не шире 600» отказало бы
+            # ключу площадки после активации WAL-архивации, а `644` по-прежнему отказывает.
+            if [ "$((8#$key_perms & 8#7000))" -ne 0 ]; then
+                fail_line "на файле ключа $TBOT_BACKUP_KEY_FILE есть setuid/setgid/sticky бит ($key_perms)"
+            elif [ "$((8#$key_perms & 8#007))" -ne 0 ]; then
+                fail_line "права файла ключа $TBOT_BACKUP_KEY_FILE = $key_perms: мировые биты запрещены (ADR-005: наружу — только имя, размер и режим)"
+            elif [ "$((8#$key_perms & 8#070))" -ne 0 ] && [ "$key_group" -ne 999 ]; then
+                fail_line "права файла ключа $TBOT_BACKUP_KEY_FILE = $key_perms при gid $key_group: групповое чтение разрешено только gid 999 — пользователю контейнера базы (ADR-029 п. 19)"
+            fi
         fi
         if [ "$ALLOW_NON_ROOT" -ne 1 ] && [ "$key_owner" -ne 0 ]; then
             fail_line "владелец файла ключа не root (uid $key_owner)"

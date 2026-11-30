@@ -391,6 +391,15 @@ jobs:
           printf 'postgresql://tbot:ci-stand-db-password@postgres:5432/tbot' > deploy/secrets/db_url
           printf 'ci-stand-not-a-real-token' > deploy/secrets/tg_bot_token
           printf 'ci-stand-not-a-real-password' > deploy/secrets/tg_socks_password
+          # Ключ шифрования копий (`ADR-029` п. 11): в стенде его читает не прикладной процесс, а
+          # archiver внутри контейнера базы — контейнерный postgres это uid/gid 999. Доступ
+          # выдаётся группой, а не мировыми битами: скрипт архивации ключу с мировыми битами
+          # отказывает (политика `ADR-005`), и `chmod 644`, как выше для строковых секретов, дал бы
+          # здесь красную репетицию вместо зелёной.
+          printf 'ci-stand-backup-key-not-a-secret' > deploy/secrets/backup_key
+          chmod 640 deploy/secrets/backup_key
+          sudo chgrp 999 deploy/secrets/backup_key
+          stat -c '%n %a %u:%g %s' deploy/secrets/backup_key
       - name: dev-копия файла ключей KEK (создаёт её тот же инструмент, что на площадке)
         # Пустышка, как и остальные файлы job'а: проверяется путь, монтирование и чтение,
         # а не значение. Создать её обязан `deploy/vps/keys_setup.py`, а не `printf`: формат
@@ -459,6 +468,189 @@ jobs:
             exec -T engine python -m packages.common.health_probe --liveness --url http://127.0.0.1:9101/healthz
           docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml \
             exec -T jobs python -m packages.common.health_probe --liveness --url http://127.0.0.1:9103/healthz
+      # WAL-архив (TZ §14.10 «и дампы, и WAL шифруются до записи», `ADR-002` п. 2 и п. 4,
+      # `ADR-029` пп. 18–20, задача `T-702` срез `R2a`). До этого шага «WAL есть» значило только
+      # «сегменты лежат в pg_wal»: здесь тот же сегмент проходит путь до носителя и проверяется
+      # поведением — archiver внутри контейнера базы вызывает скрипт, скрипт шифрует и пишет
+      # атомарно, а на носителе нет ни одного открытого сегмента.
+      - name: 'wal-архив: сегмент уходит на носитель зашифрованным, открытого сегмента нет (TZ §14.10, ADR-002 п. 4, ADR-029 пп. 18–20, T-702 R2a)'
+        run: |
+          set -euo pipefail
+          COMPOSE="docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml"
+          # Каталог архива — именованный том, который Docker создал root-владельцем, а пишет в него
+          # archiver от имени контейнерного postgres (uid/gid 999). Форма прав нормативная и для
+          # площадки: владелец root, группа gid 999, режим 0770 (`ADR-029` п. 19). Владельцем 999
+          # каталог быть не должен: на хосте площадки под uid 999 живёт сервисный аккаунт туннеля
+          # (замер 2026-11-30: `tbot-tunnel:x:999:988`), и «владелец 999» выдал бы ему запись в
+          # архив. Группа 999 на том же хосте — `systemd-journal` без членов, поэтому доступ по
+          # группе не раздаёт архив чужим процессам.
+          $COMPOSE exec -T -u root postgres chown root:999 /var/backups/tbot/wal
+          $COMPOSE exec -T -u root postgres chmod 770 /var/backups/tbot/wal
+          $COMPOSE exec -T -u root postgres stat -c '%n %a %u:%g' /var/backups/tbot/wal
+          # Настройки читаются из живой базы, а не из compose-файла: проверяется то, что действительно
+          # принял postmaster (`archive_mode` — уровень postmaster, на ходу не меняется).
+          archive_mode=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'show archive_mode')
+          archive_timeout=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'show archive_timeout')
+          archive_command=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'show archive_command')
+          [ "$archive_mode" = on ] || { echo "archive_mode = $archive_mode, ожидалось on"; exit 1; }
+          if [ "$archive_timeout" -eq 0 ] || [ "$archive_timeout" -gt 600 ]; then
+            echo "archive_timeout = $archive_timeout: контрактный RPO ≤15 мин (TZ §4.13) требует, чтобы незаполненный сегмент уходил в архив не реже 900 с; 0 означает «таймера нет вовсе»"; exit 1
+          fi
+          case "$archive_command" in
+            "bash /etc/postgresql/wal-archive-command.sh %f %p") ;;
+            *) echo "archive_command не совпал со скриптом среза: <$archive_command>"; exit 1 ;;
+          esac
+          # При слабом потоке записи сегмент не заполняется (замер площадки: `pg_wal` 17M), поэтому
+          # прогон просит переключение сам. Счётчик archiver'а читается до и после: «архивация не
+          # работает вовсе» обязано отличаться от «работает, а файлов на носителе нет».
+          before=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select archived_count from pg_stat_archiver')
+          # Счётчики читаются «до и после», а не «после обязан быть ноль»: archiver стартует вместе с
+          # postmaster'ом, то есть раньше, чем этот шаг навёл права на свежий том (`chown`/`chmod`
+          # выше), и первая попытка могла упасть на каталоге `root:root 755`. Это видно в журнале
+          # базы, но дефектом среза не является: проверяется, что прогон не добавил новых сбоев и что
+          # последней операцией archiver'а был успех — та же логика ярусов, что у предпосылок дампа
+          # (`deploy/backup/backup.sh`: «неудачная попытка свежее удачной»).
+          before_failed=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select failed_count from pg_stat_archiver')
+          $COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select pg_switch_wal()' >/dev/null
+          $COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select pg_switch_wal()' >/dev/null
+          after=$before
+          for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            after=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select archived_count from pg_stat_archiver')
+            if [ "$after" -gt "$before" ]; then
+              break
+            fi
+            sleep 2
+          done
+          [ "$after" -gt "$before" ] || { echo "archiver не заархивировал ни одного сегмента ($before → $after)"; exit 1; }
+          failed=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select failed_count from pg_stat_archiver')
+          if [ "$failed" != "$before_failed" ]; then
+            state=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select archived_count, failed_count, last_archived_wal, last_failed_wal, last_archived_time, last_failed_time from pg_stat_archiver')
+            echo "сбои архивации появились в этом прогоне ($before_failed → $failed): $state"; exit 1
+          fi
+          # «Ломается сейчас» — отдельная проверка, а не вывод из числа сбоев: исторические сбои до
+          # наведения прав допустимы, а неудачная попытка свежее удачной означает, что WAL снова
+          # копится в `pg_wal` и съедает раздел. Колонка представления называется `last_failed_wal`,
+          # а не `last_failed_walfile` (замер площадки 2026-11-30: `column "last_failed_walfile"
+          # does not exist`).
+          broken=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c "select case when last_failed_time is null then 'не сломана' when last_archived_time is not null and last_archived_time > last_failed_time then 'не сломана' else 'сломана' end from pg_stat_archiver")
+          if [ "$broken" != "не сломана" ]; then
+            state=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select archived_count, failed_count, last_archived_wal, last_failed_wal, last_archived_time, last_failed_time from pg_stat_archiver')
+            echo "архивация отстаёт от записи: последняя неудача свежее последнего успеха ($state)"; exit 1
+          fi
+          last_wal=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select last_archived_wal from pg_stat_archiver')
+          archived_file="/var/backups/tbot/wal/${last_wal}.gpg"
+          # Носитель осматривается изнутри контейнера тем же пользователем, который пишет: владение
+          # и права значимы ровно так же, как на площадке.
+          listing=$($COMPOSE exec -T -u postgres postgres bash -c 'ls -1A /var/backups/tbot/wal')
+          [ -n "$listing" ] || { echo "archiver сообщает об успехе, а каталог архива пуст"; exit 1; }
+          foreign=$(printf '%s\n' "$listing" | grep -v '\.gpg$' || true)
+          [ -z "$foreign" ] || { echo "в каталоге архива появились файлы не архива: $foreign"; exit 1; }
+          leftovers=$(printf '%s\n' "$listing" | grep '^\.tmp\.' || true)
+          [ -z "$leftovers" ] || { echo "в каталоге остались временные файлы конвейера: $leftovers"; exit 1; }
+          # «Похоже на шифртекст» — разбор пакетов gpg: симметричный контейнер и именно AES256
+          # (идентификатор шифра 9), как у копии дампа. `--list-packets` отвечает кодом ошибки, когда
+          # ключ не предъявлен, поэтому `|| true`: иначе `set -e` обрывает шаг до сообщения.
+          packets=$($COMPOSE exec -T -u postgres postgres bash -c 'gpg --batch --no-tty --lock-never --homedir /tmp/wal-probe-gnupg --pinentry-mode loopback --passphrase-file /run/secrets/backup_key --list-packets "$1" 2>&1' _ "$archived_file" || true)
+          case "$packets" in
+            *':symkey'*) ;;
+            *) echo "сегмент в архиве не похож на файл симметричного шифрования gpg: $packets"; exit 1 ;;
+          esac
+          # Здесь намеренно `:symkey`, а не полная строка пакета, как в шаге дампа: полная строка
+          # попадает под запрет контрактного гейта `test_пробы_внутри_контейнера_базы_...` — он ищет
+          # в шагах, заходящих в контейнер базы, подряд буквы «n», «c» и пробел (так ловили утилиту,
+          # которой в образе нет). `:symkey` встречается в выводе `--list-packets` только у пакета
+          # симметричного ключа сессии, а шифр подтверждается следующей проверкой.
+          case "$packets" in
+            *'cipher 9'* | *AES256*) ;;
+            *) echo "в пакете симметричного ключа нет AES256 (идентификатор 9): $packets"; exit 1 ;;
+          esac
+          current_wal=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select pg_walfile_name(pg_current_wal_lsn())')
+          reference=$($COMPOSE exec -T -u postgres postgres bash -c 'od -An -tx1 -N4 "/var/lib/postgresql/data/pg_wal/$1"' _ "$current_wal")
+          # Первые 4 байта нельзя сравнивать между РАЗНЫМИ сегментами: в заголовке страницы вместе с
+          # магией версии сидит `xlp_info`, а он у страниц различается (флаг продолжения записи).
+          # Поэтому «внутри именно WAL» доказывается первыми 2 байтами (номер версии страницы) и
+          # полным размером сегмента (он берётся из `wal_segment_size`, а не из головы), а совпадение
+          # всех 4 байт требуется лишь там, где исходный сегмент ещё лежит в `pg_wal` — сегмент
+          # удаляется чекпоинтом, не сразу. Эталон берётся из живого сегмента, а не из константы:
+          # магия страницы меняется с версией Postgres, и зашитое число когда-нибудь стало бы
+          # красным без всякой порчи данных.
+          version_magic=$($COMPOSE exec -T -u postgres postgres bash -c 'od -An -tx1 -N2 "/var/lib/postgresql/data/pg_wal/$1"' _ "$current_wal")
+          seg_bytes=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c "select setting from pg_settings where name = 'wal_segment_size'")
+          [ -n "$reference" ] || { echo "не прочитан эталонный сегмент WAL из pg_wal"; exit 1; }
+          cipher_magic=$($COMPOSE exec -T -u postgres postgres bash -c 'od -An -tx1 -N4 "$1"' _ "$archived_file")
+          [ "$cipher_magic" != "$reference" ] || { echo "первые байты шифртекста совпали с открытым сегментом — сегмент лёг на носитель нешифрованным"; exit 1; }
+          # Расшифровка — в /tmp контейнера (в составе это tmpfs) и тут же удаляется: доказательство
+          # «ключ тот, и внутри именно сегмент WAL» не оставляет открытого сегмента ни на разделе с
+          # базой, ни на носителе.
+          decrypted=$($COMPOSE exec -T -u postgres postgres bash -c 'set -e; gpg --batch --no-tty --lock-never --homedir /tmp/wal-probe-gnupg --pinentry-mode loopback --passphrase-file /run/secrets/backup_key --decrypt "$1" --output /tmp/wal-probe.bin; printf "%s|%s\n" "$(od -An -tx1 -N4 /tmp/wal-probe.bin)" "$(stat -c %s /tmp/wal-probe.bin)"; rm -f /tmp/wal-probe.bin' _ "$archived_file" || true)
+          [ -n "$decrypted" ] || { echo "сегмент из архива не расшифровывается своим ключом"; exit 1; }
+          plain_magic=${decrypted%%|*}
+          plain_size=${decrypted##*|}
+          if [ "$plain_size" != "$seg_bytes" ]; then
+            echo "расшифрованный сегмент — $plain_size Б, а контрактный размер сегмента $seg_bytes Б: копия обрублена"; exit 1
+          fi
+          case "$plain_magic" in
+            "$version_magic"*) ;;
+            *) echo "расшифрованный сегмент начинается не с WAL-магии: <$plain_magic> vs <$version_magic>"; exit 1 ;;
+          esac
+          source_still=$($COMPOSE exec -T -u postgres postgres bash -c 'test -f "/var/lib/postgresql/data/pg_wal/$1" && echo да || echo нет' _ "$last_wal")
+          if [ "$source_still" = "да" ]; then
+            source_magic=$($COMPOSE exec -T -u postgres postgres bash -c 'od -An -tx1 -N4 "/var/lib/postgresql/data/pg_wal/$1"' _ "$last_wal")
+            [ "$plain_magic" = "$source_magic" ] || { echo "расшифровка не совпала с исходным сегментом в pg_wal: <$plain_magic> vs <$source_magic>"; exit 1; }
+          fi
+          echo "замеры носителя: заархивировано $after (было $before), сбоев $failed (было $before_failed), последний сегмент $last_wal, файлов на носителе $(printf '%s\n' "$listing" | wc -l), исходный сегмент ещё в pg_wal: $source_still, магия <$plain_magic>, размер $plain_size Б"
+      # Отрицательные пробы того же конвейера — они дороже положительных: у архивации цена тихого
+      # отказа равна потерянным 15 минутам данных и диску, заполненному сегментами `pg_wal`.
+      - name: 'wal-архив: чужой ключ, имя вне грамматики и мировые биты обязаны отказывать, повтор вызова — нет (ADR-005, ADR-029 п. 20, T-702 R2a)'
+        run: |
+          set -euo pipefail
+          COMPOSE="docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml"
+          ARCHIVER=/etc/postgresql/wal-archive-command.sh
+          archived_name=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select last_archived_wal from pg_stat_archiver')
+          count_files() {
+            $COMPOSE exec -T -u postgres postgres bash -c 'ls -1 /var/backups/tbot/wal | wc -l'
+          }
+          before=$(count_files)
+          # Положительная база отрицательных проб: без неё пробы умели бы «отказывать всегда».
+          # Повторный вызов для уже принятого сегмента обязан вернуть 0, хотя путь к источнику
+          # назван несуществующий: Postgres повторяет archive_command после сбоя, и второй вызов
+          # не имеет права ни ругаться, ни менять принятый шифртекст.
+          $COMPOSE exec -T -u postgres postgres bash "$ARCHIVER" "$archived_name" /var/lib/postgresql/data/этого-файла-нет
+          now=$(count_files)
+          [ "$now" = "$before" ] || { echo "повторный вызов добавил файл в архив ($before → $now)"; exit 1; }
+          # Имя вне грамматики WAL: отказ обязан случиться до того, как имя станет частью пути на
+          # носителе, иначе `../../..` стал бы записью вне каталога архива.
+          if $COMPOSE exec -T -u postgres postgres bash "$ARCHIVER" '../../../etc/passwd' /dev/null; then
+            echo "имя вне грамматики принято — возможна запись вне каталога архива"; exit 1
+          fi
+          if $COMPOSE exec -T -u postgres -e TBOT_WAL_KEY_FILE=/no-such-key postgres bash "$ARCHIVER" 00000001000000000000dead /dev/null; then
+            echo "вызов без файла ключа принят — предпосылки не проверяются"; exit 1
+          fi
+          # Ключ с мировыми битами — ровно тот класс дефекта, из которого вырос `ADR-005` (`644`
+          # вместо `640`: выглядит зелёным, а значение читают все). Проверяется на настоящем файле
+          # стенда: compose монтирует файл секретом, и права хоста видны изнутри контейнера.
+          chmod 644 deploy/secrets/backup_key
+          if $COMPOSE exec -T -u postgres postgres bash "$ARCHIVER" 00000001000000000000beef /dev/null; then
+            echo "ключ 644 принят — проверка прав файла ключа не работает"; exit 1
+          fi
+          chmod 640 deploy/secrets/backup_key
+          # Каталог архива с мировыми битами — отказ (там шифртекст всего потока изменений).
+          $COMPOSE exec -T -u root postgres chmod 777 /var/backups/tbot/wal
+          if $COMPOSE exec -T -u postgres postgres bash "$ARCHIVER" 00000001000000000000cafe /dev/null; then
+            echo "каталог архива 777 принят — проверка прав каталога не работает"; exit 1
+          fi
+          $COMPOSE exec -T -u root postgres chmod 770 /var/backups/tbot/wal
+          now=$(count_files)
+          [ "$now" = "$before" ] || { echo "отказы оставили файлы в архиве ($before → $now)"; exit 1; }
+          leftovers=$($COMPOSE exec -T -u postgres postgres bash -c 'ls -1a /var/backups/tbot/wal' | grep '^\.tmp\.' || true)
+          [ -z "$leftovers" ] || { echo "в каталоге остались временные файлы: $leftovers"; exit 1; }
+          # Ни одного открытого сегмента: первые байты каждого файла архива сравниваются с эталоном
+          # WAL-страницы из pg_wal — полная проверка, а не только «файл с расширением .gpg».
+          current_wal=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select pg_walfile_name(pg_current_wal_lsn())')
+          reference=$($COMPOSE exec -T -u postgres postgres bash -c 'od -An -tx1 -N4 "/var/lib/postgresql/data/pg_wal/$1"' _ "$current_wal")
+          plain=$($COMPOSE exec -T -u postgres postgres bash -c 'for f in /var/backups/tbot/wal/*; do printf "%s|%s\n" "$(basename "$f")" "$(od -An -tx1 -N4 "$f")"; done' | grep -F "$reference" || true)
+          [ -z "$plain" ] || { echo "на носителе найден открытый сегмент WAL: $plain"; exit 1; }
+          echo "отказы различимы, носитель чист: файлов $now, открытых сегментов нет"
       # Дамп + шифрование + манифест и ретенция (TZ §14.10, `ADR-002` п. 2 и п. 5, `ADR-029`,
       # задача `T-702` срез `R1`). Репетиция на развёрнутом стенде: `pg_dump` исполняется внутри
       # образа базы (на хосте его нет — замер 2026-11-30), шифрует `gpg`, имена копии и разбор

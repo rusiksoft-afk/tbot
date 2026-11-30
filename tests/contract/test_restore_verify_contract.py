@@ -606,20 +606,28 @@ def test_не_реализованная_команда_не_получает_м
     "path",
     [
         ROOT / "deploy" / "compose.yaml",
-        ROOT / "deploy" / "compose.override.yaml",
         ROOT / "deploy" / "compose.prod.yaml",
     ],
     ids=lambda path: path.name,
 )
-def test_ключ_шифрования_не_смонтирован_ни_одной_службе_и_в_срезе_r3(path: Path) -> None:
-    """Расшифровку делает хост: ключ по-прежнему не попадает ни в один контейнер (`ADR-029` п. 2).
+def test_ключ_дампов_не_появляется_в_общем_и_боевом_составе_ни_где(path: Path) -> None:
+    """Расшифровку дампа делает хост, и в общем/боевом составе имени ключа нет вовсе (`ADR-029` п. 2).
 
-    Временный кластер проверки получает пустой кластер без секретов вовсе; если в составе появится
-    монтирование `backup_key`, этот контракт заставит пересматривать ADR, а не молча принять факт.
+    Граница менялась осознанно (срез `R2a`, ask `33b4a4bb-…`, вариант `same_key_postgres`):
+    `backup_key` появился в dev-дополнении и только у службы `postgres`, потому что archiver WAL
+    исполняется внутри контейнера базы. Эта проба не про dev-дополнение (его границу держит
+    `test_ключ_дампов_не_выходит_за_границы_базы` в `test_backup_artifacts.py` и
+    `test_ключ_дампов_видит_только_база_и_только_в_стенде` в
+    `test_wal_archive_contract.py`), а про то, что в общем и боевом файле ключа нет: на площадке
+    его заводит срез `R2c` вместе с каталогом архива, правами `640 root:gid 999` и ретенцией WAL
+    (`ADR-029` п. 11 и п. 21), а не раньше.
     """
     data = load_compose_yaml(path)
     services: dict[str, Any] = data.get("services", {})
     assert services, f"{path.name}: нет служб"
+    assert "backup_key" not in (
+        data.get("secrets") or {}
+    ), f"{path.name}: ключ объявлен раньше `R2c`"
     for name, spec in services.items():
         items = [*(spec.get("volumes") or []), *(spec.get("secrets") or [])]
         text = " ".join(

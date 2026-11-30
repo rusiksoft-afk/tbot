@@ -260,12 +260,19 @@ def test_имена_контрольных_значений_уникальны_�
 @pytest.mark.parametrize(
     "path", [COMPOSE_BASE, COMPOSE_OVERRIDE, COMPOSE_PROD], ids=lambda path: path.name
 )
-def test_ключ_шифрования_дампов_не_смонтирован_ни_одной_службе_среза_r1(path: Path) -> None:
-    """Срез `R1` держит ключ у хоста (`ADR-029` п. 3): дамп снимает хозяйский скрипт.
+def test_ключ_дампов_не_выходит_за_границы_базы(path: Path) -> None:
+    """Ключ шифрования копий не разъезжается по контейнерам (`ADR-029` п. 10 и п. 19).
 
-    Как только в compose появится монтирование `backup_key` службе, отличной от `postgres`,
-    «ключ есть у контейнера» станет фактом — и тогда состав пересматривается вместе с ADR, а не
-    молча.
+    Граница менялась осознанно и с решением заказчика (ask `33b4a4bb-db43-4e15-9423-ab254ac853f9`,
+    вариант `same_key_postgres`, срез `R2a`): WAL-архив шифруется внутри контейнера базы (иначе
+    открытый сегмент лёг бы на раздел раньше, чем дошёл до архива, — ТЗ §14.10 «шифруются до
+    записи»), а значит единственный процесс, который получает `backup_key`, — `postgres`.
+    Проверка смотрит и на `volumes`, и на `secrets`: файл-секрет монтируется так же, как
+    хостовый том, и права хоста изнутри контейнера видны настоящие (`ADR-005`).
+
+    В боевом составе (`compose.yaml`, `compose.prod.yaml`) имени пока нет вовсе: ключ в контейнер
+    базы и архивный каталог на площадке заводит срез `R2c` вместе с каталогом,
+    `backup_key` на площадке и ретенцией WAL (`ADR-029` п. 21), а не этот срез.
     """
     data = load_compose_yaml(path)
     services: dict[str, Any] = data.get("services", {})
@@ -277,7 +284,15 @@ def test_ключ_шифрования_дампов_не_смонтирован_
         )
         assert (
             "backup_key" not in text
-        ), f"{path.name}: служба {name} получила файл ключа шифрования"
+        ), f"{path.name}: служба {name} получила файл ключа шифрования томом"
+        secrets = spec.get("secrets") or []
+        names = [item if isinstance(item, str) else str(item.get("source", "")) for item in secrets]
+        if "backup_key" in names:
+            assert name == "postgres", f"{path.name}: ключ дампов у службы {name}, а не у базы"
+            assert path is COMPOSE_OVERRIDE, (
+                f"{path.name}: ключ в контейнере базы раньше среза `R2c` — вместе с ним обязаны "
+                "появиться каталог /var/backups/tbot/wal, права 640 root:gid999 и ретенция WAL"
+            )
 
 
 @pytest.mark.skipif(GIT is None, reason="git недоступен")
@@ -455,7 +470,9 @@ def test_репетиция_дампа_в_ci_не_выдаётся_за_боев
     площадке он не применяется.
     """
     for text in _ci_run_texts():
-        if "deploy/backup/backup.sh" in text:
+        # Шаг именно исполняет скрипт, а не упоминает его в комментарии: иначе шаг WAL-архивации,
+        # где `backup.sh` помянут для объяснения ярусов, требовал бы у себя `--allow-non-root`.
+        if "bash deploy/backup/backup.sh" in text:
             assert (
                 "--allow-non-root" in text
             ), "репетиция на раннере обязана снимать только root-проверку"
