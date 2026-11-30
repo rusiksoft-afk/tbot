@@ -461,15 +461,20 @@ jobs:
             exec -T jobs python -m packages.common.health_probe --liveness --url http://127.0.0.1:9103/healthz
       # Дамп + шифрование + манифест и ретенция (TZ §14.10, `ADR-002` п. 2 и п. 5, `ADR-029`,
       # задача `T-702` срез `R1`). Репетиция на развёрнутом стенде: `pg_dump` исполняется внутри
-      # образа базы (на хосте его нет — замер 2026-11-30), шифрует `gpg`, имена и ретенция достаются
-      # из `scripts/backup_catalog.py`. Каталог и ключ — временные, права (`700`/`400`) настоящие:
-      # проверяется не «скрипт запустился», а «скрипт отказал там, где обязан».
+      # образа базы (на хосте его нет — замер 2026-11-30), шифрует `gpg`, имена копии и разбор
+      # ретенции даёт `scripts/backup_catalog.py`. Каталог и ключ — временные, права (`700`/`400`)
+      # настоящие: проверяется не «скрипт запустился», а «копия прошла весь путь до носителя».
       - name: 'бэкап: дамп, шифрование до записи, манифест (TZ §14.10, ADR-002 п. 2, ADR-029 п. 3, T-702 R1)'
         run: |
           set -euo pipefail
           export TBOT_BACKUP_DIR=$(mktemp -d)
           export TBOT_BACKUP_KEY_FILE=$(mktemp)
+          # Каталог задаёт площадка, а не umask раннера: скрипт каталог не создаёт и его права
+          # проверяет. Первый же прогон репетиции упал на каталоге 755, который оставил `mkdir -p`
+          # при umask 002, — отказ правильный, и репетиция обязана готовить каталог так, как его
+          # заводит хозяйский порядок (`ADR-002` п. 1: 700).
           mkdir -p "$TBOT_BACKUP_DIR/dumps"
+          chmod 700 "$TBOT_BACKUP_DIR/dumps"
           printf 'ci-stand-backup-key-not-secret' > "$TBOT_BACKUP_KEY_FILE"
           chmod 400 "$TBOT_BACKUP_KEY_FILE"
           export TBOT_BACKUP_COMPOSE="docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml"
@@ -483,34 +488,60 @@ jobs:
           metas=("$TBOT_BACKUP_DIR"/dumps/*.dump.meta)
           [ ${#sums[@]} -eq 2 ] && [ ${#metas[@]} -eq 2 ] || { echo "нарушена тройка файлов копии"; exit 1; }
           (cd "$TBOT_BACKUP_DIR/dumps" && sha256sum -c ./*.dump.sha256)
-          # Открытый дамп на диск не пишется: в каталоге нет ни временных файлов конвейера,
-          # ни файлов без шифрования (`ADR-029` п. 3).
-          [ -z "$(find "$TBOT_BACKUP_DIR" -name '*.tmp.*' -o -name '*.dump' -o -name '*.part')" ]
+          # Открытый дамп и временная сборка не должны оставаться в каталоге (`ADR-029` п. 3).
+          leftovers=$(find "$TBOT_BACKUP_DIR" -mindepth 1 \( -name '.tmp.*' -o -name '*.dump' -o -name '*.part' \))
+          [ -z "$leftovers" ] || { echo "в каталоге остались файлы конвейера: $leftovers"; exit 1; }
           # Манифест обязан нести полный набор контрольных значений реестра (реестр —
           # deploy/backup/control_queries.toml, он же источник для `restore-verify`).
           expected=$(python3 scripts/backup_catalog.py --tool queries | wc -l)
           found=$(python3 -c "import json,sys; print(len(json.load(open(sys.argv[1]))['control']))" "${metas[0]}")
           [ "$expected" = "$found" ] || { echo "в манифесте $found контрольных значений, реестр даёт $expected"; exit 1; }
-          # «Похоже на шифртекст» проверяется разбором пакетов, а не первым байтом: именно
-          # AES256 — требование TZ §8.4, и подмена «на что-то другое» обязана быть слышна.
-          gpg --batch --homedir "$(mktemp -d)" --list-packets "${dumps[0]}" | grep -qi 'AES256' \
-            || { echo "в пакете симметричного ключа нет AES256"; exit 1; }
+          # Носитель проверяется поведением: копия расшифровывается этим же ключом, а sha256
+          # открытого дампа совпадает с заявленным в манифесте. Это и проверка ключа, и
+          # доказательство того, что на диске шифртекст, а не дамп.
+          plain=$(gpg --batch --quiet --homedir "$(mktemp -d)" --pinentry-mode loopback \
+            --passphrase-file "$TBOT_BACKUP_KEY_FILE" --decrypt "${dumps[0]}" 2>/dev/null \
+            | sha256sum | awk '{print $1}' || true)
+          declared=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['plain_sha256'])" "${metas[0]}")
+          [ -n "$plain" ] || { echo "копия не расшифровывается своим ключом"; exit 1; }
+          [ "$plain" = "$declared" ] || { echo "sha256 расшифрованного дампа не совпал с манифестом"; exit 1; }
+          # «Похоже на шифртекст» проверяется разбором пакетов: симметричный контейнер и именно
+          # AES256 (идентификатор шифра 9) — требование TZ §8.4. Вывод берётся целиком: конструкция
+          # «gpg … | grep -q» под `pipefail` дала бы ложный отказ из-за SIGPIPE у gpg, а `|| true`
+          # нужен потому, что `--list-packets` сам не вычисляет ключ сессии и отвечает кодом ошибки,
+          # когда ключ не предъявлен: без него `set -e` оборвал бы шаг до понятного сообщения.
+          packets=$(gpg --batch --no-tty --lock-never --homedir "$(mktemp -d)" \
+            --pinentry-mode loopback --passphrase-file "$TBOT_BACKUP_KEY_FILE" \
+            --list-packets "${dumps[0]}" 2>/dev/null || true)
+          case "$packets" in
+            *':symkey enc packet:'*) ;;
+            *) echo "копия не похожа на файл симметричного шифрования gpg: $packets"; exit 1 ;;
+          esac
+          case "$packets" in
+            *'cipher 9'* | *AES256*) ;;
+            *) echo "в пакете симметричного ключа нет AES256 (идентификатор 9): $packets"; exit 1 ;;
+          esac
           rm -rf "$TBOT_BACKUP_DIR" "$TBOT_BACKUP_KEY_FILE"
       # Отрицательные пробы той же команды: они дороже положительной. Права каталога и файла ключа
       # — тот же класс дефекта, что `ADR-005` (`644` вместо `640`: выглядит зелёным, а секрет
       # доступен всем), поэтому отказ обязан быть, а не «автор решил, что root сам разберётся».
-      - name: 'бэкап: предпосылки обязаны отказывать на неверных правах и битом составе (ADR-005, T-702 R1)'
+      - name: 'бэкап: предпосылки обязаны отказывать на неверных правах и неверном классе копии (ADR-005, T-702 R1)'
         run: |
           set -euo pipefail
           export TBOT_BACKUP_COMPOSE="docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml"
           export TBOT_BACKUP_DIR=$(mktemp -d)
           export TBOT_BACKUP_KEY_FILE=$(mktemp)
           mkdir -p "$TBOT_BACKUP_DIR/dumps"
+          chmod 700 "$TBOT_BACKUP_DIR/dumps"
           printf 'ci-stand-backup-key-not-secret' > "$TBOT_BACKUP_KEY_FILE"
           chmod 400 "$TBOT_BACKUP_KEY_FILE"
+          # Сначала базовая положительная проба: она отделяет «отказала проверка прав» от
+          # «отказывает всё подряд из-за окружения шага». Без неё отрицательные пробы умели бы
+          # проходить всегда.
+          bash deploy/backup/backup.sh --check --allow-non-root
           chmod 777 "$TBOT_BACKUP_DIR/dumps"
           if bash deploy/backup/backup.sh --check --allow-non-root; then
-            echo "каталог 777 принят — проверка прав не работает"; exit 1
+            echo "каталог 777 принят — проверка прав каталога не работает"; exit 1
           fi
           chmod 700 "$TBOT_BACKUP_DIR/dumps"; chmod 644 "$TBOT_BACKUP_KEY_FILE"
           if bash deploy/backup/backup.sh --check --allow-non-root; then
@@ -518,7 +549,7 @@ jobs:
           fi
           chmod 400 "$TBOT_BACKUP_KEY_FILE"
           if bash deploy/backup/backup.sh --check --allow-non-root --kind nope; then
-            echo "неверный класс копии принят"; exit 1
+            echo "неверный класс копии принят — разбор аргументов не работает"; exit 1
           fi
           rm -rf "$TBOT_BACKUP_DIR" "$TBOT_BACKUP_KEY_FILE"
       - name: корень НУЦ установлен в системный набор доверия образа

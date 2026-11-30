@@ -27,6 +27,9 @@
 #   sudo bash deploy/backup/backup.sh --kind daily             # ночной прогон (03:00 UTC, срез R4)
 #   sudo bash deploy/backup/backup.sh --kind weekly --dry-run  # разбор решения ретенции без правок
 #
+# Каталог дампов скрипт не создаёт: он обязан существовать и быть 700/750 (`ADR-002` п. 1 — его
+# заводит хозяйский порядок, и «каталог появился сам с umask раннера» — не тот случай).
+#
 # Флаги `--allow-non-root` и `--allow-perms` существуют только для репетиции на CI-раннере, где нет
 # root и боевого каталога. На площадке они не применяются: именно проверка прав каталога и файла
 # ключа — половина смысла `--check` (`ADR-005` вырос из «права неверные, а выглядит зелёным»).
@@ -153,7 +156,7 @@ preflight() {
     if [ ${#PROBLEMS[@]} -gt 0 ]; then
         return 1
     fi
-    note "готово: каталог $DUMPS_DIR, ключ $(basename "$TBOT_BACKUP_KEY_FILE") ($(stat -c '%a %U:%G %s' "$TBOT_BACKUP_KEY_FILE")), $($TBOT_BACKUP_COMPOSE exec -T postgres pg_dump --version | head -1), gpg $(gpg --version | head -1 | awk '{print $3}'), свободно ${free_kb} КиБ"
+    note "готово: каталог $DUMPS_DIR, ключ $(basename "$TBOT_BACKUP_KEY_FILE") ($(stat -c '%a %U:%G %s' "$TBOT_BACKUP_KEY_FILE")), $($TBOT_BACKUP_COMPOSE exec -T postgres pg_dump --version | awk 'NR==1'), gpg $(gpg --version | awk 'NR==1 {print $3}'), свободно ${free_kb} КиБ"
     return 0
 }
 
@@ -213,14 +216,14 @@ else
     # (§8.4 «красное правило», ADR-004). --homedir на временном каталоге: чужой ~/.gnupg трогать
     # нельзя, а без него gpg создаёт каталог ключей в домашней папке вызывающего.
     GNUPG_HOME=$(mktemp -d "$TMP_DIR/gnupg.XXXXXXXX")
-    set -o pipefail
+    # `pipefail` включён сверху (`set -Eeuo pipefail`) и обязан оставаться включённым: без него
+    # обрыв `pg_dump` внутри конвейера дал бы «успешный» пустой шифртекст.
     $TBOT_BACKUP_COMPOSE exec -T postgres pg_dump \
         --username "$TBOT_BACKUP_DB_USER" --dbname "$TBOT_BACKUP_DB" \
         --format custom --compress=6 --no-password \
         | gpg --batch --no-tty --lock-never --homedir "$GNUPG_HOME" \
               --pinentry-mode loopback --passphrase-file "$TBOT_BACKUP_KEY_FILE" \
               --symmetric --cipher-algo AES256 --output "$CIPHER"
-    set +o pipefail
 
     if [ ! -s "$CIPHER" ]; then
         echo "отказ: шифртекст пуст — дамп не состоялся" >&2
@@ -234,6 +237,10 @@ else
         --passphrase-file "$TBOT_BACKUP_KEY_FILE" --decrypt "$CIPHER" | wc -c)
     PLAIN_SHA=$(gpg --batch --quiet --homedir "$GNUPG_HOME" --pinentry-mode loopback \
         --passphrase-file "$TBOT_BACKUP_KEY_FILE" --decrypt "$CIPHER" | sha256sum | awk '{print $1}')
+    if [ "$PLAIN_BYTES" -eq 0 ] || [ -z "$PLAIN_SHA" ]; then
+        echo "отказ: круговая расшифровка вернула 0 байт — шифртекст или ключ не годятся" >&2
+        exit 4
+    fi
     CIPHER_BYTES=$(stat -c '%s' "$CIPHER")
     CIPHER_SHA=$(cd "$TMP_DIR" && sha256sum "$DUMP_NAME" | awk '{print $1}')
     printf '%s  %s\n' "$CIPHER_SHA" "$DUMP_NAME" >"$SHA_FILE"
@@ -252,7 +259,7 @@ else
         --out "$META_FILE" --kind "$KIND" --utc "$UTC_NOW" --dump-name "$DUMP_NAME" \
         --plain-bytes "$PLAIN_BYTES" --cipher-bytes "$CIPHER_BYTES" \
         --cipher-sha256 "$CIPHER_SHA" --plain-sha256 "$PLAIN_SHA" \
-        --pg-version "postgres $PG_VERSION" --gpg-version "gpg $(gpg --version | head -1 | awk '{print $3}')" \
+        --pg-version "postgres $PG_VERSION" --gpg-version "gpg $(gpg --version | awk 'NR==1 {print $3}')" \
         --control-tsv "$CONTROL_TSV"
 
     mv "$CIPHER" "$DUMPS_DIR/$DUMP_NAME"

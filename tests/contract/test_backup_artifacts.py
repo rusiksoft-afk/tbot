@@ -44,6 +44,9 @@ REGISTRY = BACKUP_DIR / "control_queries.toml"
 TOOL = ROOT / "scripts" / "backup_catalog.py"
 CI_FILE = ROOT / ".github" / "workflows" / "ci.yml"
 DEV_CLI = ROOT / "scripts" / "dev.py"
+# Строка вызова «только предпосылки» — ровно одна, вне `if`: это базовая проба в отрицательном
+# шаге, по ней отделяется «проверка прав сработала» от «сломано окружение шага».
+_CHECK_CALL = "bash deploy/backup/backup.sh --check --allow-non-root"
 
 module = load_script("backup_catalog")
 
@@ -73,6 +76,32 @@ def _ci_smoke_steps() -> list[dict[str, Any]]:
     steps = payload["jobs"]["compose-smoke"]["steps"]
     assert isinstance(steps, list), "в job`е compose-smoke шаги должны быть списком"
     return [step for step in steps if isinstance(step, dict)]
+
+
+def _joined_lines(text: str) -> list[str]:
+    """Строки скрипта со склеенными продолжениями (обратный слэш в конце строки).
+
+    Вызов gpg занимает несколько строк; проверять его по одной строке — значит не увидеть флаг,
+    стоящий на второй, и принять рабочий вызов за «вызов без ключа».
+    """
+    chunks: list[str] = []
+    pending = ""
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if line.endswith("\\"):
+            pending += line[:-1] + " "
+            continue
+        chunks.append((pending + line).strip())
+        pending = ""
+    if pending:
+        chunks.append(pending.strip())
+    return [chunk for chunk in chunks if chunk]
+
+
+def _without_comments(text: str) -> str:
+    """Текст шага без строк-комментариев: ловушки в комментариях описаны словами, и искать их
+    описание вместо кода — значит находить то, чего в шаге нет."""
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
 
 
 def _ci_run_texts() -> list[str]:
@@ -112,6 +141,14 @@ def test_скрипт_обязан_останавливаться_при_пер�
     text = _script_text()
     assert "set -Eeuo pipefail" in text
     assert "umask 077" in text
+    assert "set +o pipefail" not in text, (
+        "отключать pipefail внутри скрипта нельзя: обрыв pg_dump внутри конвейера с gpg дал бы "
+        "«успешный» пустой шифртекст"
+    )
+    assert "| head " not in text, (
+        "`head` закрывает канал раньше писателя: под pipefail это SIGPIPE и несуществующий "
+        "отказ; замена — awk NR==1"
+    )
     assert "trap cleanup EXIT" in text, "временный каталог обязан сниматься и по отказу"
     assert 'mktemp -d "$DUMPS_DIR/.tmp.' in text
     assert "flock -n" in text, "параллельные прогоны дампа должны отказывать, а не смешиваться"
@@ -320,8 +357,15 @@ def test_job_compose_smoke_репетирует_дамп_на_настоящей
         "sha256sum -c",
         "list-packets",
         "--tool queries",
+        "--decrypt",
+        "cipher 9",
     ):
         assert needed in step, f"в репетиции дампа пропала проверка {needed}"
+    assert 'chmod 700 "$TBOT_BACKUP_DIR/dumps"' in step, (
+        "каталог в репетиции готовится так, как его заводит площадка (700), а не так, как его "
+        "оставил umask раннера: первая репетиция упала на каталоге 755, и это правильный отказ "
+        "скрипта, а не его дефект"
+    )
     assert "continue-on-error" not in step, "репетиция не имеет права быть справочной"
 
 
@@ -341,6 +385,65 @@ def test_job_compose_smoke_репетирует_и_отказ_предпосыл
     assert (
         "if bash deploy/backup/backup.sh" in negative[0]
     ), "отказ обязан проверяться, а не печататься"
+    baseline = [line for line in negative[0].splitlines() if line.strip() == _CHECK_CALL]
+    assert baseline, (
+        "в отрицательной пробе нет базового успешного вызова: без неё отказ умел бы означать "
+        "«сломано всё окружение шага», а не «сработала проверка прав»"
+    )
+
+
+def test_каждый_шифрующий_вызов_gpg_получает_ключ_и_не_может_спросить_фразу() -> None:
+    """gpg без ключа не отвечает ошибкой, а встаёт в ожидание парольной фразы: под cron или
+    systemd-таймером скрипт висит, а не падает, а блокировка flock держится до убийства процесса.
+    Замерено локально на gpg 2.4.9 2026-11-30: вызов без ключа не завершился за 120 с.
+    Поэтому каждый вызов, который шифрует или расшифровывает, обязан идти и с loopback, и с файлом
+    фразы; `--version` и разбор пакетов вне скрипта под правило не попадают.
+    """
+    crypto = [
+        chunk
+        for chunk in _joined_lines(_script_code())
+        if re.search(r"\bgpg\b", chunk) and ("--symmetric" in chunk or "--decrypt" in chunk)
+    ]
+    assert len(crypto) >= 3, (
+        "шифрующих вызовов стало меньше трёх: шифрование при записи и два прохода круговой "
+        "проверки (байты и sha256) — все они обязательны"
+    )
+    for chunk in crypto:
+        assert (
+            "--pinentry-mode loopback" in chunk
+        ), f"вызов без loopback может спросить фразу: {chunk}"
+        assert "--passphrase-file" in chunk, f"вызов без файла фразы останется без ключа: {chunk}"
+
+
+def test_репетиция_дампа_в_ci_не_ловит_ложный_отказ_из_за_конвейеров() -> None:
+    """Две ловушки измерены на первой красной репетиции и на локальном gpg 2.4.
+
+    `gpg … | grep -q` под `set -o pipefail` даёт ложный отказ: `grep -q` закрывает канал после
+    первого совпадения, gpg получает SIGPIPE, и конвейер считается упавшим. А `gpg --list-packets`
+    без предъявленного ключа сам отвечает кодом ошибки — без `|| true` шаг обрывается раньше,
+    чем напечатано внятное сообщение. То и другое выглядит как «бэкап сломан», хотя сломан шаг CI.
+    """
+    steps = [
+        _without_comments(text)
+        for text in _ci_run_texts()
+        if "deploy/backup/backup.sh" in text and "--kind" in text
+    ]
+    assert steps, "шаг репетиции дампа пропал из job`а compose-smoke"
+    step = steps[0]
+    assert not re.search(r"gpg[^\n]*\|\s*grep", step), "gpg нельзя гнать в grep под pipefail"
+    assert "--list-packets" in step
+    assert "|| true)" in step, "разбор пакетов обязан не обрывать шаг кодом gpg"
+    assert 'case "$packets"' in step, "содержимое разбирается средствами оболочки, а не pipe"
+    listing = re.search(r"packets=\$\(gpg(.*?)--list-packets", step, re.S)
+    assert listing, "разбор пакетов обязан идти до проверки их структуры"
+    flags = listing.group(1)
+    assert "--pinentry-mode loopback" in flags, (
+        "gpg без предъявленного ключа не отвечает ошибкой, а встаёт в ожидание парольной фразы: "
+        "шаг не падает, а висит до тайм-аута job`а. Замерено локально на gpg 2.4.9 2026-11-30: "
+        "тот же вызов --list-packets без ключа не завершился за 120 с, с ключом — отвечает кодом "
+        "нуля и полным разбором (в нём и есть `cipher 9`)"
+    )
+    assert "--passphrase-file" in flags, "разбор пакетов обязан получать тот же ключ, что и копия"
 
 
 def test_репетиция_дампа_в_ci_не_выдаётся_за_боевой_прогон() -> None:
