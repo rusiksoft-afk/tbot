@@ -123,8 +123,16 @@ def test_пробы_внутри_контейнера_базы_не_требую
         str(step.get("run", "")) for step in steps if "exec -T postgres" in str(step.get("run", ""))
     ]
     assert probes, "проверка egress контейнера базы пропала из job `compose-smoke`"
+    # Шагов, заходящих в контейнер базы, теперь несколько (приёмка T-103, прогон дампа `pg_dump`,
+    # проверка восстановления `psql`). Требовать `bash` у всех — значило бы требовать его там, где
+    # внутри базы вызывается только утилита образа; замер на площадке 2026-11-30: `psql`, `pg_dump`,
+    # `pg_restore`, `gpg` в образе есть, `python3` и `age` — нет. Поэтому «должен запускать bash»
+    # закреплено за пробой, которая исполняет внутри базы скрипт (`bash -s`), а перечень отсутствующих
+    # инструментов по-прежнему запрещён во всех таких шагах.
+    assert any(
+        "bash -s" in script for script in probes
+    ), "проба внутри базы должна запускать bash: в образе есть только bash и coreutils"
     for script in probes:
-        assert "postgres bash" in script, "проба внутри базы должна запускать bash"
         for missing in ("python3", "curl", "wget", "nc "):
             assert missing not in script, f"в образе postgres нет {missing.strip()}"
 

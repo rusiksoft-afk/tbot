@@ -23,6 +23,11 @@
 * **имена вне грамматики не удаляются.** Каталог может содержать чужие файлы (ручную выгрузку,
   временный архив учёения): политика знает свой формат имени и чужое не трогает, а симлинки
   не удаляет вовсе — «удалить по симлинку» значит удалить цель вне каталога;
+* **копия проверяется до того, как ей что-то восстанавливать.** `--tool verify` сверяет тройку
+  файлов, шифртекст с манифестом и перечень контрольных значений с реестром. Вердикт
+  `COPY_UNUSABLE` отдаётся кодом 3: «шифртекст лежит» и «шифртекст тот» — разные утверждения, а
+  проверка восстановления (`ADR-029` п. 12) без этой границы отличала бы подделку от неудачного
+  восстановления;
 * **контрольные запросы — реестр, а не догадка верификатора** (`deploy/backup/control_queries.toml`).
   Значения снимаются в момент дампа (одной пачкой в одном имплицитном транзакте — все запросы видят
   один снимок) и пишутся в манифест. Реестр делит проверки на `hard` (структура схемы и отпечатки
@@ -35,10 +40,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
 import tomllib
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -619,6 +626,204 @@ def read_meta(path: Path) -> dict[str, object]:
     return meta
 
 
+# ─── проверка копии до восстановления ────────────────────────────────────────────────────────
+
+#: Строка файла `*.dump.sha256` в том виде, в котором её пишет `sha256sum`: хэш, разделитель,
+#: имя (префикс `*` — бинарный режим, `sha256sum -b`). Имя разбирается обязательно: чек-сумма,
+#: которая называет другой файл, проверила бы не ту копию.
+_SHA_LINE_RE: Final = re.compile(r"^([0-9a-f]{64})\s+\*?([^\s].*)$")
+
+
+def parse_sha_line(text: str) -> tuple[str, str] | None:
+    """Разобрать содержимое `*.dump.sha256`; `None` — если это не вывод `sha256sum`."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    if len(lines) != 1:
+        return None
+    match = _SHA_LINE_RE.match(lines[0].strip())
+    if match is None:
+        return None
+    return match.group(1), match.group(2).strip()
+
+
+def sha256_of_file(path: Path) -> str:
+    """sha256 шифртекста, посчитанный самой программой.
+
+    Звать `sha256sum` отсюда нечем: `subprocess` в модуле запрещён (шапка модуля, уровень
+    подавлений 14), а «проверить хэш чужим инструментом и поверить его выводу» — это то же самое,
+    что поверить надписи на самом файле. Хэш считается независимо, поэтому расхождение ловится.
+    """
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _meta_int(meta: dict[str, object], key: str, notes: list[str]) -> int:
+    """Целое из манифеста: кривое поле — замечание, а не обрыв разбора.
+
+    Манифест — производный артефакт: его могли править руками или перенести между площадками.
+    Вердикт обязан перечислить все находки разом, а не остановиться на первой.
+    """
+    try:
+        return int(str(meta[key]))
+    except (TypeError, ValueError):
+        notes.append(f"в манифесте поле {key} не является числом: {meta[key]!r}")
+        return -1
+
+
+@dataclass(frozen=True)
+class VerifyReport:
+    """Вердикт проверки копии **до** восстановления: файлы на месте, шифртекст — тот, перечень — полный.
+
+    Отличие от `CompareReport` принципиальное: здесь ничего не восстанавливается и не сравнивается
+    с живой базой, здесь отвечает на вопрос «есть ли чем восстанавливать». Ответ «нет» стоит кода 3
+    (`COPY_UNUSABLE`): запуск восстановления на испорченной копии дал бы вердикт «контрольные
+    значения не совпали», то есть соврала бы уже сама диагностика повреждения.
+    """
+
+    dump_file: str
+    cipher_bytes: int
+    control_total: int
+    notes: tuple[str, ...]
+
+    @property
+    def ok(self) -> bool:
+        return not self.notes
+
+    @property
+    def verdict(self) -> str:
+        base = (
+            f"копия {self.dump_file}: шифртекст {self.cipher_bytes} Б, "
+            f"контрольных значений {self.control_total}"
+        )
+        if self.notes:
+            base += f"; АЛЕРТ COPY_UNUSABLE ({len(self.notes)})"
+        else:
+            base += "; файлы, хэши и перечень значений сходятся"
+        return base
+
+
+def verify_copy(
+    catalog: Path,
+    dump_name: str,
+    queries: Sequence[ControlQuery],
+    *,
+    plain_bytes: int | None = None,
+    plain_sha256: str | None = None,
+) -> VerifyReport:
+    """Собрать все находки по копии одним прогоном: файлы, хэши, размеры, перечень значений.
+
+    Порядок не случаен: сначала наличие тройки (осиротевший манифест обязан читаться только вместе
+    с дампом), затем манифест (он источник ожиданий), затем шифртекст против ожиданий. Значения
+    круговой расшифровки (`plain_bytes`/`plain_sha256`) передаёт оркестратор: посчитать их здесь
+    нечем — расшифровывает `gpg`, а процессов модуль не запускает.
+    """
+    if (plain_bytes is None) != (plain_sha256 is None):
+        raise CatalogError(
+            EXIT_USAGE, "размер и sha256 расшифрованного дампа передаются только парой"
+        )
+    parsed = parse_dump_name(dump_name)
+    if parsed is None:
+        raise CatalogError(EXIT_USAGE, f"имя {dump_name!r} не соответствует грамматике копии")
+    cipher = catalog / dump_name
+    sha_path = catalog / parsed.sha_file
+    meta_path = catalog / parsed.meta_file
+    notes: list[str] = []
+
+    for path, label in ((cipher, "шифртекст"), (sha_path, "чек-сумма"), (meta_path, "манифест")):
+        if path.is_symlink():
+            raise CatalogError(
+                EXIT_UNEXPECTED,
+                f"{label} {path.name} — симлинк: файл копии читается из чужого места (ADR-005)",
+            )
+        if not path.is_file():
+            notes.append(f"нет файла {label} ({path.name}) — копию нельзя проверить")
+    cipher_bytes = cipher.stat().st_size if cipher.is_file() else 0
+    if notes:
+        return VerifyReport(
+            dump_file=dump_name, cipher_bytes=cipher_bytes, control_total=0, notes=tuple(notes)
+        )
+
+    meta = read_meta(meta_path)
+    if str(meta["dump_file"]) != dump_name:
+        notes.append(f"в манифесте имя {str(meta['dump_file'])!r}, проверяется {dump_name!r}")
+
+    hashes: dict[str, str] = {}
+    for key in ("cipher_sha256", "plain_sha256"):
+        value = str(meta[key])
+        if not re.fullmatch(r"[0-9a-f]{64}", value):
+            notes.append(f"{key} в манифесте не в форме sha256: {value!r}")
+        else:
+            hashes[key] = value
+
+    declared = parse_sha_line(sha_path.read_text(encoding="utf-8"))
+    if declared is None:
+        notes.append(f"{sha_path.name}: содержимое не разбирается как вывод `sha256sum`")
+    else:
+        if declared[1] != dump_name:
+            notes.append(
+                f"{sha_path.name} называет файл {declared[1]!r}, а не {dump_name!r}: "
+                "проверка чек-суммы проверяла бы другую копию"
+            )
+        if "cipher_sha256" in hashes and declared[0] != hashes["cipher_sha256"]:
+            notes.append("sha256 в файле чек-суммы не совпадает с манифестом")
+
+    actual_cipher_sha = sha256_of_file(cipher)
+    if "cipher_sha256" in hashes and actual_cipher_sha != hashes["cipher_sha256"]:
+        notes.append(
+            f"sha256 шифртекста не совпал с манифестом (факт {actual_cipher_sha[:12]}…, "
+            "манифест обещал другой) — файл испорчен или подменён"
+        )
+    if declared is not None and actual_cipher_sha != declared[0]:
+        notes.append("sha256 шифртекста не совпал с файлом чек-суммы — `sha256sum -c` бы отказал")
+
+    if _meta_int(meta, "cipher_bytes", notes) != cipher_bytes:
+        notes.append(f"размер шифртекста {cipher_bytes} Б, в манифесте {meta['cipher_bytes']!s}")
+    plain_total = _meta_int(meta, "plain_bytes", notes)
+    if plain_total == 0:
+        notes.append(
+            "в манифесте размер открытого дампа 0 Б — круговой проверки при снятии не было"
+        )
+    if plain_bytes is not None and plain_bytes != plain_total:
+        notes.append(f"размер расшифрованного дампа {plain_bytes} Б, в манифесте {plain_total} Б")
+    if plain_sha256 is not None:
+        if not re.fullmatch(r"[0-9a-f]{64}", plain_sha256):
+            raise CatalogError(
+                EXIT_USAGE, f"--plain-sha256 не в форме sha256 hex: {plain_sha256!r}"
+            )
+        if "plain_sha256" in hashes and plain_sha256 != hashes["plain_sha256"]:
+            notes.append(
+                "sha256 расшифрованного дампа не совпал с манифестом — ключ не тот "
+                "или шифртекст испорчен"
+            )
+
+    raw_control = meta["control"]
+    if not isinstance(raw_control, dict):
+        raise CatalogError(
+            EXIT_UNEXPECTED, f"в манифесте {meta_path.name} поле control обязано быть объектом"
+        )
+    names = {query.name for query in queries}
+    recorded = {str(key) for key in raw_control}
+    missing = sorted(names - recorded)
+    extra = sorted(recorded - names)
+    if missing:
+        notes.append(
+            "манифест снят другим перечнем реестра: нет значений "
+            + ", ".join(missing)
+            + " — копия снята до правки реестра, сравнивать нечем"
+        )
+    if extra:
+        notes.append("в манифесте есть значения вне реестра: " + ", ".join(extra))
+
+    return VerifyReport(
+        dump_file=dump_name,
+        cipher_bytes=cipher_bytes,
+        control_total=len(recorded),
+        notes=tuple(notes),
+    )
+
+
 # ─── вывод ────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -648,7 +853,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tool",
         required=True,
-        choices=("name", "queries", "control-from-tsv", "meta", "retention", "compare"),
+        choices=(
+            "name",
+            "queries",
+            "control-from-tsv",
+            "meta",
+            "verify",
+            "list",
+            "retention",
+            "compare",
+        ),
         help="какую часть политики исполнить",
     )
     parser.add_argument("--kind", help="класс копии: daily, weekly, pre-deploy")
@@ -670,7 +884,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--actual-tsv", type=Path, help="значения контрольных запросов восстановленной копии"
     )
-    parser.add_argument("--dump-name", help="имя файла дампа (для --tool meta)")
+    parser.add_argument("--dump-name", help="имя файла дампа (для --tool meta и --tool verify)")
     parser.add_argument("--plain-bytes", type=int, help="размер открытого дампа")
     parser.add_argument("--cipher-bytes", type=int, help="размер шифртекста")
     parser.add_argument("--cipher-sha256", help="sha256 шифртекста в hex")
@@ -783,6 +997,47 @@ def run(args: argparse.Namespace) -> int:
             )
             return EXIT_OK
         print("вердикт: контрольные значения совпали; код 0")
+        return EXIT_OK
+
+    if args.tool == "verify":
+        if args.catalog is None or not args.dump_name:
+            raise CatalogError(
+                EXIT_USAGE, "--tool verify требует --catalog и --dump-name (или вывод --tool list)"
+            )
+        queries = load_registry(registry)
+        report = verify_copy(
+            args.catalog,
+            args.dump_name,
+            queries,
+            plain_bytes=args.plain_bytes,
+            plain_sha256=args.plain_sha256,
+        )
+        for note in report.notes:
+            print(f"замечание: {note}")
+        print(report.verdict)
+        if not report.ok:
+            print("вердикт: копия не годится для восстановления (COPY_UNUSABLE); код 3")
+            return EXIT_ALERT
+        return EXIT_OK
+
+    if args.tool == "list":
+        if args.catalog is None:
+            raise CatalogError(EXIT_USAGE, "--tool list требует --catalog")
+        snapshot = scan_catalog(args.catalog)
+        # Порядок «свежие вперёд» — тот же, что у ретенции: оркестратор берёт первую строку и
+        # получает самую свежую копию, не пересобирая сортировку в оболочке.
+        for entry in snapshot.entries:
+            print(
+                f"{entry.when.strftime(_UTC_FMT)}\t{entry.kind}\t{entry.name}\t{entry.size}",
+                file=sys.stdout,
+            )
+        for orphan in snapshot.orphans:
+            print(f"сирота: {orphan.name}: {orphan.why}", file=sys.stderr)
+        for foreign in snapshot.unknown:
+            print(f"имя вне грамматики: {foreign}", file=sys.stderr)
+        if not snapshot.entries:
+            print("в каталоге нет ни одной копии по грамматике", file=sys.stderr)
+            return EXIT_ALERT
         return EXIT_OK
 
     # --tool retention

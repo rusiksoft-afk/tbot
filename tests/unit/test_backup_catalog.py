@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -423,6 +424,291 @@ def test_в_манифесте_не_хватает_поля_это_отказ(tm
     del meta["control"]
     with pytest.raises(module.CatalogError):
         module.write_meta(tmp_path / "m.meta", meta)
+
+
+# ─── проверка копии до восстановления (`--tool verify`, `--tool list`) ────────────────────────
+
+#: Вердикт `verify_copy` приходит из динамически загруженного модуля скрипта: класс нельзя
+#: назвать статически, а поля проверяются самими тестами.
+type _ReportLike = Any
+
+
+def _valid_copy(
+    catalog: Path,
+    kind: str = "daily",
+    day: int = 10,
+    *,
+    body: bytes | None = None,
+    control_names: list[str] | None = None,
+    meta_overrides: dict[str, object] | None = None,
+    sha_names_other: str | None = None,
+) -> str:
+    """Собрать копию целиком так, как её пишет `backup.sh`: шифртекст, чек-сумма, манифест.
+
+    Манифест строится тем же инструментом (`build_meta`/`write_meta`), а не переписывается в тесте:
+    копия, собранная вручную, проверяла бы ручной же набор полей, и расхождение с полями
+    инструмента осталось бы незамеченным.
+    """
+    queries = module.load_registry(REGISTRY)
+    names = [query.name for query in queries] if control_names is None else control_names
+    cipher_body = b"\x9c\x01\x02cipher-body" if body is None else body
+    catalog.mkdir(parents=True, exist_ok=True)
+    name = module.new_name(kind, MOMENT.replace(day=day))
+    (catalog / name.dump_file).write_bytes(cipher_body)
+    cipher_sha = module.sha256_of_file(catalog / name.dump_file)
+    (catalog / name.sha_file).write_text(
+        f"{cipher_sha}  {sha_names_other or name.dump_file}\n", encoding="utf-8"
+    )
+    meta = module.build_meta(
+        name=name,
+        plain_bytes=4096,
+        cipher_bytes=len(cipher_body),
+        cipher_sha256=cipher_sha,
+        plain_sha256="b" * 64,
+        pg_version="postgres 16.4",
+        gpg_version="gpg 2.4.8",
+        control=dict.fromkeys(names, "1"),
+    )
+    if meta_overrides:
+        meta.update(meta_overrides)
+    module.write_meta(catalog / name.meta_file, meta)
+    return str(name.dump_file)
+
+
+def _verify(catalog: Path, dump_name: str, **kwargs: object) -> _ReportLike:
+    return module.verify_copy(catalog, dump_name, module.load_registry(REGISTRY), **kwargs)
+
+
+def test_целая_копия_проверяется_без_замечаний_и_с_полным_перечнем(tmp_path: Path) -> None:
+    """Положительная проба границы «есть чем восстанавливать».
+
+    Без неё любой отказ разбирается как «проверка сломана», а не как «копия не годится».
+    """
+    dumps = tmp_path / "dumps"
+    dump_name = _valid_copy(dumps)
+    report = _verify(dumps, dump_name, plain_bytes=4096, plain_sha256="b" * 64)
+    assert report.ok, report.notes
+    assert report.control_total == len(module.load_registry(REGISTRY))
+    assert "COPY_UNUSABLE" not in report.verdict
+
+
+def test_обрезанный_шифртекст_ловится_по_хэшу_и_по_размеру(tmp_path: Path) -> None:
+    """Главная находка `restore-verify`: файл есть, а восстановить с него нечего.
+
+    Проверка идёт независимо: инструмент сам считает sha256 шифртекста, поэтому подделка
+    чек-суммы или манифеста не оставляет «зелёного» пути.
+    """
+    dumps = tmp_path / "dumps"
+    dump_name = _valid_copy(dumps, body=b"\x9c\x01\x02cipher-body")
+    path = dumps / dump_name
+    path.write_bytes(path.read_bytes()[:-1])
+    report = _verify(dumps, dump_name)
+    assert not report.ok
+    joined = "\n".join(report.notes)
+    assert "sha256 шифртекста не совпал с манифестом" in joined
+    assert "размер шифртекста" in joined
+    assert "COPY_UNUSABLE" in report.verdict
+
+
+def test_чек_сумма_называющая_другой_файл_не_проверяет_эту_копию(tmp_path: Path) -> None:
+    """Строка `sha256sum -c` обязана называть проверяемый файл.
+
+    Иначе копия проверяется чужой чек-суммой: «файл цел» означает «цел какой-то другой файл».
+    """
+    dumps = tmp_path / "dumps"
+    dump_name = _valid_copy(dumps, sha_names_other="tbot-20261101T030000Z-daily.dump.gpg")
+    report = _verify(dumps, dump_name)
+    assert not report.ok
+    assert "называет файл" in "\n".join(report.notes)
+
+
+def test_манифест_с_чужим_именем_копии_или_кривым_полем_отказывается(tmp_path: Path) -> None:
+    """Манифест — источник ожиданий: имя и числовые поля сверяются, а не принимаются на веру."""
+    dumps = tmp_path / "dumps"
+    dump_name = _valid_copy(
+        dumps,
+        meta_overrides={"dump_file": "tbot-20261101T030000Z-daily.dump.gpg", "cipher_bytes": "abc"},
+    )
+    joined = "\n".join(_verify(dumps, dump_name).notes)
+    assert "в манифесте имя" in joined
+    assert "не является числом" in joined
+
+
+def test_подделка_sha256_открытого_дампа_ловится_на_сверке_расшифровки(tmp_path: Path) -> None:
+    """Манифест обещает другой sha256 открытого дампа — копия расшифровывается, но не та.
+
+    Отдельно от порчи шифртекста: здесь файлы целы, а соврано ожидание. Так же ведёт себя копия,
+    снятая другим ключом при том же имени.
+    """
+    dumps = tmp_path / "dumps"
+    dump_name = _valid_copy(dumps)
+    report = _verify(dumps, dump_name, plain_bytes=4096, plain_sha256="c" * 64)
+    assert not report.ok
+    assert "sha256 расшифрованного дампа не совпал с манифестом" in "\n".join(report.notes)
+
+
+def test_размер_расшифрованного_дампа_сверяется_с_манифестом(tmp_path: Path) -> None:
+    dumps = tmp_path / "dumps"
+    dump_name = _valid_copy(dumps)
+    report = _verify(dumps, dump_name, plain_bytes=100, plain_sha256="b" * 64)
+    assert not report.ok
+    assert "размер расшифрованного дампа" in "\n".join(report.notes)
+
+
+def test_парность_полей_круговой_проверки_это_ошибка_использования(tmp_path: Path) -> None:
+    """Одно значение круговой проверки без другого — половина вердикта, а не вердикт."""
+    dumps = tmp_path / "dumps"
+    dump_name = _valid_copy(dumps)
+    with pytest.raises(module.CatalogError) as caught:
+        _verify(dumps, dump_name, plain_bytes=4096)
+    assert caught.value.code == module.EXIT_USAGE
+    with pytest.raises(module.CatalogError) as caught:
+        _verify(dumps, dump_name, plain_sha256="b" * 64)
+    assert caught.value.code == module.EXIT_USAGE
+
+
+def test_отсутствие_файла_копии_видно_в_вердикте_а_не_в_исключении(tmp_path: Path) -> None:
+    """Осиротевший манифест или потерянная чек-сумма — вердикт «копию нельзя проверить».
+
+    Здесь же граница возраста: `apply_plan` снимает все три файла разом, но копия, у которой
+    кто-то удалил один файл, обязана быть видна, а не «проверить нечем и промолчать».
+    """
+    dumps = tmp_path / "dumps"
+    dump_name = _valid_copy(dumps)
+    stem = dump_name.removesuffix(".dump.gpg")
+    (dumps / (stem + ".dump.sha256")).unlink()
+    report = _verify(dumps, dump_name)
+    assert not report.ok
+    assert "нет файла чек-сумма" in "\n".join(report.notes)
+    assert report.cipher_bytes > 0
+
+
+def test_копия_снята_другим_перечнем_реестра_сравнивать_нечем(tmp_path: Path) -> None:
+    """После правки реестра старая копия не обязана «валиваться» молча: находка именована.
+
+    Ровно этот случай наступает после миграции схемы (`ADR-029` п. 5): копия лежит, а половины
+    контрольных значений в ней нет. Вердикт обязан сказать «сравнивать нечем», а не «значения
+    не совпали».
+    """
+    dumps = tmp_path / "dumps"
+    queries = module.load_registry(REGISTRY)
+    short = [query.name for query in queries][:-3]
+    dump_name = _valid_copy(dumps, control_names=short)
+    joined = "\n".join(_verify(dumps, dump_name).notes)
+    assert "манифест снят другим перечнем реестра" in joined
+    extra_copy = _valid_copy(
+        dumps, day=11, control_names=[query.name for query in queries] + ["лишнее"]
+    )
+    assert "значения вне реестра" in "\n".join(_verify(dumps, extra_copy).notes)
+
+
+def test_симлинк_вместо_копии_отказывается_а_не_читается(tmp_path: Path) -> None:
+    """Симлинк в каталоге копий — путь наружу: значение читается не из того места (`ADR-005`)."""
+    dumps = tmp_path / "dumps"
+    dump_name = _valid_copy(dumps)
+    path = dumps / dump_name
+    target = tmp_path / "вне-каталога.gpg"
+    target.write_bytes(path.read_bytes())
+    path.unlink()
+    try:
+        path.symlink_to(target)
+    except (OSError, NotImplementedError):  # Windows без прав разработчика: проба недоступна
+        pytest.skip("создание симлинка недоступно без привилегий")
+    with pytest.raises(module.CatalogError) as caught:
+        _verify(dumps, dump_name)
+    assert caught.value.code == module.EXIT_UNEXPECTED
+
+
+def test_имя_вне_грамматики_это_ошибка_использования(tmp_path: Path) -> None:
+    dumps = tmp_path / "dumps"
+    _valid_copy(dumps)
+    with pytest.raises(module.CatalogError) as caught:
+        _verify(dumps, "tbot-202611-30-daily.dump.gpg")
+    assert caught.value.code == module.EXIT_USAGE
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("a" * 64 + "  tbot-x.dump.gpg\n", ("a" * 64, "tbot-x.dump.gpg")),
+        ("b" * 64 + " *tbot-x.dump.gpg\n", ("b" * 64, "tbot-x.dump.gpg")),
+        ("a" * 64 + "  tbot-x.dump.gpg\n" + "a" * 64 + "  tbot-y.dump.gpg\n", None),
+        ("не вывод sha256sum\n", None),
+        ("", None),
+    ],
+)
+def test_файл_чек_сумм_разбирается_как_вывод_sha256sum(text: str, expected: object) -> None:
+    assert module.parse_sha_line(text) == expected
+
+
+def test_verify_через_cli_отдаёт_код_вердикта(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Код возврата — часть контракта: `3` («копия не годится») отличается от `4` («сбой инструмента»).
+
+    `--check` на площадке вызывается именно этим режимом, и cron читает код, а не текст.
+    """
+    dumps = tmp_path / "dumps"
+    dump_name = _valid_copy(dumps)
+    code = module.main(["--tool", "verify", "--catalog", str(dumps), "--dump-name", dump_name])
+    out = capsys.readouterr().out
+    assert code == module.EXIT_OK
+    assert "файлы, хэши и перечень значений сходятся" in out
+    (dumps / dump_name).write_bytes(b"tampered-cipher-body")
+    code = module.main(["--tool", "verify", "--catalog", str(dumps), "--dump-name", dump_name])
+    out = capsys.readouterr().out
+    assert code == module.EXIT_ALERT
+    assert "COPY_UNUSABLE" in out
+    assert "вердикт: копия не годится" in out
+
+
+def test_verify_без_имени_копии_или_каталога_это_ошибка_использования(
+    tmp_path: Path,
+) -> None:
+    assert module.main(["--tool", "verify", "--catalog", str(tmp_path)]) == module.EXIT_USAGE
+
+
+def test_list_перечисляет_копии_свежие_вперёд_а_сироты_уходят_в_stderr(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Оркестратор берёт первую строку и получает самую свежую копию.
+
+    Сортировка живёт в инструменте: отсортировать «по дате из имени» в оболочке — второй источник
+    порядка, который расходится с порядком ретенции (`ADR-029` п. 4).
+    """
+    dumps = tmp_path / "dumps"
+    fresh = _valid_copy(dumps, "daily", 20)
+    old = _valid_copy(dumps, "pre-deploy", 3)
+    (dumps / "archive.tar").write_bytes(b"x")
+    (dumps / "tbot-20261102T030000Z-weekly.dump.meta").write_text("{}", encoding="utf-8")
+    code = module.main(["--tool", "list", "--catalog", str(dumps)])
+    captured = capsys.readouterr()
+    assert code == module.EXIT_OK
+    lines = captured.out.strip().splitlines()
+    assert len(lines) == 2
+    assert fresh in lines[0]
+    assert old in lines[1]
+    assert lines[0].count("\t") == 3
+    assert "сирота" in captured.err
+    assert "имя вне грамматики: archive.tar" in captured.err
+
+
+def test_list_пустого_каталога_не_считается_успехом(tmp_path: Path) -> None:
+    """Каталог без копий — вердикт с кодом, а не «пустой вывод и успех».
+
+    Оркестратор по пустому выводу не имеет права восстанавливать «ничто».
+    """
+    dumps = tmp_path / "dumps"
+    dumps.mkdir()
+    assert module.main(["--tool", "list", "--catalog", str(dumps)]) == module.EXIT_ALERT
+
+
+def test_sha256_файла_считается_по_частям_и_совпадает_с_целиком(tmp_path: Path) -> None:
+    """Хэш считается независимо от `sha256sum`: блок в 1 МиБ — проверка, что чтение поточное."""
+    path = tmp_path / "большой.dump.gpg"
+    payload = bytes(range(256)) * 5000  # ≈1,25 МиБ: больше одного блока чтения
+    path.write_bytes(payload)
+    assert module.sha256_of_file(path) == hashlib.sha256(payload).hexdigest()
 
 
 # ─── CLI ──────────────────────────────────────────────────────────────────────────────────────

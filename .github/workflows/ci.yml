@@ -552,6 +552,133 @@ jobs:
             echo "неверный класс копии принят — разбор аргументов не работает"; exit 1
           fi
           rm -rf "$TBOT_BACKUP_DIR" "$TBOT_BACKUP_KEY_FILE"
+      # Проверка восстановления (`TZ` §14.10 «Проверка», `ADR-002` п. 5, `ADR-029` пп. 12–17, задача
+      # `T-702` срез `R3`). До этого шага «бэкап есть» означало «шифртекст лежит»: здесь копия
+      # расшифровывается своим ключом, поднимается во временном кластере и против неё исполняется тот
+      # же реестр из `deploy/backup/control_queries.toml`. Временный кластер строится из образа службы
+      # `postgres` (тот же образ, что снял дамп), но без тома `pgdata`, без сети и без портов.
+      - name: 'бэкап: копия поднимается во временном кластере и сверяется с манифестом (TZ §14.10, ADR-029 п. 12, T-702 R3)'
+        run: |
+          set -euo pipefail
+          export TBOT_BACKUP_DIR=$(mktemp -d)
+          export TBOT_BACKUP_KEY_FILE=$(mktemp)
+          mkdir -p "$TBOT_BACKUP_DIR/dumps"
+          chmod 700 "$TBOT_BACKUP_DIR/dumps"
+          printf 'ci-stand-backup-key-not-secret' > "$TBOT_BACKUP_KEY_FILE"
+          chmod 400 "$TBOT_BACKUP_KEY_FILE"
+          export TBOT_BACKUP_COMPOSE="docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml"
+          bash deploy/backup/backup.sh --kind daily --allow-non-root --skip-retention
+          metas=("$TBOT_BACKUP_DIR"/dumps/*.dump.meta)
+          [ ${#metas[@]} -eq 1 ] || { echo "ожидался один манифест, найдено ${#metas[@]}"; exit 1; }
+          # `--check` обязан пройти на целой копии: это граница «есть чем восстанавливать» без
+          # расшифровки и без контейнера — её площадка вызывает перед прогоном восстановления.
+          bash deploy/backup/restore-verify.sh --check --allow-non-root
+          # Полный прогон: расшифровка, временный кластер, `pg_restore`, тот же реестр против
+          # восстановленной базы. Вывод разбирается, а не печатается: «шаг зелёный» само по себе не
+          # доказывает, что сверка контрольных значений вообще исполнилась.
+          if ! verify_log=$(bash deploy/backup/restore-verify.sh --allow-non-root 2>&1); then
+            printf '%s\n' "$verify_log"
+            echo "проверка восстановления целой копии завершилась отказом"; exit 1
+          fi
+          printf '%s\n' "$verify_log"
+          case "$verify_log" in
+            *"вердикт: контрольные значения совпали"*) ;;
+            *) echo "в выводе нет вердикта сверки контрольных значений"; exit 1 ;;
+          esac
+          case "$verify_log" in
+            *"временный кластер: postgres"*) ;;
+            *) echo "в выводе нет строки о временном кластере: образ не взят из состава"; exit 1 ;;
+          esac
+          # Посуда не остаётся: контейнер проверки удалён, рабочей посуды и следов открытого дампа
+          # в каталоге нет (`ADR-029` п. 3 и п. 14).
+          left=$(docker ps -a --filter 'name=tbot-restore-verify' --format '{{.Names}}')
+          [ -z "$left" ] || { echo "контейнер проверки не удалён: $left"; exit 1; }
+          leftovers=$(find "$TBOT_BACKUP_DIR" -mindepth 1 \( -name '.verify.*' -o -name '*.dump' -o -name '*.part' \))
+          [ -z "$leftovers" ] || { echo "в каталоге остались файлы прогона: $leftovers"; exit 1; }
+          # Боевой кластер не получил временную базу: единственный путь проверки — отдельный
+          # контейнер, а не `createdb` рядом с живой базой.
+          extra=$(docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml \
+            exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c \
+            "select count(*) from pg_database where datname in ('tbot_verify', 'tbot_restore_verify')")
+          [ "$extra" = "0" ] || { echo "в кластере стенда появилась временная база (строк: $extra)"; exit 1; }
+          rm -rf "$TBOT_BACKUP_DIR" "$TBOT_BACKUP_KEY_FILE"
+      # Отрицательные пробы той же команды — они дороже положительной: подделка шифртекста, чужой
+      # ключ, неверные права, коллизия имён с боевой базой и чужой контейнер с именем проверки. Все
+      # пять отказов обязаны быть различимы кодом и сообщением, иначе «копия не читается» и «копия
+      # восстановилась не та» сливаются в один красный шаг.
+      - name: 'restore-verify: подделка копии, чужой ключ, неверные права и коллизия имён обязаны отказывать (ADR-005, ADR-029 п. 15, T-702 R3)'
+        run: |
+          set -euo pipefail
+          export TBOT_BACKUP_DIR=$(mktemp -d)
+          export TBOT_BACKUP_KEY_FILE=$(mktemp)
+          mkdir -p "$TBOT_BACKUP_DIR/dumps"
+          chmod 700 "$TBOT_BACKUP_DIR/dumps"
+          printf 'ci-stand-backup-key-not-secret' > "$TBOT_BACKUP_KEY_FILE"
+          chmod 400 "$TBOT_BACKUP_KEY_FILE"
+          export TBOT_BACKUP_COMPOSE="docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml"
+          bash deploy/backup/backup.sh --kind pre-deploy --allow-non-root --skip-retention
+          dumps=("$TBOT_BACKUP_DIR"/dumps/*.dump.gpg)
+          metas=("$TBOT_BACKUP_DIR"/dumps/*.dump.meta)
+          [ ${#dumps[@]} -eq 1 ] && [ ${#metas[@]} -eq 1 ] || { echo "ожидалась одна копия"; exit 1; }
+          # Сначала базовая положительная проба: она отделяет «сработала проверка» от «отказывает
+          # всё подряд из-за окружения шага». Без неё отрицательные пробы умели бы проходить всегда.
+          bash deploy/backup/restore-verify.sh --allow-non-root
+          probe() {
+            # probe <ожидается-код> <текст-ошибки> <аргументы команды>
+            expected=$1; why=$2; shift 2
+            rc=0
+            "$@" >/dev/null 2>&1 || rc=$?
+            if [ "$rc" -ne "$expected" ]; then
+              echo "$why: ожидался код $expected, получено $rc"; exit 1
+            fi
+          }
+          chmod 777 "$TBOT_BACKUP_DIR/dumps"
+          probe 3 "каталог 777 принят" bash deploy/backup/restore-verify.sh --check --allow-non-root
+          chmod 700 "$TBOT_BACKUP_DIR/dumps"; chmod 644 "$TBOT_BACKUP_KEY_FILE"
+          probe 3 "ключ 644 принят" bash deploy/backup/restore-verify.sh --check --allow-non-root
+          chmod 400 "$TBOT_BACKUP_KEY_FILE"
+          # Коллизия имён: временная база обязана называться иначе, чем боевая. Иначе одна опечатка
+          # в переменной превращает «проверку восстановления» в команду писать в живую базу.
+          probe 3 "коллизия имени временной базы пропущена" env TBOT_VERIFY_DB=tbot \
+            bash deploy/backup/restore-verify.sh --allow-non-root
+          probe 3 "коллизия имени временной роли пропущена" env TBOT_VERIFY_USER=tbot \
+            bash deploy/backup/restore-verify.sh --allow-non-root
+          # Чужой ключ: форма и права правильные, значение другое. Отказ обязан быть кодом 4
+          # («прогон не дошёл до сверки»), а не кодом 3: копия цела, нечем прочитать.
+          other_key=$(mktemp)
+          printf 'drugoy-klyuch-ne-totalno' > "$other_key"
+          chmod 400 "$other_key"
+          probe 4 "копия расшифровывается чужим ключом" env TBOT_BACKUP_KEY_FILE="$other_key" \
+            bash deploy/backup/restore-verify.sh --allow-non-root
+          rm -f "$other_key"
+          # Чужой контейнер с именем проверки: скрипт обязан отказаться его затирать.
+          image=$(docker inspect --format '{{.Config.Image}}' \
+            "$(docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml ps -q postgres)")
+          docker run -d --rm --name tbot-restore-verify --network none "$image" sleep 300 >/dev/null
+          probe 3 "чужой контейнер с именем проверки затерялся бы" \
+            bash deploy/backup/restore-verify.sh --allow-non-root
+          docker rm -f tbot-restore-verify >/dev/null
+          bash deploy/backup/restore-verify.sh --check --allow-non-root
+          # Повреждённые копии — каждая проба в своём каталоге: отказ обязан появляться по своей
+          # причине, а не из-за повреждения, внесённого предыдущей пробой.
+          # (а) манифест совран: sha256 открытого дамма заменён на другое значение правильной формы.
+          # Копия при этом расшифровывается, поэтому отказ обязан появиться именно на сверке манифеста.
+          tampered=$(mktemp -d)
+          cp -a "$TBOT_BACKUP_DIR/dumps" "$tampered/dumps"
+          python3 -c "import json,sys; p=sys.argv[1]; m=json.load(open(p)); m['plain_sha256']='0'*64; json.dump(m, open(p,'w'))" "$tampered"/dumps/*.dump.meta
+          probe 3 "подделка манифеста не поймана" env TBOT_BACKUP_DIR="$tampered" \
+            bash deploy/backup/restore-verify.sh --allow-non-root
+          rm -rf "$tampered"
+          # (б) шифртекст обрезан: отказ обязан появиться до расшифровки и до контейнера — вердикт
+          # COPY_UNUSABLE (код 3). Иначе «копия не читается» и «восстановилась не та база» слились
+          # бы в один красный шаг без диагноза.
+          broken=$(mktemp -d)
+          cp -a "$TBOT_BACKUP_DIR/dumps" "$broken/dumps"
+          truncate -s -8 "$broken"/dumps/*.dump.gpg
+          probe 3 "обрезанный шифртекст принят" env TBOT_BACKUP_DIR="$broken" \
+            bash deploy/backup/restore-verify.sh --allow-non-root
+          rm -rf "$broken"
+          rm -rf "$TBOT_BACKUP_DIR" "$TBOT_BACKUP_KEY_FILE"
       - name: корень НУЦ установлен в системный набор доверия образа
         run: |
           # Половинка AC-broker-gateway-02 «с установленным корнем соединение обязано состояться»,

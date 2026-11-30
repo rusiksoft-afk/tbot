@@ -30,13 +30,18 @@ GATED: dict[str, tuple[str, str, str]] = {
     "backup": (
         "T-702",
         "M7",
-        "дамп, шифрование и ретенция есть (срез R1); команда откроется, когда появится "
-        "WAL-архив и проверка восстановления (срезы R2 и R3)",
+        "дамп, шифрование, манифест и ретенция есть (срез R1), проверка восстановления есть (срез R3); "
+        "команда откроется с R2, когда на площадке появятся каталог /var/backups/tbot, backup_key "
+        "и WAL-архив (на dev-машине Docker нет; сегодня прогон — sudo bash "
+        "deploy/backup/backup.sh и deploy/backup/restore-verify.sh на площадке, репетиция — job compose-smoke)",
     ),
     "restore-verify": (
         "T-702",
         "M7",
-        "восстановление дампа во временный контейнер и сверка контрольных значений манифеста (срез R3)",
+        "инструмент есть с R3: sudo bash deploy/backup/restore-verify.sh (копия поднимается во "
+        "временном контейнере, манифест и реестр контрольных значений сверяются; репетиция — job "
+        "compose-smoke). Команда dev-CLI откроется с R2: на dev-машине нет Docker, а на площадке "
+        "до R2 нет ни каталога копий, ни файла ключа",
     ),
 }
 
@@ -206,14 +211,29 @@ def cmd_clean(_args: Sequence[str]) -> int:
 def _gated(verb: str) -> Handler:
     def handler(_args: Sequence[str]) -> int:
         task, milestone, why = GATED[verb]
-        print(
-            f"команда `{verb}` ещё не реализована: закроет задача {task} (веха {milestone}) — {why}.",
-            file=sys.stderr,
-        )
+        if verb in OUT_OF_CLI:
+            print(
+                f"команда `{verb}` закрыта в dev-CLI: инструмент есть и исполняется вне dev-CLI "
+                f"(задача {task}, веха {milestone}) — {why}.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"команда `{verb}` ещё не реализована: закроет задача {task} (веха {milestone}) "
+                f"— {why}.",
+                file=sys.stderr,
+            )
         return 2
 
     return handler
 
+
+# Инструмент этих команд уже существует и исполняется, но не руками dev-CLI: дамп и проверка
+# восстановления — хозяйский прогон на площадке (`sudo bash deploy/backup/…`), а реальная
+# репетиция — job `compose-smoke`, потому что на dev-машине нет Docker. Гейт обязан называть
+# этот путь и не имеет права утверждать, что «команда ещё не реализована»: это было бы
+# неправдой и читалось бы как «проверки нет».
+OUT_OF_CLI = frozenset({"backup", "restore-verify"})
 
 COMMANDS: dict[str, tuple[Handler, str]] = {
     "dev": (cmd_dev, "compose up dev-стенда (sandbox/paper)"),
@@ -248,7 +268,8 @@ def _list_commands() -> int:
         gate = ""
         if verb in GATED:
             task, milestone, _why = GATED[verb]
-            gate = f"  [ожидает: {task}, {milestone}]"
+            mark = "вне dev-CLI" if verb in OUT_OF_CLI else "ожидает"
+            gate = f"  [{mark}: {task}, {milestone}]"
         print(f"  {verb:<15} {description}{gate}")
     return 0
 
