@@ -1103,7 +1103,16 @@ jobs:
           # Проба идёт внутри контейнера базы: там и настоящий архив (том `wal_archive`, права
           # `root:999 770` из шага архивации), и настоящий ключ (`/run/secrets/backup_key`), и тот же
           # uid 999, под каким `restore_command` вызовет postmaster.
-          $COMPOSE cp deploy/postgres/wal-restore-command.sh postgres:/tmp/wal-restore-command.sh
+          # `docker cp` в контейнер базы запрещён: корень службы примонтирован `read_only` (замер CI
+          # 46521276506: `Error response from daemon: container rootfs is marked read-only`), хотя `/tmp`
+          # здесь tmpfs и доступен на запись. Скрипт передаётся по stdin, а сверка хэса гарантирует, что
+          # внутри базы исполняется ровно тот файл, что лежит в репозитории: без неё проба проверяла бы
+          # старый или обрезанный сценарий и выглядела бы зелёной.
+          $COMPOSE exec -T postgres bash -c 'cat > /tmp/wal-restore-command.sh && chmod 0644 /tmp/wal-restore-command.sh' \
+            < deploy/postgres/wal-restore-command.sh
+          host_sha=$(sha256sum deploy/postgres/wal-restore-command.sh | awk '{print $1}')
+          in_sha=$($COMPOSE exec -T postgres sha256sum /tmp/wal-restore-command.sh | awk '{print $1}')
+          [ "$host_sha" = "$in_sha" ] || { echo "в контейнер базы попал не тот скрипт restore_command"; exit 1; }
           probe() {
             local want="$1"; shift
             local label="$1"; shift

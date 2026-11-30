@@ -701,3 +701,26 @@ def test_проба_копии_видит_метку_копии_в_архиве_
         "метка копии читается из архива так же, как сегмент",
     ):
         assert token in restore_step, f"в пробе возврата нет {token!r}"
+
+
+def test_проба_restore_command_не_копируется_в_контейнер_через_docker_cp() -> None:
+    """Корень контейнера базы примонтирован `read_only`, и `docker cp` в него отказывает.
+
+    Замер CI 46521276506: первым же шагом пробы `$COMPOSE cp … postgres:/tmp/wal-restore-command.sh`
+    отвечает `Error response from daemon: container rootfs is marked read-only` — шаг падал, не дойдя
+    ни до одной проверки. При этом `/tmp` в службе — tmpfs и доступен на запись, поэтому скрипт
+    передаётся по stdin. Хэсы хостового и контейнерного файла сверяются обязательно: передача по stdin
+    без сверки могла бы обрезать файл на границе канала или оставить в `/tmp` прошлую версию, и проба
+    проверяла бы не тот сценарий, который лежит в репозитории.
+    """
+    step = _step("restore_command: повтор вызова")
+    assert (
+        "$COMPOSE cp " not in step
+    ), "в контейнер базы с read-only корнем нельзя копировать файлами: скрипт передаётся по stdin"
+    for token in (
+        "cat > /tmp/wal-restore-command.sh",
+        "< deploy/postgres/wal-restore-command.sh",
+        "host_sha",
+        "in_sha",
+    ):
+        assert token in step, f"в пробе нет {token!r}"
