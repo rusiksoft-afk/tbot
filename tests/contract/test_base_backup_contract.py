@@ -98,17 +98,17 @@ def test_копия_основы_уходит_в_шифртекст_трубой
     """
     script = _text(BASE_BACKUP)
     assert "--pgdata=-" in script, "копия обязана писаться на stdout, иначе tar ложится на раздел"
+    assert "--format=tar" in script, "формат tar обязателен: копия стекается клиенту потоком tar"
     assert (
-        "--target=server-tar" in script
-    ), "копия снимается на стороне сервера и стекает клиенту: на хосте `pg_basebackup` нет"
-    # Формат с `--target` не указывают: инструмент отказывает сам (замер CI 46501204909:
-    # `cannot specify both format and backup target`). Сверяется по телу скрипта, а не по комментариям.
-    assert "--format=" not in _code_only(
+        "--compress=none" in script
+    ), "поток tar идёт несжатым: шифрует его `gpg`, а не сам `pg_basebackup` (`ADR-029` п. 3)"
+    # Серверный target в 16.4 не используется: он исключает и `--pgdata`, и `--format` (замеры CI
+    # 46501204909 — `cannot specify both format and backup target`, и 46502179441 — `cannot specify
+    # both output directory and backup target`), а перечень target'ов `docs/16` знает только `client`,
+    # `server:<путь>` и `blackhole`. Сверяется по исполняемым строкам, а не по комментариям.
+    assert "--target=" not in _code_only(
         BASE_BACKUP
-    ), "`--format` вместе с `--target=server-tar` — отказ инструмента: формат задаёт сам target"
-    assert "--compress=" not in _code_only(
-        BASE_BACKUP
-    ), "сжатие для `server-tar` не применяется (оно у `server-gzip`): поток tar шифрует `gpg`"
+    ), "`--target` в 16.4 не сочетается с `-D` и `--format`: копия стекается клиенту (`-D -`)"
     # `--wal-method=none`: копия не дублирует сегменты внутри себя. Цена — копия требует архива, и предпосылка
     # обязана это проверять (см. следующий тест).
     assert "--wal-method=none" in script

@@ -470,12 +470,14 @@ COPY_SECONDS=$SECONDS
 # операнда `--output` не считается опцией (замер CI `46471675469`). Имя опции отказа от WAL —
 # `--wal-method=none`: `--no-wal` у `pg_basebackup` не существует (замер CI `46500248182`:
 # `unrecognized option '--no-wal'`), и «похожий флаг» здесь читается как намерение, а не как ошибка.
-# `--target=server-tar` задаёт формат tar сам: `--format` вместе с `--target` запрещены (замер CI
-# `46501204909`: `cannot specify both format and backup target`), а сжатие для `server-tar` не
-# применяется вовсе (оно у `--target=server-gzip`) — поэтому `--compress` тоже не указываем: поток
-# tar уходит несжатым, а шифрует его `gpg` ниже по конвейеру (`ADR-029` п. 3).
+# Копия стекается клиенту и уходит в `gpg` конвейером: в 16.4 это `--pgdata=-` плюс `--format=tar`.
+# Серверный target (`--target=…`) не используется: в 16.4 он исключает и `-D`, и `--format` (замеры
+# CI `46501204909`: `cannot specify both format and backup target`, и `46502179441`: `cannot specify
+# both output directory and backup target`), а перечень target'ов страницы `docs/16` знает только
+# `client`, `server:<путь>` и `blackhole` — формы `server-tar` в ней нет. `--compress=none` — явный
+# несжатый поток: шифрует его `gpg`, а не tar (`ADR-029` п. 3).
 if ! $TBOT_BACKUP_COMPOSE exec -T postgres pg_basebackup \
-    --pgdata=- --target=server-tar --wal-method=none \
+    --pgdata=- --format=tar --compress=none --wal-method=none \
     --checkpoint="$CHECKPOINT" --label="$COPY_LABEL" --no-password \
     --username "$TBOT_BACKUP_DB_USER" --dbname "$TBOT_BACKUP_DB" "${MAX_RATE_ARGS[@]}" |
     gpg --batch --no-tty --lock-never --homedir "$GNUPG_HOME" \
