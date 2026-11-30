@@ -681,6 +681,38 @@ jobs:
           plain=$($COMPOSE exec -T -u postgres postgres bash -c 'for f in /var/backups/tbot/wal/*; do printf "%s|%s\n" "$(basename "$f")" "$(od -An -tx1 -N4 "$f")"; done' | grep -F "$reference" || true)
           [ -z "$plain" ] || { echo "на носителе найден открытый сегмент WAL: $plain"; exit 1; }
           echo "отказы различимы, носитель чист: файлов $(printf '%s\n' "$now" | wc -l), открытых сегментов нет"
+          # Права каталогу архива этот шаг наводит уже после подъёма базы: том `wal_archive` создаётся
+          # `root:root 755`, и первые попытки архивации падают («каталог архива … недоступен для записи
+          # пользователем 999»), а `WARNING: archiving … failed too many times, will try again later`
+          # отправляет archiver'а в паузу повторного прогона. Замер CI 46522575688: из-за этой паузы
+          # сегмент конечной границы копии-основы не дошёл до архива за 60 с ожидания, и копия отказала
+          # `WAL_NOT_ARCHIVED` по причине, которой уже не существовало. Дальше по job'у идут копия-основа,
+          # `restore_command`, PITR и ретенция — все они считают, что архивация работает.
+          # Поэтому после наведения прав — ровно тот порядок, который требует приёмка `R2c` (каталог и
+          # права до включения архивации): перезапуск службы, сброс статистики и явная проверка, что один
+          # полный цикл архивации проходит без единой неудачи.
+          $COMPOSE restart postgres > /dev/null
+          $COMPOSE exec -T postgres bash -c 'until pg_isready -U tbot -d tbot -q; do sleep 1; done'
+          $COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select pg_stat_reset()' > /dev/null
+          $COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select pg_switch_wal()' > /dev/null
+          archiver_ok=0
+          row=''
+          for _ in $(seq 1 30); do
+            row=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c \
+              "select archived_count, failed_count, coalesce(last_archived_wal, '') from pg_stat_archiver")
+            IFS='|' read -r archived failures wal <<<"$row"
+            if [ "${archived:-0}" -ge 1 ] && [ "${failures:-1}" -eq 0 ] && [ -n "$wal" ]; then
+              archiver_ok=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$archiver_ok" -ne 1 ]; then
+            echo "архивация после наведения прав и перезапуска так и не заработала чисто: <$row>"
+            $COMPOSE logs --tail 20 postgres || true
+            exit 1
+          fi
+          echo "archiver с чистого состояния: заархивировано $archived, неудач $failures, последний $wal"
       # Дамп + шифрование + манифест и ретенция (TZ §14.10, `ADR-002` п. 2 и п. 5, `ADR-029`,
       # задача `T-702` срез `R1`). Репетиция на развёрнутом стенде: `pg_dump` исполняется внутри
       # образа базы (на хосте его нет — замер 2026-11-30), шифрует `gpg`, имена копии и разбор
@@ -979,6 +1011,15 @@ jobs:
               "select * from pg_stat_progress_basebackup" || true
             $COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c \
               "select count(*), pg_size_pretty(sum(size)) from pg_ls_waldir()" || true
+            $COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c \
+              "select name, pg_size_pretty(size) from pg_ls_waldir() order by name" || true
+            $COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c \
+              "select 'текущий сегмент: ' || pg_walfile_name(pg_current_wal_lsn())" || true
+            # Сигнальные файлы архивации объясняют природу простоя: `*.ready` — закрытый сегмент ещё
+            # не ушёл в архив (archiver спит после неудач), `*.done` — ушёл. Без этого журнала отказ
+            # выглядит как «архиватор игнорирует очередь», а не как «сегмент конечной границы ещё не
+            # закрыт» или «archiver в паузе повторного прогона».
+            $COMPOSE exec -T -u root postgres sh -c 'ls -1 /var/lib/postgresql/data/pg_wal/archive_status 2>&1' | awk 'NR <= 30' || true
             $COMPOSE logs --tail 40 postgres || true
           }
           # Разбор «кто именно не даёт сняться» начинается с пробы самого инструмента: та же команда,
@@ -995,7 +1036,7 @@ jobs:
           tail -3 /tmp/tbot-smoke-list.txt
           # Ожидание архивации ограничено явно: в стенде сегмент закрывается принудительным
           # `pg_switch_wal()`, и на это хватает минуты; зависший ожидатель не держит job.
-          export TBOT_BASE_ARCHIVE_WAIT=60
+          export TBOT_BASE_ARCHIVE_WAIT=180
           # Сам прогон копии: `--skip-retention`, чтобы первый снимок не начал убирать архив — уборку
           # разбирает отдельный шаг, ей же принадлежит и проверка порядка «сначала копии, потом WAL».
           # `--checkpoint fast` назван явно: это тот режим, которым копия снимается на площадке (полный

@@ -658,7 +658,7 @@ def test_копия_в_пробе_ограничена_по_времени_и_е
         "--label=tbot-smoke",
         "pg_stat_progress_basebackup",
         "pg_stat_archiver",
-        "TBOT_BASE_ARCHIVE_WAIT=60",
+        "export TBOT_BASE_ARCHIVE_WAIT=180",
     ):
         assert token in step, f"в пробе копии нет {token!r}"
     assert (
@@ -692,6 +692,8 @@ def test_проба_копии_видит_метку_копии_в_архиве_
         '"$TBOT_WAL_ARCHIVE_DIR/*.backup.gpg"',
         "label_seen",
         "last_failed_time > last_archived_time",
+        "export TBOT_BASE_ARCHIVE_WAIT=180",
+        "pg_wal/archive_status",
     ):
         assert token in copy_step, f"в пробе копии нет {token!r}"
     restore_step = _step("restore_command: повтор вызова")
