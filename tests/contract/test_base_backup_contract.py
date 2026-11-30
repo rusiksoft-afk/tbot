@@ -159,12 +159,62 @@ def test_копия_не_считается_готовой_пока_её_пос�
     assert "pg_switch_wal()" in script
     assert "last_archived_wal" in script
     assert "WAL_NOT_ARCHIVED" in script
+    # Переключение обязано повторяться внутри ожидания: единственное переключение до цикла не
+    # закрывает сегмент, если архивация простаивает, а отказ ждать нельзя (`ADR-029` п. 25).
+    loop = script[script.index('for _ in $(seq 1 "$TBOT_BASE_ARCHIVE_WAIT")') :]
+    assert "pg_switch_wal()" in loop.split("done", 1)[0], (
+        "внутри ожидания сегмента границы нет повторного `pg_switch_wal()`: незакрытый сегмент "
+        "архивация не видит вовсе, а при простое кластера он закрылся бы только по `archive_timeout` "
+        "(в стенде 600 с)"
+    )
+    assert "${last_archived:0:24}" in script, (
+        "архивация сверяется по полному имени: `last_archived_wal` легитимно держит метку копии "
+        "`<сегмент>.<смещение>.backup`, и без отсечения по 24 символа сверка врёт"
+    )
+    assert "pg_ls_archive_statusdir()" in script, (
+        "отказ копии не разбирается по сигнальным файлам архивации (`.ready`/`.done`): "
+        "«сегмент не закрыт» неотличимо от «archiver в паузе повторного прогона»"
+    )
+    assert (
+        "wal_switches" in script
+    ), "в отказе нет счётчика переключений WAL: не видно, пытался ли скрипт закрыть сегмент"
 
 
-def test_границы_WAL_копии_снимаются_до_и_после_и_уходят_в_манифест_через_программу() -> None:
+def test_сегмент_финиша_копии_не_подменяется_открытым_сегментом_вставки() -> None:
+    """Верхняя граница — сегмент финиша копии (имя метки), а не «открытый сейчас» сегмент вставки.
+
+    Замер CI 46524979075: копия отказала `WAL_NOT_ARCHIVED` на `000000010000000000000007`, хотя её
+    сегмент финиша `…0006` и метка `…0006.00000028.backup` ушли в архив за секунды
+    (`archived_count = 6`, `failed_count = 0`). LSN вставки стоял в самом начале следующего файла:
+    файл пустой, архивация его не видит, а `pg_switch_wal()` на пустом текущем файле ничего не делает
+    (docs/16: «if there has been no write-ahead log activity since the last WAL switch,
+    pg_switch_wal does nothing»). Ждали архивации сегмента, в котором архивировать нечего.
+    """
+    script = _text(BASE_BACKUP)
+    assert "pg_walfile_name(pg_current_wal_insert_lsn())" not in script, (
+        "сегмент текущей вставки снова требует верхней границы: он может быть пустым и тогда не "
+        "архивируется никогда"
+    )
+    assert "pg_ls_archive_statusdir()" in script, "сегмент финиша копии не берётся из сигнала метки"
+    assert r"\.backup\.gpg$" in script or ".backup\\.gpg$" in script, (
+        "сегмент финиша не извлекается из имени метки на носителе: это запасной путь, когда сигнал "
+        "архивации уже удалён"
+    )
+    assert "WAL_BOUNDARIES_UNKNOWN" in script, (
+        "граница конца не вычислилась — и копия всё равно принята: манифест с неверной границ "
+        "отравляет ретенцию WAL и воспроизведение"
+    )
+    assert (
+        "end point" in script
+    ), "точки финиша из журнала `pg_basebackup -v` не разбираются: это и сверка, и запасной путь"
+    assert "start point" in script, "точка старта копии из журнала не разбирается"
+    assert "bb_start_lsn" in script, "точка старта копии из журнала не используется даже как сверка"
+    assert "pg_walfile_name" in script, "LSN точки копии не переводится в имя сегмента"
+
+
+def test_границы_WAL_копии_снимаются_до_копии_и_уходят_в_манифест_через_программу() -> None:
     script = _text(BASE_BACKUP)
     assert "pg_current_wal_lsn()" in script, "начало копии берётся до снятие: точка REDO не раньше"
-    assert "pg_current_wal_insert_lsn()" in script, "конец копии берётся после снятие"
     assert "system_identifier" in script
     assert "--tool base-meta" in script
     assert "--start-wal-file" in script

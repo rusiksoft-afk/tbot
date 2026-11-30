@@ -23,10 +23,11 @@
 # Границы WAL в манифесте (`ADR-029` п. 25). `start_wal_file` читается ДО запуска копии: это сегмент,
 # открытый в момент `pg_current_wal_lsn()`. Он заведомо не ниже реальной точки REDO копии, потому что
 # `--checkpoint=fast` заставляет чекпоинт позже этого чтения — граница получается консервативной
-# (хранить лишний сегмент дешевле, чем потерять нужный). `stop_wal_file` — сегмент, открытый в момент
-# `pg_current_wal_insert_lsn()` ПОСЛЕ копии; он принудительно закрывается `pg_switch_wal()` и
-# дожидается в `pg_stat_archiver` — без него копия не доигрывается до своего конца. Разрыв в архиве
-# обнаруживается здесь, а не через сутки на восстановлении.
+# (хранить лишний сегмент дешевле, чем потерять нужный). `stop_wal_file` — сегмент финиша копии: его
+# имя даёт метка копии `<сегмент>.<смещение>.backup` (файл метки — копия записи `pg_backup_stop()`),
+# сегмент финиша принудительно закрывается `pg_switch_wal()` и дожидается в `pg_stat_archiver` — без
+# него копия не доигрывается до своего конца. Разрыв в архиве обнаруживается здесь, а не через сутки
+# на восстановлении.
 #
 # Ретенция (п. 28 этого ADR). Глубина копий-основ — `TBOT_BASE_KEEP` (по умолчанию 2): одна рабочая и
 # вторая страховка от нечитаемой свежей копии; контрактного числа для копий-основ в TZ §14.10 нет,
@@ -483,10 +484,14 @@ COPY_SECONDS=$SECONDS
 # («initiating base backup, waiting for checkpoint to complete», «backup end point») идут в stderr,
 # и без них копия, застрявшая на чекпойнте, неотличима от копии, которая идёт (замер CI `46507841130`:
 # 22 минуты тишины вместо отказа).
+# Журнал `pg_basebackup -v` пишется в отдельный файл: из него читаются точки старта и финиша
+# копии (ниже) и по нему же разбирается зависшая копия. Временный каталог удаляется ловушкой.
+BB_LOG="$TMP_DIR/pg_basebackup.log"
 if ! $TBOT_BACKUP_COMPOSE exec -T postgres pg_basebackup \
     --pgdata=- --format=tar --compress=none --wal-method=none \
     --checkpoint="$CHECKPOINT" --label="$COPY_LABEL" --no-password --verbose \
-    --username "$TBOT_BACKUP_DB_USER" --dbname "dbname=$TBOT_BACKUP_DB" "${MAX_RATE_ARGS[@]}" |
+    --username "$TBOT_BACKUP_DB_USER" --dbname "dbname=$TBOT_BACKUP_DB" "${MAX_RATE_ARGS[@]}" \
+    2>"$BB_LOG" |
     gpg --batch --no-tty --lock-never --homedir "$GNUPG_HOME" \
         --pinentry-mode loopback --passphrase-file "$TBOT_BACKUP_KEY_FILE" \
         --symmetric --cipher-algo AES256 --output "$CIPHER"; then
@@ -518,27 +523,95 @@ CIPHER_BYTES=$(stat -c '%s' "$CIPHER")
 CIPHER_SHA=$(cd "$TMP_DIR" && sha256sum "$BASE_NAME" | awk '{print $1}')
 printf '%s  %s\n' "$CIPHER_SHA" "$BASE_NAME" >"$SHA_FILE"
 
-# Конечная граница: сегмент, открытый сразу после копии, принудительно закрывается — иначе он
-# останется в `pg_wal` незакрытым и копия не будет доиграна до своего конца. Имя того сегмента —
-# `stop_wal_file` (п. 25).
-STOP_WAL=$(psql_out -c "select pg_walfile_name(pg_current_wal_insert_lsn())")
+# ─── Границы WAL копии ───────────────────────────────────────────────────────────────────────
+# Нижняя граница — сегмент, открытый ДО копии и до чекпойнта, который заставит `--checkpoint=fast`:
+# он заведомо не ниже точки REDO будущей копии (п. 25), то есть граница консервативная и WAL под
+# копию срежется чуть позже, чем мог бы. Верхняя граница — сегмент финиша копии: архив обязан
+# дотянуться до него, иначе копия не доигрывается до собственного конца и воспроизводить её нельзя.
+#
+# Верхнюю границу даёт имя метки копии (`<сегмент>.<смещение>.backup`): файл метки — копия записи
+# `pg_backup_stop()`, и сегмент, названный в её имени, содержит финиш копии по построению. Точки
+# старта и финиша из журнала `pg_basebackup -v` («write-ahead log start point: 0/…», «write-ahead
+# log end point: 0/…») служат сверкой и запасным путём.
+#
+# Прежняя верхняя граница — «сегмент, открытый вставкой LSN сразу после копии» — оказалась неверной;
+# замер CI 46524979075: копия отказала `WAL_NOT_ARCHIVED` на `000000010000000000000007`, хотя сегмент
+# её финиша `000000010000000000000006` и метка `000000010000000000000006.00000028.backup` ушли в
+# архив за секунды (`archived_count = 6`, `failed_count = 0`). Причина: LSN вставки стоял в самом
+# начале следующего файла — файл пустой, архивация его не видит, а `pg_switch_wal()` на пустом
+# текущем файле ничего не делает (docs/16: «if there has been no write-ahead log activity since the
+# last WAL switch, pg_switch_wal does nothing»). Ждали архивации сегмента, в котором архивировать
+# нечего. Переключение WAL остаётся — это штатная идиома сразу после копии (закрыть сегмент финиша,
+# не дожидаясь `archive_timeout`), но повторяется оно внутри цикла ожидания и только пока текущий
+# сегмент не ушёл дальше границы; успех ожидания от него не зависит.
+STOP_WAL=''
+BOUNDARY_SOURCE=''
+label=$(psql_out -c "select name from pg_ls_archive_statusdir() where name like '%.backup.done' order by name desc limit 1" 2>/dev/null || true)
+label=${label%.done}
+if [ -n "$label" ]; then
+    STOP_WAL=${label%%.*}
+    BOUNDARY_SOURCE='сигнал архивации метки копии'
+fi
+if [ -z "$STOP_WAL" ]; then
+    label=$(ls -1 "$TBOT_WAL_ARCHIVE_DIR" 2>/dev/null |
+        sed -n -E '/^[0-9A-Fa-f]{24}\.[0-9A-Fa-f]{8}\.backup\.gpg$/p' | sort | tail -1 || true)
+    label=${label%.gpg}
+    if [ -n "$label" ]; then
+        STOP_WAL=${label%%.*}
+        BOUNDARY_SOURCE='имя метки копии на носителе'
+    fi
+fi
+if [ -z "$STOP_WAL" ]; then
+    bb_end_lsn=$(sed -n -E 's/^pg_basebackup: (write-ahead log|WAL) end point: ([^ ]+).*$/\2/p' "$BB_LOG" 2>/dev/null || true)
+    if [ -n "$bb_end_lsn" ]; then
+        STOP_WAL=$(psql_out -c "select pg_walfile_name('$bb_end_lsn'::pg_lsn)" 2>/dev/null || true)
+        [ -n "$STOP_WAL" ] && BOUNDARY_SOURCE='журнал pg_basebackup'
+    fi
+fi
+if [ -z "$STOP_WAL" ]; then
+    echo 'отказ: сегмент финиша копии не вычислился — ни сигнала метки в archive_status, ни имени на носителе, ни точки финиша в журнале pg_basebackup (WAL_BOUNDARIES_UNKNOWN)' >&2
+    exit 3
+fi
+
+bb_start_lsn=$(sed -n -E 's/^pg_basebackup: (write-ahead log|WAL) start point: ([^ ]+).*$/\2/p' "$BB_LOG" 2>/dev/null || true)
+if [ -n "$bb_start_lsn" ]; then
+    tool_start=$(psql_out -c "select pg_walfile_name('$bb_start_lsn'::pg_lsn)" 2>/dev/null || true)
+    [ -n "$tool_start" ] && START_WAL="$tool_start"
+fi
+if [ "$START_WAL" \> "$STOP_WAL" ]; then
+    echo "отказ: границы копии перевёрнуты: начало $START_WAL позже конца $STOP_WAL (WAL_BOUNDARIES_UNKNOWN)" >&2
+    exit 3
+fi
+echo "границы WAL копии: $START_WAL … $STOP_WAL (источник верхней: ${BOUNDARY_SOURCE:-нет})"
 psql_out -c "select pg_switch_wal()" >/dev/null
 
 archived_ok=0
 for _ in $(seq 1 "$TBOT_BASE_ARCHIVE_WAIT"); do
     last_archived=$(psql_out -c "select coalesce(last_archived_wal, '') from pg_stat_archiver")
-    if [ -n "$last_archived" ] &&
-        { [ "$last_archived" \> "$STOP_WAL" ] || [ "$last_archived" = "$STOP_WAL" ]; }; then
+    current_wal=$(psql_out -c "select pg_walfile_name(pg_current_wal_lsn())")
+    # Сверка по первым 24 символам: в `last_archived_wal` легитимно стоит имя метки копии
+    # (`<сегмент>.<смещение>.backup`), а метка уходит в архив после своего сегмента — значит её
+    # префикс и есть доказательство того, как далеко ушла архивация.
+    archived_upto=${last_archived:0:24}
+    if [ -n "$archived_upto" ] &&
+        { [ "$archived_upto" \> "$STOP_WAL" ] || [ "$archived_upto" = "$STOP_WAL" ]; }; then
         archived_ok=1
         break
+    fi
+    # Пока сегмент границы — текущий (незакрытый), его закрытие нельзя отдавать `archive_timeout`
+    # (в стенде 600 с): переключение повторяется. Это подстраховка, а не условие успеха: пустой
+    # текущий файл переключением не закрывается (см. выше).
+    if [ "$current_wal" \< "$STOP_WAL" ] || [ "$current_wal" = "$STOP_WAL" ]; then
+        psql_out -c "select pg_switch_wal()" >/dev/null
     fi
     sleep 1
 done
 if [ "$archived_ok" -ne 1 ]; then
     # Отдельный вердикт и отдельный код: копия на носителе остаётся (её сняли честно), но она не
     # доигрывается до своего конца, и убирать сегменты под неё нельзя.
-    failed_info=$(psql_out -c "select 'сбой на ' || coalesce(last_failed_wal, 'нет') || ', всего неудач ' || failed_count || ', последний сбой — ' || coalesce(last_failed_time::text, 'нет') from pg_stat_archiver")
-    echo "не готово: сегмент $STOP_WAL не заархивирован за $TBOT_BASE_ARCHIVE_WAIT с (последний заархивированный ${last_archived:-нет}; $failed_info) — копия $BASE_NAME лежит на носителе, ретенция WAL в этом прогоне не применяется (WAL_NOT_ARCHIVED)" >&2
+    failed_info=$(psql_out -c "select 'сбой на ' || coalesce(a.last_failed_wal, 'нет') || ', всего неудач ' || a.failed_count || ', последний сбой — ' || coalesce(a.last_failed_time::text, 'нет') || ', заархивировано ' || a.archived_count || ', переключений WAL ' || w.wal_switches || ', текущий сегмент ' || pg_walfile_name(pg_current_wal_lsn()) from pg_stat_archiver a cross join pg_stat_wal w" || true)
+    signals=$(psql_out -c "select coalesce(string_agg(name, ' '), 'пусто') from pg_ls_archive_statusdir() where name like '$STOP_WAL%'" || true)
+    echo "не готово: сегмент $STOP_WAL не заархивирован за $TBOT_BASE_ARCHIVE_WAIT с (последний заархивированный ${last_archived:-нет}; сигналы архивации по границе: ${signals:-нет}; $failed_info) — копия $BASE_NAME лежит на носителе, ретенция WAL в этом прогоне не применяется (WAL_NOT_ARCHIVED)" >&2
     exit 3
 fi
 
