@@ -393,6 +393,14 @@ def test_цель_доигрывания_доказывает_ся_маркер�
     """
     script = _code_only(PITR_REHEARSE)
     assert "recovery_target_action=promote" in script
+    # Цель ставится строго ДО первой записи, чей коммит не раньше цели: со штатным `inclusive = true`
+    # остановка происходит ПОСЛЕ такой транзакции (docs/16), и маркер `B`, записанный через несколько
+    # секунд после цели, вернулся бы в восстановленную базу — проба «его быть не должно» была бы
+    # заведомо красной, а PITR «на минуту назад» означал бы возврат записи, сделанной после цели.
+    assert "recovery_target_inclusive=false" in script
+    assert (
+        "recovery_target_inclusive=true" not in script
+    ), "inclusive-цель возвращает первую транзакцию после цели: маркер-после-цели стал бы присутствующим"
     assert "RECOVERY_TARGET_MISMATCH" in script
     assert "--expect-present" in script
     assert "--expect-absent" in script
@@ -537,6 +545,14 @@ def test_проба_restore_command_разделяет_идемпотентно�
         "открытый сегмент без .gpg принят как исходник восстановления",
     ):
         assert token in step, f"в пробе restore_command нет {token!r}"
+    # Подставные файлы архива обязаны быть шифртекстами, заведёнными тем же ключом и тем же uid, что у
+    # архиватора: открытый файл под именем `*.history.gpg` дал бы отказ «не расшифровалось», и «история
+    # не читается» была бы неотличима от «ключ не тот».
+    assert "--symmetric --cipher-algo AES256" in step
+    assert "-u 999:999 postgres" in step
+    # Имя метки копии (`<сегмент>.<tli>`) грамматикой принято — отказывает оно кодом 1 («достать
+    # нечем»), а не 2: иначе проба ругалась бы на имя, которое архиватор принимает.
+    assert 'probe 1 "имя метки копии принято грамматикой' in step
     # Внутри контейнера нет python3/curl/wget — пробы это bash и утилиты образа (`test_ci_workflows`).
     assert "python3" not in step, "проба внутри контейнера базы зовёт python3: в образе его нет"
     assert (
@@ -593,6 +609,11 @@ def test_подмена_манифеста_копии_разбирается_к�
     assert (
         "docker ps -a --filter name=tbot-pitr" in step
     ), "после отказа временный контейнер обязан быть удалён: иначе следующий прогон поднимет чужой"
+    # Имя копии — из glob'а по шифртексту: `ls -1 | awk 'END {print}'` даёт последний по алфавиту
+    # `.sha256`, и проба правил бы чек-сумму вместо копии. Тройка копируется по основанию имени
+    # (`${BASE_NAME%.gpg}`), иначе в подставный каталог приехал бы один файл из трёх.
+    assert 'BASE_NAME=$(basename "$CARRIER"/bases/*.base.tar.gpg)' in step
+    assert '"$CARRIER/bases/${BASE_NAME%.gpg}"*' in step
 
 
 def test_ретенция_WAL_разбирается_пробой_на_границе_и_на_метках_копии() -> None:
@@ -617,3 +638,6 @@ def test_ретенция_WAL_разбирается_пробой_на_гран�
         "wait_quiet" in step
     ), "сверка архива без ожидания тишины archiver'а даёт плавающий прогон"
     assert "ls -1A" in step, "список имён, а не счётчик"
+    # Имя копии — снова из glob'а по шифртексту (тот же дефект, что в пробе подлога): «последняя
+    # строка каталога» — это `.sha256`, а не копия.
+    assert 'BASE_NAME=$(basename "$TBOT_BACKUP_DIR"/bases/*.base.tar.gpg)' in step

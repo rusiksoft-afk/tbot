@@ -519,7 +519,12 @@ PG_ARGS=(
 # путь архива остаётся заданным в одном месте — в скрипте `restore_command` (`ADR-029` п. 27).
 PG_ENV=(-e TBOT_WAL_ARCHIVE_DIR=/var/backups/tbot/wal -e TBOT_WAL_KEY_FILE=/run/secrets/backup_key)
 if [ -n "$TARGET_TIME" ]; then
-    PG_ARGS+=(-c "recovery_target_time=$TARGET_TIME" -c recovery_target_inclusive=true)
+    # Цель ставится строго ДО первой записи, чей коммит не раньше цели (`inclusive = false`): со
+    # штатным `inclusive = true` остановка происходит ПОСЛЕ первой транзакции после цели (docs/16),
+    # и маркер, записанный через несколько секунд после цели, вошёл бы в восстановленную базу — проба
+    # «его быть не должно» была бы заведомо красной. Смысл PITR «на минуту назад» — не вернуть запись,
+    # сделанную после цели, поэтому цель здесь exclusive, а не inclusive.
+    PG_ARGS+=(-c "recovery_target_time=$TARGET_TIME" -c recovery_target_inclusive=false)
 else
     note "внимание: цель не задана — доигрывание идёт до конца архива; PITR «на минуту назад» этим прогоном не проверяется"
 fi

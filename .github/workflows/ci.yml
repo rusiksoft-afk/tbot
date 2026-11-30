@@ -1083,14 +1083,25 @@ jobs:
           # файловый адрес архива — имя Postgres плюс `.gpg`, поэтому открытый сегмент (без `.gpg`)
           # для восстановления недостижим, и это не «файла нет» в обычном смысле.
           $COMPOSE exec -T -u root postgres bash -c 'printf bogus > /var/backups/tbot/wal/0000000100000000deadbee0; printf bogus > /var/backups/tbot/wal/0000000100000000deadbee1.99999999'
-          probe 2 "метка копии линии времени принята грамматикой" /tmp/wal-restore-command.sh 0000000100000000deadbee1.99999999 /tmp/w.out
+          # Имя метки копии линии времени (`<сегмент>.<tli>`) грамматикой принято — и отвечает оно
+          # кодом 1 («достать нечем»), а не 2: шифртекста с таким именем в архиве нет, а «имя неверное»
+          # было бы ложным обвинением (метки копии архиватор принимает именно в этой форме).
+          probe 1 "имя метки копии принято грамматикой, но шифртекста нет" /tmp/wal-restore-command.sh 0000000100000000deadbee1.99999999 /tmp/w.out
           if $COMPOSE exec -T postgres bash /tmp/wal-restore-command.sh 0000000100000000deadbee0 /tmp/v.out; then
             echo "открытый сегмент без .gpg принят как исходник восстановления"; exit 1
           fi
           # Файл истории читается обратно так же, как был записан: без него кластер не переживает
-          # перевод линии времени, поэтому грамматика обязана пропускать его к шифртексту.
-          $COMPOSE exec -T -u root postgres bash -c 'printf bogus-history > /var/backups/tbot/wal/00000003.history.gpg'
+          # перевод линии времени, поэтому грамматика обязана пропускать его к шифртексту. Исходник
+          # заводится тем же uid 999 и тем же ключом, что у архиватора: открытый файл здесь дал бы
+          # отказ «не расшифровалось», и «файл истории не читается» был бы неотличим от «ключ не тот».
+          $COMPOSE exec -T -u 999:999 postgres bash -c \
+            'printf bogus-history | gpg --batch --no-tty --lock-never --pinentry-mode loopback \
+               --passphrase-file /run/secrets/backup_key --symmetric --cipher-algo AES256 \
+               --output /var/backups/tbot/wal/00000003.history.gpg'
           probe 0 "файл истории не дошёл до расшифровки" /tmp/wal-restore-command.sh 00000003.history /tmp/h.out
+          history_body=$($COMPOSE exec -T postgres cat /tmp/h.out)
+          [ "$history_body" = "bogus-history" ] || \
+            { echo "файл истории вернулся не с тем содержимым: <$history_body>"; exit 1; }
           $COMPOSE exec -T -u root postgres bash -c 'rm -f /var/backups/tbot/wal/0000000100000000deadbee0 /var/backups/tbot/wal/0000000100000000deadbee1.99999999 /var/backups/tbot/wal/00000003.history.gpg'
           # Открытого сегмента в архиве не появляется: лишние имена (не `.gpg`) в каталоге архива —
           # отказ пробы. Список имён, а не счётчик: `.tmp.*` архиватора — нормальное состояние.
@@ -1208,8 +1219,12 @@ jobs:
           export TBOT_WAL_ARCHIVE_DIR=$CARRIER/wal
           export TBOT_BACKUP_KEY_FILE=/tmp/tbot-carrier-r2b.key
           fake=$(mktemp -d); chmod 700 "$fake"; mkdir -p "$fake/bases"; chmod 700 "$fake/bases"
-          BASE_NAME=$(ls -1 "$CARRIER/bases" | awk 'END {print}')
-          cp "$CARRIER/bases/$BASE_NAME"* "$fake/bases/"
+          # Имя копии — из шифртекста, а не «последняя строка каталога»: рядом лежат `.meta` и
+          # `.sha256`, и по алфавиту последним идёт именно `.sha256`, с которым проба разбирала бы
+          # не копию, а чек-сумму. Тройка копируется по основанию имени (`%.gpg`), а не по самому
+          # шифртексту: иначе в подставный каталог приехал бы только один файл из трёх.
+          BASE_NAME=$(basename "$CARRIER"/bases/*.base.tar.gpg)
+          cp "$CARRIER/bases/${BASE_NAME%.gpg}"* "$fake/bases/"
           META="$fake/bases/${BASE_NAME%.gpg}.meta"
           # 1. кривая граница: манифест перестаёт быть читаемым политикой — отказ до контейнера, по
           #    вердикту `COPY_UNUSABLE` (копию нельзя ни проверить, ни очистить по ней архив).
@@ -1226,7 +1241,7 @@ jobs:
           printf '%s\n' "$out" | grep -q 'COPY_UNUSABLE' || { echo "отказ по кривой границе оформлен без COPY_UNUSABLE"; printf '%s\n' "$out"; exit 1; }
           # 2. подменённая идентичность кластера: копия другого кластера поднимается так же успешно,
           #    если сверки `system_identifier` нет, — и восстановление «получается» на чужих данных.
-          cp "$CARRIER/bases/$BASE_NAME"* "$fake/bases/"
+          cp "$CARRIER/bases/${BASE_NAME%.gpg}"* "$fake/bases/"
           python3 - "$META" <<'PY'
           import json, sys
           path = sys.argv[1]
@@ -1251,7 +1266,7 @@ jobs:
           set -euo pipefail
           export TBOT_BACKUP_DIR=/tmp/tbot-carrier-r2b
           export TBOT_WAL_ARCHIVE_DIR=$TBOT_BACKUP_DIR/wal
-          BASE_NAME=$(ls -1 "$TBOT_BACKUP_DIR/bases" | awk 'END {print}')
+          BASE_NAME=$(basename "$TBOT_BACKUP_DIR"/bases/*.base.tar.gpg)
           facts=$(python3 scripts/backup_catalog.py --tool base-facts \
             --bases-dir "$TBOT_BACKUP_DIR/bases" --base-name "$BASE_NAME")
           start_wal=$(printf '%s\n' "$facts" | awk -F'\t' '$1 == "start_wal_file" {print $2}')

@@ -1077,3 +1077,43 @@ def test_cli_копии_основы_печатает_границу_и_разл
         )
         == module.EXIT_USAGE
     )
+
+
+def test_сверка_значений_читает_манифест_копии_основы_а_не_требует_дамповых_ключей(
+    tmp_path: Path,
+) -> None:
+    """`--tool compare` берёт из манифеста только `control`: копия-основа — не дамп.
+
+    С дамповым списком обязательных полей PITR-репетиция отказывала бы на отсутствующем `dump_file`
+    кодом 4: «кластер поднялся», а сверка значений даже не началась бы. Это тот случай, где зелёный
+    прогон молчит, а восстановление остаётся непроверенным.
+    """
+    bases = tmp_path / "bases"
+    base_name = _base_trio(bases, 5, "000000010000000000000001", "000000010000000000000002")
+    meta = bases / base_name.replace(".base.tar.gpg", ".base.tar.meta")
+    queries = module.load_registry(REGISTRY)
+    rows = [f"{query.name}\t7" for query in queries]
+    actual = tmp_path / "actual.tsv"
+    actual.write_text("\n".join(rows), encoding="utf-8")
+    rc = module.main(
+        ["--tool", "compare", "--expected-meta", str(meta), "--actual-tsv", str(actual)]
+    )
+    assert rc == module.EXIT_OK
+
+
+def test_сверка_против_манифеста_копии_основы_ловит_отличие_жёсткого_яруса(tmp_path: Path) -> None:
+    """Жёсткое значение, отличное от манифеста копии, — тот же `CONTROL_MISMATCH` и код 3, что у дампа."""
+    bases = tmp_path / "bases"
+    base_name = _base_trio(bases, 6, "000000010000000000000001", "000000010000000000000002")
+    meta = bases / base_name.replace(".base.tar.gpg", ".base.tar.meta")
+    queries = module.load_registry(REGISTRY)
+    hard = next(query for query in queries if query.is_hard)
+    rows = []
+    for query in queries:
+        rows.append(f"{query.name}\t9" if query.name == hard.name else f"{query.name}\t7")
+    actual = tmp_path / "actual.tsv"
+    actual.write_text("\n".join(rows), encoding="utf-8")
+    rc = module.main(
+        ["--tool", "compare", "--expected-meta", str(meta), "--actual-tsv", str(actual)]
+    )
+    assert rc == module.EXIT_ALERT

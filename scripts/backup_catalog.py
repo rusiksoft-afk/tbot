@@ -1622,7 +1622,10 @@ def run(args: argparse.Namespace) -> int:
         if not (args.expected_meta and args.actual_tsv):
             raise CatalogError(EXIT_USAGE, "--tool compare требует --expected-meta и --actual-tsv")
         queries = load_registry(registry)
-        expected_meta = read_meta(args.expected_meta)
+        # Сверка читает из манифеста только `control`, поэтому набор обязательных полей здесь — общий
+        # для обеих грамматик (дампа и копии-основы): с дамповым списком манифест копии отказывал бы
+        # на отсутствующем `dump_file`, и PITR-репетиция теряла сверку ещё до сравнения значений.
+        expected_meta = read_meta(args.expected_meta, keys=("meta_version", "kind", "control"))
         raw_control = expected_meta["control"]
         if not isinstance(raw_control, dict):
             raise CatalogError(
