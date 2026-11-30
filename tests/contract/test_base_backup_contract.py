@@ -681,10 +681,17 @@ def test_проба_копии_видит_метку_копии_в_архиве_
     запрашивает при восстановлении из копии.
     """
     copy_step = _step("копия-основа: pg_basebackup уходит")
+    # Мерка — «неудача новее последней удачи», а не `last_failed_wal is null`: колонка успехом не
+    # очищается, а стенд оставляет неудачи на первом сегменте (права каталога архива наводят после
+    # подъёма базы), то есть «is null» ругалась бы на историю, созданную самим прогоном, и красила бы
+    # каждый следующий прогон.
+    assert (
+        "last_failed_wal is null" not in copy_step
+    ), "липкая колонка `pg_stat_archiver` не может быть критерием «ломается сейчас»"
     for token in (
         '"$TBOT_WAL_ARCHIVE_DIR/*.backup.gpg"',
         "label_seen",
-        "select (last_failed_wal is null)::text from pg_stat_archiver",
+        "last_failed_time > last_archived_time",
     ):
         assert token in copy_step, f"в пробе копии нет {token!r}"
     restore_step = _step("restore_command: повтор вызова")

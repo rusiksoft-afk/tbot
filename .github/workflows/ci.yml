@@ -1057,10 +1057,18 @@ jobs:
             copy_diag
             exit 1
           }
-          archiver_clean=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c \
-            "select (last_failed_wal is null)::text from pg_stat_archiver")
-          [ "$archiver_clean" = "true" ] || {
-            echo "archiver кончил неудачей: имя метки копии снова вне грамматики"
+          # Вопрос «ломается ли архивация сейчас», а не «ломалась ли когда-нибудь»:
+          # `last_failed_wal` успехом не очищается, а стенд сам оставляет несколько неудач на первом
+          # сегменте — каталогу архива наводят права (gid 999) уже после того, как база поднялась и
+          # попробовала архивировать. Значит мерка одна, как у `backup.sh --check` и у предпроверки
+          # `base-backup.sh` (`ADR-029` п. 22): «неудача новее последней удачи». Иначе проба ругалась
+          # бы на историю, которую создала сама же, и ловила бы её в каждом следующем прогоне.
+          failing_now=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c \
+            "select case when last_failed_time is not null
+             and (last_archived_time is null or last_failed_time > last_archived_time)
+             then 'yes' else 'no' end from pg_stat_archiver")
+          [ "$failing_now" = "no" ] || {
+            echo "archiver ломается сейчас: сегменты или метка копии не проходят архивацию"
             copy_diag
             exit 1
           }
