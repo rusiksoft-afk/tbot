@@ -98,9 +98,17 @@ def test_копия_основы_уходит_в_шифртекст_трубой
     """
     script = _text(BASE_BACKUP)
     assert "--pgdata=-" in script, "копия обязана писаться на stdout, иначе tar ложится на раздел"
-    assert "--format=tar" in script
-    assert "--compress=none" in script
-    assert "--target=server-tar" in script
+    assert (
+        "--target=server-tar" in script
+    ), "копия снимается на стороне сервера и стекает клиенту: на хосте `pg_basebackup` нет"
+    # Формат с `--target` не указывают: инструмент отказывает сам (замер CI 46501204909:
+    # `cannot specify both format and backup target`). Сверяется по телу скрипта, а не по комментариям.
+    assert "--format=" not in _code_only(
+        BASE_BACKUP
+    ), "`--format` вместе с `--target=server-tar` — отказ инструмента: формат задаёт сам target"
+    assert "--compress=" not in _code_only(
+        BASE_BACKUP
+    ), "сжатие для `server-tar` не применяется (оно у `server-gzip`): поток tar шифрует `gpg`"
     # `--wal-method=none`: копия не дублирует сегменты внутри себя. Цена — копия требует архива, и предпосылка
     # обязана это проверять (см. следующий тест).
     assert "--wal-method=none" in script
