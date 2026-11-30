@@ -490,9 +490,17 @@ jobs:
           # Настройки читаются из живой базы, а не из compose-файла: проверяется то, что действительно
           # принял postmaster (`archive_mode` — уровень postmaster, на ходу не меняется).
           archive_mode=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'show archive_mode')
-          archive_timeout=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'show archive_timeout')
+          # `show archive_timeout` печатает значение в единицах настройки, а не число секунд:
+          # для 600 с это строка `10min`. Числовое сравнение на такой строке не сравнивает ничего
+          # — bash лишь пишет в stderr «integer expected» и условие оказывается ложным, то есть
+          # проба тихо деградирует. Поэтому секунды берутся из pg_settings с учётом единицы
+          # измерения, а нечисловое значение — отказ пробы, а не молчаливый пропуск.
+          archive_timeout=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c "select (setting::numeric * case coalesce(unit, '') when 'ms' then 0.001 when 's' then 1 when 'min' then 60 when 'h' then 3600 else 1 end)::int from pg_settings where name = 'archive_timeout'")
           archive_command=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'show archive_command')
           [ "$archive_mode" = on ] || { echo "archive_mode = $archive_mode, ожидалось on"; exit 1; }
+          case "$archive_timeout" in
+            '' | *[!0-9]*) echo "архивный таймер вернулся не целым числом секунд: <$archive_timeout> — сравнивать нечем, проба не имеет права молчать"; exit 1 ;;
+          esac
           if [ "$archive_timeout" -eq 0 ] || [ "$archive_timeout" -gt 600 ]; then
             echo "archive_timeout = $archive_timeout: контрактный RPO ≤15 мин (TZ §4.13) требует, чтобы незаполненный сегмент уходил в архив не реже 900 с; 0 означает «таймера нет вовсе»"; exit 1
           fi
@@ -550,7 +558,7 @@ jobs:
           # «Похоже на шифртекст» — разбор пакетов gpg: симметричный контейнер и именно AES256
           # (идентификатор шифра 9), как у копии дампа. `--list-packets` отвечает кодом ошибки, когда
           # ключ не предъявлен, поэтому `|| true`: иначе `set -e` обрывает шаг до сообщения.
-          packets=$($COMPOSE exec -T -u postgres postgres bash -c 'gpg --batch --no-tty --lock-never --homedir /tmp/wal-probe-gnupg --pinentry-mode loopback --passphrase-file /run/secrets/backup_key --list-packets "$1" 2>&1' _ "$archived_file" || true)
+          packets=$($COMPOSE exec -T -u postgres postgres bash -c 'mkdir -p /tmp/wal-probe-gnupg; gpg --batch --no-tty --lock-never --homedir /tmp/wal-probe-gnupg --pinentry-mode loopback --passphrase-file /run/secrets/backup_key --list-packets "$1" 2>&1' _ "$archived_file" || true)
           case "$packets" in
             *':symkey'*) ;;
             *) echo "сегмент в архиве не похож на файл симметричного шифрования gpg: $packets"; exit 1 ;;
@@ -581,8 +589,10 @@ jobs:
           [ "$cipher_magic" != "$reference" ] || { echo "первые байты шифртекста совпали с открытым сегментом — сегмент лёг на носитель нешифрованным"; exit 1; }
           # Расшифровка — в /tmp контейнера (в составе это tmpfs) и тут же удаляется: доказательство
           # «ключ тот, и внутри именно сегмент WAL» не оставляет открытого сегмента ни на разделе с
-          # базой, ни на носителе.
-          decrypted=$($COMPOSE exec -T -u postgres postgres bash -c 'set -e; gpg --batch --no-tty --lock-never --homedir /tmp/wal-probe-gnupg --pinentry-mode loopback --passphrase-file /run/secrets/backup_key --decrypt "$1" --output /tmp/wal-probe.bin; printf "%s|%s\n" "$(od -An -tx1 -N4 /tmp/wal-probe.bin)" "$(stat -c %s /tmp/wal-probe.bin)"; rm -f /tmp/wal-probe.bin' _ "$archived_file" || true)
+          # базой, ни на носителе. `--output` обязан стоять **до** операнда `--decrypt`: после имени
+          # файла gpg не считает его опцией (`Note: '--output' is not considered an option`), печатает
+          # usage и уходит с ошибкой — отказ выглядит как «ключ не тот».
+          decrypted=$($COMPOSE exec -T -u postgres postgres bash -c 'set -e; mkdir -p /tmp/wal-probe-gnupg; gpg --batch --no-tty --lock-never --homedir /tmp/wal-probe-gnupg --pinentry-mode loopback --passphrase-file /run/secrets/backup_key --output /tmp/wal-probe.bin --decrypt "$1"; printf "%s|%s\n" "$(od -An -tx1 -N4 /tmp/wal-probe.bin)" "$(stat -c %s /tmp/wal-probe.bin)"; rm -f /tmp/wal-probe.bin' _ "$archived_file" || true)
           [ -n "$decrypted" ] || { echo "сегмент из архива не расшифровывается своим ключом"; exit 1; }
           plain_magic=${decrypted%%|*}
           plain_size=${decrypted##*|}
