@@ -385,6 +385,10 @@ SECRET_SLOTS: tuple[_SecretSlot, ...] = (
     _SecretSlot("telegram_token", ("telegram_token", "tg_bot_token"), False, True),
     _SecretSlot("telegram_socks_pass", ("telegram_socks_pass", "tg_socks_password"), True),
     _SecretSlot("ghcr_token", ("ghcr_token",), False, True),
+    # Ключ шифрования копий: с `R2c` он есть на площадке и без него архивация WAL не работает,
+    # поэтому на бою его отсутствие — отказ. Вне боя (dev-стенд, CI-раннер) он не требуется:
+    # стенд вправе жить без резервного контура (`ADR-029` п. 11).
+    _SecretSlot("backup_key", ("backup_key",), False, True),
 )
 
 # Форма значений (контракт и признаки подмены — docs/runbook/secrets-on-host.md §4.1). Схема DSN
@@ -412,9 +416,57 @@ _SECRET_SHAPE_HINTS: dict[str, str] = {
 }
 
 
-def secret_ownership_ok(stat_result: os.stat_result) -> bool:
-    """Файл секрета должен принадлежать root:root (TZ §8.3); вызывается только для боевого контура."""
-    return stat_result.st_uid == 0 and stat_result.st_gid == 0
+# Числовые группы читателей. Процессы контейнеров работают под uid/gid 10001
+# (`deploy/Dockerfile.user`), а читатель ключа копий — пользователь контейнера базы (gid 999).
+# На хосте площадки gid 999 занят сервисным аккаунтом `tbot-tunnel`: значима группа, а не имя
+# (`ADR-029` п. 19).
+SECRET_GID_APP = 10001
+SECRET_GID_POSTGRES = 999
+# Ни одна служба состава эти файлы не читает: они нужны хосту, поэтому группа не значима.
+HOST_ONLY_SECRETS: tuple[str, ...] = ("ghcr_token", "telegram_socks_user")
+# Ключ шифрования резервных копий: его читает архиватор WAL внутри контейнера базы.
+BACKUP_KEY_NAME = "backup_key"
+
+# Реестр политик: имя файла -> (режим, gid группы-читателя | None). Имена `tg_bot_token` и
+# `tg_socks_password` — хостовые файлы dev-стенда (`deploy/secrets/`), в каталоге площадки их
+# быть не может (`slot_foreign_names`), но политика у них та же, что у смонтированных.
+SECRET_POLICIES: dict[str, tuple[int, int]] = {
+    "db_password": (0o640, SECRET_GID_APP),
+    "db_url": (0o640, SECRET_GID_APP),
+    "telegram_token": (0o640, SECRET_GID_APP),
+    "telegram_socks_pass": (0o640, SECRET_GID_APP),
+    "tg_bot_token": (0o640, SECRET_GID_APP),
+    "tg_socks_password": (0o640, SECRET_GID_APP),
+    BACKUP_KEY_NAME: (0o640, SECRET_GID_POSTGRES),
+    # Хостовые файлы (состав их не читает): ADR-005 — строго 600 root:root, группа не отдаётся.
+    **dict.fromkeys(HOST_ONLY_SECRETS, (0o600, 0)),
+}
+
+
+def secret_file_policy(name: str) -> tuple[int, int]:
+    """Требуемые (права, gid группы) для файла секрета на хосте площадки.
+
+    `ADR-005`: мировые биты запрещены всегда, а смонтированный составу файл обязан быть доступен
+    группе процесса-читателя — при 600 контейнер получил бы `Permission denied` (именно так и
+    вышло бы на площадке, если бы гейт требовал 600 от смонтированных файлов). `ADR-029` п. 19
+    добавляет исключение: ключ копий читает база, поэтому его группа — gid 999.
+
+    Незарегистрированное имя получает самый строгий режим (только хост, 600 root:root) и
+    отдельную претензию: молча принять новое имя — значит не заметить, что политика для него
+    не оговорена.
+    """
+    return SECRET_POLICIES.get(name, (0o600, 0))
+
+
+def secret_ownership_ok(stat_result: os.stat_result, name: str = "") -> bool:
+    """Владелец — root (TZ §8.3), группа — та, что читает файл в контейнере (`ADR-005`).
+
+    Вызывается только для боевого контура. Для хостовых файлов группа обязана быть нулевой:
+    это `600 root:root`, и групповое чтение в таких файлах не появляется ни при каких
+    обстоятельствах.
+    """
+    _mode, gid = secret_file_policy(name)
+    return stat_result.st_uid == 0 and stat_result.st_gid == gid
 
 
 def slot_required(slot: _SecretSlot, settings: Settings) -> bool:
@@ -480,10 +532,23 @@ def check_secret_files(settings: Settings | None) -> CheckResult:
                 problems.append(f"{name}: пустой файл")
                 break
             mode = stat.st_mode & 0o777
-            if mode & 0o077:
-                problems.append(f"{name}: права {oct(mode)}, нужно 600")
-            if settings.contour is Contour.PRODUCTION and not secret_ownership_ok(stat):
-                problems.append(f"{name}: владелец {stat.st_uid}:{stat.st_gid}, нужен root:root")
+            needed_mode, needed_gid = secret_file_policy(name)
+            gid_hint = "root:root" if needed_gid == 0 else f"root:gid {needed_gid}"
+            if mode & 0o7000:
+                problems.append(f"{name}: на файле есть setuid/setgid/sticky бит ({oct(mode)})")
+            elif mode & 0o077:
+                problems.append(f"{name}: права {oct(mode)}, мировые биты запрещены (ADR-005)")
+            elif settings.contour is Contour.PRODUCTION and mode != needed_mode:
+                problems.append(
+                    f"{name}: права {oct(mode)}, нужно {oct(needed_mode)} ({gid_hint}) — ADR-005: "
+                    "смонтированный составу секрет читает группа процесса-читателя"
+                )
+            if settings.contour is Contour.PRODUCTION and not secret_ownership_ok(stat, name):
+                owner_hint = "root:root" if needed_gid == 0 else f"root:gid {needed_gid}"
+                problems.append(
+                    f"{name}: владелец {stat.st_uid}:{stat.st_gid}, нужно {owner_hint} "
+                    "(ADR-005: смонтированный составу файл читает группа процесса)"
+                )
             present.append(f"{name} ({stat.st_size} байт)")
             break
         if not found and slot_required(slot, settings):
@@ -494,10 +559,28 @@ def check_secret_files(settings: Settings | None) -> CheckResult:
                     f"{foreign}: файл с именем контейнера, а не хоста — этот контур читает "
                     f"{', '.join(names)} (deploy/compose.prod.yaml)"
                 )
+    if settings.contour is Contour.PRODUCTION:
+        # Каталог площадки замкнут: имена в нём задаёт deploy/vps/secrets-setup.sh. Лишнее имя —
+        # либо подмена (секрет второго DSN `db_url_owner` прямо запрещён ADR-006/ADR-018), либо
+        # имя, для которого никто не оговорил политику прав. Молча принять его — значит позже
+        # получить контейнер без права чтения или секрет, который никто не ротирует.
+        try:
+            entries = sorted(path.name for path in settings.secrets_dir.iterdir() if path.is_file())
+        except (FileNotFoundError, PermissionError):
+            entries = []
+        for name in entries:
+            if name not in SECRET_POLICIES:
+                problems.append(
+                    f"{name}: имя не в реестре политик секретов (ADR-005, ADR-029 п. 19) — "
+                    "файлы этого каталога заводит только deploy/vps/secrets-setup.sh"
+                )
     if problems:
         return CheckResult("secret_files", False, "; ".join(problems), _severity(settings))
     return CheckResult(
-        "secret_files", True, "права 600 и root:root у файлов: " + ", ".join(present)
+        "secret_files",
+        True,
+        "права по ADR-005 (600 root:root для хостовых, 640 с группой читателя для монтируемых "
+        "составу, у ключа копий — gid 999): " + ", ".join(present),
     )
 
 
