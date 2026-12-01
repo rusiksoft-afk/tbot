@@ -536,7 +536,10 @@ def check_secret_files(settings: Settings | None) -> CheckResult:
             gid_hint = "root:root" if needed_gid == 0 else f"root:gid {needed_gid}"
             if mode & 0o7000:
                 problems.append(f"{name}: на файле есть setuid/setgid/sticky бит ({oct(mode)})")
-            elif mode & 0o077:
+            elif mode & 0o007:
+                # Маска ровно «наружу»: групповые биты сюда не входят — у смонтированного
+                # составу файла групповое чтение и есть способ чтения (ADR-005), а режим
+                # 640 попал бы под отказ, если брать маску 0o077.
                 problems.append(f"{name}: права {oct(mode)}, мировые биты запрещены (ADR-005)")
             elif settings.contour is Contour.PRODUCTION and mode != needed_mode:
                 problems.append(
