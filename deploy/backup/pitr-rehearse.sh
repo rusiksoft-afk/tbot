@@ -44,7 +44,8 @@
 # Отсюда три следствия, и каждое стоит в коде явно: (1) `initdb` обязан НЕ запускаться (для этого
 # `--entrypoint sleep`, а не штатный вход образа); (2) каталог данных принадлежит uid 999 через опции
 # `tmpfs` (entrypoint от root, который обычно и делает `chown`, у нас не работает); (3) аутентификация
-# внутри временного кластера задаётся отдельным `pg_hba_file` со строкой `local all all trust`:
+# внутри временного кластера задаётся отдельным `hba_file` (именно так называется этот GUC;
+# `pg_hba_file` Postgres не знает) со строкой `local all all trust`:
 # `pg_hba` из копии могла бы требовать пароль, которого этот прогон читать не вправе (`ADR-005`:
 # значение `db_password` живёт в секрете, смонтированном только базе), а сеть контейнеру уже закрыла
 # `--network none` — тот же постур, что `POSTGRES_HOST_AUTH_METHOD=trust` в `R3`.
@@ -515,7 +516,7 @@ PG_ARGS=(
     -c listen_addresses=
     -c archive_mode=off
     -c 'unix_socket_directories=/var/run/postgresql'
-    -c 'pg_hba_file=rehearsal_pg_hba.conf'
+    -c 'hba_file=rehearsal_pg_hba.conf'
     -c 'restore_command=bash /etc/postgresql/wal-restore-command.sh %f %p'
     -c 'recovery_target_action=promote'
     -c 'max_connections=40'
@@ -546,16 +547,29 @@ if ! "$TBOT_BACKUP_DOCKER" exec -d "${PG_ENV[@]}" "$TBOT_PITR_CONTAINER" \
 fi
 
 ready=0
+crashed=0
 for _ in $(seq 1 "$TBOT_PITR_WAIT"); do
     if "$TBOT_BACKUP_DOCKER" exec "$TBOT_PITR_CONTAINER" pg_isready \
         -U "$TBOT_BACKUP_DB_USER" -d "$TBOT_BACKUP_DB" >/dev/null 2>&1; then
         ready=1
         break
     fi
+    # Ранний отказ: постмастер умер — ждать весь таймаут бессмысленно. Замер CI `46547474183`:
+    # `-c pg_hba_file=…` (такого GUC Postgres не знает) даёт `FATAL: unrecognized configuration
+    # parameter` за секунду, а прогон ждал 180 с и выглядел как «восстановление не завершилось».
+    if "$TBOT_BACKUP_DOCKER" exec "$TBOT_PITR_CONTAINER" sh -c 'grep -q FATAL /tmp/rehearsal.log' \
+        2>/dev/null; then
+        crashed=1
+        break
+    fi
     sleep 1
 done
 if [ "$ready" -ne 1 ]; then
-    echo "не готово: временный кластер не принял pg_isready за $TBOT_PITR_WAIT с — восстановление не завершилось (цель ${TARGET_TIME:-конец архива}, границы $START_WAL … $STOP_WAL)" >&2
+    if [ "$crashed" -eq 1 ]; then
+        echo "не готово: постмастер временного кластера завершился с FATAL (цель ${TARGET_TIME:-конец архива}, границы $START_WAL … $STOP_WAL) — журнал ниже" >&2
+    else
+        echo "не готово: временный кластер не принял pg_isready за $TBOT_PITR_WAIT с — восстановление не завершилось (цель ${TARGET_TIME:-конец архива}, границы $START_WAL … $STOP_WAL)" >&2
+    fi
     "$TBOT_BACKUP_DOCKER" exec "$TBOT_PITR_CONTAINER" tail -n 30 /tmp/rehearsal.log >&2 || true
     exit 4
 fi

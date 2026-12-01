@@ -689,6 +689,29 @@ def test_метка_цели_PITR_принимает_смещение_postgres_�
     assert "не разбирается как метка времени" in rejected.stdout + rejected.stderr
 
 
+def test_параметры_временного_кластера_знает_postgres_а_ожидание_отказывается_рано() -> None:
+    """Имя GUC — то, которое знает Postgres: `hba_file`, а не `pg_hba_file`.
+
+    Замер CI `46547474183`: `-c pg_hba_file=…` даёт `FATAL: unrecognized configuration parameter
+    "pg_hba_file"` за секунду, а прогон ждал `pg_isready` все 180 с и выглядел как «восстановление не
+    завершилось», хотя кластер не запускался вовсе. Поэтому проверяются и имя параметра, и ранний
+    отказ по `FATAL` в журнале временного кластера.
+    """
+    script = _code_only(PITR_REHEARSE)
+    assert (
+        "pg_hba_file=" not in script
+    ), "временному кластеру задаётся `pg_hba_file`: такого параметра Postgres не знает"
+    assert (
+        "hba_file=rehearsal_pg_hba.conf" in script
+    ), "собственный pg_hba временному кластеру не задан"
+    assert (
+        "grep -q FATAL /tmp/rehearsal.log" in script
+    ), "ожидание `pg_isready` не обрывается раньше по FATAL: миг отказа тонет в полном таймауте"
+    assert (
+        "не готово: постмастер временного кластера завершился с FATAL" in script
+    ), "сбой запуска не отличается от «восстановление не завершилось»: вердикт врёт о причине"
+
+
 def test_любой_вызов_gpg_в_пробе_имеет_явный_homedir() -> None:
     """В контейнере базы корень примонтирован `read_only`: `gpg` без `--homedir` гибнет на ~/.gnupg.
 
