@@ -82,3 +82,5 @@ docs/acceptance/_private/
 !configs/tbot.example.yaml
 !configs/commissions.example.yaml
 !.env.example
+# временные файлы сообщений коммитов (пишутся под `git commit -F`, в историю не должны)
+.git-msg-*
