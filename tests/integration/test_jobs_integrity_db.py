@@ -26,7 +26,12 @@
   отклонил бы произвольного «системного агента» с `23503` — проверка держит факт пустого значения
   в колонке, а не намерение кода;
 * **отказ базы не оставляет строки о проверке**: тот же смысл, что у кода возврата `3` у ручной
-  команды (`ADR-025` п. 7).
+  команды (`ADR-025` п. 7);
+* **проба архивации WAL читается живой базой и возвращается из `jsonb` той же формой**
+  (`ADR-034`, хвост `T-702`): `pg_stat_archiver` — системное представление, и то, что его отдаёт
+  реальная база (имена сегментов, времена, счётчики), оффлайновая подстановка не доказывает.
+  Здесь же проверяется, что `NULL` из представления возвращается `None`, а не нулём: «сбоев не
+  было» и «сбой в нулевое время» — разные факты для человека, который читает журнал.
 
 Уборка — по маркеру `entity_id` посевных строк и по `details ->> 'run_id'` у строк проверки:
 чужие строки job'а не удаляются, строки пользователей не удаляются вовсе (§4.1: удаление учётной
@@ -47,12 +52,20 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from apps.jobs.integrity import (
+    ARCHIVE_STATE_BROKEN,
+    ARCHIVE_STATE_IDLE,
+    ARCHIVE_STATE_OK,
+    ARCHIVE_STATE_UNAVAILABLE,
+    CEILING_CRIT,
+    CEILING_OK,
+    CEILING_WARN,
     CHECK_ACTION,
     DISK_OK,
     ENTITY_AUDIT_LOG,
     VERDICT_EMPTY,
     VERDICT_FINDINGS,
     VERDICT_INTACT,
+    WAL_CEILING_BYTES,
     DiskUsage,
     RowsReader,
     run_integrity_check,
@@ -445,6 +458,61 @@ def test_отказ_базы_не_оставляет_строку_о_прове�
         assert _check_rows(engine, run_id) == [], "отказ базы оставил строку о проверке"
     finally:
         broken.dispose()
+        _cleanup(engine, marker, (run_id,))
+
+
+def test_живой_прогон_читает_статистику_архивации(engine: Engine) -> None:
+    """`pg_stat_archiver` читается настоящей базой, а поля пробы возвращаются из `jsonb` целыми.
+
+    Оффлайновая половинка подставляет состояние, и она не может доказать двух вещей: что системное
+    представление вообще читается ролью, под которой идёт прогон (`ADR-018` про роли базы), и что
+    значения возвращаются из `jsonb` в той же форме, которую отхэшировало приложение. Поэтому
+    здесь проверяется и тип счётчика (целое, не строка и не `Decimal`), и то, что `NULL` времени
+    остался `None`: ноль и `None` означают разные вещи и путать их нельзя.
+
+    Ярус состояния не фиксируется одним значением: в стенде CI архивация не активна (`idle`), на
+    площадке активна и обязана быть `ok`; обе формы
+    правильные. А вот `unavailable` смысл ломает: он значит
+    «проверка ничего не увидела», и зелёным ответом она называться не имеет права.
+    """
+    marker = _marker()
+    run_id = f"{marker}-archiver"
+    ids = _seed(engine, marker, 2)
+    lo, hi = min(ids), max(ids)
+    try:
+        _run(engine, lo=lo, hi=hi, run_id=run_id)
+        rows = _check_rows(engine, run_id)
+        assert len(rows) == 1
+        details = _details_of(engine, int(rows[0].id))
+
+        state = str(details["wal_archiving_state"])
+        assert state in {
+            ARCHIVE_STATE_OK,
+            ARCHIVE_STATE_IDLE,
+            ARCHIVE_STATE_BROKEN,
+            ARCHIVE_STATE_UNAVAILABLE,
+        }, f"состояние архивации вне замкнутого набора: {state!r}"
+        assert (
+            state != ARCHIVE_STATE_UNAVAILABLE
+        ), "роль прогона не прочитала pg_stat_archiver: зелёный ответ о непроверенном"
+
+        archived = details["wal_archiving_archived_count"]
+        failed = details["wal_archiving_failed_count"]
+        assert not isinstance(archived, bool)
+        assert isinstance(archived, int)
+        assert not isinstance(failed, bool)
+        assert isinstance(failed, int)
+        assert archived >= 0
+        assert failed >= 0
+        assert type(details["wal_archiving_last_archived_at"]) in {str, type(None)}
+        assert type(details["wal_archiving_last_failed_at"]) in {str, type(None)}
+        assert type(details["wal_archiving_state_reason"]) is str
+
+        # Потолок носителя — константа политики, а не вопрос базы: 20 ГиБ из `ADR-002` п. 4.
+        assert details["wal_ceiling_bytes"] == WAL_CEILING_BYTES
+        assert details["wal_ceiling_free_bytes"] == _DISK.free_bytes
+        assert details["wal_ceiling_state"] in {CEILING_OK, CEILING_WARN, CEILING_CRIT}
+    finally:
         _cleanup(engine, marker, (run_id,))
 
 

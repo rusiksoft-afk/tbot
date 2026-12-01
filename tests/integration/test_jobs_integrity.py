@@ -28,23 +28,40 @@
   (`job_failed`), и ни одной строки `integrity.audit_chain` не появляется — тот же смысл, что у
   отдельного кода возврата `3` у `make audit-verify` (`ADR-025` п. 7);
 * **свободное место считается по порогам §12.4** (15 % и 8 %) и выкладывается обеими метриками:
-  порог задан долей, поэтому одной цифры «свободно» недостаточно.
+  порог задан долей, поэтому одной цифры «свободно» недостаточно;
+* **архивация WAL докладывает о себе отдельно** (`ADR-034`, хвост `T-702`): состояние читается из
+  `pg_stat_archiver` и различает «работает», «ломается сейчас», «ни одной попытки» и «не видно».
+  Незакрытый сбой определяется парой времён, а не счётчиком `failed_count` (`ADR-029` п. 22):
+  иначе единичный сбой месячной давности красил бы ежедневную проверку вечно, а постоянный ложный
+  крик равен отключённому алерту. Ярус потолка носителя считается по свободному месту, потому что
+  файлы носителя задаче не видны и не должны видеться (§14.10, `ADR-005`).
 """
 
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable, Sequence
+import io
+import json
+import logging
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Final
+from typing import Any, Final, cast
 
 import pytest
+import structlog
 from sqlalchemy import create_engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 import apps.jobs.integrity as integrity
 from apps.jobs.integrity import (
+    ARCHIVE_STATE_BROKEN,
+    ARCHIVE_STATE_IDLE,
+    ARCHIVE_STATE_OK,
+    ARCHIVE_STATE_UNAVAILABLE,
+    CEILING_CRIT,
+    CEILING_OK,
+    CEILING_WARN,
     CHECK_ACTION,
     CHECK_NAME,
     DISK_CRIT,
@@ -57,14 +74,19 @@ from apps.jobs.integrity import (
     VERDICT_EMPTY,
     VERDICT_FINDINGS,
     VERDICT_INTACT,
+    WAL_CEILING_BYTES,
+    ArchiverStat,
     DiskUsage,
     IntegrityOutcome,
     build_check_record,
     publish_disk_usage,
+    read_archiver_stat,
     verdict_of,
+    wal_ceiling_state,
 )
 from packages.common import metrics
 from packages.common.db import sqlalchemy_url
+from packages.common.logging import configure_logging
 from packages.identity.audit import (
     AUDIT_ACTIONS,
     FINDING_KINDS,
@@ -187,8 +209,103 @@ class _ReaderSpy:
         return list(self.rows)
 
 
+class _FakeArchiverResult:
+    """Разбор `pg_stat_archiver`: одна строка как `Mapping`, без настоящего соединения."""
+
+    def __init__(self, row: Mapping[str, Any] | None) -> None:
+        self._row = row
+
+    def mappings(self) -> _FakeArchiverResult:
+        return self
+
+    def first(self) -> Mapping[str, Any] | None:
+        return self._row
+
+
+class _FakeArchiverSession:
+    """Сессия, которая отдаёт строку представления или отказывается её отдать.
+
+    Отказ — отдельный случай: роль приложения может не иметь прав на `pg_stat_archiver`
+    (`ADR-018` про роли базы), и проба обязана превратиться в `unavailable`, а не в зелёный
+    вердикт или в падение ежедневной задачи.
+    """
+
+    def __init__(self, row: Mapping[str, Any] | None, *, fail: bool = False) -> None:
+        self._row = row
+        self._fail = fail
+        self.statements: list[str] = []
+
+    def execute(self, statement: object) -> _FakeArchiverResult:
+        self.statements.append(str(statement))
+        if self._fail:
+            raise OperationalError(str(statement), {}, RuntimeError("permission denied"))
+        return _FakeArchiverResult(self._row)
+
+
+def _archiver_row(
+    *,
+    archived: int = 0,
+    failed: int = 0,
+    last_archived_wal: str | None = None,
+    last_failed_wal: str | None = None,
+    last_archived_at: datetime | None = None,
+    last_failed_at: datetime | None = None,
+) -> dict[str, Any]:
+    """Строка представления в той форме, в какой её отдаёт psycopg: целые, времена, сегменты."""
+    return {
+        "archived_count": archived,
+        "failed_count": failed,
+        "last_archived_wal": last_archived_wal,
+        "last_failed_wal": last_failed_wal,
+        "last_archived_time": last_archived_at,
+        "last_failed_time": last_failed_at,
+        "stats_reset": None,
+    }
+
+
 def _disk(free: int = _DISK_FREE, total: int = _DISK_TOTAL) -> DiskUsage:
     return DiskUsage(path="/fake", total_bytes=total, free_bytes=free)
+
+
+class _ArchiverSpy:
+    """Наблюдатель за пробой архивации: подставное состояние, память о сессии и о порядке.
+
+    Настоящее `pg_stat_archiver` читает живая половинка. Здесь важно другое: проба идёт **тем же
+    чтением, что и журнал**, и заканчивается раньше вставки. Состояние архивации, снятое после
+    собственной строки задачи, относилось бы не к тому моменту, который разбирает проверка.
+    """
+
+    def __init__(self, stat: ArchiverStat, *, calls: list[str]) -> None:
+        self.stat = stat
+        self.sessions: list[Session] = []
+        self._calls = calls
+
+    def __call__(self, session: Session) -> ArchiverStat:
+        self._calls.append("archiver")
+        self.sessions.append(session)
+        return self.stat
+
+
+def _archiver(
+    state: str = ARCHIVE_STATE_OK,
+    *,
+    archived: int = 12,
+    failed: int = 0,
+    last_archived_at: str | None = "2026-12-01T09:00:00+00:00",
+    last_failed_at: str | None = None,
+    last_failed_wal: str | None = None,
+    reason: str = "",
+) -> ArchiverStat:
+    """Подставное состояние архивации: строки вместо времени, целые вместо счётчиков."""
+    return ArchiverStat(
+        state=state,
+        archived_count=archived,
+        failed_count=failed,
+        last_archived_at=last_archived_at,
+        last_failed_at=last_failed_at,
+        last_failed_wal=last_failed_wal,
+        reason=reason,
+    )
 
 
 def _run(
@@ -198,11 +315,18 @@ def _run(
     disk: DiskUsage | None = None,
     app: str = "jobs",
     run_id: str = "r32-offline",
-) -> tuple[IntegrityOutcome, _AppendSpy, _ReaderSpy, list[str]]:
-    """Прогнать ежедневную задачу на подставном журнале; вернуть итог и наблюдателей."""
+    archiver: ArchiverStat | None = None,
+) -> tuple[IntegrityOutcome, _AppendSpy, _ReaderSpy, _ArchiverSpy, list[str]]:
+    """Прогнать ежедневную задачу на подставном журнале; вернуть итог и наблюдателей.
+
+    `archiver` подставляется вместо настоящего `pg_stat_archiver`: движок этой половинки
+    соединения не открывает, а реальная проба на намеренно недосягаемом адресе означала бы
+    психологический таймаут psycopg на каждого участника прогона (замер: 130.03 с, см. `_UNREACHABLE_DSN`).
+    """
     calls: list[str] = []
     appender = _AppendSpy()
     reader = _ReaderSpy(rows, calls=calls)
+    archiver_spy = _ArchiverSpy(archiver or _archiver(), calls=calls)
     monkeypatch.setattr(integrity, "append_audit_record", appender)
     engine = create_engine(sqlalchemy_url(_DSN))
     try:
@@ -211,12 +335,32 @@ def _run(
             app=app,
             rows_reader=reader,
             disk_reader=lambda _path: disk or _disk(),
+            archiver_reader=archiver_spy,
             moment=_T0,
             run_id=run_id,
         )
     finally:
         engine.dispose()
-    return outcome, appender, reader, calls
+    return outcome, appender, reader, archiver_spy, calls
+
+
+@pytest.fixture
+def json_logs() -> Iterator[Callable[[], list[dict[str, Any]]]]:
+    """Логи процесса в буфер тем же конвейером, что у боевого процесса (`packages/common/logging`).
+
+    Приёмник подменяется буфером, а не `caplog`: форматирует записи `structlog`, и «ушло ли в
+    вывод» зависело бы от порядка pytest-плагинов, а не от проверяемого уровня (`ADR-034`:
+    «повышенный уровень логирования» — это ровно то, что нельзя показать asserts-ом по коду).
+    """
+    stream = io.StringIO()
+    configure_logging("DEBUG", json_output=True, stream=stream)
+
+    def readout() -> list[dict[str, Any]]:
+        return [json.loads(line) for line in stream.getvalue().splitlines() if line.strip()]
+
+    yield readout
+    logging.getLogger().handlers.clear()
+    structlog.reset_defaults()
 
 
 # ─── вердикт прогона и его связь с ручной командой ──────────────────────────────────────────
@@ -234,14 +378,14 @@ def test_пустой_журнал_это_empty_а_не_отказ(monkeypatch: 
     `empty` отделён от `intact`: «проверили ноль строк» и «проверили сорок тысяч строк» — разные
     факты для человека, который читает журнал через полгода.
     """
-    outcome, appender, _reader, _calls = _run((), monkeypatch)
+    outcome, appender, _reader, _arch, _calls = _run((), monkeypatch)
     assert outcome.verdict == VERDICT_EMPTY
     assert len(appender.calls) == 1, "прогон пустого журнала обязан оставить строку о себе"
 
 
 def test_правка_содержимого_это_content_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
     journal = _reworded_all(4)
-    outcome, appender, _reader, _calls = _run(journal, monkeypatch)
+    outcome, appender, _reader, _arch, _calls = _run(journal, monkeypatch)
     assert outcome.verdict == VERDICT_FINDINGS
     details = appender.records[0].details
     assert details is not None
@@ -250,7 +394,7 @@ def test_правка_содержимого_это_content_mismatch(monkeypatch
 
 def test_вырез_строки_это_broken_link(monkeypatch: pytest.MonkeyPatch) -> None:
     journal = _cut_middle(4)
-    outcome, appender, _reader, _calls = _run(journal, monkeypatch)
+    outcome, appender, _reader, _arch, _calls = _run(journal, monkeypatch)
     assert outcome.verdict == VERDICT_FINDINGS
     details = appender.records[0].details
     assert details is not None
@@ -260,7 +404,7 @@ def test_вырез_строки_это_broken_link(monkeypatch: pytest.MonkeyPa
 def test_развилка_цепочки_это_duplicate_parent(monkeypatch: pytest.MonkeyPatch) -> None:
     journal = _chain(3)
     journal = [*journal, _forked(journal[1], row_id=9)]
-    outcome, appender, _reader, _calls = _run(journal, monkeypatch)
+    outcome, appender, _reader, _arch, _calls = _run(journal, monkeypatch)
     assert outcome.verdict == VERDICT_FINDINGS
     details = appender.records[0].details
     assert details is not None
@@ -273,7 +417,7 @@ def test_убранное_начало_цепочки_вердикт_не_мен
     report = verify_chain(tail, expect_genesis=True)
     assert not findings_of(report)
     assert verdict_of(report) == VERDICT_INTACT
-    _outcome, appender, _reader, _calls = _run(tail, monkeypatch)
+    _outcome, appender, _reader, _arch, _calls = _run(tail, monkeypatch)
     details = appender.records[0].details
     assert details is not None
     assert details["missing_prefix"] == 1, "пометка обязана быть видна в details"
@@ -325,7 +469,7 @@ def test_строка_проверки_имеет_имя_из_реестра_и_
     счётчик живых администраторов (гейт «не закрыть последнего администратора», `ADR-020` п. 6) и
     осталась бы неудаляемой. Идентичность проверки — в `action`, `entity` и `details`.
     """
-    _outcome, appender, _reader, _calls = _run(_chain(3), monkeypatch, run_id="r32-actor")
+    _outcome, appender, _reader, _arch, _calls = _run(_chain(3), monkeypatch, run_id="r32-actor")
     record = appender.records[0]
     assert record.action == CHECK_ACTION
     assert record.action in AUDIT_ACTIONS, "имя события вне закрытого реестра §8.7"
@@ -346,7 +490,7 @@ def test_в_деталях_счётчики_по_всем_четырём_код�
     Набор выводится из общих `FINDING_KINDS | INFORMATIONAL_KINDS`, поэтому новый код находки
     обязан появиться здесь сам, а не завестись пятым перечнем в задаче.
     """
-    _outcome, appender, _reader, _calls = _run(_chain(2), monkeypatch)
+    _outcome, appender, _reader, _arch, _calls = _run(_chain(2), monkeypatch)
     details = appender.records[0].details
     assert details is not None
     kinds: set[str] = {str(kind) for kind in FINDING_KINDS | INFORMATIONAL_KINDS}
@@ -363,8 +507,8 @@ def test_строка_пишется_и_при_находке_и_при_чист
     Счётчик прогонов читается числом строк `integrity.audit_chain` за период, поэтому и чистый
     прогон обязан оставлять строку.
     """
-    clean, appender_clean, _reader, _calls = _run(_chain(3), monkeypatch)
-    bad, appender_bad, _reader2, _calls2 = _run(_cut_middle(3), monkeypatch)
+    clean, appender_clean, _reader, _arch, _calls = _run(_chain(3), monkeypatch)
+    bad, appender_bad, _reader2, _arch, _calls2 = _run(_cut_middle(3), monkeypatch)
     assert clean.verdict == VERDICT_INTACT
     assert len(appender_clean.calls) == 1
     assert bad.verdict == VERDICT_FINDINGS
@@ -380,7 +524,7 @@ def test_список_строк_находок_ограничен_а_счётч
     строк уже не помещаются.
     """
     journal = _reworded_all(MAX_ISSUE_ROWS + 10)
-    _outcome, appender, _reader, _calls = _run(journal, monkeypatch)
+    _outcome, appender, _reader, _arch, _calls = _run(journal, monkeypatch)
     details = appender.records[0].details
     assert details is not None
     assert details["content_mismatch"] == MAX_ISSUE_ROWS + 10
@@ -395,8 +539,15 @@ def test_чтение_заканчивается_до_вставки_строк�
     вставка идёт **другой** сессией: та же сессия отдала бы атрибуты из identity map (замер первого
     красного прогона `CI 45163930282`).
     """
-    _outcome, appender, reader, calls = _run(_chain(3), monkeypatch)
-    assert calls == ["read"], "чтение обязано произойти ровно один раз и до вставки"
+    _outcome, appender, reader, archiver_spy, calls = _run(_chain(3), monkeypatch)
+    assert calls == ["read", "archiver"], (
+        "оба чтения обязаны произойти ровно по одному разу и до вставки: и журнал, и состояние "
+        "архивации снимаются до того, как задача допишет свою строку"
+    )
+    assert archiver_spy.sessions[0] is reader.sessions[0], (
+        "проба архивации обязана идти тем же чтением, что и журнал: второй снимок позже был бы "
+        "про другой момент"
+    )
     assert appender.calls[0][0] is not reader.sessions[0]
 
 
@@ -492,11 +643,16 @@ def test_итог_прогона_описывает_вердикт_и_место
     нарушением цепочки, а `missing_prefix` находкой вердикта не является (`ADR-025` п. 7).
     """
     report = verify_chain(_chain(5), expect_genesis=True)
+    disk = _disk(free=1_200, total=10_000)
     outcome = IntegrityOutcome(
         verdict=verdict_of(report),
         report=report,
-        disk=_disk(free=1_200, total=10_000),
-        record=build_check_record(report, _disk(), at=_T0, run_id="r32-summary"),
+        disk=disk,
+        archiver=_archiver(),
+        ceiling_state=CEILING_WARN,
+        record=build_check_record(
+            report, disk, _archiver(), CEILING_WARN, at=_T0, run_id="r32-summary"
+        ),
         journal_row_id=777,
     )
     summary = outcome.summary()
@@ -504,6 +660,7 @@ def test_итог_прогона_описывает_вердикт_и_место
     assert "строк 5" in summary
     assert "12% свободно" in summary
     assert DISK_WARN in summary
+    assert "архивация WAL" in summary, "в job_done архивация обязана читаться как отдельный факт"
     assert "строка журнала: 777" in summary
 
 
@@ -530,6 +687,186 @@ def test_детали_прогона_проходят_политики_журн�
             entity=ENTITY_AUDIT_LOG,
             details={"check": CHECK_NAME, "db_url": "postgresql://tbot:example@localhost/db"},
         )
+
+
+# ─── архивация WAL: «ломается сейчас» и потолок носителя (§14.10, `ADR-034`) ──────────────
+
+
+@pytest.mark.parametrize(
+    ("row", "ожидаемое_состояние"),
+    [
+        (_archiver_row(archived=5, failed=0, last_archived_at=_T0), ARCHIVE_STATE_OK),
+        (
+            _archiver_row(
+                archived=5,
+                failed=2,
+                last_archived_at=_T0 + timedelta(hours=1),
+                last_failed_at=_T0,
+            ),
+            ARCHIVE_STATE_OK,
+        ),
+        (
+            _archiver_row(
+                archived=5,
+                failed=2,
+                last_archived_at=_T0,
+                last_failed_at=_T0 + timedelta(hours=1),
+            ),
+            ARCHIVE_STATE_BROKEN,
+        ),
+        (
+            _archiver_row(archived=0, failed=1, last_failed_at=_T0),
+            ARCHIVE_STATE_BROKEN,
+        ),
+        (_archiver_row(), ARCHIVE_STATE_IDLE),
+        (None, ARCHIVE_STATE_UNAVAILABLE),
+    ],
+    ids=[
+        "архивирует_без_сбоев",
+        "сбой_перекрыт_более_поздним_успехом",
+        "сбой_новее_успеха",
+        "сбоев_успехов_нет_вообще_но_есть_неудача",
+        "ни_одной_попытки",
+        "пустой_набор",
+    ],
+)
+def test_состояние_архивации_определяется_парой_времени(
+    row: Mapping[str, Any] | None, ожидаемое_состояние: str
+) -> None:
+    """Ярусы `pg_stat_archiver` замкнуты и считаются по паре `last_failed_time`/`last_archived_time`.
+
+    Счётчик `failed_count` не сбрасывается успехом (`ADR-029` п. 22, замер стенда: три неудачи на
+    первом сегменте, дальше — успехи). Значит «в счётчике есть единица» не равно «ломается сейчас»,
+    и ежедневная проверка на таком признаке стала бы красной навсегда — а постоянный ложный крик
+    равен отключённому алерту. И наоборот: сбой без единого успеха — это отказ, а не «просто тихо».
+    """
+    session = cast("Session", _FakeArchiverSession(row))
+    stat = read_archiver_stat(session)
+    assert stat.state == ожидаемое_состояние
+    assert stat.broken == (ожидаемое_состояние == ARCHIVE_STATE_BROKEN)
+
+
+def test_отказ_чтения_pg_stat_archiver_не_делает_прогон_зелёным() -> None:
+    """Нет прав на представление — состояние `unavailable` с причиной, а не «всё хорошо».
+
+    Зелёный ответ о том, чего задача не видела, был бы худшим из возможных: оператор решил бы,
+    что архивация проверена.
+    """
+    session = cast("Session", _FakeArchiverSession(None, fail=True))
+    stat = read_archiver_stat(session)
+    assert stat.state == ARCHIVE_STATE_UNAVAILABLE
+    assert stat.reason, "причина отказа — часть ответа"
+    assert "не читается" in stat.state_verdict()
+
+
+def test_прогон_со_сломанной_архивацией_виден_в_деталях_и_в_логе(
+    monkeypatch: pytest.MonkeyPatch, json_logs: Callable[[], list[dict[str, Any]]]
+) -> None:
+    """Находка архивации — machine-поля в `details` и `error` в журнале процесса.
+
+    Имя события в закрытом реестре §8.7 для этого не заводилось (`ADR-028` п. 3): строка одна,
+    `integrity.audit_chain`, и вся разница — в полях и в уровне. Проверка читает вывод боевым
+    конвейером логов, а не внутренним вызовом: именно текст в stdout видит человек и парсер.
+    """
+    stat = _archiver(
+        ARCHIVE_STATE_BROKEN,
+        archived=7,
+        failed=3,
+        last_archived_at="2026-12-01T08:00:00+00:00",
+        last_failed_at="2026-12-01T09:00:00+00:00",
+        last_failed_wal="0000000100000000000000AB",
+    )
+    outcome, appender, _reader, _arch, _calls = _run(
+        _chain(3), monkeypatch, archiver=stat, run_id="r34-broken"
+    )
+    details = appender.records[0].details
+    assert details is not None
+    assert details["wal_archiving_state"] == ARCHIVE_STATE_BROKEN
+    assert details["wal_archiving_archived_count"] == 7
+    assert details["wal_archiving_failed_count"] == 3
+    assert details["wal_archiving_last_failed_wal"] == "0000000100000000000000AB"
+    assert details["wal_archiving_last_failed_at"] == "2026-12-01T09:00:00+00:00"
+    assert details["wal_ceiling_state"] == CEILING_WARN, "подставное место — 60 % от 100 000 байт"
+    assert details["wal_ceiling_bytes"] == WAL_CEILING_BYTES
+    assert "ломается сейчас" in outcome.summary()
+
+    events = json_logs()
+    broken = [event for event in events if event["event"] == "integrity_wal_archiving_broken"]
+    assert broken, f"запись про сломанную архивацию не появилась: {events}"
+    assert broken[0]["level"] == "error", "уровень обязан быть повышен, а не info"
+    assert broken[0]["run_id"] == "r34-broken"
+
+
+def test_тихая_архивация_не_пишет_error(
+    monkeypatch: pytest.MonkeyPatch, json_logs: Callable[[], list[dict[str, Any]]]
+) -> None:
+    """Работающая архивация не создаёт записей об отказе: проверка не должна кричать вхолостую."""
+    _outcome, _appender, _reader, _arch, _calls = _run(
+        _chain(3), monkeypatch, archiver=_archiver(ARCHIVE_STATE_OK), run_id="r34-ok"
+    )
+    events = json_logs()
+    assert not [event for event in events if event["level"] == "error"]
+    assert any(event["event"] == "integrity_check" for event in events)
+
+
+@pytest.mark.parametrize(
+    ("free", "total", "ожидаемый_ярус"),
+    [
+        (30 * 1024**3, 100 * 1024**3, CEILING_OK),
+        (WAL_CEILING_BYTES, 100 * 1024**3, CEILING_OK),
+        (WAL_CEILING_BYTES - 1, 100 * 1024**3, CEILING_WARN),
+        (19 * 1024**3, 100 * 1024**3, CEILING_WARN),
+        (7 * 1024**3, 100 * 1024**3, CEILING_CRIT),
+    ],
+    ids=["много_места", "ровно_потолок", "чуть_меньше_потолка", "19_ГиБ", "ниже_8_процентов"],
+)
+def test_ярус_потолка_носителя_граница_меньше_или_процент_порог(
+    free: int, total: int, ожидаемый_ярус: str
+) -> None:
+    """Потолок 20 ГиБ обязан целиком помещаться в свободное место; порог — строгое «меньше».
+
+    Пока свободного места не меньше всего потолка, `CAP_EXCEEDED` у ретенции наступает раньше, чем
+    раздел исчерпан, и у оператора есть запас. Как только перестало помещаться — предупреждение
+    появляется раньше отказа ретенции, а не после него. Отдельной проверкой держится, что `crit`
+    (§12.4, 8 %) старший ярус: он не «перекрывается» предупреждением о потолке.
+    """
+    disk = DiskUsage(path="/fake", total_bytes=total, free_bytes=free)
+    assert wal_ceiling_state(disk) == ожидаемый_ярус
+
+
+def test_потолок_носителя_это_двадцать_гиб_из_adr_002() -> None:
+    """Константа потолка — та же величина, что у носителя копий (§14.10, `ADR-002` п. 4).
+
+    Число живёт в задаче, а не спрашивается у носителя: файлы носителя процесс `jobs` видит только
+    через свободное место раздела (§14.10: право «читать каталог копий» задаче не выдаётся).
+    """
+    assert WAL_CEILING_BYTES == 20 * 1024**3
+
+
+def test_недоступная_статистика_не_меняет_вердикт_цепочки(
+    monkeypatch: pytest.MonkeyPatch, json_logs: Callable[[], list[dict[str, Any]]]
+) -> None:
+    """Проба архивации не имеет права превращать ежедневную проверку в отказ или в находку.
+
+    Разбор цепочки и вердикт прогона остаются теми же: архивация — отдельный сигнал, у него свой
+    уровень в логе и своё поле в `details`. Иначе отказ представления (роль без прав) выглядел бы
+    как «цепочка нарушена», то есть как подделка журнала.
+    """
+    _outcome, appender, _reader, _arch, _calls = _run(
+        _chain(3),
+        monkeypatch,
+        archiver=_archiver(ARCHIVE_STATE_UNAVAILABLE, archived=0, failed=0, reason="нет прав"),
+        run_id="r34-unavailable",
+    )
+    details = appender.records[0].details
+    assert details is not None
+    assert details["verdict"] == VERDICT_INTACT
+    assert details["wal_archiving_state"] == ARCHIVE_STATE_UNAVAILABLE
+    events = json_logs()
+    warning = [event for event in events if event["event"] == "integrity_wal_archiving_unavailable"]
+    assert warning
+    assert warning[0]["level"] == "warning"
+    assert not [event for event in events if event["level"] == "error"]
 
 
 def test_тип_читателя_строк_совпадает_с_общим_читателем() -> None:

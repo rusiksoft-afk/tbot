@@ -23,6 +23,17 @@
   метрика и уровень логирования. Внутри контейнера `jobs` корень смонтирован read-only поверх
   диска ВМ, и `statvfs` отдаёт статистику этого диска: цифры описывают машину, а не «слои
   контейнера»;
+* **архивация WAL** — `pg_stat_archiver` (§14.10, `ADR-034`). Проба отвечает на вопрос «ломается
+  ли архивация **сейчас**», которого нет ни у одной проверки содержимого: `ADR-029` п. 22 читает
+  `last_failed_wal` при снятии дампа, и это верно, но поздно — дамп снимают раз в сутки, а
+  архивация падает в момент записи сегмента. Незакрытым сбой считается по паре времён
+  (`last_failed_time > last_archived_time`), а не по счётчику `failed_count`: счётчик не
+  сбрасывается успехом, и «было один раз, потом три месяца исправно» выглядело бы поломкой.
+  Отдельного имени события в закрытом реестре §8.7 не заводилось (`ADR-026`, `ADR-028`) — след
+  лежит в `details` строки `integrity.audit_chain` и в уровне логирования. Роль `tbot_app` читает
+  `pg_stat_archiver` без особых прав (в отличие от `pg_ls_waldir()`, которой нужен `pg_monitor`:
+  `ADR-029` п. 22), а каталог `/var/backups/tbot` задаче не монтируется: право на файлы носителя
+  держит хозяйский порядок (`TZ` §14.10, `ADR-005`);
 * **строка о прогоне пишется при каждом запуске**, а не только при находке (решение заказчика от
   2026-11-23, ask `e98befe2-db98-499b-9307-4094e5114e75`). Иначе «проверка не запускалась»
   неотличима от «цепочка целая» — ровно ту опасность называет `ADR-025` п. 7. Вердикт лежит в
@@ -34,6 +45,11 @@
 сломанный чекер не должен выглядеть как корректный журнал. Находка цепочки при этом провалом
 задачи не считается: задача исполнена, её результат — «цепочка нарушена», и он виден в
 `integrity.audit_chain` и в тексте `job_done`.
+
+Третья пара чисел — потолок носителя и свободное место (`ADR-034`): ретенция отвечает кодом 3,
+когда сумма копий превышает 20 ГиБ, но это видно только там, где лежат файлы. Задача проверяет
+отношение, доступное изнутри контейнера: если свободного места меньше всего потолка, ретенция
+перестаёт быть защитой раздела, и сигнал появляется раньше, чем раздел исчерпан.
 """
 
 from __future__ import annotations
@@ -45,7 +61,8 @@ from datetime import datetime
 from typing import Final
 from uuid import uuid4
 
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from packages.common import metrics
@@ -95,6 +112,36 @@ DISK_OK: Final = "ok"
 DISK_WARN: Final = "warn"
 DISK_CRIT: Final = "crit"
 
+#: Состояния архивации WAL (`pg_stat_archiver`, `ADR-034`). `broken` — незакрытый сбой:
+#: последний сбой архивации новее последнего успешного архивирования. `idle` — ни одной попытки:
+#: архивация не активна или база поднята только что; это не поломка, но и не «работает».
+#: `unavailable` — представление не прочитано (прав не хватило, представление недоступно, база
+#: не отвечает): зелёного ответа о том, чего не видно, задача не выдаёт, а причина — в `reason`.
+ARCHIVE_STATE_OK: Final = "ok"
+ARCHIVE_STATE_BROKEN: Final = "broken"
+ARCHIVE_STATE_IDLE: Final = "idle"
+ARCHIVE_STATE_UNAVAILABLE: Final = "unavailable"
+
+#: Запрос к `pg_stat_archiver` одним оператором. Набор колонок согласован с предпосылками дампа
+#: (`ADR-029` п. 22): ежедневная задача и `backup.sh --check` обязаны видеть одни и те же числа,
+#: иначе на одной площадке проверка сказала бы «работает», а снятие копии — «ломается».
+ARCHIVER_SQL: Final = (
+    "SELECT archived_count, failed_count, last_archived_wal, last_failed_wal, "
+    "last_archived_time, last_failed_time, stats_reset FROM pg_stat_archiver"
+)
+
+#: Потолок носителя копий (§14.10, `ADR-002` п. 4) — 20 ГиБ. Число здесь нужно не для того, чтобы
+#: считать файлы (их задача не видит и не имеет права видеть), а чтобы проверить отношение
+#: «свободное место меньше всего потолка»: с этого момента ретенция перестаёт быть защитой
+#: раздела, и сигнал появляется раньше `CAP_EXCEEDED`.
+WAL_CEILING_BYTES: Final = 20 * 1024**3
+
+#: Ярусы потолка. Те же слова, что у свободного места §12.4: `crit` — уже порог §12.4,
+#: `warn` — потолок целиком не помещается в свободное место.
+CEILING_OK: Final = DISK_OK
+CEILING_WARN: Final = DISK_WARN
+CEILING_CRIT: Final = DISK_CRIT
+
 #: Что измеряется из свободного места: корень файловой системы процесса. В составе это
 #: оверлейный слой поверх диска ВМ, поэтому цифра описывает диск машины (§12.4, `ADR-002`).
 DISK_PATH: Final = "/"
@@ -112,12 +159,21 @@ MAX_ISSUE_ROWS: Final = 20
 _KIND_ORDER: Final[tuple[IssueKind, ...]] = tuple(sorted(FINDING_KINDS | INFORMATIONAL_KINDS))
 
 RowsReader = Callable[[Session], Sequence[StoredRecord]]
+ArchiverReader = Callable[[Session], "ArchiverStat"]
 
 #: Явный список того, что модуль отдаёт наружу. Он нужен не ради `import *`: при `strict` mypy
 #: не считает молча импортированное имя экспортом модуля, а оффлайновая проверка сверяет,
 #: что задача вызывает **общий** протокол добавления записи и общий читатель журнала
 #: (`packages.storage.audit_store`), а не завела копию порядка «замок → хвост → вставка».
 __all__ = [
+    "ARCHIVER_SQL",
+    "ARCHIVE_STATE_BROKEN",
+    "ARCHIVE_STATE_IDLE",
+    "ARCHIVE_STATE_OK",
+    "ARCHIVE_STATE_UNAVAILABLE",
+    "CEILING_CRIT",
+    "CEILING_OK",
+    "CEILING_WARN",
     "CHECK_ACTION",
     "CHECK_NAME",
     "DISK_CRIT",
@@ -131,16 +187,21 @@ __all__ = [
     "VERDICT_EMPTY",
     "VERDICT_FINDINGS",
     "VERDICT_INTACT",
+    "WAL_CEILING_BYTES",
+    "ArchiverReader",
+    "ArchiverStat",
     "DiskUsage",
     "IntegrityOutcome",
     "RowsReader",
     "append_audit_record",
     "build_check_record",
     "publish_disk_usage",
+    "read_archiver_stat",
     "read_audit_journal",
     "read_disk_usage",
     "run_integrity_check",
     "verdict_of",
+    "wal_ceiling_state",
 ]
 
 
@@ -184,6 +245,180 @@ def read_disk_usage(path: str = DISK_PATH) -> DiskUsage:
     return DiskUsage(path=path, total_bytes=int(usage.total), free_bytes=int(usage.free))
 
 
+@dataclass(frozen=True)
+class ArchiverStat:
+    """Состояние архивации WAL по `pg_stat_archiver`.
+
+    Поля — ровно колонки представления, целые и строки: целое отдаётся целым, время — строкой
+    ISO. В `details` строки журнала это обязательное требование политики
+    `packages/identity/audit.py`: нецелое число вернулось бы из `jsonb` другой строкой, и
+    канонический JSON перестал бы совпадать с отхэшированным материалом, а время уехало бы
+    в журнал как объект, который JSON не описывает.
+
+    `reason` заполняется только при `unavailable`: «почему не видно» — часть ответа, иначе
+    зелёный вердикт неотличим от «мы не смотрели».
+    """
+
+    state: str
+    archived_count: int | None = None
+    failed_count: int | None = None
+    last_archived_at: str | None = None
+    last_failed_at: str | None = None
+    last_archived_wal: str | None = None
+    last_failed_wal: str | None = None
+    stats_reset_at: str | None = None
+    reason: str = ""
+
+    @property
+    def broken(self) -> bool:
+        """Незакрытый сбой архивации — то, из-за чего глубина отката не растёт."""
+        return self.state == ARCHIVE_STATE_BROKEN
+
+    def state_verdict(self) -> str:
+        """Короткая человеческая формулировка состояния архивации.
+
+        Короткая, потому что `details` — machine-набор («идентификаторы, коды и целые
+        счётчики», политики `packages/identity/audit.py`), и человек читает строку журнала
+        глазами, а разбирает её проба. Полный текст собирает `verdict()`: он живёт в логе
+        процесса и в `job_done`, где длина не мешает.
+        """
+        return {
+            ARCHIVE_STATE_OK: "архивация WAL работает: незакрытых сбоев нет",
+            ARCHIVE_STATE_BROKEN: (
+                "архивация WAL ломается сейчас: последний сбой новее последней удачной "
+                "архивации, глубина отката не растёт (`ADR-029` п. 22)"
+            ),
+            ARCHIVE_STATE_IDLE: (
+                "архивация WAL не выполнялась ни разу: архив не активен или база поднята "
+                "только что — про RPO `TZ` §4.13 это ничего не утверждает"
+            ),
+            ARCHIVE_STATE_UNAVAILABLE: (
+                f"статистика архивации недоступна: {self.reason or 'причина не известна'}"
+            ),
+        }[self.state]
+
+    def ceiling_verdict(self, ceiling_state: str) -> str:
+        """Короткая формулировка яруса потолка носителя."""
+        return {
+            CEILING_OK: f", свободное место вмещает потолок носителя ({WAL_CEILING_BYTES} байт)",
+            CEILING_WARN: (
+                f", свободного места меньше потолка носителя ({WAL_CEILING_BYTES} байт): ретенция "
+                "перестаёт быть защитой раздела"
+            ),
+            CEILING_CRIT: ", свободное место ниже порога 8 % (`TZ` §12.4)",
+        }[ceiling_state]
+
+    def verdict(self, ceiling_state: str) -> str:
+        """Полная строка для лога и `job_done`: состояние архивации плюс ярус потолка.
+
+        В `details` этот текст не попадает — machine-поля и две короткие формулировки.
+        """
+        return self.state_verdict() + self.ceiling_verdict(ceiling_state)
+
+
+def _iso(moment: object) -> str | None:
+    """Время из представления — строкой ISO или `None`.
+
+    `None` отличим от нуля и от пустой строки: «сбоев не было вообще» и «сбой был в эпоху
+    нулевого времени» — разные ответы, и смешивать их нельзя.
+    """
+    if moment is None:
+        return None
+    if isinstance(moment, datetime):
+        return moment.isoformat()
+    return str(moment)
+
+
+def _name(value: object) -> str | None:
+    """Имя сегмента из представления — строкой или `None` (`NULL` — «такого события не было»).
+
+    Имя сегмента — не секрет: это имя файла WAL, и `ADR-029` п. 22 печатает `last_failed_wal`
+    в предпосылках дампа ровно так же (`ADR-029` п. 22).
+    """
+    if value is None:
+        return None
+    return str(value)
+
+
+def _as_int(value: object) -> int:
+    """Счётчик из представления — целым; `NULL` трактуется как ноль попыток.
+
+    Колонки `pg_stat_*` типизованы в каталоге сервера, а не в драйвере, поэтому значение приходит
+    как «что угодно»; пересчёт идёт через строку: прямого преобразования времени или `None` в целое
+    не существует, а молча превратить странное значение в ноль — значит потерять сбой архивации.
+    """
+    if value is None:
+        return 0
+    return int(str(value))
+
+
+def read_archiver_stat(session: Session) -> ArchiverStat:
+    """Прочитать `pg_stat_archiver` тем же соединением, что читает журнал.
+
+    Незакрытым сбой считается по паре времён, а не по `failed_count` (`ADR-029` п. 22): счётчик
+    не сбрасывается успехом, и единичный сбой месячной давности выглядел бы поломкой, из-за
+    которой ежедневная проверка стала бы кричать постоянно — а постоянный ложный крик равен
+    отключённому алерту.
+
+    Отказ чтения (роли не дали прав, представление недоступно) — не прогон «с зелёным вердиктом»:
+    возвращается состояние `unavailable` с причиной, и задача пишет об этом отдельно.
+    """
+    try:
+        row = session.execute(text(ARCHIVER_SQL)).mappings().first()
+    except SQLAlchemyError as error:
+        # Класс исключения, а не его текст: сообщение SQLAlchemy способно содержать строку
+        # соединения, а журналы прогонов — публичная поверхность (`ADR-019`). Состояние логирует
+        # `_log_outcome` ровно один раз: одно и то же по смыслу событие не должно появляться в
+        # двух местах с разными именами, иначе проба по имени события разойдётся с полем `details`.
+        return ArchiverStat(
+            state=ARCHIVE_STATE_UNAVAILABLE,
+            reason=f"pg_stat_archiver не читается: {type(error).__name__}",
+        )
+    if row is None:
+        return ArchiverStat(
+            state=ARCHIVE_STATE_UNAVAILABLE,
+            reason="pg_stat_archiver вернула пустой набор",
+        )
+
+    archived = _as_int(row["archived_count"])
+    failed = _as_int(row["failed_count"])
+    last_archived = row["last_archived_time"]
+    last_failed = row["last_failed_time"]
+
+    if last_failed is not None and (last_archived is None or last_failed > last_archived):
+        state = ARCHIVE_STATE_BROKEN
+    elif archived == 0 and failed == 0:
+        state = ARCHIVE_STATE_IDLE
+    else:
+        state = ARCHIVE_STATE_OK
+
+    return ArchiverStat(
+        state=state,
+        archived_count=archived,
+        failed_count=failed,
+        last_archived_at=_iso(last_archived),
+        last_failed_at=_iso(last_failed),
+        last_archived_wal=_name(row["last_archived_wal"]),
+        last_failed_wal=_name(row["last_failed_wal"]),
+        stats_reset_at=_iso(row["stats_reset"]),
+    )
+
+
+def wal_ceiling_state(disk: DiskUsage) -> str:
+    """Ярус потолка носителя по свободному месту (§14.10, `ADR-034`).
+
+    Задача не считает файлы носителя — права на него хозяйские (`ADR-005`), и mount каталога
+    копий процессу `jobs` не выдавался (§14.10 прямо перечисляет право «не выдаётся» как
+    ожидаемое). Проверяется отношение, доступное изнутри контейнера: если свободного места меньше
+    всего разрешённого потолка, `CAP_EXCEEDED` наступит раньше, чем раздел исчерпан.
+    """
+    if disk.free_percent < DISK_CRIT_PERCENT:
+        return CEILING_CRIT
+    if disk.free_bytes < WAL_CEILING_BYTES:
+        return CEILING_WARN
+    return CEILING_OK
+
+
 def publish_disk_usage(app: str, disk: DiskUsage) -> None:
     """Выложить замер в метрики §12.4.
 
@@ -211,6 +446,8 @@ def verdict_of(report: ChainReport) -> str:
 def build_check_record(
     report: ChainReport,
     disk: DiskUsage,
+    archiver: ArchiverStat,
+    ceiling_state: str,
     *,
     at: datetime,
     run_id: str,
@@ -244,6 +481,21 @@ def build_check_record(
         "disk_total_bytes": disk.total_bytes,
         "disk_free_percent": disk.free_percent,
         "disk_state": disk.severity,
+        # Проба архивации WAL (`ADR-034`): состояние, счётчики и время последнего сбоя. Имена
+        # ключей не должны совпасть с запрещёнными подстроками политик журнала (§8.7) — «wal_...»
+        # к ним не относится, и проверка `details` это сторожит.
+        "wal_archiving_state": archiver.state,
+        "wal_archiving_last_archived_wal": archiver.last_archived_wal,
+        "wal_archiving_stats_reset_at": archiver.stats_reset_at,
+        "wal_archiving_archived_count": archiver.archived_count,
+        "wal_archiving_failed_count": archiver.failed_count,
+        "wal_archiving_last_archived_at": archiver.last_archived_at,
+        "wal_archiving_last_failed_at": archiver.last_failed_at,
+        "wal_archiving_last_failed_wal": archiver.last_failed_wal,
+        "wal_archiving_state_reason": archiver.reason,
+        "wal_ceiling_state": ceiling_state,
+        "wal_ceiling_bytes": WAL_CEILING_BYTES,
+        "wal_ceiling_free_bytes": disk.free_bytes,
     }
     for kind in _KIND_ORDER:
         details[str(kind)] = counts.get(kind, 0)
@@ -263,6 +515,8 @@ class IntegrityOutcome:
     verdict: str
     report: ChainReport
     disk: DiskUsage
+    archiver: ArchiverStat
+    ceiling_state: str
     record: AuditRecord
     journal_row_id: int
 
@@ -287,6 +541,7 @@ class IntegrityOutcome:
             f"место: {self.disk.free_percent}% свободно "
             f"({self.disk.free_bytes} из {self.disk.total_bytes} байт, {self.disk.severity})"
         )
+        parts.append(f"архивация WAL: {self.archiver.verdict(self.ceiling_state)}")
         parts.append(f"строка журнала: {self.journal_row_id}")
         return "; ".join(parts)
 
@@ -308,6 +563,8 @@ def _log_outcome(outcome: IntegrityOutcome, run_id: str) -> None:
         "notes": len(informational_of(outcome.report)),
         "disk_free_percent": outcome.disk.free_percent,
         "disk_state": outcome.disk.severity,
+        "wal_archiving_state": outcome.archiver.state,
+        "wal_ceiling_state": outcome.ceiling_state,
         "journal_row_id": outcome.journal_row_id,
     }
     if outcome.verdict == VERDICT_FINDINGS:
@@ -319,6 +576,20 @@ def _log_outcome(outcome: IntegrityOutcome, run_id: str) -> None:
         log.error("integrity_disk_low", threshold_percent=DISK_CRIT_PERCENT, **fields)
     elif outcome.disk.severity == DISK_WARN:
         log.warning("integrity_disk_low", threshold_percent=DISK_WARN_PERCENT, **fields)
+    # Архивация WAL: повышенный уровень без исключения — задача исполнилась, её результат
+    # «архивация ломается». Это ровно тот случай, который `ADR-029` п. 22 называет отказом
+    # предпосылок дампа: Postgres копит WAL в `PGDATA`, и раздел кончится раньше, чем RPO:
+    # копии продолжают появляться, а глубина отката за них не растёт.
+    if outcome.archiver.broken:
+        log.error(
+            "integrity_wal_archiving_broken", failed_count=outcome.archiver.failed_count, **fields
+        )
+    elif outcome.archiver.state == ARCHIVE_STATE_UNAVAILABLE:
+        log.warning("integrity_wal_archiving_unavailable", reason=outcome.archiver.reason, **fields)
+    if outcome.ceiling_state == CEILING_CRIT:
+        log.error("integrity_wal_ceiling", ceiling_bytes=WAL_CEILING_BYTES, **fields)
+    elif outcome.ceiling_state == CEILING_WARN:
+        log.warning("integrity_wal_ceiling", ceiling_bytes=WAL_CEILING_BYTES, **fields)
 
 
 def run_integrity_check(
@@ -327,12 +598,13 @@ def run_integrity_check(
     app: str,
     rows_reader: RowsReader = read_audit_journal,
     disk_reader: Callable[[str], DiskUsage] = read_disk_usage,
+    archiver_reader: ArchiverReader = read_archiver_stat,
     moment: datetime | None = None,
     run_id: str | None = None,
 ) -> IntegrityOutcome:
     """Один прогон: разбор цепочки, замер места, строка `integrity.audit_chain`.
 
-    `rows_reader` и `disk_reader` — швы оффлайновой половинки (`tests/integration/
+    `rows_reader`, `disk_reader` и `archiver_reader` — швы оффлайновой половинки (`tests/integration/
     test_jobs_integrity.py`): коды вердикта, набор `details` и порядок «чтение → запись»
     проверяются без базы, а живая половинка (`tests/integration/test_jobs_integrity_db.py`)
     проверяет то, чего память не показывает: пересчёт по `jsonb` и `INET`, привязку строки
@@ -349,12 +621,17 @@ def run_integrity_check(
 
     with Session(engine) as reader:
         records = list(rows_reader(reader))
+        # Архивация WAL читается тем же чтением, что и журнал: и там, и там нужен снимок «до
+        # любой нашей записи», а второе соединение на той же сессии вернуло бы состояние,
+        # которое могло измениться между нашими же запросами.
+        archiver = archiver_reader(reader)
     report = verify_chain(records, expect_genesis=True)
 
     disk = disk_reader(DISK_PATH)
     publish_disk_usage(app, disk)
+    ceiling_state = wal_ceiling_state(disk)
 
-    record = build_check_record(report, disk, at=at, run_id=marker)
+    record = build_check_record(report, disk, archiver, ceiling_state, at=at, run_id=marker)
 
     with Session(engine) as writer:
         journal_row_id = append_audit_record(writer, record)
@@ -364,6 +641,8 @@ def run_integrity_check(
         verdict=verdict_of(report),
         report=report,
         disk=disk,
+        archiver=archiver,
+        ceiling_state=ceiling_state,
         record=record,
         journal_row_id=journal_row_id,
     )
