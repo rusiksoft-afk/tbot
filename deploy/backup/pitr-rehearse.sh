@@ -393,6 +393,28 @@ if [ -z "$START_WAL" ] || [ -z "$STOP_WAL" ] || [ -z "$SYSTEM_ID" ]; then
     exit 3
 fi
 
+# Требования источника к размерам кластера (`ADR-029` п. 32). Postgres сверяет эти параметры при
+# восстановлении и отказывает, если кластер, который поднимается, меньше источника: `FATAL: recovery
+# aborted because of insufficient parameter settings` и `DETAIL: max_connections = 40 is a lower
+# setting than on the primary server, where its value was 60` (замер CI `46561445953` — временный
+# кластер жил своими значениями и умер, не доиграв ни одной записи после цели). Значения берутся из
+# манифеста копии: иного источника у офлайн-восстановления нет — `config_file` базы примонтирован вне
+# каталога данных и в копию не попадает, а на площадке он повышается отдельным файлом override,
+# которого в репозитории нет.
+RECOVERY_ARGS=()
+RECOVERY_SUMMARY=""
+for guc in max_connections superuser_reserved_connections max_worker_processes max_wal_senders max_prepared_transactions max_locks_per_transaction; do
+    guc_value=$(printf '%s\n' "$FACTS_TSV" | awk -F'\t' -v name="$guc" '$1 == name {print $2}')
+    case "$guc_value" in
+        "" | *[!0-9]*)
+            echo "не готово: в манифесте $META_FILE нет recovery-параметра $guc — временный кластер может оказаться меньше источника, и Postgres оборвёт восстановление (ADR-029 п. 32)" >&2
+            exit 3
+            ;;
+    esac
+    RECOVERY_ARGS+=(-c "$guc=$guc_value")
+    RECOVERY_SUMMARY="$RECOVERY_SUMMARY $guc=$guc_value"
+done
+
 # Архив обязан покрывать копию: ровно этот прогон и ловит случай, когда ретенция WAL срезала
 # диапазон, нужный оставшейся копии (или когда сегменты не дошли до носителя). Проверка — по
 # наличию двух границ, а не по «сколько файлов в каталоге».
@@ -434,6 +456,7 @@ if [ ! -r "$TBOT_BACKUP_KEY_FILE" ]; then
 fi
 
 note "временный кластер: $IMAGE, каталог данных на tmpfs (${TBOT_PITR_TMPFS_SIZE}), сети нет, цель ${TARGET_TIME:-конец архива}"
+note "требования источника к размерам кластера (из манифеста копии):$RECOVERY_SUMMARY"
 
 # `--entrypoint sleep` — намеренно: штатный вход образа запускает `initdb` для пустого каталога, а
 # нам нужен обратный порядок (сначала tar из копии, потом `postgres`). `--user 999:999` — uid/gid
@@ -523,7 +546,9 @@ PG_ARGS=(
     -c "hba_file=$TBOT_PITR_PGDATA/rehearsal_pg_hba.conf"
     -c 'restore_command=bash /etc/postgresql/wal-restore-command.sh %f %p'
     -c 'recovery_target_action=promote'
-    -c 'max_connections=40'
+    # Размеры кластера — те, что были у источника (см. выше): Postgres требует «не меньше», а не
+    # «как удобно прогону».
+    "${RECOVERY_ARGS[@]}"
 )
 # Путь архива и файл ключа уходят окружением процесса `postgres`, а не параметром `-c`: Postgres не
 # принимает незнакомые имена конфигурации, а `restore_command` наследует окружение постмастера. Так

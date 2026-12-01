@@ -1076,6 +1076,18 @@ jobs:
           # поднимается по-настоящему, и `IDENTITY_MISMATCH` можно увидеть как отказ, а не как цифру.
           # Копия не доигрывается без своих границ в архиве: отсутствие любого из двух сегментов — это
           # уже дырка в архиве, а не «копия чуть старше».
+          # Требования источника к размерам кластера обязан нести манифест копии (`ADR-029` п. 32):
+          # Postgres сверяет их при восстановлении и отказывает, если поднимаемый кластер меньше
+          # источника (замер CI 46561445953: `max_connections = 40` у прогона против 60 у базы). Здесь
+          # сверяется, что снятые значения совпадают с живым источником: иначе репетиция PITR
+          # подставила бы размеры другого кластера и «проверяла» бы не ту копию.
+          for guc in max_connections superuser_reserved_connections max_worker_processes \
+              max_wal_senders max_prepared_transactions max_locks_per_transaction; do
+            src_value=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c "show $guc")
+            man_value=$(printf '%s\n' "$facts" | awk -F'\t' -v name="$guc" '$1 == name {print $2}')
+            [ -n "$man_value" ] || { echo "манифест копии не несёт требование источника $guc"; exit 1; }
+            [ "$src_value" = "$man_value" ] || { echo "требование источника $guc: в манифеста $man_value, у базы $src_value"; exit 1; }
+          done
           sync_archive
           for needed in "$start_wal" "$stop_wal"; do
             [ -s "$TBOT_WAL_ARCHIVE_DIR/$needed.gpg" ] || \

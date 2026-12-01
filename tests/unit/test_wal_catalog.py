@@ -34,6 +34,17 @@ from tests.paths import load_script
 wal = load_script("wal_catalog")
 backup = load_script("backup_catalog")
 
+#: Требования источника — те же, что обязана нести копия-основа (`ADR-029` п. 32): без них
+#: манифест копии больше не строится.
+_RECOVERY_SOURCE = {
+    "max_connections": "60",
+    "superuser_reserved_connections": "3",
+    "max_worker_processes": "8",
+    "max_wal_senders": "0",
+    "max_prepared_transactions": "0",
+    "max_locks_per_transaction": "64",
+}
+
 
 #: Имя сегмента — 24 hex-символа: 8 (линия времени) + 16 (позиция). Номер подставляется в
 #: нижние 8 разрядов позиции, поэтому `_segment(1) < _segment(2)` совпадает с порядком имён.
@@ -80,6 +91,7 @@ def _base_dir(bases_dir: Path, specs: list[tuple[str, str, str]]) -> None:
             start_wal_file=start,
             stop_wal_file=stop,
             system_identifier="7451234567890123456",
+            recovery=dict(_RECOVERY_SOURCE),
             label="tbot-base",
         )
         backup.write_meta(bases_dir / name.meta_file, meta, backup.BASE_META_KEYS)

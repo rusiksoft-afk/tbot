@@ -814,6 +814,7 @@ def _base_trio(
         start_wal_file=start,
         stop_wal_file=stop,
         system_identifier="7451234567890123456",
+        recovery=dict(_RECOVERY),
         label="tbot-base",
     )
     module.write_meta(bases / name.meta_file, meta, module.BASE_META_KEYS)
@@ -821,6 +822,19 @@ def _base_trio(
         f"{meta['cipher_sha256']}  {name.base_file}\n", encoding="utf-8"
     )
     return str(name.base_file)
+
+
+#: Требования источника к размерам кластера — закрытый перечень, который обязана нести копия-основа:
+#: Postgres отказывает восстановлению, если поднимаемый кластер меньше источника (замер CI
+#: `46561445953`). Значения сняты с того же перечня, что читает `pg_settings` источника.
+_RECOVERY = {
+    "max_connections": "60",
+    "superuser_reserved_connections": "3",
+    "max_worker_processes": "8",
+    "max_wal_senders": "0",
+    "max_prepared_transactions": "0",
+    "max_locks_per_transaction": "64",
+}
 
 
 def _base_plan(bases: Path, keep: int) -> _PlanLike:
@@ -873,6 +887,7 @@ def _base_kwargs(**overrides: object) -> dict[str, object]:
         "start_wal_file": _segment(4),
         "stop_wal_file": _segment(6),
         "system_identifier": "7451234567890123456",
+        "recovery": dict(_RECOVERY),
         "label": "tbot-base",
     }
     common.update(overrides)
@@ -1021,6 +1036,71 @@ def test_факты_манифеста_копии_основы_выдаются_
     assert module.BASE_FACT_KEYS[0] == "start_wal_file"
 
 
+def test_манифест_копии_требует_закрытый_перечень_recovery_параметров_источника() -> None:
+    """Без размеров источника копия невосстановима «в лоб»: Postgres сравнивает кластер с ним.
+
+    Замер CI `46561445953`: временный кластер PITR жил собственным `max_connections = 40`, у
+    источника было 60 — `FATAL: recovery aborted because of insufficient parameter settings`,
+    доигрывание оборвалось, не дойдя до цели. Перечень значений источника обязателен в манифесте,
+    а не «на глаз прогона»: иного источника у офлайн-восстановления нет.
+    """
+    name = module.BaseName.new(MOMENT)
+    without_recovery = _base_kwargs()
+    without_recovery.pop("recovery")
+    with pytest.raises(module.CatalogError) as absent:
+        module.build_base_meta(name=name, **without_recovery)
+    assert absent.value.code == module.EXIT_USAGE
+    assert "recovery_requirements" in str(absent.value.detail)
+
+    for key, bad in (
+        ("max_connections", "0"),
+        ("max_worker_processes", "восемь"),
+        ("max_wal_senders", "-1"),
+    ):
+        broken = dict(_RECOVERY)
+        broken[key] = bad
+        with pytest.raises(module.CatalogError) as error:
+            module.build_base_meta(name=name, **_base_kwargs(recovery=broken))
+        assert error.value.code == module.EXIT_USAGE
+        assert key in str(error.value.detail)
+
+    extra = dict(_RECOVERY)
+    extra["shared_buffers"] = "256MB"
+    with pytest.raises(module.CatalogError) as foreign:
+        module.build_base_meta(name=name, **_base_kwargs(recovery=extra))
+    assert foreign.value.code == module.EXIT_USAGE
+    assert "вне закрытого перечня" in str(foreign.value.detail)
+
+
+def test_recovery_значения_уходят_фактами_а_неполный_перечень_вердиктом_о_копии(
+    tmp_path: Path,
+) -> None:
+    """Перечень разворачивается построчно (bash не разбирает JSON), неполный — вердикт, а не декорация."""
+    bases = tmp_path / "bases"
+    name = _base_trio(bases, 1, _segment(4), _segment(6))
+    facts = module.base_facts(bases, name)
+    for key, value in _RECOVERY.items():
+        assert facts[key] == value, f"факт {key} потерялся: оркестратор берёт значения парами"
+    assert "max_connections" in module.BASE_FACT_KEYS
+
+    meta_path = bases / f"{_base_name(1).removesuffix('.gpg')}.meta"
+    meta = module.read_meta(meta_path, module.BASE_META_KEYS)
+    meta["recovery_requirements"] = {"max_connections": "60"}
+    module.write_meta(meta_path, meta, module.BASE_META_KEYS)
+    partial = module.verify_base(bases, name, module.load_registry(REGISTRY))
+    assert not partial.ok
+    assert any("recovery_requirements" in note for note in partial.notes)
+    with pytest.raises(module.CatalogError) as facts_error:
+        module.base_facts(bases, name)
+    assert facts_error.value.code == module.EXIT_ALERT
+
+    full_tsv = chr(10).join(f"{key}\t{value}" for key, value in _RECOVERY.items())
+    assert module.recovery_from_tsv(full_tsv) == _RECOVERY
+    with pytest.raises(module.CatalogError) as tsv:
+        module.recovery_from_tsv("max_connections 60" + chr(10))
+    assert tsv.value.code == module.EXIT_USAGE
+
+
 def test_факты_из_чужого_имени_или_с_кривой_границей_отказываются(tmp_path: Path) -> None:
     bases = tmp_path / "bases"
     _base_trio(bases, 1, _segment(4), _segment(6))
@@ -1077,6 +1157,39 @@ def test_cli_копии_основы_печатает_границу_и_разл
         )
         == module.EXIT_USAGE
     )
+    # Тот же запуск с полным набором прочего, но без файла recovery-значений: перечень
+    # обязателен, иначе манифест копии останется без требований источника (`ADR-029` п. 32).
+    control_tsv = tmp_path / "control.tsv"
+    control_tsv.write_text("", encoding="utf-8")
+    incomplete = [
+        "--tool",
+        "base-meta",
+        "--bases-dir",
+        str(bases),
+        "--base-name",
+        _base_name(1),
+        "--out",
+        str(tmp_path / "m.json"),
+        "--utc",
+        MOMENT.strftime("%Y%m%dT%H%M%SZ"),
+        "--control-tsv",
+        str(control_tsv),
+        "--plain-bytes",
+        "1",
+        "--cipher-bytes",
+        "1",
+        "--cipher-sha256",
+        "a" * 64,
+        "--plain-sha256",
+        "b" * 64,
+        "--start-wal-file",
+        _segment(4),
+        "--stop-wal-file",
+        _segment(6),
+        "--system-identifier",
+        "7451234567890123456",
+    ]
+    assert module.main(incomplete) == module.EXIT_USAGE
 
 
 def test_сверка_значений_читает_манифест_копии_основы_а_не_требует_дамповых_ключей(

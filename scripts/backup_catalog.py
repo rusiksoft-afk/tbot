@@ -49,7 +49,7 @@ import json
 import re
 import sys
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -911,6 +911,85 @@ def build_meta(
     }
 
 
+#: Параметры кластера, которые Postgres сверяет при восстановлении: временный кластер (как и любой
+#: standby) обязан быть **не меньше** источника, иначе реплей обрывается до первой применимой записи:
+#: `FATAL: recovery aborted because of insufficient parameter settings` и
+#: `DETAIL: max_connections = 40 is a lower setting than on the primary server, where its value was
+#: 60` (замер CI `46561445953`). Значения источника снимаются в момент снятие копии и кладутся в
+#: манифест: офлайн-восстановлению больше взять их неоткуда — `config_file` источника монтируется вне
+#: каталога данных и в копию не попадает, а на площадке он повышается ещё и отдельным файлом
+#: override, которого в репозитории нет (`deploy/postgres/tbot.conf`, `deploy/README.md`).
+RECOVERY_GUC_NAMES: Final[tuple[str, ...]] = (
+    "max_connections",
+    "superuser_reserved_connections",
+    "max_worker_processes",
+    "max_wal_senders",
+    "max_prepared_transactions",
+    "max_locks_per_transaction",
+)
+
+#: Ключ перечня в манифесте копии-основы.
+RECOVERY_META_KEY: Final = "recovery_requirements"
+
+#: Параметры, которым ноль не положен по смыслу; остальные вправе быть нулевыми (`max_wal_senders = 0`
+#: — норма базы без реплик).
+_RECOVERY_MIN_POSITIVE: Final[frozenset[str]] = frozenset(
+    {"max_connections", "max_locks_per_transaction"}
+)
+
+
+def check_recovery_requirements(recovery: Mapping[str, str]) -> dict[str, str]:
+    """Разобрать закрытый перечень recovery-параметров источника: имена, целые значения, порядок.
+
+    Лишнее имя — отказ, а не «лишнее»: закрытый перечень держится именно затем, чтобы оркестратор не
+    пересылал в `postgres -c` произвольные строки. Значения — только целые: они уходят параметром
+    `-c`, и разбор обязан быть строже, чем «Postgres сам разберётся».
+    """
+    extra = sorted(set(recovery) - set(RECOVERY_GUC_NAMES))
+    if extra:
+        raise CatalogError(
+            EXIT_USAGE,
+            "recovery_requirements: имена вне закрытого перечня: " + ", ".join(extra),
+        )
+    missing = [name for name in RECOVERY_GUC_NAMES if name not in recovery]
+    if missing:
+        raise CatalogError(
+            EXIT_USAGE,
+            "recovery_requirements: нет значений: " + ", ".join(missing) + " — перечень замкнут, "
+            "его снимает `pg_settings` источника в момент снятие копии (`ADR-029` п. 32)",
+        )
+    checked: dict[str, str] = {}
+    for name in RECOVERY_GUC_NAMES:
+        value = str(recovery[name]).strip()
+        if re.fullmatch(r"[0-9]{1,10}", value) is None:
+            raise CatalogError(
+                EXIT_USAGE,
+                f"recovery_requirements.{name} = {value!r} не является целым числом",
+            )
+        if name in _RECOVERY_MIN_POSITIVE and int(value) < 1:
+            raise CatalogError(
+                EXIT_USAGE,
+                f"recovery_requirements.{name} = {value}: значение должно быть не меньше 1",
+            )
+        checked[name] = value
+    return checked
+
+
+def recovery_from_tsv(text: str) -> dict[str, str]:
+    """Разобрать пачку `имя<TAB>значение` из `pg_settings` — той же формой, что контрольные значения."""
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        name, sep, value = line.partition("\t")
+        if not sep:
+            raise CatalogError(
+                EXIT_USAGE, f"строка {line!r} в файле recovery-параметров не пара имя<TAB>значение"
+            )
+        values[name.strip()] = value.strip()
+    return check_recovery_requirements(values)
+
+
 #: Манифест копии-основы: те же поля целости, что у дампа, плюс три вещи, которых у дампа нет.
 #: `start_wal_file` — нижняя граница WAL, вычисленная ДО запуска `pg_basebackup` (значит она заведомо
 #: не выше реальной точки воспроизведения копии: `--checkpoint=fast` даёт точку REDO не раньше этого
@@ -934,6 +1013,7 @@ BASE_META_KEYS: Final[tuple[str, ...]] = (
     "start_wal_file",
     "stop_wal_file",
     "system_identifier",
+    RECOVERY_META_KEY,
     "label",
     "checkpoint",
     "wal_included",
@@ -955,6 +1035,7 @@ def build_base_meta(
     start_wal_file: str,
     stop_wal_file: str,
     system_identifier: str,
+    recovery: Mapping[str, str] | None = None,
     label: str,
     checkpoint: str = "fast",
     wal_included: str = "no",
@@ -983,6 +1064,15 @@ def build_base_meta(
         )
     if checkpoint not in ("fast", "spread"):
         raise CatalogError(EXIT_USAGE, f"checkpoint = {checkpoint!r}: ожидались fast или spread")
+    if recovery is None:
+        raise CatalogError(
+            EXIT_USAGE,
+            f"{RECOVERY_META_KEY}: в манифест копии не переданы значения источника: "
+            + ", ".join(RECOVERY_GUC_NAMES)
+            + " — без них Postgres отказывает восстановлению, если поднимаемый кластер "
+            "меньше источника (`ADR-029` п. 32)",
+        )
+    recovery_checked = check_recovery_requirements(recovery)
     return {
         "meta_version": META_VERSION,
         "kind": KIND_BASE,
@@ -1000,6 +1090,7 @@ def build_base_meta(
         "start_wal_file": start_wal_file,
         "stop_wal_file": stop_wal_file,
         "system_identifier": system_identifier,
+        "recovery_requirements": recovery_checked,
         "label": label,
         "checkpoint": checkpoint,
         "wal_included": wal_included,
@@ -1308,6 +1399,17 @@ def verify_base(
                 "в манифесте копии-основы пустой system_identifier — репетиция восстановления не "
                 "сможет отличить копию нашей базы от любой другой (`ADR-029` п. 25)"
             )
+        raw_recovery = meta[RECOVERY_META_KEY]
+        if not isinstance(raw_recovery, dict) or any(
+            name not in raw_recovery for name in RECOVERY_GUC_NAMES
+        ):
+            notes.append(
+                f"в манифесте копии-основы нет полного {RECOVERY_META_KEY} ("
+                + ", ".join(RECOVERY_GUC_NAMES)
+                + "): "
+                "репетиция PITR не знает, каким должен быть временный кластер, и Postgres "
+                "обрывает восстановление на сверке размеров (`ADR-029` п. 32)"
+            )
         if str(meta["wal_included"]) != "no":
             notes.append(
                 f"wal_included = {str(meta['wal_included'])!r}, а не no: копия снята с WAL внутри "
@@ -1330,6 +1432,7 @@ BASE_FACT_KEYS: Final[tuple[str, ...]] = (
     "start_wal_file",
     "stop_wal_file",
     "system_identifier",
+    *RECOVERY_GUC_NAMES,
     "plain_bytes",
     "cipher_bytes",
     "cipher_sha256",
@@ -1348,8 +1451,27 @@ def base_facts(bases_dir: Path, base_name: str) -> dict[str, str]:
             EXIT_USAGE, f"имя {base_name!r} не соответствует грамматике копии-основы"
         )
     meta = read_meta(bases_dir / parsed_base[0].meta_file, BASE_META_KEYS)
+    raw_recovery = meta[RECOVERY_META_KEY]
+    if not isinstance(raw_recovery, dict):
+        raise CatalogError(
+            EXIT_ALERT,
+            f"{RECOVERY_META_KEY} в манифесте {parsed_base[0].meta_file} — не объект: "
+            "без recovery-параметров источника временный кластер может оказаться меньше "
+            "боевого, и Postgres оборвёт восстановление (`ADR-029` п. 32)",
+        )
+    try:
+        recovery = check_recovery_requirements({str(k): str(v) for k, v in raw_recovery.items()})
+    except CatalogError as error:
+        # Код неверного аргумента здесь — не про аргумент командной строки, а про содержимое
+        # манифеста: разбор обязан остаться вердиктом о копии (код 3), а не «неверный запуск».
+        raise CatalogError(
+            EXIT_ALERT, f"манифест {parsed_base[0].meta_file}: {error.detail}"
+        ) from error
     facts: dict[str, str] = {}
     for key in BASE_FACT_KEYS:
+        if key in RECOVERY_GUC_NAMES:
+            facts[key] = recovery[key]
+            continue
         value = str(meta[key])
         if key in ("start_wal_file", "stop_wal_file") and SEGMENT_RE.fullmatch(value) is None:
             raise CatalogError(
@@ -1529,6 +1651,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--start-wal-file", help="первый сегмент WAL, нужный копии")
     parser.add_argument("--stop-wal-file", help="последний сегмент WAL, закрытый pg_switch_wal()")
     parser.add_argument("--system-identifier", help="идентификатор кластера из pg_control_system()")
+    parser.add_argument(
+        "--recovery-tsv",
+        help="пачка recovery-параметров источника (имя<TAB>значение) из pg_settings",
+    )
     parser.add_argument("--pgbb-version", default="", help="версия pg_basebackup, снявшая копию")
     parser.add_argument("--label", default="", help="метка копии, переданная pg_basebackup")
     parser.add_argument("--checkpoint", default="fast", help="режим чекпойнта копии: fast/spread")
@@ -1713,6 +1839,7 @@ def run(args: argparse.Namespace) -> int:
                 ("--start-wal-file", args.start_wal_file),
                 ("--stop-wal-file", args.stop_wal_file),
                 ("--system-identifier", args.system_identifier),
+                ("--recovery-tsv", args.recovery_tsv),
             )
             if value is None or value == ""
         ]
@@ -1753,6 +1880,7 @@ def run(args: argparse.Namespace) -> int:
             start_wal_file=args.start_wal_file,
             stop_wal_file=args.stop_wal_file,
             system_identifier=args.system_identifier,
+            recovery=recovery_from_tsv(_read_text(args.recovery_tsv)),
             label=args.label,
             checkpoint=args.checkpoint,
             wal_included=args.wal_included,

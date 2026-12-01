@@ -446,6 +446,7 @@ CIPHER="$TMP_DIR/$BASE_NAME"
 SHA_FILE="$TMP_DIR/$SHA_NAME"
 META_FILE="$TMP_DIR/$META_NAME"
 CONTROL_TSV="$TMP_DIR/control.tsv"
+RECOVERY_TSV="$TMP_DIR/recovery.tsv"
 COPY_LABEL="$LABEL-$UTC_NOW"
 
 # Граница начала — ДО копии и до чекпоинта, который заставит `--checkpoint=fast`: сегмент, открытый
@@ -622,6 +623,19 @@ CONTROL_SQL=$(python3 "$CATALOG_TOOL" --tool queries)
 psql_out -v ON_ERROR_STOP=1 -At -c "$CONTROL_SQL" >"$CONTROL_TSV"
 PG_VERSION=$(psql_out -c 'show server_version')
 
+# Требования источника к размерам кластера (`ADR-029` п. 32): Postgres отказывает восстановлению,
+# если временный или standby-кластер меньше того, что было у источника в момент снятие копии:
+# `recovery aborted because of insufficient parameter settings` и `DETAIL: max_connections = 40 is
+# a lower setting than on the primary server, where its value was 60` (замер CI `46561445953`).
+# Значения источника снимаются здесь и ложатся в манифест копии: это единственный источник таких
+# значений, доступный восстановлению офлайн — `config_file` базы примонтирован вне каталога данных
+# и в копию не попадает, а на площадке он повышается ещё и отдельным файлом override.
+psql_out -v ON_ERROR_STOP=1 -F $'\t' -c "
+    select name, setting from pg_settings
+     where name in ('max_connections', 'superuser_reserved_connections', 'max_worker_processes',
+                    'max_wal_senders', 'max_prepared_transactions', 'max_locks_per_transaction')
+     order by name" >"$RECOVERY_TSV"
+
 python3 "$CATALOG_TOOL" --tool base-meta \
     --out "$META_FILE" --utc "$UTC_NOW" --base-name "$BASE_NAME" \
     --plain-bytes "$PLAIN_BYTES" --cipher-bytes "$CIPHER_BYTES" \
@@ -630,7 +644,8 @@ python3 "$CATALOG_TOOL" --tool base-meta \
     --gpg-version "gpg $(gpg --version | awk 'NR==1 {print $3}')" \
     --control-tsv "$CONTROL_TSV" \
     --start-wal-file "$START_WAL" --stop-wal-file "$STOP_WAL" \
-    --system-identifier "$SYSTEM_ID" --label "$COPY_LABEL" \
+    --system-identifier "$SYSTEM_ID" --recovery-tsv "$RECOVERY_TSV" \
+    --label "$COPY_LABEL" \
     --checkpoint "$CHECKPOINT" --wal-included no
 
 mv "$CIPHER" "$BASES_DIR/$BASE_NAME"

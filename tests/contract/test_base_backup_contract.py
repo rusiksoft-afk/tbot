@@ -689,6 +689,67 @@ def test_метка_цели_PITR_принимает_смещение_postgres_�
     assert "не разбирается как метка времени" in rejected.stdout + rejected.stderr
 
 
+def test_проба_копии_сверяет_требования_источника_в_манифеста_с_живой_базой() -> None:
+    """Снятые значения требований источника обязаны совпадать с источником, а не «быть в манифесте».
+
+    Шаг снятие копии сравнивает каждый параметр закрытого перечня с `show <параметр>` живой базы:
+    манифест с чужими значениями дал бы репетицию PITR, которая восстанавливает копию в кластере
+    другой вместимости, и отказ Postgres (`ADR-029` п. 32) был бы неотличим от дефекта репетиции.
+    """
+    step = _step("pg_basebackup")  # шаг снятие копии-основы
+    assert "--tool base-facts" in step
+    for guc in (
+        "max_connections",
+        "superuser_reserved_connections",
+        "max_worker_processes",
+        "max_wal_senders",
+        "max_prepared_transactions",
+        "max_locks_per_transaction",
+    ):
+        assert guc in step, f"шаг копии не сверяет требование источника {guc}"
+    assert "show $guc" in step, "требования источника в манифеста не сверяются со значениями базы"
+    assert (
+        "не несёт требование источника" in step
+    ), "отсутствие требования источника в манифеста не оформлено отказом шага"
+
+
+def test_копия_несёт_требования_источника_а_PITR_поднимает_кластер_не_меньше_него() -> None:
+    """Postgres сверяет размеры кластера при восстановлении: «не меньше источника» — условие.
+
+    Замер CI `46561445953`: временный кластер запускался с `max_connections = 40`, у источника было
+    60, и реплей оборвался `FATAL: recovery aborted because of insufficient parameter settings`
+    (`DETAIL: … is a lower setting than on the primary server`), не дойдя до цели. Единственный
+    источник таких значений офлайн — манифест копии: `config_file` базы примонтирован вне каталога
+    данных и в копию не попадает, а на площадке он повышается отдельным файлом override, которого
+    в репозитории нет. Поэтому значения снимаются в момент снятие копии и едут в манифесте.
+    """
+    copy_script = _code_only(BASE_BACKUP)
+    for guc in (
+        "max_connections",
+        "superuser_reserved_connections",
+        "max_worker_processes",
+        "max_wal_senders",
+        "max_prepared_transactions",
+        "max_locks_per_transaction",
+    ):
+        assert guc in copy_script, f"копия-основа не снимает требование источника {guc}"
+    assert "pg_settings" in copy_script, "требования источника читаются не из pg_settings источника"
+    assert "--recovery-tsv" in copy_script, "требования источника не уходят в манифест копии-основы"
+
+    rehearse = _code_only(PITR_REHEARSE)
+    assert "max_connections=40" not in rehearse, (
+        "размеры временного кластера заданы прогоном: Postgres требует «не меньше источника», а не "
+        "«как удобно прогону»"
+    )
+    assert '"${RECOVERY_ARGS[@]}"' in rehearse, (
+        "требования источника из манифеста не применяются к временному кластеру: PITR умеет "
+        "восстанавливаться только в кластер своего размера"
+    )
+    assert (
+        "нет recovery-параметра" in rehearse
+    ), "манифест без требований источника не оформляется отказом: прогон дошёл бы до FATAL Postgres"
+
+
 def test_параметры_временного_кластера_знает_postgres_а_ожидание_отказывается_рано() -> None:
     """Имя GUC — то, которое знает Postgres: `hba_file`, а не `pg_hba_file`.
 
