@@ -516,7 +516,11 @@ PG_ARGS=(
     -c listen_addresses=
     -c archive_mode=off
     -c 'unix_socket_directories=/var/run/postgresql'
-    -c 'hba_file=rehearsal_pg_hba.conf'
+    # Абсолютный путь обязателен: относительное значение `hba_file` Postgres разбирает не относительно
+    # каталога данных, а относительно каталога конфигурации/рабочего каталога процесса. Замер CI
+    # `46551523348`: `hba_file=rehearsal_pg_hba.conf` дал `could not open file "/rehearsal_pg_hba.conf"`
+    # и `FATAL: could not load /rehearsal_pg_hba.conf` — файл лежит в каталоге данных, а искался в корне.
+    -c "hba_file=$TBOT_PITR_PGDATA/rehearsal_pg_hba.conf"
     -c 'restore_command=bash /etc/postgresql/wal-restore-command.sh %f %p'
     -c 'recovery_target_action=promote'
     -c 'max_connections=40'

@@ -696,14 +696,22 @@ def test_параметры_временного_кластера_знает_pos
     "pg_hba_file"` за секунду, а прогон ждал `pg_isready` все 180 с и выглядел как «восстановление не
     завершилось», хотя кластер не запускался вовсе. Поэтому проверяются и имя параметра, и ранний
     отказ по `FATAL` в журнале временного кластера.
+
+    Замер CI `46551523348` — прогон того же шага после правки имени: относительное значение
+    `hba_file` Postgres разрешает не относительно каталога данных, и выходило
+    `could not open file "/rehearsal_pg_hba.conf"` и
+    `FATAL: could not load /rehearsal_pg_hba.conf`. Файл правил входа задаётся абсолютным путём
+    внутри каталога данных, и пробой это зафиксировано.
     """
     script = _code_only(PITR_REHEARSE)
     assert (
         "pg_hba_file=" not in script
     ), "временному кластеру задаётся `pg_hba_file`: такого параметра Postgres не знает"
-    assert (
-        "hba_file=rehearsal_pg_hba.conf" in script
-    ), "собственный pg_hba временному кластеру не задан"
+    assert "hba_file=$TBOT_PITR_PGDATA/rehearsal_pg_hba.conf" in script, (
+        "собственный pg_hba временному кластеру не задан абсолютным путём: относительное "
+        "значение Postgres ищет не в каталоге данных — CI 46551523348 показал FATAL: could "
+        "not load /rehearsal_pg_hba.conf"
+    )
     assert (
         "grep -q FATAL /tmp/rehearsal.log" in script
     ), "ожидание `pg_isready` не обрывается раньше по FATAL: миг отказа тонет в полном таймауте"
