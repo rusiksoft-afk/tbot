@@ -456,6 +456,185 @@ jobs:
               raise SystemExit(1)
           print(describe_key_ring(path))
           KEKREAD
+      - name: 'секреты состава: каждый примонтированный файл читается изнутри контейнера, 600 root:root — нет (TZ §14.9, ADR-005, T-715)'
+        run: |
+          set -euo pipefail
+          # «Секрет примонтирован» и «секрет читается процессом состава» — разные утверждения, и
+          # разрыв между ними уже стоил площадки: `run --rm migrate` упал с
+          # `PermissionError: '/run/secrets/db_url'` при зелёных `--check`, зелёном разборе состава и
+          # зелёных офлайн-контрактах (`ADR-005`). Офлайн-контракт сверяет числа (`CONTAINER_GID`
+          # скрипта ↔ числовая `USER` образа ↔ имена из `compose.prod.yaml`), но не факт чтения:
+          # замеры с `test -r` до этого среза делали только руками на живой ВМ.
+          #
+          # Форма пробы (приёмка `T-715`):
+          #  1) каталог — боевой путь и боевые имена (`/etc/tbot/secrets`), а права ставит эталонный
+          #     скрипт ввода (`apply_policy`), не руками: проверять нужно политику скрипта;
+          #  2) контейнеры — из того, что собрано или поднято этим же job`ом: `tbot-web:dev` из
+          #     `deploy/compose.yaml` и тот же `postgres:16.4`, что поднят стендом. Приватные digest
+          #     из `deploy/tbot.prod.env` не используются: проба обязана исполняться без `ghcr_token`;
+          #  3) монтируется каждый файл отдельно, как это делает compose: bind-маунт каталога `700
+          #     root:root` внутрь контейнера дал бы отказ на каталоге, а не на файле, и проба меряла
+          #     бы не то (тот же приём, что у пробы DAC в job`е `prod-config`);
+          #  4) пользователь контейнера не подставляется там, где его задаёт образ: у образа
+          #     приложения `USER 10001:10001` (`deploy/Dockerfile`), у процесса базы — uid/gid 999
+          #     (`ADR-029` п. 19). Это ровно те читатели, ради которых написана политика прав.
+          #
+          # Значения фиктивные; наружу идут имена файлов, вердикты и метаданные (`stat`), содержимое
+          # не печатается ни в одной ветке (`ADR-004`, публичный журнал `ADR-019`).
+          script=deploy/vps/secrets-setup.sh
+          logs=$(mktemp -d /tmp/tbot-acl-logs-XXXXXX)
+          say_fail() {
+              printf 'FAIL: %s\n' "$1" >&2
+              if [ -n "${2:-}" ] && [ -f "$2" ]; then
+                  printf '%s\n' "--- вывод проверки ($2) ---" >&2
+                  cat "$2" >&2
+              fi
+              printf '%s\n' "--- каталог секретов: метаданные, значений там нет ---" >&2
+              sudo sh -c "stat -c '%n %a %u:%g %s' /etc/tbot/secrets/*" >&2 || true
+              exit 1
+          }
+          has_verdict() {
+              # Разбор вердиктов без конвейера: `grep -q` закрывает канал после первого совпадения,
+              # писатель ловит SIGPIPE, и под `pipefail` конвейер отвечает кодом 1 (урок `ADR-029`
+              # «Проверки»): красным оказался бы сам разбор, а не содержимое.
+              local blob="
+          $1
+          "
+              local want="
+          $2
+          "
+              case "$blob" in
+                  *"$want"*) return 0 ;;
+                  *) return 1 ;;
+              esac
+          }
+
+          # Каталог боевой формы. `TBOT_SECRETS_SETUP_DIR` — переменная скрипта ввода, она не
+          # пересекается с `TBOT_SECRETS_DIR`, которую читают приложение и compose. Переменные
+          # передаются через `sudo env`: форма `sudo VAR=… cmd` переменную теряет. Значения идут по
+          # каналу, а не через файл на разделе, и генерируются на месте из частей: готовая строка
+          # «идентификатор бота:хвост» в файле workflow неотличима от настоящего токена (`ADR-019`).
+          # Первая и четвёртая строки пусты: для `db_password` и `backup_key` пустой ввод — штатный
+          # способ сгенерировать значение (`ADR-004` режим 2), а `db_url` скрипт собирает из пароля
+          # сам.
+          sudo python3 - <<'PYFIX' | sudo env TBOT_SECRETS_SETUP_DIR=/etc/tbot/secrets bash "$script" --force >"$logs/catalog" 2>&1 || say_fail 'штатный скрипт ввода не заполнил каталог боевой формы' "$logs/catalog"
+          import sys
+          prefix, ident = "ghp_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+          bot_id, bot_tail = "123456789", "AAHabcdefghij_klmnopqrstuvwxy012345"
+          assert len(ident) == 36 and len(bot_tail) == 35
+          sys.stdout.write("\n" + prefix + ident + "\n" + bot_id + chr(58) + bot_tail + "\n\n")
+          PYFIX
+          grep -q 'сгенерирован автоматически' "$logs/catalog" ||
+              say_fail 'пароль базы не сгенерирован: каталог собран не штатным путём' "$logs/catalog"
+          # Файл туннеля создаёт настройка туннеля (`T-714`), а не этот скрипт (перечень
+          # `HOST_ONLY_NAMES`), поэтому он лежит здесь отдельно — но по той же норме прав.
+          # Файл туннеля заводит настройка туннеля (`T-714`), а не этот скрипт (перечень
+          # `HOST_ONLY_NAMES`), поэтому он лежит здесь отдельно — но по той же норме прав, и норма
+          # объявлена одним `install`, а не парой `chown`+`chmod` после записи: между записью и
+          # `chmod` файл лежит с правами umask, а ровно такой зазор на площадке уже был.
+          sudo install -o root -g 10001 -m 640 /dev/null /etc/tbot/secrets/telegram_socks_pass
+          printf 'ci-stand-tunnel-password' | sudo tee /etc/tbot/secrets/telegram_socks_pass >/dev/null
+          # `--check` обязан увидеть шесть файлов (пять имён скрипта + файл туннеля) и не найти
+          # поводов: проба читаемости не имеет права идти по каталогу, который собственный инструмент
+          # назвал бы неготовым.
+          sudo env TBOT_SECRETS_SETUP_DIR=/etc/tbot/secrets bash "$script" --check >"$logs/check" 2>&1 ||
+              say_fail '--check отверг каталог, собранный собственным скриптом' "$logs/check"
+          ok_lines=$(grep -c '^OK:' "$logs/check" || true)
+          [ "$ok_lines" -eq 6 ] || say_fail 'в --check нет шести строк OK' "$logs/check"
+          sudo sh -c "stat -c '%n %a %u:%g %s' /etc/tbot/secrets/*"
+
+          # Имена взяты тем же перечнем, что у скрипта ввода: контракт
+          # `test_проба_читаемости_секретов_покрывает_каждое_имя_из_реестра_скрипта` сверяет эти
+          # списки с `MOUNTED_NAMES`, именем читателя базы и `HOST_READ_ONLY_NAMES`, поэтому имя,
+          # добавленное в скрипт без пробы, краснеет здесь, а не на площадке.
+          app_names=(db_password db_url telegram_token telegram_socks_pass)
+          db_names=(backup_key)
+          host_names=(ghcr_token)
+
+          probe() {
+              # probe <образ> <uid:gid | -> <каталог с файлами> <имена…>
+              # `test -r` исполняется внутри контейнера; если пользователь не указан, его задаёт
+              # образ (для приложения — `USER 10001:10001`).
+              local image="$1" user="$2" dir="$3"
+              shift 3
+              local mounts=() as_user=() n
+              for n in "$@"; do
+                  mounts+=(--mount "type=bind,src=$dir/$n,dst=/probe/$n,readonly")
+              done
+              if [ "$user" != "-" ]; then
+                  as_user=(--user "$user")
+              fi
+              docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \
+                  --security-opt no-new-privileges "${as_user[@]}" "${mounts[@]}" \
+                  --entrypoint sh "$image" -c \
+                  'for n in "$@"; do if test -r "/probe/$n"; then echo "READABLE $n"; else echo "NOT_READABLE $n"; fi; done' \
+                  sh "$@"
+          }
+
+          # Положительная половина, класс читателя приложения (gid 10001).
+          app_verdicts=$(probe tbot-web:dev - /etc/tbot/secrets "${app_names[@]}")
+          printf '%s\n' "$app_verdicts"
+          for n in "${app_names[@]}"; do
+              if ! has_verdict "$app_verdicts" "READABLE $n"; then
+                  say_fail "процесс контейнера под uid/gid 10001 не читает свой секрет $n"
+              fi
+          done
+
+          # Класс читателя базы: ключ копий под uid/gid 999 (`ADR-029` пп. 19–20). Норма `gid 999`
+          # проверяется как отдельная: под `640 root:gid 10001` процесс базы ключ не прочитал бы,
+          # и это тоже проба, а не недосмотр.
+          db_verdicts=$(probe postgres:16.4 999:999 /etc/tbot/secrets "${db_names[@]}")
+          printf '%s\n' "$db_verdicts"
+          for n in "${db_names[@]}"; do
+              if ! has_verdict "$db_verdicts" "READABLE $n"; then
+                  say_fail "процесс базы под uid/gid 999 не читает $n при норме 640 root:gid 999"
+              fi
+          done
+          wrong_gid=$(sudo mktemp -d /tmp/tbot-acl-wronggid-XXXXXX)
+          sudo install -o root -g 10001 -m 640 /etc/tbot/secrets/backup_key "$wrong_gid/backup_key"
+          wrong_verdicts=$(probe postgres:16.4 999:999 "$wrong_gid" "${db_names[@]}")
+          printf '%s\n' "$wrong_verdicts"
+          if has_verdict "$wrong_verdicts" "READABLE backup_key"; then
+              say_fail 'ключ копий с gid приложения читается процессом базы: разделение классов прав не работает'
+          fi
+          sudo rm -rf "$wrong_gid"
+
+          # Отрицательная половина: при `600 root:root` те же файлы обязаны быть НЕЧИТАЕМЫМИ. Без
+          # неё проба не отличает политику `ADR-005` от случайности: ровно так выглядел зелёный
+          # `--check` на площадке 2026-11-20, где файлы были `600`, а состав их не читал.
+          neg=$(sudo mktemp -d /tmp/tbot-acl-negative-XXXXXX)
+          for n in "${app_names[@]}" "${db_names[@]}" "${host_names[@]}"; do
+              sudo install -o root -g root -m 600 "/etc/tbot/secrets/$n" "$neg/$n"
+          done
+          sudo sh -c "stat -c '%n %a %u:%g %s' '$neg/*'"
+          neg_app=$(probe tbot-web:dev - "$neg" "${app_names[@]}" "${host_names[@]}")
+          neg_db=$(probe postgres:16.4 999:999 "$neg" "${db_names[@]}")
+          printf '%s\n%s\n' "$neg_app" "$neg_db"
+          for n in "${app_names[@]}" "${host_names[@]}"; do
+              if has_verdict "$neg_app" "READABLE $n"; then
+                  say_fail "файл с 600 root:root читается из контейнера приложения: $n"
+              fi
+          done
+          for n in "${db_names[@]}"; do
+              if has_verdict "$neg_db" "READABLE $n"; then
+                  say_fail "файл с 600 root:root читается из контейнера базы: $n"
+              fi
+          done
+          sudo rm -rf "$neg"
+
+          # Хозяйский секрет не обязан читаться в контейнере ни при каких правах, а в состав он не
+          # монтируется (контракт `test_имена_секретов_совпадают_с_боевым_составом`). Здесь вторая
+          # половина: если кто-то «починит» `ADR-005` мировыми битами, отказ на этом имени станет
+          # красным.
+          world=$(sudo mktemp -d /tmp/tbot-acl-world-XXXXXX)
+          sudo install -o root -g 10001 -m 644 /etc/tbot/secrets/ghcr_token "$world/ghcr_token"
+          leaked=$(probe tbot-web:dev - "$world" "${host_names[@]}")
+          printf '%s\n' "$leaked"
+          if has_verdict "$leaked" "READABLE ghcr_token"; then
+              say_fail 'хозяйский секрет при 644 читается из контейнера: норма ADR-005 обходится мировыми битами'
+          fi
+          sudo rm -rf "$world"
+          echo 'проба читаемости: приложение читает четыре монтируемых секрета, база читает ключ копий своим gid; 600 root:root, чужой gid и 644 у хозяйского файла — отказ'
       - name: engine и jobs живы
         run: |
           # Приёмка T-005 требует «/readyz 200 у web и engine», поэтому у engine проверяются

@@ -263,6 +263,210 @@ def _scripts_of(job: str) -> str:
     return "\n".join(str(step.get("run", "")) for step in steps)
 
 
+# Маркер шага пробы читаемости (`T-715`): имя уникально в job`е — проба чтения файла ключей KEK
+# называется иначе, и схватить её маркером «читается изнутри контейнера» было бы правдоподобной
+# ошибкой контракта: позитивные проверки прошли бы по чужому шагу.
+_PROBE_MARKER = "секреты состава: каждый примонтированный"
+
+
+def _step_of(job: str, marker: str) -> tuple[int, str]:
+    """Индекс и скрипт первого шага job'а, в имени или скрипте которого есть `marker`.
+
+    Порядок шагов в `job`е — часть смысла: проба, которой нужен собранный образ или поднятый
+    стенд, краснеет от перестановки, а не от содержания. Поэтому порядок проверяется индексом,
+    а не «после» по тексту.
+    """
+    for index, step in enumerate(_load(CI_FILE)["jobs"][job]["steps"]):
+        name = str(step.get("name", ""))
+        script = str(step.get("run", ""))
+        if marker in name or marker in script:
+            return index, script
+    raise AssertionError(f"в job`е {job!r} нет шага с маркером {marker!r}")
+
+
+def _code_only(script: str) -> str:
+    """Строки шага без комментариев: запрещённый фрагмент в комментарии — объяснение, а не вызов.
+
+    Комментарий «приватные digest из `deploy/tbot.prod.env` не используются» содержит имя файла,
+    о котором идёт речь; искать запрещённое по всему тексту шага значило бы требовать писать о
+    запрете обоходом.
+    """
+    return "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("#"))
+
+
+def _setup_names() -> tuple[list[str], list[str], list[str]]:
+    """Реестры имён и классов читателей из эталонного скрипта ввода (`ADR-004`)."""
+    code = (ROOT / "deploy" / "vps" / "secrets-setup.sh").read_text(encoding="utf-8")
+
+    def names(var: str) -> list[str]:
+        match = re.search(rf"^{var}=\(([^)]*)\)", code, re.MULTILINE)
+        assert match, f"{var}: реестр имён не найден — контракт не может сверять пробу с эталоном"
+        return match.group(1).split()
+
+    # Класс читателя базы задаёт правило прав скрипта, а не фантазия пробы: имени, где скрипт
+    # выдаёт gid 999, ровно одно.
+    assert 'elif [ "$1" = "backup_key" ]' in code, (
+        "deploy/vps/secrets-setup.sh: правило `gid 999` для ключа копий перестало быть текстом "
+        "скрипта — контракт пробы (`T-715`) больше не сверяет классы читателей"
+    )
+    return names("MOUNTED_NAMES"), names("HOST_READ_ONLY_NAMES"), names("HOST_ONLY_NAMES")
+
+
+def test_проба_читаемости_секретов_покрывает_каждое_имя_из_реестра_скрипта() -> None:
+    """Каждое имя из реестров скрипта ввода попадает в пробу читаемости своим классом.
+
+    Имена секрета переставляют и добавляют (файл туннеля пришёл с `T-714`, ключ копий — с `R2a`),
+    а проба, написанная списком имён в камне, тихо перестаёт покрывать новое имя: зелёный job` при
+    этом означает «проба прошла», а не «проба прошла по всем секретам состава».
+    """
+    mounted, host_read_only, host_only = _setup_names()
+    _, script = _step_of("compose-smoke", _PROBE_MARKER)
+
+    listed: dict[str, set[str]] = {}
+    for var in ("app_names", "db_names", "host_names"):
+        match = re.search(rf"^{var}=\(([^)]*)\)", script, re.MULTILINE)
+        assert match, f"проба читаемости: список `{var}` не найден"
+        listed[var] = {item for item in match.group(1).split() if not item.startswith('"$')}
+
+    assert listed["db_names"] == {"backup_key"}, (
+        "проба читаемости: класс читателя базы обязан быть ровно `{backup_key}` — это тот случай, "
+        "где скрипт ввода выдаёт `gid 999`, а `gid` приложения ключу противопоказан"
+    )
+    assert listed["app_names"] == set(mounted) - {"backup_key"}, (
+        f"проба читаемости: класс приложения должен покрывать примонтированные имена скрипта ввода "
+        f"({sorted(mounted)}) кроме читателя базы, а в шаге — {sorted(listed['app_names'])}"
+    )
+    assert listed["host_names"] == set(
+        host_read_only
+    ), f"проба читаемости: класс «только хозяин» обязан покрывать {sorted(host_read_only)}"
+
+    covered = listed["app_names"] | listed["db_names"] | listed["host_names"]
+    assert covered == set(mounted) | set(host_read_only), (
+        f"проба читаемости покрывает {sorted(covered)}, а эталонный скрипт знает про "
+        f"{sorted(set(mounted) | set(host_read_only))}"
+    )
+    # `telegram_socks_pass` — имя из `HOST_ONLY_NAMES`: его заводит настройка туннеля, а не этот
+    # скрипт, но в состав оно монтируется, поэтому обязано быть в пробе отдельным файлом.
+    assert (
+        "telegram_socks_pass" in script
+    ), "проба читаемости: файл туннеля (`HOST_ONLY_NAMES`) выпал из пробы — он монтируется составом"
+
+
+def test_проба_читаемости_обязана_отличать_политику_от_случайности() -> None:
+    """Проба обязана уметь краснеть: каталог — руками эталонного скрипта, читатель — тот, чья норма.
+
+    Зелёная «файл читается» ничего не стоит, если нельзя показать, что она покраснела бы при
+    `600 root:root`: именно так выглядела площадка 2026-11-20, где `--check`, разбор состава и
+    офлайн-контракты были зелёными, а `run --rm migrate` падал на `/run/secrets/db_url` (`ADR-005`).
+    Поэтому контракт требует и положительную, и отрицательную половины, и разделение классов.
+    """
+    _, script = _step_of("compose-smoke", _PROBE_MARKER)
+
+    # Каталог боевой формы и боевые права ставит эталонный скрипт, а не `chmod` в шаге.
+    assert (
+        "TBOT_SECRETS_SETUP_DIR=/etc/tbot/secrets" in script
+    ), "проба обязана собирать каталог переменная в переменную эталонным скриптом ввода"
+    for fragment in ('bash "$script" --force', 'bash "$script" --check'):
+        assert fragment in script, (
+            f"проба читаемости: шаг должен собирать каталог и сверять его тем же инструментом, "
+            f"чей стандарт он доказывает ({fragment!r})"
+        )
+    assert "grep -c '^OK:'" in script, (
+        "проба читаемости: готовность каталога сверяется режимом `--check`, а не числом файлов, "
+        "посчитанных руками"
+    )
+    assert "-eq 6" in script, (
+        "проба читаемости: каталог обязан пройти `--check` целиком (пять имён скрипта + файл "
+        "туннеля), иначе проба идёт по каталогу, который собственный инструмент назвал бы неготовым"
+    )
+    assert not re.search(r"^\s*sudo (chmod|chown)\b", script, re.MULTILINE), (
+        "проба читаемости: права внутри шага правятся `chmod`/`chown` после записи — проверяться "
+        "должна политика эталонного скрипта и один `install`, объявляющий норму (между записью и "
+        "`chmod` файл лежит с правами umask — ровно такой зазор был на площадке)"
+    )
+
+    # Чтением командует процесс контейнера, а не shell.
+    assert (
+        'test -r "/probe/$n"' in script
+    ), "проба читаемости: решение о праве должен выносить процесс контейнера, а не shell"
+    assert (
+        "type=bind,src=$dir/$n,dst=/probe/$n,readonly" in script
+    ), "проба читаемости: монтирование каталога вместо файла меряло бы права каталога 700 root:root"
+    # Классы читателей: приложение — из образа (`USER 10001:10001`), база — uid/gid 999.
+    assert "probe tbot-web:dev -" in script, (
+        "проба читаемости: класс приложения обязан идти без `--user` — читателя задаёт образ, "
+        "иначе проба проверяет подставленного пользователя вместо того, что подставит compose"
+    )
+    assert (
+        "999:999" in script
+    ), "проба читаемости: процесс базы обязан читаться под uid/gid 999 (`ADR-029` п. 19)"
+    assert "install -o root -g 10001 -m 640" in script, (
+        "проба читаемости: ключ копий с `gid` приложения обязан быть проверен как отказ — иначе "
+        "разделение классов прав не доказано"
+    )
+    # Отрицательная половина.
+    assert (
+        "install -o root -g root -m 600" in script
+    ), "проба читаемости: без отрицательной половины при 600 root:root она неотличима от случайности"
+    assert "install -o root -g 10001 -m 644" in script, (
+        "проба читаемости: мировые биты у хозяйского файла обязаны давать отказ — иначе «починка » "
+        "политики ADR-005 chmod-ом пройдёт незамеченной"
+    )
+    for fragment in ("не читает", "не читается", "читается из контейнера"):
+        if fragment in script:
+            break
+    else:
+        raise AssertionError(
+            "проба читаемости: у отказа нет внятной причины — вердикт обязан объяснять, какая норма "
+            "права нарушена (образец job`а `prod-config`)"
+        )
+
+    # Пробный контейнер заперт так же, как боевой runtime, и не зависит от приватного реестра:
+    # иначе job` перестал бы исполняться без `ghcr_token`, а проба меряла бы другую среду.
+    for lock in ("--network none", "--read-only", "--cap-drop ALL", "no-new-privileges"):
+        assert (
+            lock in script
+        ), f"пробный контейнер обязан быть заперт как боевой runtime: в шаге нет {lock}"
+    code = _code_only(script)
+    for forbidden in (
+        "@sha256:",
+        "tbot.prod.env",
+        "ghcr.io",
+        "sudo docker compose -f deploy/compose.prod.yaml",
+    ):
+        assert forbidden not in code, (
+            f"проба читаемости секретов не должна зависеть от приватных образов и хозяйских путей "
+            f"площадки ({forbidden!r})"
+        )
+    # Наружу — имена, вердикты и метаданные: содержимое файла не печатается ни в одной ветке.
+    assert (
+        "stat -c" in script
+    ), "проба читаемости: метаданные каталога должны попадать в журнал отказа"
+    for forbidden in ("cat /etc/tbot/secrets", 'cat "$neg', 'cat "$world', "head -c", "base64"):
+        assert forbidden not in code, (
+            f"проба читаемости: содержимое файлов секрета не выводится в журнал ({forbidden!r}) — "
+            "журнал CI публичный (ADR-019)"
+        )
+
+
+def test_проба_читаемости_идёт_после_сборки_образов_и_подъёма_стенда() -> None:
+    """Проба берёт образы, собранные и поднятые этим же job`ом, — значит идти она после них.
+
+    Порядок шагов в `job`е не защищён ничем, кроме этого контракта: перенос пробы выше шага
+    `docker compose build` даёт красный job с «image not found», и отличить его от отказа политики
+    прав по журналу невозможно.
+    """
+    probe_index, _ = _step_of("compose-smoke", _PROBE_MARKER)
+    for marker in (
+        "deploy/compose.override.yaml build",
+        "deploy/compose.override.yaml up -d --wait",
+    ):
+        marker_index, _ = _step_of("compose-smoke", marker)
+        assert (
+            probe_index > marker_index
+        ), f"проба читаемости стоит раньше шага {marker!r}: образа или поднятого стенда ещё нет"
+
+
 def test_боевой_состав_разбирается_в_ci_а_не_только_руками() -> None:
     """`compose-smoke` поднимает dev-стенд; боевой overlay не исполняется нигде, кроме CI.
 
