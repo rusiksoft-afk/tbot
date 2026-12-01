@@ -5546,7 +5546,10 @@ RPO ≤ 15 мин подтверждён измерением (граница 60
 1. **Клон площадки:** `4f26df4 → 175ad6a` (fast-forward, чистое дерево), затем — на голову
    починки гейта `a565814`. Хозяйский `git` требует `sudo git -c safe.directory=/opt/tbot`
    (клоном владеет `root`, ключ `/root/.ssh/tbot_deploy_key_20261122`) — иначе «dubious
-   ownership». Правый командный хвост compose: `-f compose.yaml -f compose.prod.yaml
+   ownership`. Переменные окружения в хозяйский `git` передаются только через `sudo env`:
+   `sudo env GIT_SSH_COMMAND="ssh -i /root/.ssh/tbot_deploy_key_20261122 -o IdentitiesOnly=yes"
+   git -C /opt/tbot fetch` (форма `sudo GIT_SSH_COMMAND=… git …` переменную не передаёт, и
+   `fetch` падает на аутентификации — замер 2026-12-01). Правый командный хвост compose: `-f compose.yaml -f compose.prod.yaml
    --env-file tbot.prod.env` (из `docs/runbook/stand-deploy.md`).
 2. **Каталог-носитель создан до включения архивации:** `/var/backups/tbot` `750 root:root`,
    `wal/` `770 root:gid 999`, `bases/` и `dumps/` `750 root:root` (нормы взяты из проверок
