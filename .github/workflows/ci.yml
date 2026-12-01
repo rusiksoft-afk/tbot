@@ -1682,10 +1682,10 @@ jobs:
           say_fail() {
               printf 'FAIL: %s\n' "$1" >&2
               if [ -n "${2:-}" ] && [ -f "$2" ]; then
-                  printf '--- вывод проверки (%s) ---\n' "$2" >&2
+                  printf '%s\n' "--- вывод проверки ($2) ---" >&2
                   cat "$2" >&2
               fi
-              printf '--- каталог и файлы ---\n' >&2
+              printf '%s\n' '--- каталог и файлы ---' >&2
               stat -c '%n %a %u:%g %s' "$tmp" "$tmp"/* >&2
               exit 1
           }
@@ -1784,7 +1784,12 @@ jobs:
             echo "FAIL: --check не заметил режим 600 у монтируемого секрета db_url" >&2
             exit 1
           fi
-          grep -q 'db_url: [^\n]*600[^\n]*нужно 640' "$tmp/chk3"
+          # Паттерны — просто `.*`: скобочное выражение `[^\n]` в регулярке grep означает
+          # «не обратный слеш и не буква n», а не «не перевод строки» (перевод строки в grep —
+          # граница строки сама по себе). Замер CI `46593522152`: прежний паттерн не мог перейти
+          # через латинскую `n` в `root:systemd-journal`, и проба «--check назвал мировые биты»
+          # отваливалась на собственном паттерне, а не на поведении скрипта.
+          grep -q 'db_url:.*600.*нужно 640' "$tmp/chk3"
 
           # (ё) --remed: права приводятся без касания значений. На площадке пароль базы уже осел в
           # томе pgdata при initdb, а внешние токены нельзя переливать повторно (ADR-004: такое
@@ -1815,14 +1820,14 @@ jobs:
             echo "FAIL: --check не заметил мировые биты у ключа копий" >&2
             exit 1
           fi
-          grep -q 'backup_key: [^\n]*644[^\n]*нужно 640' "$tmp/chk5" ||
+          grep -q 'backup_key:.*644.*нужно 640' "$tmp/chk5" ||
               say_fail '--check назвал мировые биты ключа' "$tmp/chk5"
           chmod 600 "$tmp/backup_key"
           if TBOT_SECRETS_SETUP_DIR="$tmp" bash "$script" --check >"$tmp/chk6" 2>&1; then
             echo "FAIL: --check не заметил 600 у ключа, который читает процесс базы под gid 999" >&2
             exit 1
           fi
-          grep -q 'backup_key: [^\n]*600[^\n]*нужно 640' "$tmp/chk6" ||
+          grep -q 'backup_key:.*600.*нужно 640' "$tmp/chk6" ||
               say_fail '--check назвал 600 там, где читатель — группа базы' "$tmp/chk6"
           key_before=$(md5sum "$tmp/backup_key")
           TBOT_SECRETS_SETUP_DIR="$tmp" bash "$script" --remed >"$tmp/rem2" 2>&1
