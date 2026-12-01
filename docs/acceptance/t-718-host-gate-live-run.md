@@ -77,7 +77,7 @@ $ sudo env TBOT_CONTOUR=production TBOT_CONFIRM_PRODUCTION=true \
   [OK  ] secret_shapes          форма значений соответствует: db_password (48 байт), db_url (97 байт), telegram_token (46 байт), telegram_socks_pass (24 байт), ghcr_token (40 байт)
   [OK  ] ca_artifact            /opt/tbot/deploy/ca/ru-trusted-root-ca.pem: отпечаток совпадает с закреплённым якорем scripts/ca_policy.py (d26d2d0231b7c39f…)
   [OK  ] ca_trust_store         корень НУЦ входит в `/etc/ssl/certs/ca-certificates.crt` (отпечаток d26d2d0231b7c39f…)
-  [OK  ] broker_tls             invest-public-api.tbank.ru: verified (цепочка доверена штатному набору); sandbox-invest-public-api.tbank.ru: verified (цепочка доверена штатным набором)
+  [OK  ] broker_tls             invest-public-api.tbank.ru: verified (цепочка доверена штатному набору); sandbox-invest-public-api.tbank.ru: verified (цепочка доверена штатному набору)
   [OK  ] telegram_path          SOCKS 127.0.0.1:10800 отвечает: слушает хозяйский туннель, из контейнера этот адрес был бы другим контейнером
   [OK  ] chronyd                процесс chronyd запущен (pid 208562)
   [OK  ] chrony_enabled         юнит chrony.service включён в автозагрузку
