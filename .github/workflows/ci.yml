@@ -2079,7 +2079,7 @@ jobs:
             --env-file deploy/tbot.prod.env config || true
 
   deploy-check:
-    name: проверка площадки (ожидания CI-раннера)
+    name: 'проверка площадки: полный гейт и хозяйский вход (ожидания CI-раннера)'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -2120,6 +2120,173 @@ jobs:
               raise SystemExit(1)
           print("OK: проверка включена, без корня НУЦ цепочка отклоняется")
           PY
+
+      # Хозяйский вход гейта (`ADR-033`, `T-718`): `deploy_check.py` на площадке не исполняется,
+      # поэтому проверяется тот же разбор политик, исполняемый без зависимостей приложения.
+      # Каталог строится эталонным скриптом ввода — как его заводит оператор (`ADR-004`,
+      # тот же приём, что у пробы читаемости `T-715`): проверять нужно политику инструмента,
+      # которым пользуются на площадке, а не подделанные под неё chmod'ы.
+      - name: 'хозяйский гейт: эталонный каталог проходит, 600 root:root — отказ (ADR-005, ADR-033)'
+        run: |
+          set -euo pipefail
+          logs=$(mktemp -d /tmp/tbot-hostgate-XXXXXX)
+          catalog_fail() {
+              printf 'FAIL: %s\n' "$1" >&2
+              if [ -n "${2:-}" ] && [ -f "$2" ]; then
+                  printf '%s\n' "--- вывод эталонного скрипта ($2) ---" >&2
+                  cat "$2" >&2
+              fi
+              printf '%s\n' "--- каталог секретов: метаданные, значений там нет ---" >&2
+              sudo sh -c "stat -c '%n %a %u:%g %s' /etc/tbot/secrets/*" >&2 || true
+              exit 1
+          }
+
+          # Строки значений генерируются на месте и склеиваются из частей: готовый
+          # «идентификатор бота:хвост» в файле workflow неотличим от настоящего токена, а журнал
+          # прогонов публичный (`ADR-019`) — тот же приём, что у шага job'а `prod-config`
+          # «скрипт ввода секретов: форма значений, режимы, вердикты --check».
+          # Первая и четвёртая строки пусты — для `db_password` и `backup_key` пустой ввод есть
+          # штатный способ сгенерировать значение (`ADR-004` режим 2), а `db_url` скрипт собирает
+          # из пароля сам. Формы обязаны совпасть с `SECRET_SHAPES` (`scripts/deploy_policy.py`):
+          # иначе следующий шаг краснеет не из-за прав, а из-за формы фиктивного значения.
+          sudo python3 - <<'PYFIX' | sudo env TBOT_SECRETS_SETUP_DIR=/etc/tbot/secrets bash deploy/vps/secrets-setup.sh --force >"$logs/catalog" 2>&1 || catalog_fail 'штатный скрипт ввода не заполнил каталог боевой формы' "$logs/catalog"
+          import sys
+          prefix, ident = "ghp_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+          bot_id, bot_tail = "123456789", "AAHabcdefghij_klmnopqrstuvwxy012345"
+          assert len(ident) == 36 and len(bot_tail) == 35
+          sys.stdout.write("\n" + prefix + ident + "\n" + bot_id + chr(58) + bot_tail + "\n\n")
+          PYFIX
+          grep -q 'сгенерирован автоматически' "$logs/catalog" ||
+              catalog_fail 'пароль базы не сгенерирован: каталог собран не штатным путём' "$logs/catalog"
+          grep -q 'записано файлов: 5' "$logs/catalog" ||
+              catalog_fail 'штатный скрипт записал неполный набор: каталог не боевой формы' "$logs/catalog"
+          # Файл туннеля заводит настройка туннеля (`T-714`), а не этот скрипт (перечень
+          # `HOST_ONLY_NAMES`), поэтому он создаётся отдельно — но по той же норме прав и одним
+          # `install`, а не парой `chown`+`chmod` после записи (зазор между записью и chmod на
+          # площадке уже был).
+          sudo install -o root -g 10001 -m 640 /dev/null /etc/tbot/secrets/telegram_socks_pass
+          printf 'ci-stand-tunnel-password' | sudo tee /etc/tbot/secrets/telegram_socks_pass >/dev/null
+
+          # Запуск — системным `python3` и под `sudo`, как на площадке: весь смысл входа в том,
+          # что он не требует зависимостей приложения, а каталог секретов — `700 root:root`, поэтому
+          # под учёткой раннёра тот же разбор отказал бы «каталога нет», а не политикой прав.
+          # Утверждения читаются построчно, а не по общему коду: на машине, не похожей на площадку,
+          # гейт обязан отказать (ниже это и проверяется как отдельная половина контроля).
+          sudo env TBOT_CONFIRM_PRODUCTION=true python3 "$PWD/scripts/deploy_check_host.py" --json \
+              --contour production --skip-broker >"$logs/gate-good.json" || true
+          python3 - "$logs/gate-good.json" <<'PY'
+          import json
+          import sys
+
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          checks = {item["name"]: item for item in report["checks"]}
+          problems: list[str] = []
+
+          def line(name: str) -> str:
+              item = checks.get(name)
+              if item is None:
+                  problems.append(f"в выводе хозяйского гейта нет строки {name}")
+                  return ""
+              return str(item.get("detail", ""))
+
+          # Положительная половина: ровно тот набор прав, который даёт эталонный скрипт.
+          for name in ("secret_files", "secret_shapes", "ca_artifact"):
+              detail = line(name)
+              if detail and checks[name].get("ok") is not True:
+                  problems.append(f"{name}: эталонный каталог не принят — {detail[:200]}")
+
+          # Отрицательная половина того же прогона: на CI-раннере нет ни chronyd, ни SOCKS-туннеля,
+          # ни связанного корня НУЦ. Если эти строки зелёные — проверка ничего не измеряет,
+          # а изображает готовность (тот же смысл, что у ассерта про broker_tls выше).
+          for name in ("chronyd", "chrony_enabled", "telegram_path", "ca_trust_store"):
+              detail = line(name)
+              if detail and checks[name].get("ok") is True:
+                  problems.append(
+                      f"{name}: на CI-раннере не может быть зелёным — значит проверка не смотрит "
+                      f"в систему: {detail[:200]}"
+                  )
+
+          # Строка базы обязана существовать и называть причину: отсутствие строки неотличимо
+          # от «проверено и хорошо».
+          detail = line("database")
+          if detail:
+              if checks["database"].get("severity") != "warn":
+                  problems.append("database: отказ вне зоны видимости хоста обязан быть замечанием")
+              if "pg_isready" not in detail:
+                  problems.append("database: в строке нет указателя, где эта проверка исполняется")
+
+          listed = {item["name"] for item in report.get("out_of_scope", [])}
+          missing = {"database", "secret_readability_in_container", "perimeter_certificate"} - listed
+          if missing:
+              problems.append(
+                  "в списке вне зоны видимости нет: " + ", ".join(sorted(missing))
+                  + " — зелёный список входа читается как «проверено всё»"
+              )
+
+          if report.get("passed") is not False:
+              problems.append(
+                  "гейт обязан отказать на машине без chronyd, SOCKS-туннеля и связанного "
+                  "корня НУЦ: зелёный вывод на не-площадке — это зелёная фальшь"
+              )
+
+          if problems:
+              print("; ".join(problems), file=sys.stderr)
+              raise SystemExit(1)
+          print("OK: хозяйский гейт принял эталонный каталог и честно назвал, что не проверяет")
+          PY
+
+      # Контроль чувствительности: ровно то состояние каталога, которое было на площадке
+      # 2026-11-20 и из-за которого контейнер получал `Permission denied` (`ADR-005`). Без
+      # этого контроля зелёный вердикт предыдущего шага неотличим от случайного.
+      - name: 'контроль: каталог 600 root:root хозяйский гейт обязан отклонить (ADR-005)'
+        run: |
+          set -euo pipefail
+          logs=$(mktemp -d /tmp/tbot-hostgate-bad-XXXXXX)
+          # Имена перечисляются буквально, а не ссылкой на массив из соседнего шага: в bash 5
+          # несуществующий массив раскрывается в пустоту, цикл не исполняется, и контроль даёт
+          # зелёную фальшь (замер прогона 46622066288, урок `T-715`).
+          sudo chmod 600 /etc/tbot/secrets/db_password
+          sudo chown root:root /etc/tbot/secrets/db_password
+          printf '%s\n' '--- каталог после порчи (доказательство, что объект действительно испорчен) ---'
+          sudo stat -c '%n %a %u:%g %s' /etc/tbot/secrets/db_password /etc/tbot/secrets/db_url
+          if sudo env TBOT_CONFIRM_PRODUCTION=true python3 "$PWD/scripts/deploy_check_host.py" --json \
+              --contour production --skip-broker >"$logs/gate-bad.json"; then
+              printf '%s\n' 'FAIL: гейт не отказал каталогу 600 root:root' >&2
+              exit 1
+          fi
+          python3 - "$logs/gate-bad.json" <<'PY'
+          import json
+          import sys
+
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          checks = {item["name"]: item for item in report["checks"]}
+          problems: list[str] = []
+          files = checks.get("secret_files", {})
+          detail = str(files.get("detail", ""))
+          if files.get("ok") is not False:
+              problems.append("secret_files: каталог 600 root:root принят — проверка прав молчит")
+          if "db_password: права 0o600, нужно 0o640" not in detail:
+              problems.append(
+                  "secret_files: отказ есть, но он не про режим читателя (ADR-005): " + detail[:200]
+              )
+          if files.get("severity") != "fatal":
+              problems.append("secret_files: на боевом контуре отказ обязан быть блокирующим")
+          # Независимость двух проверок: права сломаны, а форма значений — по-прежнему верна.
+          # Если бы краснело всё подряд, отрицательная половина не отличала бы дефект прав.
+          shapes = checks.get("secret_shapes", {})
+          if shapes.get("ok") is not True:
+              problems.append(
+                  "secret_shapes: не должна краснеть от прав — иначе контроль прав неотделим "
+                  "от падения всего разбора: " + str(shapes.get("detail", ""))[:200]
+              )
+          if problems:
+              print("; ".join(problems), file=sys.stderr)
+              raise SystemExit(1)
+          print("OK: 600 root:root хозяйский гейт отклоняет именно как дефект ADR-005")
+          PY
+          printf '%s\n' '--- каталог после контроля: эталонная форма восстановлена ---'
+          sudo bash deploy/vps/secrets-setup.sh --remed >"$logs/remed" 2>&1 || true
+          sudo stat -c '%n %a %u:%g %s' /etc/tbot/secrets/db_password
 
   broker-tls:
     name: 'доверие TLS брокера: без корня — отказ, с корнем — успех (AC-broker-gateway-02)'

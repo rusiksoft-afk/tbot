@@ -30,6 +30,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import ca_policy
+import deploy_policy
 import tls_trust_probe
 
 FATAL = "fatal"
@@ -44,10 +45,14 @@ MIN_SWAP_GIB = 4.0
 # недостаток (своп 3.9 ГиБ по-прежнему не проходит), но не превращает заголовок в ошибку.
 SWAP_HEADER_TOLERANCE_KIB = 64
 EXPECTED_SWAPPINESS = 10
-FLOOR_CPU = 2
-FLOOR_RAM_GIB = 3.5
+# Границы CPU/RAM/свободного места и адреса брокера — общий источник с гейтами площадки
+# (`scripts/deploy_policy.py`, `ADR-033`): три хозяйские проверки обязаны мерить одну и ту же
+# машину. `FLOOR_DISK_GIB` остаётся здесь: полный размер диска спрашивает только базовая
+# подготовка ВМ, гейты готовности проверяют свободное место.
+FLOOR_CPU = deploy_policy.FLOOR_CPU
+FLOOR_RAM_GIB = deploy_policy.FLOOR_RAM_GIB
 FLOOR_DISK_GIB = 40.0
-FLOOR_DISK_FREE_GIB = 20.0
+FLOOR_DISK_FREE_GIB = deploy_policy.FLOOR_DISK_FREE_GIB
 DISK_WARN_PERCENT = 75.0
 DISK_FAIL_PERCENT = 85.0
 CLOCK_OFFSET_LIMIT_SECONDS = 2.0
@@ -58,10 +63,7 @@ FSTAB_FILE = Path("/etc/fstab")
 SWAPPINESS_FILE = Path("/proc/sys/vm/swappiness")
 SWAPS_FILE = Path("/proc/swaps")
 
-BROKER_TLS_TARGETS: tuple[tuple[str, int], ...] = (
-    ("invest-public-api.tbank.ru", 443),
-    ("sandbox-invest-public-api.tbank.ru", 443),
-)
+BROKER_TLS_TARGETS = deploy_policy.BROKER_TLS_TARGETS
 
 _OFFSET_RE = re.compile(
     r"System time\s*:\s*(?P<value>\d+(?:\.\d+)?)\s*seconds\s+(?P<direction>slow|fast)",

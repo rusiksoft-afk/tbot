@@ -40,11 +40,22 @@ def load_script(name: str) -> ModuleType:
     if directory not in sys.path:
         sys.path.insert(0, directory)
     path = SCRIPTS / f"{name}.py"
+
+    # Скрипты импортируют соседей по простому имени (`deploy_check` импортирует `deploy_policy`),
+    # поэтому один и тот же файл не должен существовать в двух объектах модуля: иначе подмены
+    # `monkeypatch` уходят в один объект, а исполняемый код читает другой.
+    for key in (name, f"tbot_scripts.{name}"):
+        existing = sys.modules.get(key)
+        existing_file = getattr(existing, "__file__", None)
+        if existing is not None and existing_file is not None and Path(existing_file) == path:
+            return existing
+
     spec = importlib.util.spec_from_file_location(f"tbot_scripts.{name}", path)
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
+    sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
 

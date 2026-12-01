@@ -16,7 +16,6 @@ import argparse
 import json
 import os
 import platform
-import re
 import shutil
 import socket
 import ssl
@@ -28,6 +27,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import ca_policy
+import deploy_policy
 from _bootstrap import ensure_repo_root_on_path
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
@@ -37,17 +37,15 @@ from packages.common.db import psycopg_dsn
 
 ROOT = ensure_repo_root_on_path()
 
-# Нижние границы площадки. Значения соответствуют измеренной конфигурации (2 vCPU / 3.8 GiB /
-# 72 ГБ) и решениям OQ-11: расширение ВМ не утверждено, поэтому потолок — не целевые 4 vCPU/8 GiB,
-# а фактические возможности; всё, что ниже, работать не будет.
-FLOOR_CPU = 2
-FLOOR_RAM_GIB = 3.5
-FLOOR_DISK_FREE_GIB = 20.0
-
-BROKER_TLS_TARGETS: tuple[tuple[str, int], ...] = (
-    ("invest-public-api.tbank.ru", 443),
-    ("sandbox-invest-public-api.tbank.ru", 443),
-)
+# Нижние границы площадки, адреса брокера и политики секретов — в scripts/deploy_policy.py:
+# тот же источник читают хозяйский вход `scripts/deploy_check_host.py` (`ADR-033`) и
+# `scripts/prod_bootstrap_check.py`. Границы соответствуют измеренной конфигурации
+# (2 vCPU / 3.8 GiB / 72 GiB) и решению OQ-11: расширение ВМ не утверждено, поэтому потолок —
+# фактические возможности машины, а не целевые 4 vCPU / 8 GiB.
+FLOOR_CPU = deploy_policy.FLOOR_CPU
+FLOOR_RAM_GIB = deploy_policy.FLOOR_RAM_GIB
+FLOOR_DISK_FREE_GIB = deploy_policy.FLOOR_DISK_FREE_GIB
+BROKER_TLS_TARGETS = deploy_policy.BROKER_TLS_TARGETS
 
 # Корень НУЦ («Российский доверенный корневой»): артефакт, отпечаток и границы срока закреплены
 # в scripts/ca_policy.py — одном месте для `deploy-check`, приёмочной пробы и CI. Здесь они
@@ -57,8 +55,10 @@ EXPECTED_CA_FINGERPRINT = ca_policy.EXPECTED_CA_FINGERPRINT
 MIN_ROOT_DAYS_LEFT = ca_policy.MIN_ROOT_DAYS_LEFT
 MIN_LEAF_DAYS_LEFT = ca_policy.MIN_LEAF_DAYS_LEFT
 
-FATAL = "fatal"
-WARN = "warn"
+# Уровни вердикта общие для обоих входов: значений строк здесь нет, чтобы «fatal» не начал
+# означать в одном гейте что-то другое, чем в другом.
+FATAL = deploy_policy.FATAL
+WARN = deploy_policy.WARN
 
 
 @dataclass(frozen=True)
@@ -362,229 +362,51 @@ def check_telegram_path(settings: Settings | None) -> CheckResult:
     )
 
 
-# Имена файлов секретов различаются в двух местах, и путать их — значит получить красный
-# `secret_files` на полностью готовой площадке (замер 2026-11-20, `stand-deploy §8`): внутри
-# контейнера приложение читает имена **конфигурации** (`/run/secrets/{db_url,tg_bot_token,
-# tg_socks_password}`, `packages.common.config.SECRET_FIELDS`), а на хосте площадки файлы названы
-# по `deploy/compose.prod.yaml` — `db_url`, `db_password`, `telegram_token`,
-# `telegram_socks_pass` и `ghcr_token` (последний нужен хосту для `docker login ghcr.io` и в
-# контейнеры не монтируется). Ниже — слоты: логический секрет, его имена (хостовое первым, имя
-# конфигурации вторым) и обязан ли он существовать. Какое из имён принимает конкретный контур —
-# решает `slot_names`, а не порядок в кортеже.
-@dataclass(frozen=True)
-class _SecretSlot:
-    key: str
-    names: tuple[str, ...]
-    required_everywhere: bool
-    required_in_production_only: bool = False
+# ─── Файловые секреты: наличие, права, владелец, форма значений ─────────────────────────
+# Политика (имена слотов, режимы и gid групп-читателей, форма значений, закрытость каталога
+# площадки) живёт в `scripts/deploy_policy.py` — одном месте для этого гейта и для хозяйского
+# входа `scripts/deploy_check_host.py` (`ADR-033`, задача `T-718`). Здесь остаются только
+# обёртки: `Settings` знает контур и каталог секретов, а разбор общих правил один и тот же.
+#
+# То, что разбор не существует «в двух копиях», сторожат тесты. `ADR-031` зафиксировала цену
+# копии: гейт требовал `600 root:root` от файлов, которые compose читает группой процесса, и
+# расхождение не проявилось ни одним отказом ровно потому, что хозяйский прогон не исполнялся.
+SecretSlot = deploy_policy.SecretSlot
+SECRET_SLOTS = deploy_policy.SECRET_SLOTS
+SECRET_SHAPES = deploy_policy.SECRET_SHAPES
+SECRET_SHAPE_HINTS = deploy_policy.SECRET_SHAPE_HINTS
+SECRET_POLICIES = deploy_policy.SECRET_POLICIES
+HOST_ONLY_SECRETS = deploy_policy.HOST_ONLY_SECRETS
+BACKUP_KEY_NAME = deploy_policy.BACKUP_KEY_NAME
+SECRET_GID_APP = deploy_policy.SECRET_GID_APP
+SECRET_GID_POSTGRES = deploy_policy.SECRET_GID_POSTGRES
+secret_file_policy = deploy_policy.secret_file_policy
+secret_ownership_ok = deploy_policy.secret_ownership_ok
+slot_required = deploy_policy.slot_required
+slot_names = deploy_policy.slot_names
+slot_foreign_names = deploy_policy.slot_foreign_names
 
 
-SECRET_SLOTS: tuple[_SecretSlot, ...] = (
-    _SecretSlot("db_password", ("db_password",), True),
-    _SecretSlot("db_url", ("db_url",), True),
-    _SecretSlot("telegram_token", ("telegram_token", "tg_bot_token"), False, True),
-    _SecretSlot("telegram_socks_pass", ("telegram_socks_pass", "tg_socks_password"), True),
-    _SecretSlot("ghcr_token", ("ghcr_token",), False, True),
-    # Ключ шифрования копий: с `R2c` он есть на площадке и без него архивация WAL не работает,
-    # поэтому на бою его отсутствие — отказ. Вне боя (dev-стенд, CI-раннер) он не требуется:
-    # стенд вправе жить без резервного контура (`ADR-029` п. 11).
-    _SecretSlot("backup_key", ("backup_key",), False, True),
-)
+def gate_context(settings: Settings) -> deploy_policy.GateContext:
+    """Перевести `Settings` в контекст разбора секретов.
 
-# Форма значений (контракт и признаки подмены — docs/runbook/secrets-on-host.md §4.1). Схема DSN
-# допускает и `postgresql://`, и `postgresql+psycopg://`: нормализация диалекта — забота
-# packages/common/db.py, а жёсткость здесь давала бы ложные отказы dev-стенда.
-_SECRET_SHAPES: dict[str, re.Pattern[str]] = {
-    "db_url": re.compile(
-        r"postgres(ql|ql\+psycopg)://[A-Za-z][A-Za-z0-9_]*:[^@\s]+@[A-Za-z0-9._-]+:[0-9]{2,5}"
-        r"/[A-Za-z][A-Za-z0-9_]*"
-    ),
-    "ghcr_token": re.compile(
-        r"github_pat_[A-Za-z0-9_]{22,}|gh[pousr]_[A-Za-z0-9]{36,}|[0-9a-f]{40}"
-    ),
-    "telegram_token": re.compile(r"[0-9]{6,12}:[A-Za-z0-9_-]{35}"),
-    "db_password": re.compile(r"[A-Za-z0-9._~-]{16,64}"),
-    "telegram_socks_pass": re.compile(r"[^\s]{8,128}"),
-}
-
-_SECRET_SHAPE_HINTS: dict[str, str] = {
-    "db_url": "postgresql+psycopg://<user>:<пароль>@<хост>:<порт>/<база>",
-    "ghcr_token": "personal access token GitHub (github_pat_…, gh…_… или классический hex-40)",
-    "telegram_token": "<id бота>:<35 символов из @BotFather>",
-    "db_password": "16–64 символа без пробелов и спецсимволов (URL-безопасно: он же внутри db_url)",
-    "telegram_socks_pass": "8–128 символов без пробелов (пароль SOCKS-входа туннеля)",
-}
-
-
-# Числовые группы читателей. Процессы контейнеров работают под uid/gid 10001
-# (`deploy/Dockerfile.user`), а читатель ключа копий — пользователь контейнера базы (gid 999).
-# На хосте площадки gid 999 занят сервисным аккаунтом `tbot-tunnel`: значима группа, а не имя
-# (`ADR-029` п. 19).
-SECRET_GID_APP = 10001
-SECRET_GID_POSTGRES = 999
-# Ни одна служба состава эти файлы не читает: они нужны хосту, поэтому группа не значима.
-HOST_ONLY_SECRETS: tuple[str, ...] = ("ghcr_token", "telegram_socks_user")
-# Ключ шифрования резервных копий: его читает архиватор WAL внутри контейнера базы.
-BACKUP_KEY_NAME = "backup_key"
-
-# Реестр политик: имя файла -> (режим, gid группы-читателя | None). Имена `tg_bot_token` и
-# `tg_socks_password` — хостовые файлы dev-стенда (`deploy/secrets/`), в каталоге площадки их
-# быть не может (`slot_foreign_names`), но политика у них та же, что у смонтированных.
-SECRET_POLICIES: dict[str, tuple[int, int]] = {
-    "db_password": (0o640, SECRET_GID_APP),
-    "db_url": (0o640, SECRET_GID_APP),
-    "telegram_token": (0o640, SECRET_GID_APP),
-    "telegram_socks_pass": (0o640, SECRET_GID_APP),
-    "tg_bot_token": (0o640, SECRET_GID_APP),
-    "tg_socks_password": (0o640, SECRET_GID_APP),
-    BACKUP_KEY_NAME: (0o640, SECRET_GID_POSTGRES),
-    # Хостовые файлы (состав их не читает): ADR-005 — строго 600 root:root, группа не отдаётся.
-    **dict.fromkeys(HOST_ONLY_SECRETS, (0o600, 0)),
-}
-
-
-def secret_file_policy(name: str) -> tuple[int, int]:
-    """Требуемые (права, gid группы) для файла секрета на хосте площадки.
-
-    `ADR-005`: мировые биты запрещены всегда, а смонтированный составу файл обязан быть доступен
-    группе процесса-читателя — при 600 контейнер получил бы `Permission denied` (именно так и
-    вышло бы на площадке, если бы гейт требовал 600 от смонтированных файлов). `ADR-029` п. 19
-    добавляет исключение: ключ копий читает база, поэтому его группа — gid 999.
-
-    Незарегистрированное имя получает самый строгий режим (только хост, 600 root:root) и
-    отдельную претензию: молча принять новое имя — значит не заметить, что политика для него
-    не оговорена.
+    Каталог секретов берётся из настроек: у dev-стенда это `deploy/secrets/`, у площадки —
+    `PRODUCTION_SECRETS_DIR` (`packages/common/config.py` держит это значение по умолчанию,
+    контракт сверяет). Контур — строка перечисления: общий разбор не знает про pydantic.
     """
-    return SECRET_POLICIES.get(name, (0o600, 0))
-
-
-def secret_ownership_ok(stat_result: os.stat_result, name: str = "") -> bool:
-    """Владелец — root (TZ §8.3), группа — та, что читает файл в контейнере (`ADR-005`).
-
-    Вызывается только для боевого контура. Для хостовых файлов группа обязана быть нулевой:
-    это `600 root:root`, и групповое чтение в таких файлах не появляется ни при каких
-    обстоятельствах.
-    """
-    _mode, gid = secret_file_policy(name)
-    return stat_result.st_uid == 0 and stat_result.st_gid == gid
-
-
-def slot_required(slot: _SecretSlot, settings: Settings) -> bool:
-    if slot.required_everywhere:
-        return True
-    return slot.required_in_production_only and settings.contour is Contour.PRODUCTION
-
-
-def slot_names(slot: _SecretSlot, settings: Settings) -> tuple[str, ...]:
-    """Имена файла, которые читает именно этот контур.
-
-    Боевой контур — это каталог площадки, а состав, который его запускает,
-    (`deploy/compose.prod.yaml`) монтирует `/etc/tbot/secrets/telegram_token` и
-    `…/telegram_socks_pass`. Имена `tg_bot_token` и `tg_socks_password` существуют только
-    **внутри** контейнера (`packages.common.config.SECRET_FIELDS`), и файл с таким именем в
-    каталоге площадки состав не прочитает. Принимать его за наличие слота — значит соврать
-    дважды: и про готовность, и про то, какой файл надо создать (замер 2026-11-20,
-    `docs/runbook/stand-deploy.md §8`).
-
-    Вне боя каталог секретов — `deploy/secrets/` dev-стенда, где штатные имена как раз из
-    конфигурации, поэтому там принимаются оба варианта.
-    """
-    return slot.names[:1] if settings.contour is Contour.PRODUCTION else slot.names
-
-
-def slot_foreign_names(slot: _SecretSlot, settings: Settings) -> tuple[str, ...]:
-    """Имена из другой пары, которые этот контур не читает, но которые могут лежать рядом.
-
-    Лишний файл с именем конфигурации в каталоге площадки — признак подмены пары имён: кто-то
-    уже пытался починить красный `secret_files` созданием лишнего секрета. Наружу это выводится
-    отдельной строкой, чтобы «файла нет» и «есть не тот файл» не путались.
-    """
-    admissible = set(slot_names(slot, settings))
-    return tuple(name for name in slot.names if name not in admissible)
+    return deploy_policy.GateContext(
+        contour=settings.contour.value, secrets_dir=settings.secrets_dir
+    )
 
 
 def check_secret_files(settings: Settings | None) -> CheckResult:
     """Наличие, права и владелец файлов секретов; содержимое не выводится (REQ-sec-04)."""
     if settings is None:
         return CheckResult("secret_files", False, "конфигурация не загружена")
-    if os.name != "posix":
-        return CheckResult("secret_files", True, "проверка прав доступна только на POSIX", WARN)
-    problems: list[str] = []
-    present: list[str] = []
-    for slot in SECRET_SLOTS:
-        names = slot_names(slot, settings)
-        found = False
-        for name in names:
-            path = settings.secrets_dir / name
-            try:
-                stat = path.stat()
-            except FileNotFoundError:
-                continue
-            except PermissionError:
-                problems.append(f"{name}: нет доступа к файлу (нужен root)")
-                found = True
-                break
-            found = True
-            if stat.st_mode & 0o170000 == 0o040000:
-                problems.append(f"{name}: каталог вместо файла")
-                break
-            if stat.st_size == 0:
-                problems.append(f"{name}: пустой файл")
-                break
-            mode = stat.st_mode & 0o777
-            needed_mode, needed_gid = secret_file_policy(name)
-            gid_hint = "root:root" if needed_gid == 0 else f"root:gid {needed_gid}"
-            if mode & 0o7000:
-                problems.append(f"{name}: на файле есть setuid/setgid/sticky бит ({oct(mode)})")
-            elif mode & 0o007:
-                # Маска ровно «наружу»: групповые биты сюда не входят — у смонтированного
-                # составу файла групповое чтение и есть способ чтения (ADR-005), а режим
-                # 640 попал бы под отказ, если брать маску 0o077.
-                problems.append(f"{name}: права {oct(mode)}, мировые биты запрещены (ADR-005)")
-            elif settings.contour is Contour.PRODUCTION and mode != needed_mode:
-                problems.append(
-                    f"{name}: права {oct(mode)}, нужно {oct(needed_mode)} ({gid_hint}) — ADR-005: "
-                    "смонтированный составу секрет читает группа процесса-читателя"
-                )
-            if settings.contour is Contour.PRODUCTION and not secret_ownership_ok(stat, name):
-                owner_hint = "root:root" if needed_gid == 0 else f"root:gid {needed_gid}"
-                problems.append(
-                    f"{name}: владелец {stat.st_uid}:{stat.st_gid}, нужно {owner_hint} "
-                    "(ADR-005: смонтированный составу файл читает группа процесса)"
-                )
-            present.append(f"{name} ({stat.st_size} байт)")
-            break
-        if not found and slot_required(slot, settings):
-            problems.append(f"{slot.key}: файла нет (имя этого контура: {', '.join(names)})")
-        for foreign in slot_foreign_names(slot, settings):
-            if (settings.secrets_dir / foreign).is_file():
-                problems.append(
-                    f"{foreign}: файл с именем контейнера, а не хоста — этот контур читает "
-                    f"{', '.join(names)} (deploy/compose.prod.yaml)"
-                )
-    if settings.contour is Contour.PRODUCTION:
-        # Каталог площадки замкнут: имена в нём задаёт deploy/vps/secrets-setup.sh. Лишнее имя —
-        # либо подмена (секрет второго DSN `db_url_owner` прямо запрещён ADR-006/ADR-018), либо
-        # имя, для которого никто не оговорил политику прав. Молча принять его — значит позже
-        # получить контейнер без права чтения или секрет, который никто не ротирует.
-        try:
-            entries = sorted(path.name for path in settings.secrets_dir.iterdir() if path.is_file())
-        except (FileNotFoundError, PermissionError):
-            entries = []
-        for name in entries:
-            if name not in SECRET_POLICIES:
-                problems.append(
-                    f"{name}: имя не в реестре политик секретов (ADR-005, ADR-029 п. 19) — "
-                    "файлы этого каталога заводит только deploy/vps/secrets-setup.sh"
-                )
-    if problems:
-        return CheckResult("secret_files", False, "; ".join(problems), _severity(settings))
-    return CheckResult(
-        "secret_files",
-        True,
-        "права по ADR-005 (600 root:root для хостовых, 640 с группой читателя для монтируемых "
-        "составу, у ключа копий — gid 999): " + ", ".join(present),
-    )
+    verdict = deploy_policy.evaluate_secret_files(gate_context(settings))
+    if verdict.ok:
+        return CheckResult("secret_files", True, verdict.detail, verdict.note_severity or FATAL)
+    return CheckResult("secret_files", False, verdict.detail, verdict.failure_severity)
 
 
 def check_secret_shapes(settings: Settings | None) -> CheckResult:
@@ -592,48 +414,15 @@ def check_secret_shapes(settings: Settings | None) -> CheckResult:
 
     Presence-проверка этого не ловит: замер 2026-11-20 на площадке дал зелёный `--check` по
     режимам при значениях не по назначению (`db_url` из 11 цифр без схемы, токен не-PAT из 11
-    символов, пароль с пробелами). Проверка читает файл, но в вывод кладёт только имя, длину и
-    подсказку формата: значение не печатается ни целиком, ни по частям (разбор полей значения =
-    утечка в журнал сессии).
+    символов, пароль с пробелами). Значение не печатается ни целиком, ни по частям: подсказка
+    формата описывает ожидаемую форму, а не прочитанное.
     """
     if settings is None:
         return CheckResult("secret_shapes", False, "конфигурация не загружена")
-    if settings.contour is Contour.SANDBOX:
-        # В песочце значения фиктивные (`deploy/README.md §2`: `dev-not-a-real-token`), и форма
-        # здесь не показательна. Для торгового и боевого контуров значения настоящие, и именно
-        # там не-форма означает «деплой встанет на месте» — см. замер 2026-11-20.
-        return CheckResult(
-            "secret_shapes",
-            True,
-            "форма значений проверяется в торговом и боевом контурах (песочца — фиктивные)",
-            WARN,
-        )
-    problems: list[str] = []
-    ok_items: list[str] = []
-    for slot in SECRET_SLOTS:
-        shape = _SECRET_SHAPES.get(slot.key)
-        if shape is None:
-            continue
-        for name in slot_names(slot, settings):
-            path = settings.secrets_dir / name
-            try:
-                raw = path.read_bytes()
-            except (FileNotFoundError, PermissionError):
-                continue
-            text = raw.decode("utf-8", "replace").strip()
-            if shape.fullmatch(text):
-                ok_items.append(f"{name} ({len(raw)} байт)")
-            else:
-                problems.append(
-                    f"{name}: значение не по форме ({len(raw)} байт) — ожидалось: "
-                    f"{_SECRET_SHAPE_HINTS[slot.key]}"
-                )
-            break
-    if problems:
-        return CheckResult("secret_shapes", False, "; ".join(problems), _severity(settings))
-    return CheckResult(
-        "secret_shapes", True, "форма значений соответствует: " + ", ".join(ok_items)
-    )
+    verdict = deploy_policy.evaluate_secret_shapes(gate_context(settings))
+    if verdict.ok:
+        return CheckResult("secret_shapes", True, verdict.detail, verdict.note_severity or FATAL)
+    return CheckResult("secret_shapes", False, verdict.detail, verdict.failure_severity)
 
 
 def check_db(settings: Settings | None) -> CheckResult:

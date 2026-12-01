@@ -25,6 +25,9 @@ from packages.common.config import Contour, Settings
 from tests.paths import SCRIPTS, load_script
 
 deploy_check = load_script("deploy_check")
+# Разбор секретов живёт в общем модуле политик (`ADR-033`), поэтому и подмены, и чистые
+# проверки логики имён идут по нему: править атрибут `deploy_check` — значит править обёртку.
+deploy_policy = load_script("deploy_policy")
 
 POSIX_ONLY = pytest.mark.skipif(os.name != "posix", reason="права и владелец файлов — только POSIX")
 
@@ -60,6 +63,15 @@ DEV_SET = {
 }
 
 
+def _context(directory: Path, contour: Contour = Contour.SANDBOX) -> object:
+    """Контекст разбора секретов: контур + каталог, без pydantic-настроек.
+
+    Именно в таком виде его получает и хозяйский вход `deploy_check_host.py`: проверка
+    не имеет права зависеть от `Settings`, иначе второй вход останется без разбора.
+    """
+    return deploy_policy.GateContext(contour=contour.value, secrets_dir=directory)
+
+
 def _settings(directory: Path, contour: Contour = Contour.SANDBOX) -> Settings:
     return Settings(
         secrets_dir=directory,
@@ -91,7 +103,7 @@ def _fill(directory: Path, values: dict[str, str], mode: int | None = None) -> N
 
 def test_слоты_знают_обе_пары_имён() -> None:
     """Логика выбора имён проверяется без файловой системы — она и на Windows, и на площадке."""
-    keys = {slot.key for slot in deploy_check.SECRET_SLOTS}
+    keys = {slot.key for slot in deploy_policy.SECRET_SLOTS}
     assert keys == {
         "db_password",
         "db_url",
@@ -100,39 +112,38 @@ def test_слоты_знают_обе_пары_имён() -> None:
         "ghcr_token",
         "backup_key",
     }
-    by_key = {slot.key: slot for slot in deploy_check.SECRET_SLOTS}
+    by_key = {slot.key: slot for slot in deploy_policy.SECRET_SLOTS}
     assert by_key["telegram_token"].names == ("telegram_token", "tg_bot_token")
     assert by_key["telegram_socks_pass"].names == ("telegram_socks_pass", "tg_socks_password")
 
-    prod = _settings(Path("/etc/tbot/secrets"), Contour.PRODUCTION)
-    sandbox = _settings(Path("deploy/secrets"), Contour.SANDBOX)
+    prod_dir, sandbox_dir = Path("/etc/tbot/secrets"), Path("deploy/secrets")
+    prod = _context(prod_dir, Contour.PRODUCTION)
+    sandbox = _context(sandbox_dir, Contour.SANDBOX)
     # Боевой контур требует хостовые имена и ghcr_token; для песочцы они необязательны.
-    assert deploy_check.slot_required(by_key["ghcr_token"], prod)
-    assert not deploy_check.slot_required(by_key["ghcr_token"], sandbox)
-    assert deploy_check.slot_required(by_key["telegram_token"], prod)
+    assert deploy_policy.slot_required(by_key["ghcr_token"], prod)
+    assert not deploy_policy.slot_required(by_key["ghcr_token"], sandbox)
+    assert deploy_policy.slot_required(by_key["telegram_token"], prod)
     # …а в не-боевом контуре достаточно любого имени слота — оно и есть в DEV_SET.
-    assert any(
-        (sandbox.secrets_dir / name).name in DEV_SET for name in by_key["telegram_token"].names
-    )
+    assert any((sandbox_dir / name).name in DEV_SET for name in by_key["telegram_token"].names)
 
     # Выбор имён по контуру — чистая логика без файловой системы. Проверяется здесь, а не в
     # POSIX-ветках, потому что на dev-машине те пропускаются, а дефект выбора имени всплыл
     # только в CI (раннер не root, файлы конфигурации закрыли собой «файла нет»).
-    assert deploy_check.slot_names(by_key["telegram_token"], prod) == ("telegram_token",)
-    assert deploy_check.slot_names(by_key["telegram_socks_pass"], prod) == ("telegram_socks_pass",)
-    assert deploy_check.slot_names(by_key["telegram_token"], sandbox) == (
+    assert deploy_policy.slot_names(by_key["telegram_token"], prod) == ("telegram_token",)
+    assert deploy_policy.slot_names(by_key["telegram_socks_pass"], prod) == ("telegram_socks_pass",)
+    assert deploy_policy.slot_names(by_key["telegram_token"], sandbox) == (
         "telegram_token",
         "tg_bot_token",
     )
-    assert deploy_check.slot_foreign_names(by_key["telegram_token"], prod) == ("tg_bot_token",)
-    assert deploy_check.slot_foreign_names(by_key["telegram_socks_pass"], prod) == (
+    assert deploy_policy.slot_foreign_names(by_key["telegram_token"], prod) == ("tg_bot_token",)
+    assert deploy_policy.slot_foreign_names(by_key["telegram_socks_pass"], prod) == (
         "tg_socks_password",
     )
-    assert deploy_check.slot_foreign_names(by_key["telegram_token"], sandbox) == ()
+    assert deploy_policy.slot_foreign_names(by_key["telegram_token"], sandbox) == ()
     # Имена, которые различаются в двух парах, — только telegram_*: у db_* имена совпадают.
     for key in ("db_password", "db_url"):
-        assert deploy_check.slot_names(by_key[key], prod) == by_key[key].names
-        assert deploy_check.slot_foreign_names(by_key[key], prod) == ()
+        assert deploy_policy.slot_names(by_key[key], prod) == by_key[key].names
+        assert deploy_policy.slot_foreign_names(by_key[key], prod) == ()
 
 
 @POSIX_ONLY
@@ -145,7 +156,7 @@ def test_боевой_контур_требует_хостовые_имена_а
     первой претензией к `tg_bot_token` становился владелец, и проверка молчала о том, что
     файлового имени не хватает вовсе — так этот тест и падал в прогоне 44746558946.
     """
-    monkeypatch.setattr(deploy_check, "secret_ownership_ok", lambda _s, _n=None: True)
+    monkeypatch.setattr(deploy_policy, "secret_ownership_ok", lambda _s, _n=None: True)
     _fill(secrets_dir, DEV_SET)
     result = deploy_check.check_secret_files(_settings(secrets_dir, Contour.PRODUCTION))
     assert not result.ok
@@ -164,7 +175,7 @@ def test_лишнее_имя_контейнера_в_бою_называется
     Иначе вывод зовёт создать `tg_bot_token` в `/etc/tbot/secrets`, чего состав не прочитает
     (`docs/runbook/stand-deploy.md §8`).
     """
-    monkeypatch.setattr(deploy_check, "secret_ownership_ok", lambda _s, _n=None: True)
+    monkeypatch.setattr(deploy_policy, "secret_ownership_ok", lambda _s, _n=None: True)
     _fill(secrets_dir, DEV_SET)
     result = deploy_check.check_secret_files(_settings(secrets_dir, Contour.PRODUCTION))
     assert not result.ok
@@ -190,7 +201,7 @@ def test_хостовые_имена_боевого_контура_проход�
     (`test_владелец_файла_секрета_корень_а_группа_читателя_зависит_от_имени`): в CI тесты идут
     не от root и создать файлы с владельцем root не могут.
     """
-    monkeypatch.setattr(deploy_check, "secret_ownership_ok", lambda _s, _n=None: True)
+    monkeypatch.setattr(deploy_policy, "secret_ownership_ok", lambda _s, _n=None: True)
     _fill(secrets_dir, HOST_SET)
     settings = _settings(secrets_dir, Contour.PRODUCTION)
     files = deploy_check.check_secret_files(settings)
@@ -292,7 +303,7 @@ def test_эталонная_форма_площадки_проходит_гей�
     («нужно 600», «нужен root:root») при полностью исправных файлах и рабочем резервном контуре.
     Владелец замазан намеренно: в CI тесты идут не от root и создавать root-файлы не могут.
     """
-    monkeypatch.setattr(deploy_check, "secret_ownership_ok", lambda _s, _n=None: True)
+    monkeypatch.setattr(deploy_policy, "secret_ownership_ok", lambda _s, _n=None: True)
     _fill(secrets_dir, HOST_SET)
     (secrets_dir / "telegram_socks_user").write_bytes(b"tbot")
     (secrets_dir / "telegram_socks_user").chmod(0o600)
@@ -307,7 +318,7 @@ def test_лишнее_имя_в_каталоге_секретов_называе
     secrets_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Лишний файл — признак того, что для имени не оговорена политика (или его быть не должно)."""
-    monkeypatch.setattr(deploy_check, "secret_ownership_ok", lambda _s, _n=None: True)
+    monkeypatch.setattr(deploy_policy, "secret_ownership_ok", lambda _s, _n=None: True)
     _fill(secrets_dir, HOST_SET)
     (secrets_dir / "db_url_owner").write_bytes(DB_URL.encode("utf-8"))
     (secrets_dir / "db_url_owner").chmod(0o600)
@@ -396,7 +407,7 @@ def test_чужой_владелец_отклоняется_только_в_бо
     secrets_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Тот же набор файлов: в боевом контуре владелец значим, на стенде — нет."""
-    monkeypatch.setattr(deploy_check, "secret_ownership_ok", lambda _s, _n=None: False)
+    monkeypatch.setattr(deploy_policy, "secret_ownership_ok", lambda _s, _n=None: False)
     _fill(secrets_dir, HOST_SET)
 
     prod = deploy_check.check_secret_files(_settings(secrets_dir, Contour.PRODUCTION))
