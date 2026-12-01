@@ -1651,8 +1651,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--start-wal-file", help="первый сегмент WAL, нужный копии")
     parser.add_argument("--stop-wal-file", help="последний сегмент WAL, закрытый pg_switch_wal()")
     parser.add_argument("--system-identifier", help="идентификатор кластера из pg_control_system()")
+    # `type=Path` обязателен, как у прочих `--*-tsv`: `_read_text` работает с путём (и с "-" как
+    # stdin), а не со строкой. Замер CI 46566773790: без `type=Path` аргумент приезжал строкой,
+    # `--tool base-meta` падал `AttributeError: 'str' object has no attribute 'read_text'` уже после
+    # того, как копия была снята, зашифрована и записана, — то есть портил готовую копию вместо
+    # отказа на разборе аргументов.
     parser.add_argument(
         "--recovery-tsv",
+        type=Path,
         help="пачка recovery-параметров источника (имя<TAB>значение) из pg_settings",
     )
     parser.add_argument("--pgbb-version", default="", help="версия pg_basebackup, снявшая копию")

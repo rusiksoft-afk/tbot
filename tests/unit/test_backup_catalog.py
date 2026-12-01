@@ -1036,6 +1036,122 @@ def test_факты_манифеста_копии_основы_выдаются_
     assert module.BASE_FACT_KEYS[0] == "start_wal_file"
 
 
+def test_сборка_манифеста_копии_через_CLI_читает_recovery_пачку_как_файл(tmp_path: Path) -> None:
+    """`--tool base-meta` обязан разбирать аргументы до того, как копия уже снята и зашифрована.
+
+    Замер CI `46566773790`: `--recovery-tsv` был объявлен без `type=Path`, и `_read_text` получил
+    строку: `AttributeError: 'str' object has no attribute 'read_text'`. Отказ пришёл в самом
+    конце шага — после `pg_basebackup`, шифрования и записи тройки, то есть инструмент портил уже
+    готовую копию вместо честного отказа на разборе аргументов. Пробы собирали манифест функцией,
+    поэтому путь argparse (тип аргумента) не проверяли вовсе.
+    """
+    bases = tmp_path / "bases"
+    bases.mkdir()
+    queries = module.load_registry(REGISTRY)
+    control_tsv = tmp_path / "control.tsv"
+    control_tsv.write_text("\n".join(f"{query.name}\t7" for query in queries), encoding="utf-8")
+    recovery_tsv = tmp_path / "recovery.tsv"
+    recovery_tsv.write_text(
+        "\n".join(f"{name}\t{value}" for name, value in _RECOVERY.items()),
+        encoding="utf-8",
+    )
+    name = _base_name(1)
+    meta_file = bases / (name.removesuffix(".gpg") + ".meta")
+    code = module.main(
+        [
+            "--tool",
+            "base-meta",
+            "--bases-dir",
+            str(bases),
+            "--base-name",
+            name,
+            "--utc",
+            "20261201T030000Z",
+            "--plain-bytes",
+            "32264704",
+            "--cipher-bytes",
+            "4817594",
+            "--cipher-sha256",
+            "a" * 64,
+            "--plain-sha256",
+            "b" * 64,
+            "--pg-version",
+            "postgres 16.4",
+            "--pgbb-version",
+            "pg_basebackup 16.4",
+            "--gpg-version",
+            "gpg 2.4.8",
+            "--control-tsv",
+            str(control_tsv),
+            "--start-wal-file",
+            _segment(5),
+            "--stop-wal-file",
+            _segment(6),
+            "--system-identifier",
+            "7451234567890123456",
+            "--recovery-tsv",
+            str(recovery_tsv),
+            "--out",
+            str(meta_file),
+        ]
+    )
+    assert code == module.EXIT_OK
+    meta = module.read_meta(meta_file, keys=module.BASE_META_KEYS)
+    assert meta["recovery_requirements"] == _RECOVERY
+    assert meta["start_wal_file"] == _segment(5)
+    assert meta["stop_wal_file"] == _segment(6)
+
+    # Пачка обязана быть обязательной: манифест копии без требований источника Postgres не примет.
+    assert (
+        module.main(
+            [
+                "--tool",
+                "base-meta",
+                "--bases-dir",
+                str(bases),
+                "--base-name",
+                name,
+                "--utc",
+                "20261201T030000Z",
+                "--plain-bytes",
+                "1",
+                "--cipher-bytes",
+                "1",
+                "--cipher-sha256",
+                "a" * 64,
+                "--plain-sha256",
+                "b" * 64,
+                "--control-tsv",
+                str(control_tsv),
+                "--start-wal-file",
+                _segment(5),
+                "--stop-wal-file",
+                _segment(6),
+                "--system-identifier",
+                "7451234567890123456",
+                "--out",
+                str(meta_file),
+            ]
+        )
+        == module.EXIT_USAGE
+    )
+
+
+def test_каждая_TSV_пачка_аргументов_объявлена_путём_а_не_строкой() -> None:
+    """`_read_text` работает с `Path` (и с `-` как stdin): строковый аргумент — падение внутри.
+
+    Проба структурная: все `--*-tsv` объявляются с `type=Path`. Так объявлен `--control-tsv` и
+    пережил эволюцию инструмента, а `--recovery-tsv` приехал строкой и упал на готовой копии.
+    """
+    args = module.build_parser().parse_args(
+        ["--tool", "base-facts", "--control-tsv", "-", "--recovery-tsv", "-", "--actual-tsv", "-"]
+    )
+    paches = {name: value for name, value in vars(args).items() if name.endswith("_tsv")}
+    assert len(paches) >= 3, f"пачек TSV в парсере стало меньше трёх: {sorted(paches)}"
+    for name, value in paches.items():
+        assert isinstance(value, Path), f"{name}: приехал {type(value).__name__}, ожидался Path"
+
+
 def test_манифест_копии_требует_закрытый_перечень_recovery_параметров_источника() -> None:
     """Без размеров источника копия невосстановима «в лоб»: Postgres сравнивает кластер с ним.
 
