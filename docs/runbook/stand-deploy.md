@@ -392,10 +392,21 @@ Windows пропускаются (прогон `44746558946`, разбор — `
   процессов нет. Он и исполняется на площадке перед подниманием состава:
 
   ```bash
-  cd /opt/tbot
-  sudo python3 scripts/deploy_check_host.py --json --contour production \
-      --chrony-tracking <(sudo chronyc tracking)
+  # `/opt/tbot` — 750 root:root: вход в клон под учёткой оператора закрыт, поэтому путь
+  # абсолютный, а `sudo` — на всю команду; `sudo env`, потому что `sudo` переменные не пробрасывает
+  sudo chronyc tracking | sudo tee /tmp/tbot-chrony-tracking.txt >/dev/null
+  sudo env TBOT_CONTOUR=production TBOT_CONFIRM_PRODUCTION=true \
+      python3 /opt/tbot/scripts/deploy_check_host.py --json \
+      --chrony-tracking /tmp/tbot-chrony-tracking.txt
+  sudo rm -f /tmp/tbot-chrony-tracking.txt
   ```
+
+  Подтверждение боевого контура обязательно (`ADR-033` п. 21): без `TBOT_CONFIRM_PRODUCTION=true`
+  вход отказывает, а не тихо проверяет ожидания «песочницы»; `--contour` по умолчанию уже
+  `production`. Снимок `chronyc tracking` на площадке обязателен: часами здесь правит `chronyd`,
+  а не `systemd-timesyncd`, и без снимка строка `clock_offset` была бы `warn` «смещение не
+  измерено». Форма `cd /opt/tbot && sudo …` с площадки снята 2026-12-01: `cd` отказывает ещё до
+  `sudo` (`docs/acceptance/t-718-host-gate-live-run.md` §6).
 
   Он меряет: каталог секретов и его содержимое (набор имён, `640 root:gid 10001` у монтируемых
   составом, `600 root:root` у `ghcr_token`, `640 root:gid 999` у `backup_key`, претензия на лишний
@@ -408,7 +419,18 @@ Windows пропускаются (прогон `44746558946`, разбор — `
 
   Компенсирующая проба базы — внутри состава, потому что `5432` в боевом разборе на хосте не
   публикуется (`ADR-002` п. 3): хозяйский вход обязан сказать «база вне зоны этого входа», а не
-  «база не отвечает» и не зелёная строка.
+  «база не отвечает» и не зелёная строка. Штатный вызов с хоста — проект целиком внутри `sudo`,
+  а stdin пробы закрыт:
+
+  ```bash
+  sudo sh -c 'cd /opt/tbot && docker compose -f deploy/compose.yaml -f deploy/compose.prod.yaml \
+      --env-file deploy/tbot.prod.env exec -T postgres pg_isready -U tbot_app -d tbot' < /dev/null
+  ```
+
+  `< /dev/null` обязателен, когда проба стоит в сценарии, переданном по SSH: `exec -T` забирает
+  остаток here-documentа, команды после неё не исполняются, а вывод обрывается (замерено
+  2026-12-01). Зелёный ответ площадки — `/var/run/postgresql:5432 - accepting connections`,
+  код `0`.
 
   ```bash
   sudo docker compose -f deploy/compose.yaml -f deploy/compose.prod.yaml \

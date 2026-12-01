@@ -40,7 +40,8 @@
 
 ```bash
 ssh -i ~/.ssh/tbot/<ключ> rusiksoft@153.51.172.30
-cd /opt/tbot && sudo git pull --ff-only          # клон под root: git-операции только через sudo
+# клон — 750 root:root: `cd /opt/tbot` под учёткой оператора отказывает, поэтому git — целиком под sudo
+sudo sh -c 'cd /opt/tbot && git -c core.sshCommand="ssh -i /root/.ssh/tbot_deploy_key_20261122 -o IdentitiesOnly=yes pull --ff-only"'
 sudo bash /opt/tbot/deploy/vps/secrets-setup.sh
 sudo bash /opt/tbot/deploy/vps/secrets-setup.sh --check
 ```
@@ -108,8 +109,14 @@ sudo bash /opt/tbot/deploy/vps/secrets-setup.sh --check
 | Класс | Файлы | Режим и владелец | Кто читает |
 |---|---|---|---|
 | монтируемые составом | `db_password`, `db_url`, `telegram_token`, `telegram_socks_pass` | `640` и группа с `gid 10001` | процесс контейнера (`deploy/Dockerfile`: `USER 10001:10001`) |
-| хозяйский | `ghcr_token` | `600 root:root` | `docker login --password-stdin` под root
-(`docs/runbook/ghcr-pull.md`) |
+| хозяйский | `ghcr_token` | `600 root:root` | `docker login --password-stdin` под root (`docs/runbook/ghcr-pull.md`) |
+
+Замер хозяйского каталога на площадке 2026-12-01 12:39 UTC (прогон хозяйского входа гейта,
+`docs/acceptance/t-718-host-gate-live-run.md`): каталог — `700 root:root`; `ghcr_token` —
+`600 root:root`; `db_password`, `db_url`, `telegram_token`, `telegram_socks_pass` —
+`640 root:gid 10001`; `backup_key` — `640 root:gid 999`; `kek.json` — вне каталога секретов
+(`deploy/vps/keys_setup.py`). Ни одна проверка гейта значения не печатает: выводятся имена,
+режимы и длина значений, и это отдельно проверено поиском по дампу отчёта.
 
 Замеры на площадке 2026-11-20 (compose 2.40.3): bind-маунт файлового секрета сохраняет хозяйские
 права, поэтому `600 root:root` внутри контейнера выглядит как `-rw------- 1 root root`, процесс —
@@ -240,11 +247,14 @@ Job `prod-config` в `.github/workflows/ci.yml` прогоняет скрипт 
 режим `--check` обязан оставаться только чтением — без `chmod`, `chown`, `install` и `read`.
 
 Машинная проверка на площадке, независимая от скрипта ввода, — хозяйский вход гейта
-(`sudo python3 scripts/deploy_check_host.py --json --contour production`): проверки `secret_files`
+(`sudo env TBOT_CONTOUR=production TBOT_CONFIRM_PRODUCTION=true python3
+/opt/tbot/scripts/deploy_check_host.py --json`; путь абсолютный, потому что `cd /opt/tbot`
+под учёткой оператора закрыт — клон `750 root:root`): проверки `secret_files`
 (имена, режим, владелец) и `secret_shapes` (форма значений, выводятся только имя, длина и вердикт)
 — те же объекты политики, что у полного гейта (`ADR-033`). Полный вход `make deploy-check`
 (`scripts/deploy_check.py`) исполняется на dev-машине и в CI: ему нужны зависимости приложения,
-которых на хосте ВМ нет. Имена файлов для боевого контура берутся
+которых на хосте ВМ нет (`ModuleNotFoundError: No module named 'packages'` — замерено на
+площадке дважды). Имена файлов для боевого контура берутся
 из `deploy/compose.prod.yaml`, а не из имён конфигурации контейнера: `tg_bot_token` и
 `tg_socks_password` — это имена **внутри** контейнера, на хосте таких файлов быть не должно
 (`docs/runbook/stand-deploy.md §8`).
