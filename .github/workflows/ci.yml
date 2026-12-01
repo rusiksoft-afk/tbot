@@ -1718,7 +1718,8 @@ jobs:
           sys.stdout.write("\n" + prefix + ident + "\n" + bot_id + chr(58) + bot_tail + "\n")
           PYFIX_OK
           grep -q 'сгенерирован автоматически' "$tmp/write"
-          grep -q 'записано файлов: 4' "$tmp/write"          test "$(stat -c %s "$tmp/ghcr_token")" -eq 40
+          grep -q 'записано файлов: 4' "$tmp/write"
+          test "$(stat -c %s "$tmp/ghcr_token")" -eq 40
           test "$(stat -c %s "$tmp/telegram_token")" -eq 45
           test "$(stat -c %a "$tmp/ghcr_token")" -eq 600
           test "$(stat -c %u:%g "$tmp/ghcr_token")" = 0:0
