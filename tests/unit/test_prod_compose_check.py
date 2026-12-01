@@ -27,6 +27,12 @@ MIB = 1024**2
 WEB_DIGEST_IMAGE = "ghcr.io/rusiksoft-afk/tbot-web@sha256:" + "a" * 64
 CADDY_DIGEST_IMAGE = "caddy@sha256:" + "c" * 64
 POSTGRES_DIGEST_IMAGE = "postgres@sha256:" + "d" * 64
+# Значения эталона WAL-архивации (`ADR-029` пп. 19–21, 35, срез `R2c`). Они нарочно переписаны
+# литералами, а не взяты из `prod_compose_check`: иначе правка ожидания в модуле и в тесте
+# проходила бы молча, а ровно этот класс дефекта («проверка есть, но она проверяет то же, что и
+# ошибка») и стоит ловить.
+ARCHIVE_SCRIPT_TARGET = "/etc/postgresql/wal-archive-command.sh"
+ARCHIVE_HOST_DIR = "/var/backups/tbot/wal"
 
 
 def _secret(name: str) -> dict[str, Any]:
@@ -101,9 +107,39 @@ def _model() -> dict[str, Any]:
                 "postgres",
                 POSTGRES_DIGEST_IMAGE,
                 {"tbot-backend": None},
-                secrets=[_secret("db_password")],
+                secrets=[_secret("db_password"), _secret("backup_key")],
                 mem=768 * MIB,
                 cpus=1.5,
+                extra={
+                    # Разбор списка `command` — то, что отдаёт compose v2 после слияния базового
+                    # файла и overlay (`ADR-029` пп. 19–21, срез `R2c`). `config_file` обязан
+                    # повторяться: overlay заменяет список целиком.
+                    "command": [
+                        "postgres",
+                        "-c",
+                        "config_file=/etc/postgresql/tbot.conf",
+                        "-c",
+                        "archive_mode=on",
+                        "-c",
+                        "archive_timeout=600",
+                        "-c",
+                        "archive_command=bash /etc/postgresql/wal-archive-command.sh %f %p",
+                    ],
+                    "volumes": [
+                        {
+                            "type": "bind",
+                            "source": "/opt/tbot/deploy/postgres/wal-archive-command.sh",
+                            "target": ARCHIVE_SCRIPT_TARGET,
+                            "read_only": True,
+                        },
+                        {
+                            "type": "bind",
+                            "source": ARCHIVE_HOST_DIR,
+                            "target": ARCHIVE_HOST_DIR,
+                            "read_only": False,
+                        },
+                    ],
+                },
             ),
             # `migrate` — одноразовый запуск: restart у него "no", и в бюджет он не входит.
             "migrate": _service(
@@ -163,6 +199,7 @@ def _model() -> dict[str, Any]:
             "tg_socks_password": _top_secret(
                 "tg_socks_password", "/etc/tbot/secrets/telegram_socks_pass"
             ),
+            "backup_key": _top_secret("backup_key", "/etc/tbot/secrets/backup_key"),
             # Файл ключей лежит вне каталога секретов: путь называет TZ §8.4, и это не опечатка
             # (см. комментарий в `deploy/compose.prod.yaml` и `ADR-014` п. 5).
             "kek_file": _top_secret("kek_file", "/etc/tbot/keys/kek.json"),
@@ -367,7 +404,7 @@ def test_пропущенный_секрет_у_процесса_отклоня�
 
 def test_секреты_в_строковой_форме_тоже_понимаются() -> None:
     модель = _model()
-    модель["services"]["postgres"]["secrets"] = ["db_password"]
+    модель["services"]["postgres"]["secrets"] = ["db_password", "backup_key"]
     assert _imap(модель)["secrets_per_service"].ok
 
 
@@ -657,6 +694,186 @@ def test_вывод_json_отражает_итог(tmp_path: Path, capsys: pytes
     assert данные["ok"] is True
     имена = {item["name"] for item in данные["checks"]}
     assert {"ports_only_proxy", "egress_denied", "images_by_digest"} <= имена
+
+
+def _patch_setting(модель: dict[str, Any], name: str, value: str | None) -> None:
+    """Заменяет (или снимает) одну пару `-c <параметр>=<значение>` у базы в эталонной модели."""
+    spec = модель["services"]["postgres"]
+    команда = spec["command"]
+    пары = [item for item in команда[2::2] if not item.startswith(f"{name}=")]
+    if value is not None:
+        пары.append(f"{name}={value}")
+    spec["command"] = [команда[0]] + [x for пара in пары for x in ("-c", пара)]
+
+
+def test_отключённая_архивация_в_боевом_разборе_отклоняется() -> None:
+    """Главный риск `R2c` — «деплой зелёный, а резервного контура нет».
+
+    `archive_mode = off` и пустая `archive_command` не дают Postgres упасть: база работает, метрики
+    зелёные, а глубина потери равна возрасту последнего закрытого сегмента (замер площадки
+    2026-11-20: `pg_wal` 25 МиБ ≈ сутки потоков записи). Отдельно проверяется таймер: `0` — это
+    не «нет таймера», а «сегмент при слабой записи не уходит в архив никогда», и на холостом
+    кластере RPO ≤15 мин (TZ §4.13) с ним недостижим физически.
+    """
+    for параметр, значение, ожидание in (
+        ("archive_mode", "off", "archive_mode"),
+        ("archive_mode", None, "archive_mode"),
+        ("archive_command", "", "archive_command"),
+        ("archive_command", "bash /etc/postgresql/другой-скрипт.sh %f %p", "archive_command"),
+        ("archive_timeout", "0", "archive_timeout"),
+        ("archive_timeout", "3600", "archive_timeout"),
+        ("archive_timeout", None, "archive_timeout"),
+    ):
+        модель = _model()
+        _patch_setting(модель, параметр, значение)
+        проверка = _imap(модель)["wal_archiving_settings"]
+        assert not проверка.ok, f"{параметр}={значение!r} принято как корректная архивация"
+        assert ожидание in проверка.detail, (параметр, проверка.detail)
+
+
+def test_включённый_режим_always_не_считается_отказом() -> None:
+    """`archive_mode = always` — тот же контур, только архивирует и стоящую рядом реплику.
+
+    Отказывать этой форме незачем, а отказ подталкивает ослаблять проверку до ровно `on` и теряется
+    вторая законная настройка (уровень postmaster, требует рестарта контейнера базы)."""
+    модель = _model()
+    _patch_setting(модель, "archive_mode", "always")
+    assert _imap(модель)["wal_archiving_settings"].ok
+
+
+def test_без_config_file_аргументы_базы_непринимаются() -> None:
+    """Overlay заменяет список `command` целиком: без повтора `config_file` конфиг базы не читается.
+
+    Практика среза `R2a`: `shared_buffers`, `wal_level` и `max_wal_size` живут в
+    `deploy/postgres/tbot.conf`, и их пропажа — это «база поднялась с дефолтами» на площадке.
+    """
+    модель = _model()
+    _patch_setting(модель, "config_file", None)
+    проверка = _imap(модель)["wal_archiving_settings"]
+    assert not проверка.ok
+    assert "config_file" in проверка.detail
+
+
+def test_кривые_пары_c__в_команде_базы_не_разбираются_как_настройки() -> None:
+    """Лишний `-c` превращается в аргумент `-c -c`: параметр не разобран, база не стартует.
+
+    Проверка обязана это видеть, а не принимать молча: пустой разбор означает «настроек нет», и без
+    этого наблюдения `wal_archiving_settings` зелёнеет при пустом списке параметров.
+    """
+    модель = _model()
+    команда = модель["services"]["postgres"]["command"]
+    модель["services"]["postgres"]["command"] = [*команда, "-c"]
+    проверка = _imap(модель)["wal_archiving_settings"]
+    assert not проверка.ok
+    assert "-c" in проверка.detail
+
+
+def test_скрипт_архивации_обязан_быть_примонтирован_только_на_чтение() -> None:
+    """Расхождение строки `archive_command` и монтирования = «архивации нет», и молча.
+
+    База зовёт скрипт, которого в контейнере нет, `archive_command` возвращает ненулевой код,
+    Postgres копит WAL в `pg_wal` и предупреждает в журнале — деплой этого не замечает. Второй
+    половиной: запись внутрь файла, который исполняет `archive_command` изнутри контейнера с
+    `cap_add: CHOWN/DAC_OVERRIDE/FOWNER`, — возможность подменить шифрование своих же WAL.
+    """
+    модель = _model()
+    модель["services"]["postgres"]["volumes"] = [
+        item
+        for item in модель["services"]["postgres"]["volumes"]
+        if item["target"] != ARCHIVE_SCRIPT_TARGET
+    ]
+    проверка = _imap(модель)["wal_archiving_mounts"]
+    assert not проверка.ok
+    assert ARCHIVE_SCRIPT_TARGET in проверка.detail
+
+    модель = _model()
+    архивный_том = next(
+        item
+        for item in модель["services"]["postgres"]["volumes"]
+        if item["target"] == ARCHIVE_HOST_DIR
+    )
+    модель["services"]["postgres"]["volumes"] = [
+        item for item in модель["services"]["postgres"]["volumes"] if item is not архивный_том
+    ] + [{**архивный_том, "read_only": True}]
+    проверка = _imap(модель)["wal_archiving_mounts"]
+    assert not проверка.ok
+    assert "только на чтение" in проверка.detail
+
+
+def test_каталог_архива_обязан_быть_хостовым_томом_на_запись() -> None:
+    """Именованный том вместо `/var/backups/tbot/wal` — копии нет там, где её ищут.
+
+    Хозяйские `base-backup.sh`/`pitr-rehearse.sh`, `restore_command` и ретенция (`
+    scripts/wal_catalog.py`) работают с путём площадки из TZ §14.10. Шифртексты WAL в томе docker
+    недоступны ни им, ни `backup.sh --check`, ни переносу копии на другой узел; запись в такой том
+    архиватору тоже не помогает — предпосылки скрипта требуют ровно хостовый каталог с правами
+    `0770 root:gid 999` (`ADR-029` п. 20).
+    """
+    модель = _model()
+    модель["services"]["postgres"]["volumes"] = [
+        {**item, "source": "tbot_wal_archive"} if item["target"] == ARCHIVE_HOST_DIR else item
+        for item in модель["services"]["postgres"]["volumes"]
+    ]
+    проверка = _imap(модель)["wal_archiving_mounts"]
+    assert not проверка.ok
+    assert ARCHIVE_HOST_DIR in проверка.detail, проверка.detail
+    assert "именованн" in проверка.detail, проверка.detail
+
+    модель = _model()
+    модель["services"]["postgres"]["volumes"] = [
+        item
+        for item in модель["services"]["postgres"]["volumes"]
+        if item["target"] != ARCHIVE_HOST_DIR
+    ]
+    проверка = _imap(модель)["wal_archiving_mounts"]
+    assert not проверка.ok
+    assert ARCHIVE_HOST_DIR in проверка.detail
+
+
+def test_ключ_копий_выданный_не_в_точку_по_умолчанию_архиватору_недоступен() -> None:
+    """Длинная форма секрета с `target:` — тихий отказ архивации.
+
+    Архиватор читает `TBOT_WAL_KEY_FILE` с значением по умолчанию `/run/secrets/backup_key`
+    (`deploy/postgres/wal-archive-command.sh`). Если compose смонтирует ключ в
+    `/etc/postgresql/backup_key`, скрипт ответит «нет файла ключа», а сбой `archive_command`
+    Postgres в ошибку деплоя не поднимает: контур выглядит зелёным без шифрования WAL.
+    """
+    модель = _model()
+    секреты = модель["services"]["postgres"]["secrets"]
+    модель["services"]["postgres"]["secrets"] = [
+        item | {"target": "/etc/postgresql/backup_key"}
+        if isinstance(item, dict) and item.get("source") == "backup_key"
+        else item
+        for item in секреты
+    ]
+    проверка = _imap(модель)["wal_archiving_key"]
+    assert not проверка.ok
+    assert "/run/secrets/backup_key" in проверка.detail, проверка.detail
+
+    модель = _model()
+    модель["services"]["postgres"]["secrets"] = [
+        item
+        for item in модель["services"]["postgres"]["secrets"]
+        if not (isinstance(item, dict) and item.get("source") == "backup_key")
+    ]
+    итоги = _imap(модель)
+    assert not итоги["wal_archiving_key"].ok
+    assert not итоги["secrets_per_service"].ok, "ключ перестал учитываться в составе секретов базы"
+
+
+def test_ключ_копий_не_уходит_за_пределы_базы_в_политике_скрипта() -> None:
+    """`SECRETS_BY_SERVICE` — закрытый перечень: `backup_key` только у базы.
+
+    Тот же порядок, что у `kek_file`: ключ шифрования читает архиватор внутри контейнера базы и
+    хозяйские скрипты на хосте. `web`/`engine`/`jobs`/`migrate`/`tgbot` его получать не должны —
+    компрометация прикладного процесса не должна превращаться в компрометацию носителя копий.
+    """
+    assert "backup_key" in check.SECRETS_BY_SERVICE["postgres"]
+    for сервис in ("web", "engine", "jobs", "migrate", "tgbot", "caddy"):
+        assert "backup_key" not in check.SECRETS_BY_SERVICE[сервис], сервис
+    assert (
+        check.ALLOWED_SECRET_PATHS["backup_key"] == "/etc/tbot/secrets/backup_key"
+    ), "путь ключа копий обязан совпадать с каталогом секретов площадки: его заводит `secrets-setup.sh`, а не каталог репозитория"
 
 
 def test_потолки_скрипта_не_ниже_фактических_лимитов_боевого_compose() -> None:

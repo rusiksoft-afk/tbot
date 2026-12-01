@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -56,6 +57,14 @@ def test_цели_makefile_соответствуют_обязательным_�
     wrapper = (ROOT / "make.ps1").read_text(encoding="utf-8")
     for verb in TZ_VERBS:
         assert f"'{verb}'" in wrapper, f"в make.ps1 нет команды {verb}"
+    # Две команды вне перечня ТЗ §4 (`base-backup`, `pitr-rehearse`) — из `ADR-029` (копия-основа
+    # и репетиция PITR): их нет в `TZ_VERBS` намеренно (перечень ТЗ правится только вместе с ТЗ),
+    # но обёртки обязаны их знать, иначе `make base-backup` существует только в Makefile и
+    # расходится с `make.ps1` — ровно тот класс расхождения, из-за которого на Windows команда
+    # «есть», а хелп её не показывает.
+    for verb in ("base-backup", "pitr-rehearse"):
+        assert f"{verb}:" in makefile, f"в Makefile нет цели {verb}"
+        assert f"'{verb}'" in wrapper, f"в make.ps1 нет команды {verb}"
 
 
 def test_audit_verify_существует_и_не_является_заглушкой() -> None:
@@ -98,9 +107,7 @@ def test_audit_verify_существует_и_не_является_заглуш
     assert "1 — цепочка нарушена" in completed.stdout, completed.stdout
 
 
-@pytest.mark.parametrize(
-    "verb", ["seed-dev", "history-load", "backtest", "e2e", "backup", "restore-verify"]
-)
+@pytest.mark.parametrize("verb", ["seed-dev", "history-load", "backtest", "e2e"])
 def test_не_реализованные_по_вехе_команды_возвращают_ошибку(
     verb: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -111,6 +118,49 @@ def test_не_реализованные_по_вехе_команды_возвр
     assert code == 2, f"команда {verb} не должна возвращать успех до своей вехи"
     captured = capsys.readouterr()
     assert "задача" in captured.err or "T-" in captured.err
+
+
+def test_команды_резервного_контура_исполняют_скрипты_а_не_заглушки() -> None:
+    """`backup`, `restore-verify`, `base-backup`, `pitr-rehearse` — обёртки над скриптами среза `R2c`.
+
+    Раньше первые две были gated-заглушками: инструмент был, а запустить его было негде (`ADR-029`
+    пп. 9, 16) — каталога-носителя, ключа и архивации на площадке не было. Срез `R2c` их завёл
+    (решение заказчика ask `88a962db-…`), и заглушка стала бы враньём в обратную сторону: «команды
+    нет» при готовом контуре. Поэтому проверяется три вещи: имя не в гейтах, имя привязано к
+    существующему скрипту, и отсутствие bash разбирается кодом `2` с явной ссылкой на боевой вызов —
+    а не кодом 0 («успех», которого не было) и не 127 («команда не найдена», что читается как «её
+    нет»).
+    """
+    module = _load_dev_cli()
+    ожидаемые = {
+        "backup": "deploy/backup/backup.sh",
+        "restore-verify": "deploy/backup/restore-verify.sh",
+        "base-backup": "deploy/backup/base-backup.sh",
+        "pitr-rehearse": "deploy/backup/pitr-rehearse.sh",
+    }
+    assert ожидаемые == module.BACKUP_SCRIPTS, "обёртки разошлись со скриптами резервного контура"
+    for verb, относительный_путь in ожидаемые.items():
+        assert (ROOT / относительный_путь).is_file(), f"нет скрипта {относительный_путь}"
+        assert verb in module.COMMANDS, f"в dev-CLI нет команды {verb}"
+        assert verb not in module.GATED, f"команда {verb} помечена gated, хотя инструмент готов"
+        assert verb not in module.OUT_OF_CLI, f"команда {verb} помечена «вне dev-CLI»"
+        описание = module.COMMANDS[verb][1]
+        assert описание, f"команда {verb} не описана в справке"
+
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash недоступен: проверять запуск скрипта нечем")
+    completed = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "dev.py"), "backup", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    # `--help` самого скрипта обязан называть коды возврата: обёртка передаёт их как есть,
+    # и различать «3 — вердикт политики» и «4 — сбой инструмента» должен тот, кто зовёт команду.
+    assert "0 " in completed.stdout, completed.stdout
+    assert "2 " in completed.stdout, completed.stdout
 
 
 def test_справка_перечисляет_все_команды(capsys: pytest.CaptureFixture[str]) -> None:

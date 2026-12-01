@@ -5,7 +5,8 @@ PY ?= python
 COMPOSE = docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml
 
 .PHONY: help dev lint fmt typecheck test test-live e2e migrate revision seed-dev \
-        history-load backtest deploy-check audit-verify suppressions backup restore-verify deploy ci-local clean
+        history-load backtest deploy-check audit-verify suppressions backup restore-verify \
+        base-backup pitr-rehearse deploy ci-local clean
 
 help:  ## список команд
 	@$(PY) scripts/dev.py --list
@@ -55,11 +56,17 @@ audit-verify:  ## разбор цепочки хэшей журнала (код 
 suppressions:  ## посчитать подавления проверок (noqa / nosec / pragma: no cover)
 	@$(PY) scripts/dev.py suppressions
 
-backup:  ## pg_dump в ./backups + чек-сумма
+backup:  ## дамп + шифрование до записи + манифест (TZ §14.10, ADR-029 пп. 1–9)
 	@$(PY) scripts/dev.py backup
 
-restore-verify:  ## восстановление дампа и сверка контрольных сумм
+restore-verify:  ## копия поднимается во временном кластере и сверяется с манифестом
 	@$(PY) scripts/dev.py restore-verify
+
+base-backup:  ## копия-основа pg_basebackup + границы WAL + ретенция (TZ §4.13, ADR-029 пп. 24–28)
+	@$(PY) scripts/dev.py base-backup
+
+pitr-rehearse:  ## репетиция восстановления до целевого времени (TZ §14.10, ADR-029 п. 27)
+	@$(PY) scripts/dev.py pitr-rehearse
 
 deploy:  ## ручной прод-деплой (pull по digest + миграции); подтверждается отдельно
 	@$(PY) scripts/dev.py deploy

@@ -1585,6 +1585,15 @@ jobs:
             printf 'ci-placeholder-not-a-secret' | sudo tee "/etc/tbot/secrets/$name" >/dev/null
             sudo chmod 600 "/etc/tbot/secrets/$name"
           done
+          # `backup_key` — шестой файловый секрет состава (`ADR-029` п. 11 и п. 35, срез `R2c`).
+          # Пустышка заводится в той же форме прав, что и на площадке (`640 root:gid 999`),
+          # а не `600`: иначе job проверял бы состав на файле, который архиватор базы (uid/gid 999
+          # внутри контейнера) не прочитал бы, и «зелёный CI» не покрывал бы ровно тот дефект,
+          # из которого вырос `ADR-005`. Значение фиктивное: разбор состава проверяет путь,
+          # а не содержимое.
+          printf 'ci-placeholder-backup-key-not-a-secret' | sudo tee /etc/tbot/secrets/backup_key >/dev/null
+          sudo chmod 640 /etc/tbot/secrets/backup_key
+          sudo chgrp 999 /etc/tbot/secrets/backup_key
           sudo ls -l /etc/tbot/secrets
 
       - name: 'файл ключей KEK: инструмент, --check, сломанные права, --remed, проба DAC'
@@ -1683,6 +1692,13 @@ jobs:
           FIXTURE_BAD
           grep -q 'НЕ ПОДХОДИТ: ghcr_token' "$tmp/reject"
           grep -q 'db_url: собранный DSN не по форме' "$tmp/reject"
+          # Ключ копий при этом всё равно создаётся: пустой ввод для машиногенерируемого имени —
+          # штатный способ внести значение (`ADR-004` п. 2, режим (2)), и отказ чужих значений не
+          # имеет права его отменять: иначе оператор, получивший «не по форме» на токене, остался
+          # бы без ключа, а архивация требует оба файла. Проверяется и сам факт генерации,
+          # и то, что это единственная запись такого рода.
+          test -e "$tmp/backup_key"
+          grep -q 'backup_key: значение сгенерировано автоматически' "$tmp/reject"
           for name in db_password db_url ghcr_token telegram_token; do
             if [ -e "$tmp/$name" ]; then
               echo "FAIL: значение не по форме записано в $name" >&2
@@ -1702,8 +1718,7 @@ jobs:
           sys.stdout.write("\n" + prefix + ident + "\n" + bot_id + chr(58) + bot_tail + "\n")
           PYFIX_OK
           grep -q 'сгенерирован автоматически' "$tmp/write"
-          grep -q 'записано файлов: 4' "$tmp/write"
-          test "$(stat -c %s "$tmp/ghcr_token")" -eq 40
+          grep -q 'записано файлов: 4' "$tmp/write"          test "$(stat -c %s "$tmp/ghcr_token")" -eq 40
           test "$(stat -c %s "$tmp/telegram_token")" -eq 45
           test "$(stat -c %a "$tmp/ghcr_token")" -eq 600
           test "$(stat -c %u:%g "$tmp/ghcr_token")" = 0:0
@@ -1728,10 +1743,11 @@ jobs:
           raise SystemExit(0 if ok else 1)
           PYEOF
 
-          # (d) --check: четыре файла состава OK; файл туннеля виден отдельной строкой (его
-          # создаёт T-714, не этот скрипт); каталог 700. Итог ненулевой именно из-за файла туннеля.
+          # (d) --check: пять файлов состава OK (четыре строковых секрета + ключ копий, у него
+          # своя форма прав — см. (ж)); файл туннеля виден отдельной строкой (его создаёт T-714,
+          # не этот скрипт); каталог 700. Итог ненулевой именно из-за файла туннеля.
           TBOT_SECRETS_SETUP_DIR="$tmp" bash "$script" --check >"$tmp/chk" 2>&1 || true
-          test "$(grep -c '^OK:' "$tmp/chk")" -eq 4
+          test "$(grep -c '^OK:' "$tmp/chk")" -eq 5
           grep -q 'FAIL: нет файла:.*telegram_socks_pass' "$tmp/chk"
           test "$(stat -c %a "$tmp")" -eq 700
 
@@ -1765,7 +1781,51 @@ jobs:
             exit 1
           fi
           TBOT_SECRETS_SETUP_DIR="$tmp" bash "$script" --check >"$tmp/chk4" 2>&1 || true
-          test "$(grep -c '^OK:' "$tmp/chk4")" -eq 4
+          test "$(grep -c '^OK:' "$tmp/chk4")" -eq 5
+
+          # (ж) права ключа копий — отдельная норма (`ADR-029` п. 20, срез `R2c`): `640 root:gid 999`.
+          # Отличие от остальных монтируемых секретов не косметическое: читает файл не прикладной
+          # процесс под uid/gid 10001, а archiver внутри контейнера базы под uid/gid 999. Прежняя
+          # норма «не шире 600» отказала бы ключу площадки, а `644` — ровно тот дефект, из которого
+          # вырос `ADR-005` (значение читают все на хосте). Поэтому проверяются обе поломки и то,
+          # что `--remed` чинит их, не трогая значение.
+          test "$(stat -c %a "$tmp/backup_key")" -eq 640
+          test "$(stat -c %u:%g "$tmp/backup_key")" = 0:999
+          test "$(stat -c %s "$tmp/backup_key")" -eq 64
+          chmod 644 "$tmp/backup_key"
+          if TBOT_SECRETS_SETUP_DIR="$tmp" bash "$script" --check >"$tmp/chk5" 2>&1; then
+            echo "FAIL: --check не заметил мировые биты у ключа копий" >&2
+            exit 1
+          fi
+          grep -q 'backup_key: [^\n]*644[^\n]*нужно 640' "$tmp/chk5"
+          chmod 600 "$tmp/backup_key"
+          if TBOT_SECRETS_SETUP_DIR="$tmp" bash "$script" --check >"$tmp/chk6" 2>&1; then
+            echo "FAIL: --check не заметил 600 у ключа, который читает процесс базы под gid 999" >&2
+            exit 1
+          fi
+          grep -q 'backup_key: [^\n]*600[^\n]*нужно 640' "$tmp/chk6"
+          key_before=$(md5sum "$tmp/backup_key")
+          TBOT_SECRETS_SETUP_DIR="$tmp" bash "$script" --remed >"$tmp/rem2" 2>&1
+          grep -q 'приведено файлов: 1' "$tmp/rem2"
+          if [ "$key_before" != "$(md5sum "$tmp/backup_key")" ]; then
+            echo "FAIL: --remed изменил содержимое ключа копий — права приводятся без перезаписи" >&2
+            exit 1
+          fi
+          test "$(stat -c %a "$tmp/backup_key")" -eq 640
+          test "$(stat -c %u:%g "$tmp/backup_key")" = 0:999
+          TBOT_SECRETS_SETUP_DIR="$tmp" bash "$script" --check >"$tmp/chk7" 2>&1 || true
+          test "$(grep -c '^OK:' "$tmp/chk7")" -eq 5
+
+          # (з) ключ не перегенерируется молча: файл уже лежит — пустой ввод его не меняет
+          # (`ADR-004`: отката прежнего значения нет, а тихая перегенерация сделала бы нечитаемыми
+          # уже записанные копии).
+          TBOT_SECRETS_SETUP_DIR="$tmp" bash "$script" --force --only backup_key </dev/null >"$tmp/gen2" 2>&1 || true
+          grep -q 'backup_key: пустой ввод — существующий файл не меняется' "$tmp/gen2"
+          if [ "$key_before" != "$(md5sum "$tmp/backup_key")" ]; then
+            echo "FAIL: повторный прогон перезаписал ключ копий" >&2
+            exit 1
+          fi
+          grep -q 'не записано: backup_key' "$tmp/gen2"
 
           EOS
 

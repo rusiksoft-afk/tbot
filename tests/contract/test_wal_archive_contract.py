@@ -72,6 +72,42 @@ def _postgres_command() -> list[str]:
     return [str(item) for item in command]
 
 
+def _service(data: dict[str, Any], name: str) -> dict[str, Any]:
+    services = data.get("services") or {}
+    spec = services.get(name)
+    assert isinstance(spec, dict), f"в составе нет сервиса {name}"
+    return cast(dict[str, Any], spec)
+
+
+def _command_pairs(spec: dict[str, Any]) -> dict[str, str]:
+    """Пары `-c <параметр>=<значение>` из `command` сервиса (список заменяется целиком)."""
+    команда = spec.get("command")
+    assert isinstance(команда, list), "у базы нет списка command в явном виде"
+    пары: dict[str, str] = {}
+    очередь = [str(item) for item in команда]
+    индекс = 0
+    while индекс < len(очередь):
+        if очередь[индекс] == "-c":
+            assert индекс + 1 < len(очередь), f"висячий `-c` в команде базы: {очередь}"
+            имя, _, значение = очередь[индекс + 1].partition("=")
+            пары[имя] = значение
+            индекс += 2
+            continue
+        индекс += 1
+    return пары
+
+
+def _volume_strings(spec: dict[str, Any]) -> list[str]:
+    return [str(item) for item in spec.get("volumes") or []]
+
+
+def _secret_names(spec: dict[str, Any]) -> list[str]:
+    return [
+        item if isinstance(item, str) else str(item.get("source", ""))
+        for item in spec.get("secrets") or []
+    ]
+
+
 def _wal_steps() -> list[dict[str, Any]]:
     data = yaml.safe_load(CI.read_text(encoding="utf-8"))
     steps = data["jobs"]["compose-smoke"]["steps"]
@@ -244,34 +280,98 @@ def test_правила_прав_точные_и_учитывают_gid_999() ->
     assert "640 root:gid 999" in code, "форма прав ключа исчезла из объяснения скрипта"
 
 
-def test_общий_и_боевой_состав_ещё_не_включают_архивацию() -> None:
-    """Активация на площадке — срез `R2c`, и он обязан идти после `R2b` (`ADR-029` п. 21).
+def test_общий_файл_состава_не_активирует_архивацию() -> None:
+    """`deploy/compose.yaml` не знает ни про стендовую, ни про боевую активацию (`ADR-029` п. 20).
 
-    До копии-основы (`pg_basebackup`) и правила уборки WAL нечем воспроизвести и нечем урезать:
-    это не ускорение восстановления, а растущий каталог шифртекста на разделе 72 ГиБ (замер
-    площадки: 15 ГиБ занято из 72). Поэтому в общем и боевом compose нет ни ключа в контейнере базы,
-    ни тома архива, ни `archive_command`.
+    Активация живёт в дополнениях: у dev-стенда — `deploy/compose.override.yaml`, у площадки —
+    `deploy/compose.prod.yaml` (срез `R2c`). Общий файл — единственное место, где одна правка
+    включила бы архивацию сразу везде: на живой ВМ это случилось бы ровно в момент перекатки HEAD,
+    без архивного каталога, без ключа в контейнере и без правила уборки WAL.
     """
-    for path in (COMPOSE_BASE, COMPOSE_PROD):
-        data = load_compose_yaml(path)
-        services: dict[str, Any] = data.get("services", {})
-        secrets = data.get("secrets") or {}
-        volumes = data.get("volumes") or {}
-        assert "backup_key" not in secrets, f"{path.name}: ключ в контейнере раньше среза `R2c`"
-        assert "wal_archive" not in volumes, f"{path.name}: том архива раньше среза `R2c`"
-        for name, spec in services.items():
-            text = repr(spec)
-            assert "wal-archive-command.sh" not in text, f"{path.name}: {name} знает про архиватор"
-            assert "archive_command" not in text, f"{path.name}: {name} получает archive_command"
-            assert ARCHIVE_TARGET not in text, f"{path.name}: {name} получает каталог архива"
+    data = load_compose_yaml(COMPOSE_BASE)
+    secrets = data.get("secrets") or {}
+    volumes = data.get("volumes") or {}
+    assert "backup_key" not in secrets, "общий состав объявляет ключ шифрования копий"
+    assert ARCHIVE_TARGET not in repr(volumes), "общий состав объявляет архивный том"
+    for name, spec in (data.get("services") or {}).items():
+        текст = repr(spec)
+        assert "wal-archive-command.sh" not in текст, f"{name}: общий состав знает про архиватор"
+        assert "archive_command" not in текст, f"{name}: общий состав задаёт archive_command"
+        assert ARCHIVE_TARGET not in текст, f"{name}: общий состав монтирует каталог архива"
+
+
+def test_боевой_контур_активирует_архивацию_площадки() -> None:
+    """Активация на площадке — срез `R2c` (`ADR-029` пп. 19–21 и п. 35, ask `88a962db-…`).
+
+    Проверяется не факт присутствия, а полнота цикла: параметры postmaster, монтирование архиватора
+    по тому же пути, что называет `archive_command`, архивный каталог хоста (не именованный том)
+    на запись и ключ, выданный ровно базе. Любой из четырёх элементов по отдельности даёт «зелёный
+    деплой без резервного контура»: без параметров архивации нет вовсе, без монтирований ей некуда
+    писать, без ключа `archive_command` падает на шифровании, и Postgres в обоих последних случаях
+    только предупреждает в журнале, копя WAL в `pg_wal` (раздел 72 ГиБ, замер: 15 ГиБ занято).
+
+    `archive_timeout` закреплён значением 600 с (решение заказчика ask `84f96739-…`, выбор `600`):
+    на холостом кластере сегмент заполняется сутками, и без таймера контрактный RPO ≤15 мин
+    (TZ §4.13) недостижим, а 0 означает «таймера нет вообще».
+    """
+    data = load_compose_yaml(COMPOSE_PROD)
+    база = _service(data, "postgres")
+
+    пары = _command_pairs(база)
+    assert пары.get("config_file") == "/etc/postgresql/tbot.conf", (
+        "overlay заменяет список `command` целиком: без повтора `config_file` общий конфиг базы "
+        "(shared_buffers, wal_level, max_wal_size) на площадке не читается"
+    )
+    assert пары.get("archive_mode") == "on", f"archive_mode = {пары.get('archive_mode')!r}"
+    assert пары.get("archive_command") == f"bash {CONTAINER_SCRIPT} %f %p", (
+        f"archive_command = {пары.get('archive_command')!r}: строка обязана совпадать с монтированием "
+        "и с той же строкой, что в стенде (`ADR-029` п. 18)"
+    )
+    таймер = int(пары.get("archive_timeout", "0"))
+    assert 0 < таймер <= 600, (
+        f"archive_timeout = {таймер}: значение среза 600 с (ask `84f96739-…`), контрактный предел "
+        "RPO — 900 с (TZ §4.13); 0 — таймера нет, простаивающий кластер сегменты не отдаёт"
+    )
+
+    тома = _volume_strings(база)
+    assert (
+        f"./postgres/wal-archive-command.sh:{CONTAINER_SCRIPT}:ro" in тома
+    ), f"архиватор не примонтирован к {CONTAINER_SCRIPT}: база зовёт скрипт, которого в контейнере нет"
+    assert f"{ARCHIVE_TARGET}:{ARCHIVE_TARGET}:rw" in тома, (
+        f"каталог архива не смонтирован как хостовый путь {ARCHIVE_TARGET} на запись: шифртексты WAL "
+        "в именованном томе недоступны ни `base-backup.sh`, ни `restore_command`, ни ретенции "
+        "(`ADR-002` п. 1, TZ §14.10)"
+    )
+    assert not any(
+        item.startswith("./") and item.endswith(ARCHIVE_TARGET) for item in тома
+    ), "архивный каталог из каталога репозитория: копии WAL окажутся внутри дерева сборки"
+
+    секреты = data.get("secrets") or {}
+    assert str(секреты["backup_key"]["file"]) == "/etc/tbot/secrets/backup_key", (
+        "ключ обязан читаться из каталога секретов площадки: его заводит `secrets-setup.sh`, "
+        "а те же значения читают хозяйские `backup.sh` и `base-backup.sh`"
+    )
+    for name, spec in (data.get("services") or {}).items():
+        if name == "postgres":
+            continue
+        assert "backup_key" not in _secret_names(
+            spec
+        ), f"служба {name} получила ключ шифрования копий"
+    assert "backup_key" in _secret_names(база), "база не получает ключ шифрования архива"
 
 
 def test_общий_конфиг_базы_остаётся_без_архивации() -> None:
     """`deploy/postgres/tbot.conf` читают и стенд, и площадка: активация там включила бы прод.
 
-    Единственный безопасный способ включить архивацию в стенде — аргументы `postgres -c` в
-    dev-дополнении (приоритет командной строки выше файла). `archive_mode` — уровень postmaster:
-    на площадке её включение стоит рестарта контейнера базы, и это отдельный прод-срез.
+    Это постоянная граница, а не временная пауза: единственный безопасный способ включить
+    архивацию в отдельном контуре — аргументы `postgres -c` в дополнении (`ADR-029` п. 20; приоритет
+    командной строки выше файла). Общий файл — общая поверхность для двух контуров, и `archive_mode =
+    on` в нём означал бы, что архивация включается на живой ВМ в момент перекатки HEAD, без
+    архивного каталога, без ключа в контейнере и без правила уборки WAL.
+
+    `archive_mode` — уровень postmaster: на площадке её включение стоит рестарта (из-за нового
+    монтируемого секрета — пересоздания) контейнера базы, и это отдельный прод-срез с допуском
+    заказчика (ask `a51f2b30-…` и `84f96739-…`).
     """
     conf = POSTGRES_CONF.read_text(encoding="utf-8")
     values = {
@@ -279,8 +379,12 @@ def test_общий_конфиг_базы_остаётся_без_архивац
         for match in re.finditer(r"(?m)^\s*([a-z_]+)\s*=\s*(.+?)\s*(?:#.*)?$", conf)
     }
     assert values["archive_mode"] == "off", (
-        "общий конфиг обязан держать archive_mode = off до среза `R2c`: вместе с активацией на "
-        "площадке появляются каталог /var/backups/tbot/wal, ключ с gid 999 и ретенция WAL"
+        "общий конфиг обязан держать `archive_mode = off`: его монтируют и dev-стенд, и площадка, "
+        "а активация принадлежит контурам (`deploy/compose.override.yaml`, `deploy/compose.prod.yaml`)"
+    )
+    assert "archive_command" not in values, (
+        "в общем конфиге появилась строка `archive_command`: тот же файл читают оба контура, а "
+        "строка принадлежит дополнениям контуров (`ADR-029` п. 20)"
     )
     assert values["wal_level"] == "replica", "архивации нужен wal_level не ниже replica"
 
@@ -315,47 +419,56 @@ def test_команда_базы_в_стенде_собрана_по_грамм�
 
 
 def test_архиватор_смонтирован_туда_же_куда_его_вызывает_archive_command() -> None:
-    """Строка `archive_command` и монтирование обязаны называть один и тот же путь.
+    """Строка `archive_command` и монтирование обязаны называть один и тот же путь — в обоих контурах.
 
     Расхождение — это «архивация работает в стенде и красная на площадке» (или наоборот): база
     зовёт скрипт, которого в контейнере нет, а `archive_command` падает, и Postgres молча копит WAL.
+    Отличия контуров при этом разрешены и названы: в стенде архив — именованный том (проверяется
+    конвейер шифрования, а не путь), на площадке — хостовый каталог TZ §14.10.
     """
-    volumes = [str(item) for item in _postgres_service()["volumes"]]
-    mounts = {item.split(":")[1]: item for item in volumes if len(item.split(":")) in (2, 3)}
-    assert f"./postgres/wal-archive-command.sh:{CONTAINER_SCRIPT}:ro" in volumes, volumes
+    for путь, сервис in (
+        (OVERRIDE, _service(_override(), "postgres")),
+        (COMPOSE_PROD, _service(load_compose_yaml(COMPOSE_PROD), "postgres")),
+    ):
+        тома = _volume_strings(сервис)
+        пары = _command_pairs(сервис)
+        assert f"./postgres/wal-archive-command.sh:{CONTAINER_SCRIPT}:ro" in тома, путь
+        вызов = пары["archive_command"]
+        assert (
+            CONTAINER_SCRIPT in вызов
+        ), f"{путь.name}: `archive_command` зовёт не смонтированный путь"
+    тома_боевые = _volume_strings(_service(load_compose_yaml(COMPOSE_PROD), "postgres"))
     assert (
-        volumes.count(f"wal_archive:{ARCHIVE_TARGET}") == 1
+        тома_боевые.count(f"{ARCHIVE_TARGET}:{ARCHIVE_TARGET}:rw") == 1
     ), f"каталог архива обязан быть ровно одним монтированием {ARCHIVE_TARGET}"
-    assert ARCHIVE_TARGET in mounts, "архивный каталог не примонтирован вовсе"
-    # Именованный том, а не хостовый путь: тот же приём, что у тома дампов — права хоста настоящие.
-    assert not any(item.startswith("./") and item.endswith(ARCHIVE_TARGET) for item in volumes)
+    тома_стенда = _volume_strings(_postgres_service())
+    assert (
+        тома_стенда.count(f"wal_archive:{ARCHIVE_TARGET}") == 1
+    ), f"в стенде архив обязан быть ровно одним монтированием именованного тома в {ARCHIVE_TARGET}"
 
 
-def test_ключ_дампов_видит_только_база_и_только_в_стенде() -> None:
-    """Тот же `backup_key`, что шифрует дампы (`ADR-029` п. 10 и п. 19, ask `33b4a4bb…`).
+def test_ключ_дампов_видит_только_база_в_обоих_контурах() -> None:
+    """Тот же `backup_key`, что шифрует дампы (`ADR-029` п. 10, п. 19 и п. 35, ask `33b4a4bb…`).
 
     Archiver исполняется внутри контейнера базы, поэтому ключ выдаётся базе. Ни `web`, ни `engine`,
-    ни `jobs`, ни `migrate`, ни `tgbot` его не получают. В стенде ключ объявлен файлом
-    `./secrets/backup_key` — это пустышка, а не боевое значение, и лежит она вне пути площадки.
+    ни `jobs`, ни `migrate`, ни `tgbot` его не получают ни в dev-стенде, ни на площадке. В стенде
+    ключ объявлен файлом `./secrets/backup_key` — это пустышка, а не боевое значение, и лежит она
+    вне пути площадки; на площадке — `/etc/tbot/secrets/backup_key`, тот же файл, что читают
+    хозяйские `backup.sh` и `base-backup.sh`.
     """
-    data = _override()
-    postgres = _postgres_service()
-    secrets = [
-        item if isinstance(item, str) else str(item.get("source", ""))
-        for item in postgres.get("secrets") or []
-    ]
-    assert "backup_key" in secrets
-    for name, spec in data["services"].items():
-        if name == "postgres":
-            continue
-        own = spec.get("secrets") or []
-        names = [item if isinstance(item, str) else str(item.get("source", "")) for item in own]
-        assert "backup_key" not in names, f"служба {name} получила ключ шифрования копий"
-    declared = data["secrets"]["backup_key"]
+    for путь, данные in ((OVERRIDE, _override()), (COMPOSE_PROD, load_compose_yaml(COMPOSE_PROD))):
+        for name, spec in (данные.get("services") or {}).items():
+            if name == "postgres":
+                continue
+            assert "backup_key" not in _secret_names(
+                spec
+            ), f"{путь.name}: служба {name} получила ключ шифрования копий"
+        assert "backup_key" in _secret_names(_service(данные, "postgres")), путь.name
+    declared = _override()["secrets"]["backup_key"]
     assert declared == {
         "file": "./secrets/backup_key"
     }, "dev-ключ обязан быть файлом вне боевого пути: репетиция не подменяет площадочный файл"
-    assert "wal_archive" in data["volumes"]
+    assert "wal_archive" in _override()["volumes"]
 
 
 @pytest.mark.skipif(GIT is None, reason="git недоступен")

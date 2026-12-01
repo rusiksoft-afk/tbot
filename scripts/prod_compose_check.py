@@ -94,7 +94,12 @@ ALLOWED_EXTERNAL_NETWORKS = {"tbot-egress", "tbot-public"}
 # `migrate` ключевой материал не читают, поэтому KEK у них — такая же находка, как токен бота у
 # базы: лишний процесс с ключом = лишний путь утечки.
 SECRETS_BY_SERVICE: dict[str, set[str]] = {
-    "postgres": {"db_password"},
+    # `backup_key` — ключ шифрования резервных копий: его даёт себе только база, потому что
+    # `archive_command` исполняется процессом archiver внутри контейнера базы (`ADR-029` п. 19,
+    # решение заказчика ask `33b4a4bb-…`, вариант `same_key_postgres`). Ни `web`, ни `engine`,
+    # ни `jobs`, ни `migrate`, ни `tgbot` его не получают: лишний процесс с ключом — лишний путь
+    # утечки в лог или дамп, а копия шифра ключом, который виден всем, не является защитой.
+    "postgres": {"db_password", "backup_key"},
     "migrate": {"db_url"},
     "web": {"db_url", "kek_file"},
     "engine": {"db_url"},
@@ -118,12 +123,39 @@ ALLOWED_SECRET_PATHS: dict[str, str] = {
     "db_url": f"{SECRETS_ROOT}/db_url",
     "tg_bot_token": f"{SECRETS_ROOT}/telegram_token",
     "tg_socks_password": f"{SECRETS_ROOT}/telegram_socks_pass",
+    # Ключ шифрования копий лежит в общем каталоге секретов (`ADR-029` п. 11), но права на нём
+    # ставит не обычный для монтируемых секретов gid 10001, а gid 999 — пользователь контейнера
+    # базы; политику прав знает `deploy/vps/secrets-setup.sh`.
+    "backup_key": f"{SECRETS_ROOT}/backup_key",
     KEYS_FILE: KEK_PATH,
 }
 # Постоянные процессы обязаны перезапускаться сами (TZ §14.6 «restart always»); `migrate` —
 # одноразовый запуск командой, ему это не касается.
 ALWAYS_ON_SERVICES = ("postgres", "web", "engine", "tgbot", "jobs", PUBLIC_SERVICE)
 DIGEST_RE = re.compile(r"[a-z0-9.:/_@-]+@sha256:[0-9a-f]{64}")
+
+# Резервный контур на площадке (`TZ` §4.13 «RPO ≤15 мин», `TZ` §14.10 «Копии WAL», `ADR-002`,
+# `ADR-029` пп. 18–21 и п. 35, задача `T-702` срез `R2c`). Проверяется именно разобранный состав:
+# в YAML-контракте видно намерение, а здесь — то, что действительно пойдёт на ВМ после слияния
+# двух файлов. Отдельная проверка нужна потому, что включение архивации в общий
+# `deploy/postgres/tbot.conf` запрещено (`ADR-029` п. 20): легитимный способ ровно один —
+# аргументы `postgres -c` в боевом overlay. Молча потерять их значит вернуть базу к
+# `archive_mode = off`: контрактный RPO перестанет существовать без единого красного шага.
+ARCHIVE_SCRIPT_PATH = "/etc/postgresql/wal-archive-command.sh"
+# Ожидаемая строка `archive_command`: скрипт, а не конвейер в строке Postgres (`ADR-029` п. 18),
+# и один и тот же путь в стенде и на площадке.
+EXPECTED_ARCHIVE_COMMAND = f"bash {ARCHIVE_SCRIPT_PATH} %f %p"
+# Каталог архива на хосте и внутри контейнера — один и тот же путь (`TZ` §14.10, `ADR-002` п. 1).
+ARCHIVE_HOST_DIR = "/var/backups/tbot/wal"
+# Потолок среза — 600 с (решение заказчика ask `84f96739-…`, выбор `600`). Контрактный предел —
+# 900 с (`TZ` §4.13): без таймера незаполненный сегмент в архив не уходит вообще, и глубина
+# потери равна возрасту последнего закрытого сегмента.
+ARCHIVE_TIMEOUT_MAX_S = 600
+ARCHIVE_TIMEOUT_RPO_LIMIT_S = 900
+# Каталог, куда compose монтирует файловые секреты, и точка монтирования ключа копий, которую ждёт
+# архиватор (`TBOT_WAL_KEY_FILE` по умолчанию).
+RUNTIME_SECRETS_DIR = "/run/secrets"
+ARCHIVER_KEY_TARGET = f"{RUNTIME_SECRETS_DIR}/backup_key"
 
 
 @dataclass(frozen=True)
@@ -503,6 +535,192 @@ def check_restart_and_grace(model: dict[str, Any]) -> list[CheckResult]:
     return results
 
 
+def _command_args(spec: dict[str, Any]) -> list[str]:
+    """Аргументы команды сервиса из разобранного состава.
+
+    Compose отдаёт `command` списком строк, но в части версий это объект `{entrypoint, cmd}`:
+    разбор обязан пережить обе формы, иначе «проверка есть» не превращается в «проверки нет».
+    """
+    raw = spec.get("command")
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return raw.split()
+    if isinstance(raw, dict):
+        raw = raw.get("cmd") or []
+    return [str(item) for item in raw]
+
+
+def _postgres_settings(spec: dict[str, Any]) -> tuple[dict[str, str], list[str]]:
+    """Пары `-c <параметр>=<значение>` из аргументов postmaster + замечания о форме списка.
+
+    Разбор по парам, а не поиском подстроки: лишний `-c` превращается в аргумент `-c -c`,
+    параметр не разбирается, и база не стартует (замер стенда, срез `R2a`). Поэтому «пар нет» и
+    «список собран криво» — два разных вердикта: молча проигнорированный висячий `-c` выглядит как
+    корректная команда, а на деле это не стартовавшая база.
+    """
+    args = _command_args(spec)
+    settings: dict[str, str] = {}
+    problems: list[str] = []
+    if args and args[0] != "postgres":
+        problems.append(f"команда базы начинается не с `postgres`, а с {args[0]!r}")
+    индекс = 0
+    while индекс < len(args):
+        if args[индекс] == "-c":
+            if индекс + 1 >= len(args):
+                problems.append("в списке аргументов висячий `-c` без значения параметра")
+                break
+            имя, разделитель, значение = args[индекс + 1].partition("=")
+            if not разделитель:
+                problems.append(
+                    f"после `-c` идёт не пара `параметр=значение`: {args[индекс + 1]!r}"
+                )
+            settings[имя] = значение
+            индекс += 2
+            continue
+        if args[индекс].startswith("-"):
+            problems.append(f"неожиданный флаг в команде базы: {args[индекс]!r}")
+        индекс += 1
+    return settings, problems
+
+
+def _mounts(spec: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Точки монтирования сервиса: `цель -> {источник, read_only}` (строка или объект)."""
+    mounts: dict[str, dict[str, Any]] = {}
+    for item in spec.get("volumes") or []:
+        if isinstance(item, str):
+            parts = item.split(":")
+            if len(parts) < 2:
+                continue
+            options = parts[2].split(",") if len(parts) >= 3 else []
+            mounts[parts[1]] = {"source": parts[0], "read_only": "ro" in options}
+        elif isinstance(item, dict):
+            target = str(item.get("target") or "")
+            if target:
+                mounts[target] = {
+                    "source": str(item.get("source") or ""),
+                    "read_only": bool(item.get("read_only")),
+                }
+    return mounts
+
+
+def check_wal_archiving(model: dict[str, Any]) -> list[CheckResult]:
+    """База обязана архивировать WAL, а архив — лежать в хостовом каталоге (`ADR-029` пп. 19–21).
+
+    Три проверки, а не одна: «архивации нет вовсе» (параметры postmaster), «архивация есть, но
+    писать ей некуда» (монтирования) и «писать есть чем, но ключ не там» (точка монтирования
+    секрета). Оплачиваются они по-разному: в первом случае RPO равен возрасту сегмента, во втором
+    Postgres копит WAL в `pg_wal` и раздел кончается раньше, чем наступает случай восстановления,
+    в третьем архиватор отказывает на шифровании, а Postgres поднимает это предупреждением в
+    журнале, не ошибкой деплоя.
+    """
+    postgres = _services(model).get("postgres", {})
+    settings, setting_problems = _postgres_settings(postgres)
+    mount_problems: list[str] = []
+
+    if not settings:
+        setting_problems.append("у базы нет разобранных пар `-c`: даже `config_file` не передан")
+    if "config_file" not in settings:
+        setting_problems.append(
+            "overlay заменил список `command` целиком и не повторил `config_file=`: "
+            "`deploy/postgres/tbot.conf` не читается"
+        )
+    if settings.get("archive_mode") not in {"on", "always"}:
+        setting_problems.append(f"archive_mode = {settings.get('archive_mode', 'не задан')}")
+    if settings.get("archive_command") != EXPECTED_ARCHIVE_COMMAND:
+        setting_problems.append(
+            f"archive_command = {settings.get('archive_command', 'не задан')!r}, ожидалось "
+            f"{EXPECTED_ARCHIVE_COMMAND!r}"
+        )
+    timeout_raw = settings.get("archive_timeout")
+    try:
+        timeout = int(str(timeout_raw))
+    except (TypeError, ValueError):
+        setting_problems.append(
+            f"archive_timeout = {timeout_raw!r}: значение не разбирается как число секунд"
+        )
+    else:
+        if timeout <= 0:
+            setting_problems.append(
+                "archive_timeout = 0: таймера нет вовсе, простаивающий кластер сегменты не отдаёт"
+            )
+        elif timeout > ARCHIVE_TIMEOUT_MAX_S:
+            setting_problems.append(
+                f"archive_timeout = {timeout} с выше значения среза ({ARCHIVE_TIMEOUT_MAX_S} с), "
+                f"контрактный предел RPO — {ARCHIVE_TIMEOUT_RPO_LIMIT_S} с (TZ §4.13)"
+            )
+
+    mounts = _mounts(postgres)
+    script_mount = mounts.get(ARCHIVE_SCRIPT_PATH)
+    if script_mount is None:
+        mount_problems.append(f"архиватор не примонтирован к {ARCHIVE_SCRIPT_PATH}")
+    elif not script_mount["read_only"]:
+        mount_problems.append(
+            f"{ARCHIVE_SCRIPT_PATH} примонтирован на запись: процесс базы мог бы переписать то, "
+            "что исполняет `archive_command`"
+        )
+    archive_mount = mounts.get(ARCHIVE_HOST_DIR)
+    if archive_mount is None:
+        mount_problems.append(f"каталог архива {ARCHIVE_HOST_DIR} в базу не примонтирован")
+    else:
+        if archive_mount["read_only"]:
+            mount_problems.append(
+                f"каталог архива {ARCHIVE_HOST_DIR} примонтирован только на чтение"
+            )
+        if archive_mount["source"] != ARCHIVE_HOST_DIR:
+            mount_problems.append(
+                f"каталог архива смонтирован из {archive_mount['source']!r}, ожидался хостовый путь "
+                f"{ARCHIVE_HOST_DIR!r} (`ADR-002` п. 1: шифртексты лежат на носителе, а не в "
+                "именованном томе)"
+            )
+
+    # Ключ обязан оказаться ровно в той точке, куда смотрит значение по умолчанию у архиватора
+    # (`TBOT_WAL_KEY_FILE:=/run/secrets/backup_key`, `deploy/postgres/wal-archive-command.sh`).
+    # Длинная форма секрета с `target:` это тихо ломает: архиватор ищет файл по умолчанию,
+    # отвечает «нет файла ключа», а сбой `archive_command` Postgres не поднимает в ошибку деплоя.
+    key_problems: list[str] = []
+    targets: dict[str, str] = {}
+    for item in postgres.get("secrets") or []:
+        if isinstance(item, str):
+            targets[item] = f"{RUNTIME_SECRETS_DIR}/{item}"
+        else:
+            source = str(item.get("source") or "")
+            target = str(item.get("target") or "")
+            # Compose отдаёт короткую форму объектом с относительным `target` (в разборе —
+            # `{source: db_password, target: db_password}`), а docker разрешает относительную цель
+            # относительно `/run/secrets`. Относительная форма и есть «монтирование по умолчанию»,
+            # поэтому её и обязан понимать разбор.
+            leaf = target or source.split("/", 1)[-1]
+            targets[source] = leaf if leaf.startswith("/") else f"{RUNTIME_SECRETS_DIR}/{leaf}"
+    if "backup_key" not in targets:
+        key_problems.append("служба `postgres` не получает секрет `backup_key`")
+    elif targets["backup_key"] != ARCHIVER_KEY_TARGET:
+        key_problems.append(
+            f"секрет `backup_key` смонтирован в {targets['backup_key']!r}, архиватор по умолчанию "
+            f"читает {ARCHIVER_KEY_TARGET!r}: значение ключа для него недоступно"
+        )
+
+    return [
+        CheckResult(
+            "wal_archiving_settings",
+            not setting_problems,
+            "параметры архивации postmaster: "
+            + ("; ".join(setting_problems) if setting_problems else "в порядке"),
+        ),
+        CheckResult(
+            "wal_archiving_mounts",
+            not mount_problems,
+            "монтирование архиватора и каталога архива: "
+            + ("; ".join(mount_problems) if mount_problems else "в порядке"),
+        ),
+        CheckResult(
+            "wal_archiving_key",
+            not key_problems,
+            "ключ шифрования архива: " + ("; ".join(key_problems) if key_problems else "в порядке"),
+        ),
+    ]
+
+
 def check_read_only(model: dict[str, Any]) -> CheckResult:
     """Read-only корневая ФС сохранена у всех процессов (TZ §8.5, §14.6)."""
     writable = sorted(name for name, spec in _services(model).items() if not spec.get("read_only"))
@@ -518,6 +736,7 @@ def collect_checks(model: dict[str, Any]) -> list[CheckResult]:
     results: list[CheckResult] = []
     for group_check in (check_ports, check_egress, check_limits, check_restart_and_grace):
         results.extend(group_check(model))
+    results.extend(check_wal_archiving(model))
     for single_check in (
         check_images,
         check_no_build,

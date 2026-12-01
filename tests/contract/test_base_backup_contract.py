@@ -32,7 +32,7 @@ from typing import Any
 import pytest
 import yaml
 
-from tests.paths import COMPOSE_OVERRIDE, POSTGRES_CONF, ROOT
+from tests.paths import COMPOSE_OVERRIDE, COMPOSE_PROD, POSTGRES_CONF, ROOT
 
 BASH = shutil.which("bash")
 CI_FILE = ROOT / ".github" / "workflows" / "ci.yml"
@@ -523,17 +523,40 @@ def test_носитель_один_и_тот_же_для_копий_и_для_а
         ), path.name
 
 
-def test_срез_не_включает_архивацию_в_общем_конфиге_базы_и_не_открывает_боевых_команд() -> None:
+def test_общий_конфиг_держится_выключенным_а_боевой_контур_и_команды_открыты() -> None:
+    """Граница сдвинута срезом `R2c` — и проба переписывается вместе с ней, осознанно.
+
+    Прежняя версия пробы требовала, чтобы в Makefile и dev-CLI не было `base-backup` и
+    `pitr-rehearse`: скрипты среза `R2b` существовали, но исполнить их было негде — на площадке не
+    было ни архивного каталога, ни ключа, ни архивации (`ADR-029` п. 21). Срез `R2c` заводит всё три
+    (решение заказчика ask `88a962db-…`, команды — ask `84f96739-…`, выбор `all-four`), поэтому
+    закрытые цели стали бы враньём: «инструмента нет» при готовом резервном контуре.
+
+    При этом общий конфиг базы обязан остаться с `archive_mode = off` навсегда: его монтируют и
+    dev-стенд, и площадка (`ADR-029` п. 20), и активация в нём включила бы архивацию на живой ВМ
+    при любой перекатке HEAD. Активация проверяется в боевом дополнении — там, где рядом с ней
+    появляются каталог архива, ключ и смонтированный архиватор.
+    """
     conf = _text(POSTGRES_CONF)
     assert (
         "archive_mode = off" in conf
     ), "общий конфиг базы включил бы архивацию на живой ВМ без каталога, ключа и ретенции"
+    прод = _text(COMPOSE_PROD)
+    assert (
+        "archive_mode=on" in прод
+    ), "активация в боевом контуре потеряна: RPO ≤15 мин (TZ §4.13) держит архив WAL, а не дамп"
+    assert "wal-archive-command.sh" in прод, "боевой контур не монтирует архиватор"
     make = _text(MAKEFILE)
-    for target in ("base-backup", "pitr-rehearse", "base-backup.sh", "pitr-rehearse.sh"):
-        assert target not in make, f"цель `make {target}` открыта раньше среза R2c"
+    for target in ("backup:", "restore-verify:", "base-backup:", "pitr-rehearse:"):
+        assert target in make, f"в Makefile нет цели `make {target[:-1]}`"
+    обёртка = _text(ROOT / "make.ps1")
+    for verb in ("backup", "restore-verify", "base-backup", "pitr-rehearse"):
+        assert f"'{verb}'" in обёртка, f"в make.ps1 нет команды {verb}"
     dev = _text(DEV_CLI)
-    assert "pitr" not in dev, "dev-CLI не знает про команды R2b до R2c"
-    assert "base-backup" not in dev
+    for script in ("backup.sh", "restore-verify.sh", "base-backup.sh", "pitr-rehearse.sh"):
+        assert script in dev, f"dev-CLI не привязан к скрипту {script}"
+    assert '"base-backup"' in dev, "dev-CLI не объявил команду base-backup"
+    assert '"pitr-rehearse"' in dev, "dev-CLI не объявил команду pitr-rehearse"
 
 
 # ─── пробы в job'е `compose-smoke`: срез проверяется поведением, а не текстом скриптов ─────

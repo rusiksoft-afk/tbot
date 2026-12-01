@@ -270,13 +270,15 @@ def test_ключ_дампов_не_выходит_за_границы_базы(
     Проверка смотрит и на `volumes`, и на `secrets`: файл-секрет монтируется так же, как
     хостовый том, и права хоста изнутри контейнера видны настоящие (`ADR-005`).
 
-    В боевом составе (`compose.yaml`, `compose.prod.yaml`) имени пока нет вовсе: ключ в контейнер
-    базы и архивный каталог на площадке заводит срез `R2c` вместе с каталогом,
-    `backup_key` на площадке и ретенцией WAL (`ADR-029` п. 21), а не этот срез.
+    В боевом составе имя появилось срезом `R2c` (`ADR-029` пп. 11, 19 и 35): вместе с ним на
+    площадке заводятся каталог `/var/backups/tbot/wal` (`0770 root:gid 999`), ключ формой
+    `640 root:gid 999` и ретенция WAL. Поэтому проверка здесь не «имени нет вовсе», а «имя есть
+    только у базы и нигде больше» — и для стенда, и для площадки.
     """
     data = load_compose_yaml(path)
     services: dict[str, Any] = data.get("services", {})
     assert services, f"{path.name}: нет служб"
+    seen: list[str] = []
     for name, spec in services.items():
         volumes = spec.get("volumes") or []
         text = " ".join(
@@ -289,10 +291,24 @@ def test_ключ_дампов_не_выходит_за_границы_базы(
         names = [item if isinstance(item, str) else str(item.get("source", "")) for item in secrets]
         if "backup_key" in names:
             assert name == "postgres", f"{path.name}: ключ дампов у службы {name}, а не у базы"
-            assert path is COMPOSE_OVERRIDE, (
-                f"{path.name}: ключ в контейнере базы раньше среза `R2c` — вместе с ним обязаны "
-                "появиться каталог /var/backups/tbot/wal, права 640 root:gid999 и ретенция WAL"
-            )
+            seen.append(name)
+    if path is COMPOSE_PROD:
+        # Для площадки отсутствие имени — тоже отказ: без ключа `archive_command` падает на
+        # шифровании, а Postgres поднимает это как предупреждение в журнале, не как ошибку деплоя.
+        assert seen == ["postgres"], f"{path.name}: база не получает ключ шифрования копий"
+        declared = (data.get("secrets") or {}).get("backup_key")
+        assert declared == {
+            "file": "/etc/tbot/secrets/backup_key"
+        }, "путь ключа обязан совпадать с каталогом секретов площадки (TZ §14.3)"
+    elif path is COMPOSE_BASE:
+        # Базовый файл — общая поверхность двух контуров: активация не принадлежит ему (`ADR-029`
+        # п. 20), иначе один объявленный секрет включил бы шифрование архива везде сразу.
+        assert seen == [], f"{path.name}: общий состав объявил ключ шифрования копий"
+        assert "backup_key" not in (
+            data.get("secrets") or {}
+        ), f"{path.name}: имя появилось в секции секретов общего файла"
+    else:
+        assert seen == ["postgres"], f"{path.name}: стенд не получает ключ шифрования копий"
 
 
 @pytest.mark.skipif(GIT is None, reason="git недоступен")
@@ -325,21 +341,39 @@ def test_каталог_дампов_вне_репозитория_и_его_ф�
 # ─── регистрация команды и коды возврата ──────────────────────────────────────────────────────
 
 
-def test_команды_дампа_и_проверки_восстановления_остаются_gated_до_срезов_r2_r3() -> None:
-    """`make backup` и `make restore-verify` закрыты до своего среза, но закрыты честно.
+def test_команды_дампа_и_проверки_восстановления_открыты_и_не_имитируют_успех() -> None:
+    """`make backup` и `make restore-verify` открыты срезом `R2c` — и обязаны честно отказать здесь.
 
-    Открыть `backup` сейчас — значит обещать носитель без WAL-архива и без проверки восстановления
-    (`ADR-002` п. 5 требует и того, и другого). Заодно проверяется, что гейт ссылается на задачу
-    `T-702`, а не на несуществующую `T-601`: расхождение «команда есть, а задачи такой нет» всплывает
-    только на приёмке.
+    Граница двигается решением заказчика, а не молча: до `R2c` обе команды были gated-заглушками,
+    потому что нечего было исполнять (нет каталога-носителя, нет ключа, нет архивации — `ADR-029`
+    пп. 9, 16). Срез `R2c` заводит всё три на площадке (ask `88a962db-…`), и заглушка стала бы
+    враньём в обратную сторону.
+
+    Второй половиной проверки стоит «отказ вместо успеха»: обёртка передаёт аргументы скрипту и его
+    код возврата наружу. На машине без предпосылок площадки (нет root, нет каталога, нет ключа, нет
+    Docker) честный ответ — ненулевой код и перечень причин, а не ноль. Именно этот класс дефекта
+    дороже всего: «`make backup` зелёный» без копии на носителе читается как «резерв есть».
     """
     completed = subprocess.run(
-        [sys.executable, str(DEV_CLI), "backup"], capture_output=True, text=True, check=False
+        [sys.executable, str(DEV_CLI), "backup", "--check"],
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    assert completed.returncode == 2, completed.stdout + completed.stderr
     printed = completed.stdout + completed.stderr
-    assert "T-702" in printed, printed
-    assert "backup" in printed
+    if completed.returncode == 127 or "bash не найден" in printed:
+        pytest.skip("bash недоступен: запускать скрипт нечем")
+    assert (
+        completed.returncode != 0
+    ), f"команда завершилась успехом без предпосылок площадки: {printed}"
+    assert "не готово" in printed, printed
+    assert "backup_key" in printed, "отказ не называет недостающий ключ шифрования"
+    # Коды возврата скрипта замкнуты и различимы (`ADR-029`): обёртка не имеет права их сглаживать.
+    assert completed.returncode in {2, 3, 4}, f"неожиданный код {completed.returncode}: {printed}"
+    assert "deploy/backup/backup.sh" in printed.replace("\\", "/"), (
+        "обёртка не называет, какой скрипт она исполняет: код возврата принадлежит скрипту, и "
+        "различать «3 — вердикт политики» и «4 — сбой инструмента» должен тот, кто зовёт команду"
+    )
 
 
 def test_коды_возврата_инструмента_замкнуты_и_описаны_в_шапке_скрипта() -> None:

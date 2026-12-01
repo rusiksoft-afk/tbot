@@ -17,17 +17,20 @@
 #   - значения читаются скрыто (`IFS= read -r -s`) и не попадают в argv, stdout, stderr или
 #     историю оболочки (`set +o history`);
 #   - права ставит скрипт, а не оператор: каталог 700 root:root; файлы, которые compose монтирует
-#     в контейнер, получают 640 root:gid10001 (ADR-005); файлу, который читает только
-#     хозяйственный инструмент под root, достаточно 600 root:root (TZ §8.3, §14.3);
+#     в контейнер, получают 640 и группу пользователя контейнера (`ADR-005`): обычно это gid 10001
+#     (`deploy/Dockerfile: USER 10001:10001`), а `backup_key` читает процесс базы — ему скрипт
+#     выдаёт gid 999 (`ADR-029` пп. 11 и 19); файлу, который читает только хозяйственный
+#     инструмент под root, достаточно 600 root:root (TZ §8.3, §14.3);
 #   - в файле нет завершающего перевода строки (`printf '%s'`): DSN и токен читаются «как есть»,
 #     лишний `\n` в DSN ломает подключение к базе уже на `migrate`;
 #   - значение проверяется по форме ДО записи. Наличие файла и режим 600 о значении не говорят
 #     ничего: замер 2026-11-20 на площадке дал зелёный `--check` при значениях не по назначению —
 #     в `db_url` попали 11 цифр, в `ghcr_token` — 11 символов не-PAT, в `db_password` — фраза с
 #     пробелами, а `telegram_token` не создан вовсе (docs/acceptance/tls-edge.md §2.2, строка 6);
-#   - `db_password` не нужно придумывать и переносить через буфер обмена: по пустому вводу он
-#     генерируется (`openssl rand -hex`), а `db_url` скрипт составляет из него сам — рассинхон
-#     «скопировали не ту строку» становится невозможен (docs/runbook/secrets-on-host.md §4.1).
+#   - `db_password` и `backup_key` не нужно придумывать и переносить через буфер обмена: по
+#     пустому вводу они генерируются (`openssl rand -hex`), а `db_url` скрипт составляет из пароля
+#     сам — рассинхон «скопировали не ту строку» становится невозможен
+#     (docs/runbook/secrets-on-host.md §4.1).
 #
 # Формы значений и признаки подмены: docs/runbook/secrets-on-host.md §4.1.
 set -euo pipefail
@@ -51,11 +54,20 @@ DB_NAME="${TBOT_DB_NAME:-tbot}"
 DB_PASSWORD_BYTES="${TBOT_DB_PASSWORD_BYTES:-24}" # длина генерируемого пароля в байтах
 DB_PASSWORD_MIN=16
 DB_PASSWORD_MAX=64
+# Ключ шифрования резервных копий (`ADR-029` п. 11): значение тоже машиногенерируемое, поэтому по
+# `ADR-004` п. 2 его вносит агент запуском скрипта с пустым вводом. Длина — 32 байта (64 hex-
+# символа): `deploy/postgres/wal-archive-command.sh` и `deploy/backup/backup.sh` короткое значение
+# отвергают (минимум 16 байт), а генерация с запасом стоит дешевле, чем повторная ротация.
+BACKUP_KEY_BYTES="${TBOT_BACKUP_KEY_BYTES:-32}"
+BACKUP_KEY_MIN=32
+BACKUP_KEY_MAX=128
 
 # Имена файлов задаёт compose (`file: /etc/tbot/secrets/<имя>`), а не имена секретов внутри
 # контейнера (`tg_bot_token`, `tg_socks_password`): путаница даёт красный вывод на готовой
-# площадке (docs/runbook/stand-deploy.md §8).
-SECRET_NAMES=(db_password db_url ghcr_token telegram_token)
+# площадке (docs/runbook/stand-deploy.md §8). `backup_key` внесён сюда срезом `R2c` (`ADR-029`
+# п. 11): до него зелёный `--check` стал бы красным раньше, чем на площадке появилось значение,
+# а состав уже требовал бы файл (`ADR-029` п. 21).
+SECRET_NAMES=(db_password db_url ghcr_token telegram_token backup_key)
 # Файлы, которые состав обязано потребовать, но создаёт не этот скрипт.
 HOST_ONLY_NAMES=(telegram_socks_pass)
 
@@ -69,10 +81,51 @@ HOST_ONLY_NAMES=(telegram_socks_pass)
 # с gid 10001; на хосте такой учётной записи нет (замеры: getent group 10001 и getent passwd 10001
 # пусты), то есть доступ остаётся у root и у gid контейнера, а «мир» не видит ничего.
 CONTAINER_GID=10001
+# Группа читателя `backup_key`: процесс базы в образе `postgres:16.4` работает под uid/gid 999
+# (`gosu postgres` в entrypoint), и именно он исполняет `archive_command` (`ADR-029` п. 19,
+# решение заказчика ask `33b4a4bb-db43-4e15-9423-ab254ac853f9`, вариант `same_key_postgres`).
+# Числовой gid 999 на хосте занят группой `systemd-journal` без членов (замер 2026-11-30) — ядру
+# достаточно числа, имени здесь не нужно.
+POSTGRES_GID=999
 # Файл, который читает только хозяйственный инструмент под root (docker login --password-stdin).
 HOST_READ_ONLY_NAMES=(ghcr_token)
 # Прочие файлы состава монтируются в контейнеры — им нужен режим по группе.
-MOUNTED_NAMES=(db_password db_url telegram_token telegram_socks_pass)
+MOUNTED_NAMES=(db_password db_url telegram_token telegram_socks_pass backup_key)
+
+# Файлы, значение которых генерирует скрипт (режим (2) `ADR-004`): пустой ввод = генерация.
+# Порядок и состав перечня — часть контракта: «значение задаёт только заказчик» и «значение
+# генерирует скрипт» различаются именно этим списком.
+GENERATED_NAMES=(db_password backup_key)
+
+generated_bytes() {
+    # Сколько байт генерирует скрипт для имени (hex → вдвое больше символов). Перечень
+    # `GENERATED_NAMES` замкнут: имя вне него не имеет права генерироваться молча.
+    case "$1" in
+        db_password) printf '%s' "$DB_PASSWORD_BYTES" ;;
+        backup_key) printf '%s' "$BACKUP_KEY_BYTES" ;;
+        *) return 1 ;;
+    esac
+}
+
+is_generated_name() {
+    local n
+    for n in "${GENERATED_NAMES[@]}"; do
+        [ "$n" = "$1" ] && return 0
+    done
+    return 1
+}
+
+# Группа-читатель файла: у `backup_key` она база (gid 999), у остальных монтируемых — uid/gid
+# приложения (gid 10001), у хозяйских файлов группы нет вовсе.
+expected_gid() {
+    if is_host_read_only "$1"; then
+        printf '0'
+    elif [ "$1" = "backup_key" ]; then
+        printf '%s' "$POSTGRES_GID"
+    else
+        printf '%s' "$CONTAINER_GID"
+    fi
+}
 
 is_host_read_only() {
     local n
@@ -87,12 +140,14 @@ expected_mode() {
 }
 
 expected_owner() {
-    if is_host_read_only "$1"; then printf '0:0'; else printf '0:%s' "$CONTAINER_GID"; fi
+    if is_host_read_only "$1"; then printf '0:0'; else printf '0:%s' "$(expected_gid "$1")"; fi
 }
 
 policy_hint() {
     if is_host_read_only "$1"; then
         printf 'файл читает только хозяйственный инструмент под root'
+    elif [ "$1" = "backup_key" ]; then
+        printf 'файл монтируется в контейнер базы под uid/gid %s: архиватор исполняется внутри базы (ADR-029 п. 19)' "$POSTGRES_GID"
     else
         printf 'файл монтируется в контейнер под uid/gid %s (ADR-005)' "$CONTAINER_GID"
     fi
@@ -117,7 +172,7 @@ apply_policy() {
         chmod 600 "$path"
     else
         ensure_container_group
-        chown "0:$CONTAINER_GID" "$path"
+        chown "0:$(expected_gid "$name")" "$path"
         chmod 640 "$path"
     fi
 }
@@ -145,7 +200,9 @@ while [ $# -gt 0 ]; do
             ;;
         --only=*) ONLY=",${1#--only=}," ;;
         --help | -h)
-            sed -n '1,48p' "$0"
+            # Справка — шапка файла до первой исполняемой строки: жёсткий номер строки разъехался
+            # бы при первой же правке шапки и начал печатать код вместо справок.
+            awk 'NR > 1 && /^set -euo/ {exit} {print}' "$0"
             exit 0
             ;;
         *)
@@ -179,6 +236,10 @@ hint() {
         telegram_socks_pass)
             printf 'пароль SOCKS-входа туннеля Telegram: 8–128 символов без пробелов'
             ;;
+        backup_key)
+            printf 'ключ шифрования резервных копий (gpg): %d–%d символов без пробелов; пустой ввод = сгенерировать' \
+                "$BACKUP_KEY_MIN" "$BACKUP_KEY_MAX"
+            ;;
         *) printf 'значение' ;;
     esac
 }
@@ -197,6 +258,9 @@ shape_ok() {
             ;;
         telegram_token) printf '%s' "$2" | grep -Eq '^[0-9]{6,12}:[A-Za-z0-9_-]{35}$' ;;
         telegram_socks_pass) printf '%s' "$2" | grep -Eq '^[^[:space:]]{8,128}$' ;;
+        backup_key)
+            printf '%s' "$2" | grep -Eq "^[A-Za-z0-9._~-]{${BACKUP_KEY_MIN},${BACKUP_KEY_MAX}}$"
+            ;;
         *) return 0 ;;
     esac
 }
@@ -349,6 +413,16 @@ ask_value() {
                 fi
                 val=$(openssl rand -hex "$DB_PASSWORD_BYTES")
                 printf '  db_password: сгенерирован автоматически (%s символов)\n' "${#val}"
+                return 0
+            fi
+            # Второе машиногенерируемое имя (`ADR-004` п. 2): если файла ещё нет, пустой ввод
+            # означает «значение generates скрипт», а не «оператор забыл ввести». Если файл уже
+            # лежит — он не трогается: отката прежнего значения нет (`ADR-004`, runbook
+            # secret-rotation), поэтому тихая перегенерация ключа сделала бы нечитаемыми уже
+            # записанные копии.
+            if is_generated_name "$name" && [ ! -f "$SECRETS_DIR/$name" ]; then
+                val=$(openssl rand -hex "$(generated_bytes "$name")")
+                printf '  %s: значение сгенерировано автоматически (%s символов)\n' "$name" "${#val}"
                 return 0
             fi
             if [ -f "$SECRETS_DIR/$name" ]; then

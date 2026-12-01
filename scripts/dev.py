@@ -27,23 +27,23 @@ GATED: dict[str, tuple[str, str, str]] = {
     "history-load": ("T-201", "M2", "загрузчик истории с бюджетом запросов"),
     "backtest": ("T-401", "M4", "движок бэктеста и формат конфигов бэктестов"),
     "e2e": ("T-501", "M5", "сценарии Playwright против развёрнутого dev-стенда"),
-    "backup": (
-        "T-702",
-        "M7",
-        "дамп, шифрование, манифест и ретенция есть (срез R1), проверка восстановления есть (срез R3); "
-        "команда откроется с R2, когда на площадке появятся каталог /var/backups/tbot, backup_key "
-        "и WAL-архив (на dev-машине Docker нет; сегодня прогон — sudo bash "
-        "deploy/backup/backup.sh и deploy/backup/restore-verify.sh на площадке, репетиция — job compose-smoke)",
-    ),
-    "restore-verify": (
-        "T-702",
-        "M7",
-        "инструмент есть с R3: sudo bash deploy/backup/restore-verify.sh (копия поднимается во "
-        "временном контейнере, манифест и реестр контрольных значений сверяются; репетиция — job "
-        "compose-smoke). Команда dev-CLI откроется с R2: на dev-машине нет Docker, а на площадке "
-        "до R2 нет ни каталога копий, ни файла ключа",
-    ),
 }
+
+# Команды резервного контура: обёртка dev-CLI поверх скриптов хозяйского доступа
+# (`ADR-029` пп. 9, 16, 29, 36, задача `T-702`, срез `R2c`). Гейты `backup` и `restore-verify`
+# были закрыты ровно до тех пор, пока на площадке не появилось то, без чего команда не может
+# исполниться: каталога `/var/backups/tbot`, файла `backup_key` и WAL-архива (`ADR-029` пп. 9, 16,
+# 21). Срез `R2c` их принёс, поэтому обёртка запускает скрипт по-настоящему: на dev-машине без
+# Docker он честно откажет на предпосылках (коды `3`/`4`), а не изобразит успешную проверку.
+# Фактический прогон — на площадке: `sudo bash deploy/backup/<скрипт>.sh …` (`ADR-002` п. 1,
+# `ADR-029` п. 1: дамп и копия-основа снимаются хозяйским прогоном, а не процессом состава).
+BACKUP_SCRIPTS: dict[str, str] = {
+    "backup": "deploy/backup/backup.sh",
+    "restore-verify": "deploy/backup/restore-verify.sh",
+    "base-backup": "deploy/backup/base-backup.sh",
+    "pitr-rehearse": "deploy/backup/pitr-rehearse.sh",
+}
+
 
 Handler = Callable[[Sequence[str]], int]
 
@@ -208,6 +208,43 @@ def cmd_clean(_args: Sequence[str]) -> int:
     return 0
 
 
+def _backup_tool(verb: str) -> Handler:
+    """Обёртка команды хозяйского доступа поверх скрипта из `BACKUP_SCRIPTS`.
+
+    Ничего не имитирует: аргументы передаются скрипту как есть, его код возврата — код команды
+    (наборы замкнуты и описаны в шапках скриптов: `0` — готово, `2` — неверные аргументы, `3` —
+    вердикт политики или непредпосылки, `4` — сбой инструмента; `1` занят `audit_verify.py`).
+    Отдельная строка-напоминание нужна, чтобы «команда есть» не читалась как «прогон здесь и
+    сейчас": реальные прогоны — на площадке под `sudo` и в job`е `compose-smoke`.
+    """
+
+    def handler(args: Sequence[str]) -> int:
+        script = ROOT / BACKUP_SCRIPTS[verb]
+        if not script.is_file():
+            print(
+                f"нет скрипта {script}: команда {verb} нечего запускать — состав репозитория неполон.",
+                file=sys.stderr,
+            )
+            return 2
+        bash = shutil.which("bash")
+        if bash is None:
+            print(
+                f"bash не найден: команда `{verb}` исполняет {script} оболочкой bash "
+                f"(на dev-машине — Git Bash, на площадке — `sudo bash {BACKUP_SCRIPTS[verb]}`). "
+                "Код 2: команду нельзя исполнить здесь, а не «проверка прошла».",
+                file=sys.stderr,
+            )
+            return 2
+        print(
+            f"{verb}: запускается {script}; фактический прогон резервного контура — на площадке "
+            "(sudo bash …) и в job`е compose-smoke, здесь предпосылки площадки отсутствуют",
+            flush=True,
+        )
+        return run([bash, str(script), *args])
+
+    return handler
+
+
 def _gated(verb: str) -> Handler:
     def handler(_args: Sequence[str]) -> int:
         task, milestone, why = GATED[verb]
@@ -228,12 +265,12 @@ def _gated(verb: str) -> Handler:
     return handler
 
 
-# Инструмент этих команд уже существует и исполняется, но не руками dev-CLI: дамп и проверка
-# восстановления — хозяйский прогон на площадке (`sudo bash deploy/backup/…`), а реальная
-# репетиция — job `compose-smoke`, потому что на dev-машине нет Docker. Гейт обязан называть
-# этот путь и не имеет права утверждать, что «команда ещё не реализована»: это было бы
-# неправдой и читалось бы как «проверки нет».
-OUT_OF_CLI = frozenset({"backup", "restore-verify"})
+# Множество пустеет осознанно: раньше в нём были `backup` и `restore-verify`, когда инструмент
+# уже существовал, но запустить его было негде (`ADR-029` пп. 9, 16). Срез `R2c` завёл на
+# площадке каталог, ключ и архив, поэтому обе команды перестали быть «вне dev-CLI» и стали
+# настоящими обработчиками. Механизм сохранён: команда, которую негде исполнить, обязана
+# называть это прямо, а не молча возвращать код отказа.
+OUT_OF_CLI: frozenset[str] = frozenset()
 
 COMMANDS: dict[str, tuple[Handler, str]] = {
     "dev": (cmd_dev, "compose up dev-стенда (sandbox/paper)"),
@@ -254,8 +291,19 @@ COMMANDS: dict[str, tuple[Handler, str]] = {
         "разбор цепочки хэшей журнала (код 1 — находки, AC-identity-04)",
     ),
     "suppressions": (cmd_suppressions, "посчитать подавления проверок (noqa/nosec/pragma)"),
-    "backup": (_gated("backup"), "pg_dump + чек-сумма"),
-    "restore-verify": (_gated("restore-verify"), "восстановление дампа и сверка"),
+    "backup": (_backup_tool("backup"), "дамп + шифрование до записи + манифест (TZ §14.10)"),
+    "restore-verify": (
+        _backup_tool("restore-verify"),
+        "копия поднимается во временном кластере и сверяется с манифестом",
+    ),
+    "base-backup": (
+        _backup_tool("base-backup"),
+        "копия-основа pg_basebackup + архив WAL + ретенция (TZ §4.13 RPO, ADR-029 пп. 24–28)",
+    ),
+    "pitr-rehearse": (
+        _backup_tool("pitr-rehearse"),
+        "репетиция восстановления до целевого времени во временном кластере",
+    ),
     "deploy": (cmd_deploy, "ручной боевой деплой (не автоматизируется здесь)"),
     "ci-local": (cmd_ci_local, "lint + test + deploy-check"),
     "clean": (cmd_clean, "удалить кэши и артефакты"),

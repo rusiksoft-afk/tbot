@@ -29,6 +29,10 @@ $verbMap = @{
     'audit-verify'   = 'audit-verify'
     'backup'         = 'backup'
     'restore-verify' = 'restore-verify'
+    # Две команды вне перечня ТЗ §4 (`ADR-029`: копия-основа и репетиция PITR). В Makefile они
+    # есть, и расхождение обёрток — это «на Windows команды нет, а на Linux есть».
+    'base-backup'    = 'base-backup'
+    'pitr-rehearse'  = 'pitr-rehearse'
     'deploy'         = 'deploy'
     'ci-local'       = 'ci-local'
     'clean'          = 'clean'

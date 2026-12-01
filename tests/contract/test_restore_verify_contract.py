@@ -22,11 +22,13 @@ Docker (job `compose-smoke`), а его дефекты того же класс�
 
 from __future__ import annotations
 
+import importlib.util
 import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -51,6 +53,16 @@ module = load_script("backup_catalog")
 
 def _script_text() -> str:
     return SCRIPT.read_text(encoding="utf-8")
+
+
+def _dev_cli() -> ModuleType:
+    """Загружает dev-CLI как модуль: проверка меток состояния команд идёт по реестру, а не по тексту."""
+    spec = importlib.util.spec_from_file_location("tbot_dev_cli_restore_verify", DEV_CLI)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _script_code() -> str:
@@ -549,30 +561,59 @@ def test_make_restore_verify_остаётся_gated_и_ссылается_на_�
     ни каталога `/var/backups/tbot`, ни `backup_key` до среза `R2`). Гейт обязан назвать путь,
     которым проверка восстановления вызывается сегодня: `sudo bash deploy/backup/restore-verify.sh`.
     """
+
+
+def test_restore_verify_открыт_с_среза_r2c_и_честно_отказывается_здесь() -> None:
+    """Граница гейта снята решением заказчика, и проба переписывается вместе с ней, а не «чинится».
+
+    До `R2c` ручка dev-CLI была закрыта честно: инструмент есть и исполняется, но запустить его
+    негде — на dev-машине нет Docker (реальная проверка в job`е `compose-smoke`), а на площадке не
+    было ни каталога `/var/backups/tbot`, ни `backup_key` (`ADR-029` пп. 16–17). Срез `R2c` заводит
+    и каталог, и ключ, и архивацию (ask `88a962db-…`, команды — ask `84f96739-…`, выбор `all-four`),
+    поэтому закрытая ручка стала бы враньём.
+
+    Проверка держит два инварианта, которые дороже самого открытия: обёртка передаёт аргументы
+    скрипту и обязана вернуть ненулевой код там, где предпосылок площадки нет (иначе «`make
+    restore-verify` зелёный» читается как «копия проверялась»), и отказ обязан называть путь
+    боевого вызова `sudo bash deploy/backup/restore-verify.sh` — им пользуются на площадке.
+    """
     completed = subprocess.run(
+        [sys.executable, str(DEV_CLI), "restore-verify", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    printed = completed.stdout + completed.stderr
+    if "bash не найден" in printed:
+        pytest.skip("bash недоступен: скрипт нечем запустить")
+    assert completed.returncode == 0, printed
+    assert "deploy/backup/restore-verify.sh" in printed.replace("\\", "/"), (
+        "обёртка не называет, какой скрипт она исполняет: фактический вызов на площадке — "
+        "`sudo bash deploy/backup/restore-verify.sh`"
+    )
+
+    отказ = subprocess.run(
         [sys.executable, str(DEV_CLI), "restore-verify"],
         capture_output=True,
         text=True,
         check=False,
     )
-    assert completed.returncode == 2, completed.stdout + completed.stderr
-    printed = completed.stdout + completed.stderr
-    assert "T-702" in printed
+    текст = отказ.stdout + отказ.stderr
     assert (
-        "deploy/backup/restore-verify.sh" in printed
-    ), "гейт обязан указать команду, которой пользуются сегодня"
-    assert "R2" in printed, "причина гейта — площадка без ключа и каталога до R2"
-    assert (
-        "ещё не реализована" not in printed
-    ), "гейт врет: инструмент есть и исполняется, закрыта только ручка dev-CLI"
+        отказ.returncode != 0
+    ), f"проверка восстановления «прошла» без копии, каталога и ключа: {текст}"
+    assert отказ.returncode in {2, 3, 4}, f"код вне замкнутого набора скрипта: {текст}"
 
 
-@pytest.mark.parametrize("verb", ["backup", "restore-verify"])
-def test_список_команд_помечает_вне_dev_cli_а_не_ожидает(verb: str) -> None:
-    """`make help` обязан различать «не сделано» и «сделано, но не здесь».
+@pytest.mark.parametrize("verb", ["backup", "restore-verify", "base-backup", "pitr-rehearse"])
+def test_список_команд_не_помечает_готовый_инструмент_ожидающим(verb: str) -> None:
+    """`make list` обязан различать три состояния: «не сделано», «сделано, но не здесь», «готово».
 
-    Иначе список команд читается как «носителя нет», хотя скрипт есть и вызывается на площадке,
-    — и ровно так же читается `make list` другой задачей, если метку не различать вовсе.
+    Метка «вне dev-CLI» была нужна, пока инструмент существовал, но исполнять его было негде
+    (`ADR-029` пп. 9, 16). Срез `R2c` такие имена перевёл в обычные обработчики, поэтому строка
+    списка больше не имеет права ни утверждать «ожидает», ни помечать команду вне CLI — иначе
+    список читается как «резервного контура нет». Сам механизм метки сохранён: closed
+    множество `OUT_OF_CLI` пустеет явно, а не исчезает из кода.
     """
     completed = subprocess.run(
         [sys.executable, str(DEV_CLI)],
@@ -582,8 +623,26 @@ def test_список_команд_помечает_вне_dev_cli_а_не_ож�
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
     row = next(line for line in completed.stdout.splitlines() if line.strip().startswith(verb))
-    assert "вне dev-CLI" in row
-    assert "ожидает" not in row
+    assert "вне dev-CLI" not in row, row
+    assert "ожидает" not in row, row
+    assert verb not in _dev_cli().OUT_OF_CLI, f"{verb} помечен вне dev-CLI, хотя готов"
+
+
+def test_метка_вне_dev_cli_пустеет_явно_и_сохраняет_механизм() -> None:
+    """Пустое множество — запись о решении, а не случайная вычеркнутая строка.
+
+    Если бы множество убрали из кода, следующая команда «есть скрипт, но негде исполнить»
+    получила бы ту же формулировку, что и команда «ещё не сделана», — и различие, за которым
+    следит `test_не_реализованная_команда_не_получает_мягкую_формулировку`, пропало бы молча.
+    """
+    module = _dev_cli()
+    assert not module.OUT_OF_CLI, (
+        f"метка снова что-то помечает: {sorted(module.OUT_OF_CLI)} — при открытой команде это "
+        "читается как «инструмента нет»"
+    )
+    assert "вне dev-CLI" in DEV_CLI.read_text(
+        encoding="utf-8"
+    ), "ветка «вне dev-CLI» удалена из dev-CLI: механизм различения состояний потерян"
 
 
 def test_не_реализованная_команда_не_получает_мягкую_формулировку() -> None:
@@ -610,29 +669,46 @@ def test_не_реализованная_команда_не_получает_м
     ],
     ids=lambda path: path.name,
 )
-def test_ключ_дампов_не_появляется_в_общем_и_боевом_составе_ни_где(path: Path) -> None:
-    """Расшифровку дампа делает хост, и в общем/боевом составе имени ключа нет вовсе (`ADR-029` п. 2).
+def test_ключ_дампов_в_общем_файле_нет_в_боевом_только_у_базы(path: Path) -> None:
+    """Расшифровку дампа делает хост, а шифрование архива — база (`ADR-029` пп. 2, 19, 35).
 
-    Граница менялась осознанно (срез `R2a`, ask `33b4a4bb-…`, вариант `same_key_postgres`):
-    `backup_key` появился в dev-дополнении и только у службы `postgres`, потому что archiver WAL
-    исполняется внутри контейнера базы. Эта проба не про dev-дополнение (его границу держит
-    `test_ключ_дампов_не_выходит_за_границы_базы` в `test_backup_artifacts.py` и
-    `test_ключ_дампов_видит_только_база_и_только_в_стенде` в
-    `test_wal_archive_contract.py`), а про то, что в общем и боевом файле ключа нет: на площадке
-    его заводит срез `R2c` вместе с каталогом архива, правами `640 root:gid 999` и ретенцией WAL
-    (`ADR-029` п. 11 и п. 21), а не раньше.
+    Граница менялась осознанно и дважды. Срез `R2a` (ask `33b4a4bb-…`, вариант `same_key_postgres`)
+    дал ключ dev-дополнению и только службе `postgres`: archiver WAL исполняется внутри контейнера
+    базы. Срез `R2c` (ask `88a962db-…`) перевёл то же имя в боевой состав — вместе с каталогом
+    архива, правами `640 root:gid 999` и ретенцией WAL, а не раньше.
+
+    Эта проба — про пары «общий файл / боевой файл»: в общем ключа обязано не быть вовсе (иначе
+    одна строка включает шифрование архива во всех контурах разом, `ADR-029` п. 20), а в боевом —
+    быть ровно у базы. Границу dev-дополнения держат
+    `test_ключ_дампов_не_выходит_за_границы_базы` (`test_backup_artifacts.py`) и
+    `test_ключ_дампов_видит_только_база_в_обоих_контурах` (`test_wal_archive_contract.py`).
     """
     data = load_compose_yaml(path)
     services: dict[str, Any] = data.get("services", {})
     assert services, f"{path.name}: нет служб"
-    assert "backup_key" not in (
-        data.get("secrets") or {}
-    ), f"{path.name}: ключ объявлен раньше `R2c`"
+    боевой = path.name == "compose.prod.yaml"
+    if not боевой:
+        assert "backup_key" not in (
+            data.get("secrets") or {}
+        ), f"{path.name}: ключ объявлен в общем файле состава"
+    у_кого: list[str] = []
     for name, spec in services.items():
         items = [*(spec.get("volumes") or []), *(spec.get("secrets") or [])]
         text = " ".join(
             item if isinstance(item, str) else str(item.get("source", "")) for item in items
         )
-        assert (
-            "backup_key" not in text
-        ), f"{path.name}: служба {name} получила файл ключа шифрования"
+        if "backup_key" in text:
+            assert name == "postgres", f"{path.name}: служба {name} получила файл ключа шифрования"
+            у_кого.append(name)
+        # Томом ключ не монтируется ни в одном контуре: только через `secrets:` — иначе путь
+        # появляется в описании сервиса, а права берёт хозяйский каталог (`ADR-005`).
+        том = " ".join(
+            item if isinstance(item, str) else str(item.get("source", ""))
+            for item in (spec.get("volumes") or [])
+        )
+        assert "backup_key" not in том, f"{path.name}: служба {name} монтирует ключ томом"
+    if боевой:
+        assert у_кого == ["postgres"], (
+            f"{path.name}: база не получает ключ — `archive_command` падает на шифровании, "
+            "а Postgres поднимает это предупреждением, не ошибкой деплоя"
+        )
