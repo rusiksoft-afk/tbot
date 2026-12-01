@@ -22,7 +22,10 @@
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +34,7 @@ import yaml
 
 from tests.paths import COMPOSE_OVERRIDE, POSTGRES_CONF, ROOT
 
+BASH = shutil.which("bash")
 CI_FILE = ROOT / ".github" / "workflows" / "ci.yml"
 BASE_BACKUP = ROOT / "deploy" / "backup" / "base-backup.sh"
 PITR_REHEARSE = ROOT / "deploy" / "backup" / "pitr-rehearse.sh"
@@ -635,6 +639,56 @@ def test_проба_restore_command_разделяет_идемпотентно�
     ), "каталог проб с расшифрованными сегментами остаётся в каталоге данных"
 
 
+@pytest.mark.skipif(
+    os.name != "posix", reason="разбор аргументов исполняет bash: на Windows пропуск"
+)
+def test_метка_цели_PITR_принимает_смещение_postgres_и_отвергает_мусор() -> None:
+    """Postgres печатает смещение без минут: `+00`, а не `+00:00` — это ходовой формат цели PITR.
+
+    Замер CI `46543185131`: цель берут из `psql -At -c 'select clock_timestamp()'` как
+    `2026-12-01 00:14:04.524094+00`, а прежняя форма разбора требовала четыре цифры смещения:
+    `pitr-rehearse.sh` отвечал код `2` («неверный аргумент»), и репетиция не начиналась. Проверка
+    поводится поведением, а не текстом регулярки: разбор аргументов исполняется до предпосылок и до
+    всякой работы с Docker, поэтому код отказа различим и на машине без контейнеров (носитель
+    подставлен несуществующий, чтобы штатный отказ предпосылок был кодом `3`, а не `2`).
+    """
+    assert BASH is not None
+    carrier = "/nonexistent-tbot-r2b-probe"
+    env = {
+        "TBOT_BACKUP_DIR": carrier,
+        "TBOT_WAL_ARCHIVE_DIR": f"{carrier}/wal",
+        "TBOT_BACKUP_KEY_FILE": f"{carrier}.key",
+    }
+
+    def run(target: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                BASH,
+                str(PITR_REHEARSE),
+                "--allow-non-root",
+                "--allow-perms",
+                "--target-time",
+                target,
+            ],
+            cwd=ROOT,
+            env={**dict(os.environ), **env},
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=120,
+            check=False,
+        )
+
+    accepted = run("2026-12-01 00:14:04.524094+00")
+    assert accepted.returncode != 2, (
+        "цель с смещением `+00`, как её печатает Postgres, отвергнута аргументом: "
+        f"{(accepted.stdout + accepted.stderr)[:400]}"
+    )
+    rejected = run("вчера-в-шесть")
+    assert rejected.returncode == 2, "метка цели, которая меткой времени не является, принята"
+    assert "не разбирается как метка времени" in rejected.stdout + rejected.stderr
+
+
 def test_любой_вызов_gpg_в_пробе_имеет_явный_homedir() -> None:
     """В контейнере базы корень примонтирован `read_only`: `gpg` без `--homedir` гибнет на ~/.gnupg.
 
@@ -674,6 +728,7 @@ def test_репетиция_PITR_доказывает_точку_останов�
         "--expect-present B",
         "clock_timestamp()",
         "pg_switch_wal()",
+        "if ! pitr_out=$(",
         "RECOVERY_TARGET_MISMATCH",
         "ARCHIVE_GAP",
         "last_failed_time",
@@ -683,6 +738,11 @@ def test_репетиция_PITR_доказывает_точку_останов�
     # Маркер и цель разделяются паузой: иначе «маркер раньше цели» зависит от того, как база
     # проставила метку времени транзакции, и прогон становится плавающим (CI 46475360760).
     assert "sleep 3" in step, "между маркером и целью обязана быть пауза, различимая replay'ем"
+    # Вывод инструмента обязан печататься и при отказе: присваивание `pitr_out=$(…)` под `set -e`
+    # красит шаг молча, и причина не попадает в журнал (замер 46543185131).
+    assert (
+        "printf '%s\\n' \"$pitr_out\"" in step
+    ), "при репетиции PITR не видно вывода инструмента: отказ оформляется пустым шагом"
 
 
 def test_подмена_манифеста_копии_разбирается_как_отказ_а_не_как_иная_база() -> None:

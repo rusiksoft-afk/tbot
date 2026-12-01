@@ -1320,8 +1320,15 @@ jobs:
             exit 1
           fi
           sync_archive
-          pitr_out=$(bash deploy/backup/pitr-rehearse.sh --allow-non-root \
-            --target-time "$target" --probe-table tbot_pitr_probe --expect-present A --expect-absent B 2>&1)
+          # Присваивание вывода без разбора отказа под `set -e` красит шаг молча: причина (код `2`,
+          # неверный аргумент) остаётся в переменной, которая при отказе не печатается, и журнал
+          # обрывается на `INSERT 0 1` без единой зацепки (замер CI `46543185131`).
+          if ! pitr_out=$(bash deploy/backup/pitr-rehearse.sh --allow-non-root \
+              --target-time "$target" --probe-table tbot_pitr_probe --expect-present A --expect-absent B 2>&1); then
+            printf '%s\n' "$pitr_out"
+            echo "репетиция PITR не состоялась — вывод инструмента выше"
+            exit 1
+          fi
           printf '%s\n' "$pitr_out" | awk '/цель выдержана|replay подтверждён|вердикт/'
           printf '%s\n' "$pitr_out" | grep -q 'цель выдержана' || { echo "цель PITR не подтверждена выводом инструмента"; exit 1; }
           printf '%s\n' "$pitr_out" | grep -q 'replay подтверждён' || { echo "факт доигрывания архива не подтверждён выводом инструмента"; exit 1; }
