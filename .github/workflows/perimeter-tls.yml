@@ -1,0 +1,207 @@
+name: perimeter-tls
+
+# Ежедневная проба срока сертификата TLS-периметра (`TZ` §12.4, задача `T-716`, `ADR-036`).
+#
+# Почему отдельный workflow, а не шаг в `ci.yml`: `ci.yml` запускается на push, а строка таблицы
+# ТЗ требует «проверка раз в сутки». Привязать проб периметра к push — значит остаться без
+# суточного контроля в те недели, когда в `main` не приходит ни одного коммита: сертификат же
+# живёт ~90 суток и перевыпускается сам, то есть отказ ровно того перевода тихий по построению.
+#
+# Почему это вообще работает без доступа к площадке: проб — исходящее TLS-рукопожатие с публичным
+# именем (`tbot.rusiksoft.ru:443`) с чужой машины, ровно как его делает браузер. Хозяйский вход
+# гейта (`scripts/deploy_check_host.py`, строка `perimeter_cert`, `ADR-036`) отвечает на вторую
+# половину — «какой лист раздаёт этой машине её же прокси»; DNS, группа безопасности облака и
+# `ufw` наружу видит только эта проба.
+#
+# Про «алерт» по `TZ` §12.4 (код `SYSTEM`): его носителем сегодня является красный прогон этого
+# workflow + подписка Actions на письма. Delivery-канал §10.3 (бот `tgbot`) ещё не поднят
+# (`T-714`), поэтому «сообщения в Telegram» здесь нет и быть не может: красный ежедневный прогон —
+# тот механизм, который существует сегодня. Порядок действий оператора —
+# docs/runbook/tls-perimeter-cert.md. Врать про доставленный алерт здесь запрещено: `TZ` §12.4
+# прямо говорит, что печать срока в `deploy-check` алертом не является, а недоставленный алерт
+# неотличим от отсутствующего.
+
+on:
+  schedule:
+    # 03:17 UTC = 06:17 МСК. Минута не ноль: в час пиринга планировщиков очереди Actions
+    # длинные прогоны стоят дольше, а смысл строки ТЗ — «раз в сутки», не «ровно в полночь».
+    # Важно: GitHub снимает автоматически заведённые schedule у репозитория без коммитов 60
+    # суток (`docs: scheduled workflows`) — поэтому у workflow есть `workflow_dispatch`, а
+    # ранбук требует хотя бы manual-прогон после долгого затишья.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perimeter-tls
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  perimeter-tls:
+    name: 'срок листа периметра: репетиция на своей ЦС, затем живое имя (TZ §12.4)'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: имя, порт и порог — из политики, а не из текста workflow
+        id: policy
+        # Три значения читаются из тех же модулей, что у гейта и у пробы: заведти их копией здесь
+        # значило бы мерить день, о котором никто не спрашивает (урок дублей политик в `ADR-033`:
+        # гейт годами требовал `600 root:root`, пока оригинал требовал `640 root:gid 10001`).
+        # Контрактный тест `tests/contract/test_ci_workflows.py` следит, что чисел и имён здесь нет.
+        run: |
+          set -euo pipefail
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import sys
+
+          sys.path.insert(0, "scripts")
+          import ca_policy
+          import deploy_policy
+
+          print(f"min_days={ca_policy.MIN_LEAF_DAYS_LEFT}")
+          print(f"host={deploy_policy.PERIMETER_HOSTNAME}")
+          print(f"port={deploy_policy.PERIMETER_PORT}")
+          PY
+          python scripts/ca_policy.py
+
+      - name: 'репетиция: короткий лист обязан покраснеть, длинный — остаться зелёным'
+        # Контроль чувствительности, а не демонстрация. Без него красный ежедневный прогон
+        # неотличим от зелёного: `broker-tls` (`ADR-007`) уже ловил этот класс — проба, которая
+        # «проходит» и на подменённой цепочке. Здесь пара строится на разнице одного флага: та же
+        # проба того же короткого листа проходит без `--min-days-left` и краснеет с ним, значит
+        # краснота идёт от порога, а не от доверия, не от сети и не от тайм-аута.
+        run: |
+          set -euo pipefail
+          min_days='${{ steps.policy.outputs.min_days }}'
+          for cert in near far; do
+            # 2 суток — остаток меньше порога (лист ещё живой); 400 суток — запас заведомо больше.
+            days=2
+            if [ "$cert" = far ]; then days=400; fi
+            openssl req -x509 -newkey rsa:2048 -nodes -keyout "$cert-key.pem" -out "$cert-cert.pem" \
+              -days "$days" -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost' 2>/dev/null
+          done
+          cat > mock_server.py <<'PY'
+          import http.server
+          import ssl
+          import sys
+
+          port, cert, key = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+          context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+          context.load_cert_chain(cert, key)
+          server = http.server.ThreadingHTTPServer(("127.0.0.1", port), http.server.SimpleHTTPRequestHandler)
+          server.socket = context.wrap_socket(server.socket, server_side=True)
+          server.serve_forever()
+          PY
+          python mock_server.py 18443 near-cert.pem near-key.pem >/dev/null 2>&1 &
+          near_pid=$!
+          python mock_server.py 18444 far-cert.pem far-key.pem >/dev/null 2>&1 &
+          far_pid=$!
+          trap 'kill "$near_pid" "$far_pid" 2>/dev/null || true' EXIT
+          sleep 2
+
+          probe() {
+            # $1 — базовое имя артефакта, $2 — ожидаемый код, дальше — аргументы пробы.
+            base=$1; want=$2; shift 2
+            set +e
+            python scripts/tls_trust_probe.py "$@" --json > "$base.json" 2> "$base.err"
+            got=$?
+            set -e
+            echo "$got" > "$base.code"
+            if [ "$got" != "$want" ]; then
+              echo "РЕПЕТИЦИЯ: $base — код $got, ожидался $want" >&2
+              cat "$base.err" >&2
+              exit 1
+            fi
+          }
+
+          # (1) длинный лист: доверие есть, остаток выше порога — зелёный прогон.
+          probe far 0 --host 127.0.0.1 --port 18444 --sni localhost \
+            --extra-ca far-cert.pem --expect verified --min-days-left "$min_days"
+          # (2) короткий лист без требования к сроку: проба обязана пройти (иначе следующий шаг
+          # краснеет «неизвестно из-за чего» — тот же урок, что у контроля прав секретов).
+          probe near-nothreshold 0 --host 127.0.0.1 --port 18443 --sni localhost \
+            --extra-ca near-cert.pem --expect verified
+          # (3) тот же короткий лист с порогом — отказ, и отказ именно по сроку.
+          probe near 1 --host 127.0.0.1 --port 18443 --sni localhost \
+            --extra-ca near-cert.pem --expect verified --min-days-left "$min_days"
+          # (4) короткий лист без нашего корня: недоверие остаётся отказом и не превращается
+          # в замечание о сроке (`ADR-036`: `unverified` и `EXPIRY_SOON` — разные действия).
+          probe untrusted 1 --host 127.0.0.1 --port 18443 --sni localhost \
+            --expect verified --min-days-left "$min_days"
+
+          python - <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          near = json.loads(pathlib.Path("near.json").read_text(encoding="utf-8"))
+          calm = json.loads(pathlib.Path("near-nothreshold.json").read_text(encoding="utf-8"))
+          untrusted = json.loads(pathlib.Path("untrusted.json").read_text(encoding="utf-8"))
+          far = json.loads(pathlib.Path("far.json").read_text(encoding="utf-8"))
+          problems: list[str] = []
+
+          def head(payload: dict) -> dict:
+              return payload["probes"][0]
+
+          if head(near).get("expiry") != "EXPIRY_SOON":
+              problems.append(
+                  "короткий лист с порогом: ярус не EXPIRY_SOON — "
+                  + str(head(near).get("expiry"))
+              )
+          if head(calm).get("expiry") != "EXPIRY_SOON" or calm["passed"] is not True:
+              problems.append(
+                  "короткий лист без порога обязан пройти и назвать EXPIRY_SOON: "
+                  f"passed={calm['passed']} expiry={head(calm).get('expiry')}"
+              )
+          if head(untrusted).get("verdict") != "unverified":
+              problems.append(
+                  "недоверенная цепочка потерялась под ярусом срока: verdict="
+                  + str(head(untrusted).get("verdict"))
+              )
+          if head(near).get("days_left") is None:
+              problems.append("красный прогон по сроку не называет остаток в сутках")
+          if head(far).get("expiry") != "EXPIRY_OK":
+              problems.append(
+                  "лист с запасом не зелёный по сроку: " + str(head(far).get("expiry"))
+              )
+          if problems:
+              print("; ".join(problems), file=sys.stderr)
+              raise SystemExit(1)
+          print(
+              "OK: репетиция различает «лист с запасом», «остаток меньше порога» и «цепочка не "
+              "доверена»; краснота по сроку отделена от красноты по доверию"
+          )
+          PY
+
+      - name: 'живая проба: доверие, доступность и остаток срока листа периметра'
+        # Один вызов отвечает на три вопроса ТЗ: цепочка проходит штатный набор доверия
+        # (`--expect verified` — без `-k`, без отключения проверок), endpoint вообще жив
+        # (`--expect reachable` здесь не нужен: `verified` сильнее), и остаток не ниже порога.
+        run: |
+          set -euo pipefail
+          python scripts/tls_trust_probe.py \
+            --host '${{ steps.policy.outputs.host }}' \
+            --port '${{ steps.policy.outputs.port }}' \
+            --expect verified \
+            --min-days-left '${{ steps.policy.outputs.min_days }}' \
+            --json > perimeter-tls.json
+          cat perimeter-tls.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perimeter-tls
+          path: |
+            perimeter-tls.json
+            near.json
+            far.json
+            untrusted.json

@@ -186,14 +186,14 @@ def check_resources() -> CheckResult:
 
 
 def cert_not_after(certificate: Mapping[str, object]) -> datetime | None:
-    """Срок действия сертификата из `getpeercert()` (формат SSL — «Aug 24 11:38:26 2027 GMT»)."""
-    raw = str(certificate.get("notAfter") or "")
-    if not raw:
-        return None
-    try:
-        return datetime.fromtimestamp(ssl.cert_time_to_seconds(raw), UTC)
-    except ValueError:
-        return None
+    """Срок действия сертификата из `getpeercert()` (формат SSL — «Aug 24 11:38:26 2027 GMT»).
+
+    Разбор один на всех потребителей — `scripts/ca_policy.parse_not_after`: его же используют
+    приёмочная проба и гейт площадки (`ADR-036`). Собственный `ssl.cert_time_to_seconds` здесь
+    оставил бы второе отношение к пустой и к неразобранной строке: проба докладывала бы «срок не
+    разобран», а гейт — «срока нет», и расхождение всплыло бы только при приёмке.
+    """
+    return ca_policy.parse_not_after(str(certificate.get("notAfter") or ""))
 
 
 def _verify_chain(host: str, port: int) -> tuple[bool, str, datetime | None]:

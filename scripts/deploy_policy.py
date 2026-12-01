@@ -34,6 +34,11 @@
    `scripts/backup_catalog.py`: счёт классов копий, глубина по контракту и нижняя граница архива WAL
    живут в одном месте и у ретенции, и у уборки архива, и у сводки (`ADR-029` п. 28, `ADR-035`).
    Здесь остаётся только уровень вердикта: что блокирует деплой, а что докладывает строкой.
+6. Правило срока сертификата TLS-периметра (`evaluate_perimeter_cert`, `ADR-036`) — то же
+   устройство: сам замер делает `scripts/tls_trust_probe.py`, порог и ярусы срока живут в
+   `scripts/ca_policy.py` (это то же число, что в таблице алертов `TZ` §12.4), а здесь решается
+   ровно одно — какой уровень получает доклад: «лист истёк» блокирует вывод «готово», «перевыпуск
+   сломался, но лист ещё жив» остаётся замечанием.
 """
 
 from __future__ import annotations
@@ -45,6 +50,8 @@ from datetime import datetime
 from pathlib import Path
 
 import backup_catalog
+import ca_policy
+import tls_trust_probe
 
 # Уровни вердикта: `fatal` блокирует вывод «готово», `warn` требует решения заказчика.
 FATAL = "fatal"
@@ -72,6 +79,18 @@ PRODUCTION_SECRETS_DIR = Path("/etc/tbot/secrets")
 PRODUCTION_BACKUP_CARRIER_DIR = Path("/var/backups/tbot")
 DEFAULT_SOCKS_HOST = "127.0.0.1"
 DEFAULT_SOCKS_PORT = 10800
+
+# TLS-периметр (`ADR-036`, `TZ` §12.4). Боевое имя объявляет `deploy/caddy/Caddyfile`, а порт
+# публикует `deploy/compose.prod.yaml`; контракт сверяет все три места, иначе алерт мерил бы имя,
+# которое наружу не отдаётся вовсе (или молчал бы о листе домена, который никто не слушает).
+PERIMETER_HOSTNAME = "tbot.rusiksoft.ru"
+PERIMETER_PORT = 443
+# С чем хозяйский вход мерит срок на самой машине: публикация 443 слушает на хозяйском адресе
+# (её поднимает compose), поэтому проба с SNI боевого имени отвечает на вопрос «какой лист раздаёт
+# мой краевой прокси» и не зависит от DNS и от обратного пути «снаружи → внутрь», которые у этого
+# входа вне зоны видимости. Наружную половину (DNS, группа безопасности, `ufw`, цепочку глазами
+# чужого клиента) меряет ежедневный проб с чужой машины — `.github/workflows/perimeter-tls.yml`.
+PERIMETER_PROBE_HOST = "127.0.0.1"
 
 # Грамматика контуров (`packages/common/config.Contour`, TZ §2.4). Хозяйский гейт читает контур из
 # переменных окружения, поэтому имена повторяются здесь без перечисления pydantic-класса.
@@ -480,3 +499,90 @@ def evaluate_backup_copies(
     if census.verdict in (backup_catalog.COPIES_MISSING, backup_catalog.COPIES_INCOMPLETE):
         return GateVerdict(ok=False, detail=census.verdict_line, failure_severity=WARN)
     return GateVerdict(ok=True, detail=census.verdict_line)
+
+
+def evaluate_perimeter_cert(
+    outcome: tls_trust_probe.Outcome,
+    context: GateContext,
+    *,
+    sni: str | None = None,
+    now: datetime | None = None,
+) -> GateVerdict:
+    """Срок сертификата TLS-периметра: уровень доклада и его машинный токен (`ADR-036`, `TZ` §12.4).
+
+    Ничего не измеряя здесь, функция решает ровно одно: что из доклада пробы блокирует вывод
+    «готово». Замер делает `scripts/tls_trust_probe.py` (stdlib-рукопожатие, без `cryptography`),
+    порог и ярусы срока даёт `scripts/ca_policy.evaluate_expiry` — то же число, о котором говорит
+    строка алертов `TZ` §12.4 и тот же разбор, что у срока листа брокера в полном входе
+    (`ADR-007`). Свой порог здесь был бы вторым экземпляром числа: алерт по одному, гейт — по
+    другому (урок дублей политик, разобранный в `ADR-033`).
+
+    Уровни и почему именно так:
+
+    * цепочка не доверена, лист истёк, срок не разобрался, конца нет вовсе — отказ той же
+      строгости, что и прочие приготовления машины (`context.failure_severity`: на бою
+      блокирующий). Мёртвый HTTPS на `tbot.rusiksoft.ru` — не «замечание о сертификате», а
+      нерабочий периметр: панель недоступна, а ACME-привычка заводить лист заново упирается
+      в лимит выпуска Let's Encrypt (`AGENTS.md`, стоп-лист по тому). Поднимать новую версию
+      поверх мёртвого периметра — значит закрепить отказ;
+    * `EXPIRY_SOON` (остаток меньше порога) — замечание, которое ничего не блокирует. Порог
+      заведомо ниже срока, на который Let's Encrypt перевыпускает лист сам (30 суток до конца),
+      значит красный на остатке 13 суток означал бы «перевыпуск сломался», но сам сервис ещё
+      работает: деплой откладывать не за чем, а вот услышать об этом — нужно. Именно поэтому
+      строка обязана быть строкой с ярусом, а не зелёной пустотой: «лист в норме» и «лист на
+      исходе» различимы в выводе, и оба — не «мы не смотрели»;
+    * «конца нет вовсе» и «цепочка не доверена» не превращаются в замечание о сроке: у пробы для
+      них есть отдельные имена (`unreachable`, `unverified`), и подмена под них яруса срока
+      потеряла бы ровно тот дефект, из-за которого браузер показывает `NET::ERR_CERT_…`.
+
+    `now` — параметр для служебных прогонов с подставной датой (постановка `T-716` требует
+    проверять срабатывание именно так, а не ожиданием реального истечения). Боевой прогон его не
+    передаёт; никакого обхода порога через окружение здесь нет и быть не может.
+    """
+    where = f"{outcome.host}:{outcome.port}"
+    if sni and sni != outcome.host:
+        where += f", SNI {sni}"
+    if outcome.verdict == tls_trust_probe.UNREACHABLE:
+        return GateVerdict(
+            ok=False,
+            detail=f"периметр {where}: {outcome.verdict} ({outcome.detail}) — "
+            f"{ca_policy.EXPIRY_UNKNOWN}: рукопожатие не состоялось, о сроке листа ничего нет",
+            failure_severity=context.failure_severity,
+        )
+    if outcome.verdict != tls_trust_probe.VERIFIED:
+        return GateVerdict(
+            ok=False,
+            detail=f"периметр {where}: {outcome.verdict} ({outcome.detail}) — "
+            "цепочка не проходит штатный набор доверия: это не про срок, а про доверие "
+            "(подмена листа или отсутствие корня в связке)",
+            failure_severity=context.failure_severity,
+        )
+
+    # Ярус считается здесь, а не копируется из пробы: гейт обязан уметь отвечать на подставную
+    # дату, и делает это тем же кодом, что и живой прогон. Порог при этом тот же самый
+    # `ca_policy.MIN_LEAF_DAYS_LEFT` — расхождения между «что видит проба» и «что решает гейт»
+    # здесь просто не из чего строить.
+    expiry = ca_policy.evaluate_expiry(outcome.not_after, now=now)
+    head = f"периметр {where}: {outcome.verdict},"
+    if expiry.verdict == ca_policy.EXPIRY_OK:
+        return GateVerdict(ok=True, detail=f"{head} {expiry.verdict_line()}")
+    if expiry.verdict == ca_policy.EXPIRY_SOON:
+        return GateVerdict(
+            ok=False,
+            detail=f"{head} {expiry.verdict_line()} — лист ещё жив, но перевыпуск не произошёл "
+            "в срок: Let's Encrypt заводит новый лист за 30 суток до конца (docs/runbook/"
+            "tls-perimeter-cert.md)",
+            failure_severity=WARN,
+        )
+    if expiry.verdict == ca_policy.EXPIRY_EXPIRED:
+        return GateVerdict(
+            ok=False,
+            detail=f"{head} {expiry.verdict_line()} — срок листа истёк: HTTPS периметра "
+            "не работает, повторный выпуск упирается в лимит Let's Encrypt",
+            failure_severity=context.failure_severity,
+        )
+    return GateVerdict(
+        ok=False,
+        detail=f"{head} {expiry.verdict_line()} — отсутствие замера — не готовность",
+        failure_severity=context.failure_severity,
+    )

@@ -14,6 +14,12 @@
 любого образа Python 3.12 (в том числе базового, где зависимостей проекта нет). Проверка
 сертификата не отключается ни при каком режиме — это требование `REQ-broker-gateway-02`.
 
+Второй вопрос, на который отвечает проба, — сколько осталось до конца срока листа (`--min-days-left`,
+`ADR-036`): тот же разбор и тот же порог, что у гейта площадки (`scripts/deploy_policy.py`) и у
+срока листа брокера. Так ежедневная проба TLS-периметра (`TZ` §12.4, job ежедневного workflow
+`perimeter-tls`) мерит ровно то же число, о котором позже спорит гейт,
+а не свою границу.
+
 Замеры по реальным адресам выполняет `make deploy-check` (`scripts/deploy_check.py`), здесь —
 одиночная проба с явным ожиданием, удобная для CI и для ручного разбора на площадке.
 """
@@ -28,9 +34,11 @@ import json
 import re
 import socket
 import ssl
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+import ca_policy
 from _bootstrap import ensure_repo_root_on_path
 
 ensure_repo_root_on_path()
@@ -47,7 +55,17 @@ _PEM_BLOCK = re.compile(
 
 @dataclass(frozen=True)
 class Outcome:
-    """Итог одной пробы. `verdict` — один из `verified` / `unverified` / `unreachable`."""
+    """Итог одной пробы. `verdict` — один из `verified` / `unverified` / `unreachable`.
+
+    Два вопроса про одно рукопожатие разведены по разным полям. `verdict` отвечает на
+    «доверена ли цепочка», `expiry` — на «сколько осталось до конца срока» (`ADR-036`); смешав их
+    в одно имя, проба не различила бы «цепочка не доверена» (подмена или нет корня) и «цепочка
+    доверена, но лист на исходе» — а это два разных действия оператора.
+
+    `expiry` и `days_left` приходят из `scripts/ca_policy.evaluate_expiry`: того же разбора и того
+    же порога, что у гейта площадки и у проверки листа брокера. Третья копия порога в пробе была бы
+    алертом по одному числу и молчанием по другому.
+    """
 
     verdict: str
     host: str
@@ -56,6 +74,8 @@ class Outcome:
     verify_code: int | None = None
     not_after: str | None = None
     anchors: int = 0
+    expiry: str = ca_policy.EXPIRY_UNKNOWN
+    days_left: int | None = None
 
 
 def probe(
@@ -107,8 +127,20 @@ def probe(
             VERIFIED, host, port, "цепочка доверена, но сертификат не разобран", None, None, anchors
         )
     not_after = str(certificate.get("notAfter") or "") or None
+    # Ярус срока считается всегда, даже когда `--min-days-left` не просили: поле `expiry` обязан
+    # заполнять и ручной пробы, и прогон job'а. Требование порога — отдельное (`main`), а не
+    # предположение о том, что «раз срок разобран, значит он всех устраивает».
+    expiry = ca_policy.evaluate_expiry(not_after)
     return Outcome(
-        VERIFIED, host, port, "цепочка доверена штатному набору", None, not_after, anchors
+        VERIFIED,
+        host,
+        port,
+        f"цепочка доверена штатному набору, {expiry.verdict_line()}",
+        None,
+        not_after,
+        anchors,
+        expiry.verdict,
+        expiry.days_left,
     )
 
 
@@ -182,6 +214,15 @@ def main(argv: list[str] | None = None) -> int:
         "--expect-anchor",
         help="требовать наличие отпечатка (sha256 hex) в системной связке доверия",
     )
+    parser.add_argument(
+        "--min-days-left",
+        type=int,
+        metavar="СУТОК",
+        help="требовать, чтобы до конца срока листа оставалось не меньше Н суток "
+        f"(порог берётся из ca_policy.MIN_LEAF_DAYS_LEFT = {ca_policy.MIN_LEAF_DAYS_LEFT}); "
+        "без флага срок только докладывается, но не требуется — иначе проба брокера краснеет "
+        "из-за чужого графика перевыпуска",
+    )
     parser.add_argument("--bundle", type=Path, help="PEM-связка вместо системной")
     parser.add_argument("--json", action="store_true", help="машинный вывод")
     arguments = parser.parse_args(argv)
@@ -199,6 +240,7 @@ def main(argv: list[str] | None = None) -> int:
         anchor_note = check_anchor(arguments.expect_anchor, arguments.bundle)
 
     failure = 0
+    demands: list[ca_policy.Expiry | None] = []
     for item in results:
         if (
             arguments.expect in (VERIFIED, UNVERIFIED, UNREACHABLE)
@@ -206,6 +248,38 @@ def main(argv: list[str] | None = None) -> int:
         ):
             failure = 1
         if arguments.expect == "reachable" and item.verdict == UNREACHABLE:
+            failure = 1
+        # Требование этого прогона разбирается тем же кодом, что и доклад (`evaluate_expiry`), и
+        # ровно с тем числом, которое требует запуск. Полагаться на поле `expiry` здесь было бы
+        # ошибкой: оно отвечает политике (`MIN_LEAF_DAYS_LEFT`), а ручной прогон вправе спросить
+        # другую границу — и тогда вывод показал бы ярус, посчитанный не против того порога, из-за
+        # которого прогон покраснел.
+        demand = (
+            None
+            if arguments.min_days_left is None
+            else ca_policy.evaluate_expiry(item.not_after, min_days=arguments.min_days_left)
+        )
+        demands.append(demand)
+        if demand is not None and demand.verdict != ca_policy.EXPIRY_OK:
+            # Отдельная причина отказа, а не общее «не прошло»: оператор обязан видеть, что
+            # сертификат доверен, но срок на исходе (или наоборот) — иначе единственный красный
+            # прогон ежедневной пробы не говорит, что именно сломалось (`ADR-036`).
+            # Для `EXPIRY_UNKNOWN` формулировка иная: здесь остаток не «меньше порога», его не
+            # было чему измерить (цепочка не доверена или рукопожатия нет). Перепутать эти две
+            # красноты — значит отправить оператора проверять календарь вместо цепочки.
+            if demand.verdict == ca_policy.EXPIRY_UNKNOWN:
+                print(
+                    f"срок действия листа {item.host}:{item.port} не измерен "
+                    f"({item.verdict}: {item.detail}) — порог {arguments.min_days_left} дн. "
+                    "не подтверждён",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"срок действия листа {item.host}:{item.port} не проходит порог "
+                    f"{arguments.min_days_left} дн.: {demand.verdict_line()}",
+                    file=sys.stderr,
+                )
             failure = 1
     if anchor_note is not None and not anchor_note[0]:
         failure = 1
@@ -218,6 +292,7 @@ def main(argv: list[str] | None = None) -> int:
                     "anchor": (
                         {"ok": anchor_note[0], "detail": anchor_note[1]} if anchor_note else None
                     ),
+                    "min_days_left": arguments.min_days_left,
                     "passed": failure == 0,
                 },
                 ensure_ascii=False,
@@ -225,8 +300,14 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
     else:
-        for item in results:
+        for item, demand in zip(results, demands, strict=True):
             print(f"[{item.verdict:<11}] {item.host}:{item.port} — {item.detail}")
+            if demand is not None:
+                # Отдельная строка только когда порог требовали: без требования остаток уже
+                # напечатан в `detail` пробы, а повторять его второй строкой — значит завести два
+                # вывода про одно число (они расходится при первой же правке формата).
+                mark = "expiry-ok" if demand.verdict == ca_policy.EXPIRY_OK else demand.verdict
+                print(f"[{mark:<11}] {item.host}:{item.port} — {demand.verdict_line()}")
         if anchor_note is not None:
             print(f"[{'anchor-ok' if anchor_note[0] else 'anchor-miss'}] {anchor_note[1]}")
     return failure

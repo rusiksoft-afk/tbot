@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -21,8 +22,10 @@ import pytest
 from tests.paths import load_script
 
 backup_catalog = load_script("backup_catalog")
+ca_policy = load_script("ca_policy")
 deploy_check_host = load_script("deploy_check_host")
 deploy_policy = load_script("deploy_policy")
+tls_trust_probe = load_script("tls_trust_probe")
 
 POSIX_ONLY = pytest.mark.skipif(os.name != "posix", reason="права и владелец файлов — только POSIX")
 
@@ -114,10 +117,12 @@ def test_список_вне_зоны_покрывает_известные_ра
     """Ни один из этих разрывов не закрыт хозяйским прогоном — и вывод обязан это говорить.
 
     `secret_readability_in_container` закрывает проба job'а `compose-smoke` (`ADR-032`),
-    `perimeter_certificate` — отдельная задача `T-716`, `kek_file` не сверяет ни один гейт,
-    `copy_schedule` — не закрыто по решению контракта: планировщик копий-основ заводит только
-    заказчик (`ADR-003`), порога «копия устарела» не задавано (`ADR-034`), поэтому строка
-    `backup_copies` называет возраст числом, но на возраст не жалуется (`ADR-035`).
+    `kek_file` не сверяет ни один гейт, `copy_schedule` — не закрыто по решению контракта:
+    планировщик копий-основ заводит только заказчик (`ADR-003`), порога «копия устарела» не
+    задавано (`ADR-034`), поэтому строка `backup_copies` называет возраст числом, но на возраст не
+    жалуется (`ADR-035`). `perimeter_external_path` — вторая половина того же разговора после
+    `ADR-036`: срок листа, который раздаёт этой машине её же прокси, вход мерит строкой
+    `perimeter_cert`, а DNS, группу безопасности и `ufw` — нет, и обязан назвать это списком.
     """
     names = {name for name, _reason in deploy_check_host.OUT_OF_SCOPE}
     assert names == {
@@ -125,12 +130,19 @@ def test_список_вне_зоны_покрывает_известные_ра
         "secret_readability_in_container",
         "kek_file",
         "ca_root_expiry",
-        "perimeter_certificate",
+        "perimeter_external_path",
         "container_states",
         "copy_schedule",
     }
     for _name, reason in deploy_check_host.OUT_OF_SCOPE:
         assert reason.strip(), "список вне зоны не вправе быть пустыми ярлыками"
+
+    reason = dict(deploy_check_host.OUT_OF_SCOPE)["perimeter_external_path"]
+    assert "perimeter_cert" in reason, (
+        "причина вне зоны не говорит, что именно вход всё-таки мерит: читатель списка решит, "
+        "что про периметр не спрашивают вовсе"
+    )
+    assert "ADR-036" in reason
 
 
 def test_артефакт_корня_в_клоне_принимается_по_закреплённому_якорю() -> None:
@@ -303,6 +315,7 @@ def test_вывод_json_содержит_имя_гейта_контур_и_сп
         "resources",
         "database",
         "backup_copies",
+        "perimeter_cert",
     } <= names
     assert {item["name"] for item in payload["out_of_scope"]} == {
         name for name, _reason in deploy_check_host.OUT_OF_SCOPE
@@ -323,7 +336,8 @@ def test_текстовый_вывод_перечисляет_вне_зоны(ca
     out = capsys.readouterr().out
     assert "вне зоны видимости этого входа" in out
     assert "pg_isready" in out
-    assert "T-716" in out
+    assert "perimeter_external_path" in out, "наружный путь периметра не назван вне зоны"
+    assert "ADR-036" in out, "срок листа периметра закрыт срезом — вывод обязан это показывать"
 
 
 def test_смещение_часов_без_снимка_это_замечание_а_не_готово(
@@ -550,3 +564,288 @@ def test_без_carrier_dir_гейт_мерит_путь_политики(
     row = {item["name"]: item for item in payload["checks"]}["backup_copies"]
     assert row["ok"] is True, f"носитель политики не измерен: {row['detail'][:200]}"
     assert "COPIES_OK" in row["detail"]
+
+
+# ─── Срок сертификата TLS-периметра (`ADR-036`, `T-716`) ───────────────────────────────────
+#
+# Датой эти проверки не торгуются: `notAfter` подставляется строкой в формате TLS, а сравнение
+# идёт с `now`, переданным в разбор (`TZ`/постановка `T-716` требуют проверять срабатывание на
+# подставной дате, а не ждать реального истечения листа). Ответы пробы строит сам конструктор
+# `tls_trust_probe.Outcome`: тест обязан проходить через те же имена ярусов, что печатает живой
+# прогон, иначе «что видит проба» и «что решает гейт» разъедутся незамеченными.
+
+
+def _ssl_time(moment: datetime) -> str:
+    """Строка срока в формате TLS-клиента: «Feb 18 15:36:29 2027 GMT»."""
+    return moment.astimezone(UTC).strftime("%b %d %H:%M:%S %Y GMT")
+
+
+def _perimeter_outcome(verdict: str, not_after: datetime | None) -> object:
+    raw = _ssl_time(not_after) if not_after is not None else None
+    expiry = ca_policy.evaluate_expiry(raw)
+    return tls_trust_probe.Outcome(
+        verdict,
+        "127.0.0.1",
+        443,
+        "служебное рукопожатие",
+        None,
+        raw,
+        10,
+        expiry.verdict,
+        expiry.days_left,
+    )
+
+
+def _perimeter_probe(verdict: str, not_after: datetime | None) -> Callable[..., object]:
+    """Подставное рукопожатие: ответ пробы задают аргументы, а не сеть и не дата машины."""
+
+    def fake(*_args: object, **_kwargs: object) -> object:
+        return _perimeter_outcome(verdict, not_after)
+
+    return fake
+
+
+def _perimeter_context(contour: str = "production") -> object:
+    return deploy_policy.GateContext(contour=contour)
+
+
+def test_лист_с_запасом_принимается_и_называет_остаток() -> None:
+    """Зелёная строка обязана быть числом: «срок в норме» без остатка неотличимо от догадки."""
+    moment = datetime.now(UTC) + timedelta(days=45)
+    result = deploy_check_host.check_perimeter_certificate(
+        _perimeter_context(),
+        "127.0.0.1",
+        443,
+        "tbot.rusiksoft.ru",
+        probe=_perimeter_probe(tls_trust_probe.VERIFIED, moment),
+    )
+    assert result.name == "perimeter_cert"
+    assert result.ok is True
+    assert ca_policy.EXPIRY_OK in result.detail
+    assert "4" in result.detail, "остаток в сутках не назван числом"
+    assert "tbot.rusiksoft.ru" in result.detail, "SNI пробы не назван: непонятно, чей лист мерился"
+
+
+def test_остаток_меньше_порога_это_замечание_а_не_отказ_деплоя() -> None:
+    """Порог `TZ` §12.4 ниже самостоятельного перевыпуска Let's Encrypt — значит лист ещё жив.
+
+    Блокировать деплой на этом остатке означало бы завести запрет, которого в контракте нет
+    (тот же смысл, что у `COPIES_INCOMPLETE` в `ADR-035`): сигнал обязан прозвучать, а не
+    остановить работу. Ровно поэтому у яруса отдельный токен и отдельный уровень.
+    """
+    moment = datetime.now(UTC) + timedelta(days=2)
+    result = deploy_check_host.check_perimeter_certificate(
+        _perimeter_context(),
+        "127.0.0.1",
+        443,
+        "tbot.rusiksoft.ru",
+        probe=_perimeter_probe(tls_trust_probe.VERIFIED, moment),
+    )
+    assert result.ok is False
+    assert result.severity == deploy_check_host.WARN
+    assert ca_policy.EXPIRY_SOON in result.detail
+
+
+def test_граница_порога_считается_от_полного_суток_вниз() -> None:
+    """13.9 суток — это ещё не 14: округление вверх молча проглотило бы сутки порога.
+
+    Порог `TZ` §12.4 сформулирован как «меньше 14 суток», поэтому ярус обязан появиться и на
+    остатке 13 суток 20 часов. Проверка строится на значении, которое при округлении «до
+    ближайшего» дало бы 14 и прошло бы зелёным.
+    """
+    moment = datetime.now(UTC) + timedelta(days=ca_policy.MIN_LEAF_DAYS_LEFT - 1, hours=20)
+    result = deploy_check_host.check_perimeter_certificate(
+        _perimeter_context(),
+        "127.0.0.1",
+        443,
+        "tbot.rusiksoft.ru",
+        probe=_perimeter_probe(tls_trust_probe.VERIFIED, moment),
+    )
+    assert result.ok is False, f"остаток у порога принят зелёным: {result.detail}"
+    assert ca_policy.EXPIRY_SOON in result.detail
+
+
+def test_истёкший_лист_блокирует_боевой_контур() -> None:
+    """Мёртвый HTTPS на периметре — не замечание о сертификате, а нерабочая панель.
+
+    Поднимать новую версию поверх мёртвого периметра — значит закрепить отказ; повторный выпуск
+    к тому же упирается в лимит Let's Encrypt (`AGENTS.md`), поэтому «само перевыпустится» здесь
+    не компенсирующий механизм.
+    """
+    moment = datetime.now(UTC) - timedelta(days=1)
+    result = deploy_check_host.check_perimeter_certificate(
+        _perimeter_context(),
+        "127.0.0.1",
+        443,
+        "tbot.rusiksoft.ru",
+        probe=_perimeter_probe(tls_trust_probe.VERIFIED, moment),
+    )
+    assert result.ok is False
+    assert result.severity == deploy_check_host.FATAL
+    assert ca_policy.EXPIRY_EXPIRED in result.detail
+
+
+def test_цепочка_вне_доверия_это_отказ_а_не_замечание_о_сроке() -> None:
+    """`unverified` — про доверие, а не про срок: подмена под него ярус потеряла бы дефект.
+
+    Именно этот исход браузер показывает как `NET::ERR_CERT_…` (подмена листа или отсутствие
+    корня в связке), и превратить его в «срок не разобран» значило бы отправить оператора
+    проверять календарь вместо цепочки.
+    """
+    result = deploy_check_host.check_perimeter_certificate(
+        _perimeter_context(),
+        "127.0.0.1",
+        443,
+        "tbot.rusiksoft.ru",
+        probe=_perimeter_probe(tls_trust_probe.UNVERIFIED, None),
+    )
+    assert result.ok is False
+    assert result.severity == deploy_check_host.FATAL
+    assert tls_trust_probe.UNVERIFIED in result.detail
+    assert "доверие" in result.detail
+
+
+def test_периметр_не_отвечает_и_это_отказ_с_отдельным_смыслом() -> None:
+    """Нет рукопожатия — нет и ответа о сроке; зелёной строки здесь быть не может.
+
+    На самой ВМ это означает, что край не опубликован (или контейнер `caddy` не поднят), и перед
+    деплоем об этом надо сказать, а не промолчать: публикация 443 — то, что проверяет приёмка
+    `docs/acceptance/tls-edge.md`.
+    """
+    result = deploy_check_host.check_perimeter_certificate(
+        _perimeter_context(),
+        "127.0.0.1",
+        443,
+        "tbot.rusiksoft.ru",
+        probe=_perimeter_probe(tls_trust_probe.UNREACHABLE, None),
+    )
+    assert result.ok is False
+    assert result.severity == deploy_check_host.FATAL
+    assert tls_trust_probe.UNREACHABLE in result.detail
+    assert ca_policy.EXPIRY_UNKNOWN in result.detail
+
+
+def test_вне_боя_отказ_периметра_становится_замечанием() -> None:
+    """Строгость берётся из контура: на dev-машине и в CI своего периметра нет по определению."""
+    moment = datetime.now(UTC) - timedelta(days=1)
+    result = deploy_check_host.check_perimeter_certificate(
+        _perimeter_context(contour="sandbox"),
+        "127.0.0.1",
+        443,
+        "tbot.rusiksoft.ru",
+        probe=_perimeter_probe(tls_trust_probe.VERIFIED, moment),
+    )
+    assert result.ok is False
+    assert result.severity == deploy_check_host.WARN
+
+
+def test_значение_по_умолчанию_мерит_публикацию_а_не_угадку(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    secrets_dir: Path,
+) -> None:
+    """Без `--perimeter-*` вход мерит адрес и имя из политики — своего литерала у него нет.
+
+    Тот же класс расхождения, что с каталогом секретов и путём носителя (`ADR-033`): значение,
+    повторённое без привязки к оригиналу, однажды расходится с Caddyfile, и гейт начинает мерить
+    имя, которое наружу не отдаётся.
+    """
+    monkeypatch.setattr(deploy_policy, "PERIMETER_PROBE_HOST", "127.0.0.1")
+    monkeypatch.setattr(deploy_policy, "PERIMETER_HOSTNAME", "perimeter.example.test")
+    monkeypatch.setattr(deploy_policy, "PERIMETER_PORT", 4443)
+    seen: list[tuple[object, object, object]] = []
+
+    def fake(*args: object, **kwargs: object) -> object:
+        seen.append((args[0], args[1], kwargs.get("sni")))
+        return _perimeter_outcome(tls_trust_probe.VERIFIED, datetime.now(UTC) + timedelta(days=45))
+
+    monkeypatch.setattr(deploy_check_host.tls_trust_probe, "probe", fake)
+    deploy_check_host.main(
+        [
+            "--json",
+            "--skip-broker",
+            "--skip-telegram",
+            "--contour",
+            "sandbox",
+            "--secrets-dir",
+            str(secrets_dir),
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    row = {item["name"]: item for item in payload["checks"]}["perimeter_cert"]
+    assert seen == [("127.0.0.1", 4443, "perimeter.example.test")]
+    assert row["ok"] is True, f"политика не измерена: {row['detail'][:200]}"
+    assert ca_policy.EXPIRY_OK in row["detail"]
+
+
+def test_строка_периметра_есть_даже_при_двух_пропусках(
+    capsys: pytest.CaptureFixture[str], secrets_dir: Path
+) -> None:
+    """Пропуски живут ради живых служб; рукопожатие со своим краем пропускать нечем.
+
+    Смысл тот же, что у `backup_copies` (`ADR-035`): отсутствие строки в выводе неотличимо от
+    «с периметром всё хорошо», поэтому флага `--skip-perimeter` у входа нет.
+    """
+    deploy_check_host.main(
+        [
+            "--json",
+            "--skip-broker",
+            "--skip-telegram",
+            "--contour",
+            "sandbox",
+            "--secrets-dir",
+            str(secrets_dir),
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    rows = {item["name"]: item for item in payload["checks"]}
+    assert "perimeter_cert" in rows, "строка пропала из вывода при пропусках"
+    assert tls_trust_probe.UNREACHABLE in rows["perimeter_cert"]["detail"]
+
+
+def test_замечание_о_сроке_не_красит_набор_блокирующих_строк(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    secrets_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """Сравнение всего прогона: ярус `EXPIRY_SOON` обязан остаться вне блокирующих.
+
+    Уровень решается не в тесте, а в политике, и потерять «не блокирует» проще всего именно там.
+    Сравниваются множества блокирующих строк двух прогонов, отличающихся только остатком срока
+    листа, — тот же приём, что у контроля `ADR-035` в CI.
+    """
+    monkeypatch.setenv("TBOT_CONFIRM_PRODUCTION", "true")
+    carrier = _carrier(tmp_path / "carrier")
+
+    def run(not_after: datetime) -> set[str]:
+        def fake(*_args: object, **_kwargs: object) -> object:
+            return _perimeter_outcome(tls_trust_probe.VERIFIED, not_after)
+
+        monkeypatch.setattr(deploy_check_host.tls_trust_probe, "probe", fake)
+        deploy_check_host.main(
+            [
+                "--json",
+                "--skip-broker",
+                "--skip-telegram",
+                "--contour",
+                "production",
+                "--secrets-dir",
+                str(secrets_dir),
+                "--carrier-dir",
+                str(carrier),
+            ]
+        )
+        payload = json.loads(capsys.readouterr().out)
+        return {
+            item["name"]
+            for item in payload["checks"]
+            if item["ok"] is not True and item["severity"] == deploy_check_host.FATAL
+        }
+
+    healthy = run(datetime.now(UTC) + timedelta(days=45))
+    expiring = run(datetime.now(UTC) + timedelta(days=2))
+    assert healthy == expiring, (
+        "набор блокирующих строк изменился от остатка срока листа: "
+        + ", ".join(sorted(healthy ^ expiring))
+    )

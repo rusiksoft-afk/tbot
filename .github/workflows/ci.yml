@@ -2619,11 +2619,40 @@ jobs:
                       "отката не читаема: " + copy_detail[:200]
                   )
 
+          # Срок листа периметра, который раздаёт этой машине её же прокси (`ADR-036`): на
+          # CI-раннере своего периметра нет, поэтому строка обязана быть красной и назвать причину
+          # отсутствием рукопожатия, а не исчезнуть из вывода (тот же смысл, что у `database` и
+          # `backup_copies`: отсутствие строки неотличимо от «проверено и хорошо»). Отдельно
+          # держится требование не путать красноту по сроку с краснотой по доверию.
+          perimeter = checks.get("perimeter_cert", {})
+          perimeter_detail = str(perimeter.get("detail", ""))
+          if not perimeter:
+              problems.append(
+                  "в выводе хозяйского гейта нет строки perimeter_cert — срок листа периметра "
+                  "никто не докладывает (ADR-036)"
+              )
+          else:
+              if perimeter.get("ok") is True:
+                  problems.append(
+                      "perimeter_cert: на CI-раннере строка не может быть зелёной — до своей "
+                      "публикации 443 достучаться нечем: " + perimeter_detail[:200]
+                  )
+              if "unreachable" not in perimeter_detail:
+                  problems.append(
+                      "perimeter_cert: отказ не называет отсутствием рукопожатия — причина "
+                      "нечитаема: " + perimeter_detail[:200]
+                  )
+              if "EXPIRY_UNKNOWN" not in perimeter_detail:
+                  problems.append(
+                      "perimeter_cert: у отказа нет яруса «срок не измерен» — краснота по доверию "
+                      "и по сроку останутся неразличимыми: " + perimeter_detail[:200]
+                  )
+
           listed = {item["name"] for item in report.get("out_of_scope", [])}
           missing = {
               "database",
               "secret_readability_in_container",
-              "perimeter_certificate",
+              "perimeter_external_path",
               "copy_schedule",
           } - listed
           if missing:

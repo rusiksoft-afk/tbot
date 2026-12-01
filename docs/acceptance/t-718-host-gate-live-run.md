@@ -92,8 +92,15 @@ $ sudo env TBOT_CONTOUR=production TBOT_CONFIRM_PRODUCTION=true \
 вне зоны видимости этого входа (не проверять его зелёным списком):
   - database, secret_readability_in_container, kek_file, ca_root_expiry,
     perimeter_certificate, container_states
+
 код возврата: 0
 ```
+
+> Пометка 2026-12-02 (`ADR-036`): список вне зоны с этого среза называется иначе — позиция
+> `perimeter_certificate` переименована в `perimeter_external_path` (наружный путь: DNS, группа
+> безопасности облака, `ufw`, цепочка глазами чужого клиента), а срок листа, который раздаёт этой
+> машине её же прокси, хозяйский вход мерит строкой `perimeter_cert`. Выше в этом документе
+> приведён снимок прогона до правки — он остаётся доказательством того, что было тогда.
 
 `--json` за тот же прогон: `gate: deploy_check_host`, `contour: production`,
 `production_confirmed: true`, `passed: true`, 15 строк `ok=true` (14 `fatal`,

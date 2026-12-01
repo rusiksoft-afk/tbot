@@ -23,6 +23,11 @@ ROOT = Path(__file__).resolve().parents[2]
 _LIVE_DIR = Path(__file__).resolve().parents[1] / "integration"
 CI_FILE = ROOT / ".github" / "workflows" / "ci.yml"
 IMAGE_FILE = ROOT / ".github" / "workflows" / "image.yml"
+PERIMETER_FILE = ROOT / ".github" / "workflows" / "perimeter-tls.yml"
+# Все workflow'ы репозитория одним списком: проверка разбора YAML и проверки текста шагов обязаны
+# доставать и ежедневный проб периметра (`ADR-036`), иначе новый workflow живёт вне тех же правил,
+# что и остальные, и ломается только в момент запуска.
+WORKFLOW_FILES: tuple[Path, ...] = (CI_FILE, IMAGE_FILE, PERIMETER_FILE)
 PROD_ENV_FILE = ROOT / "deploy" / "tbot.prod.env"
 
 REQUIRED_JOBS: tuple[str, ...] = (
@@ -44,7 +49,11 @@ def _load(path: Path) -> dict[str, Any]:
     return payload
 
 
-@pytest.mark.parametrize("path", [CI_FILE, IMAGE_FILE], ids=["ci.yml", "image.yml"])
+@pytest.mark.parametrize(
+    "path",
+    [CI_FILE, IMAGE_FILE, PERIMETER_FILE],
+    ids=[path.name for path in WORKFLOW_FILES],
+)
 def test_workflow_разбирается_как_yaml(path: Path) -> None:
     # Именно эта проверка поймала первую версию ci.yml: unquoted `name:` со двоеточием внутри
     # делала workflow непарсируемым, и падение было видно только в GitHub.
@@ -764,7 +773,7 @@ def test_шаги_ci_не_используют_скобочный_шаблон_�
     нерабочую проверку, а не поломку. `grep` сравнивает текст построчно и сам, поэтому перевод
     строки в шаблоне не нужен: нужен `.*`.
     """
-    for path in (CI_FILE, IMAGE_FILE):
+    for path in WORKFLOW_FILES:
         text = path.read_text(encoding="utf-8")
         assert "[^\n]" not in text, f"{path.name}: греп-шаблон с `[^\n]` — совпадений не будет"
 
@@ -786,3 +795,165 @@ def test_каждая_проверка_счётчика_в_пробах_секр
         "формат printf начинается с дефиса: bash разбирает его как опцию "
         "(замер 46593522152: `printf: --: invalid option`), нужен `printf '%s\n' …"
     )
+
+
+# ─── Ежедневная проба срока сертификата TLS-периметра (`ADR-036`, `T-716`) ───────────────────
+
+
+def _perimeter_job() -> dict[str, Any]:
+    jobs = _load(PERIMETER_FILE)["jobs"]
+    assert isinstance(jobs, dict), "jobs обязан быть отображением"
+    assert list(jobs) == ["perimeter-tls"], f"workflow обязан иметь один job: {list(jobs)}"
+    job = jobs["perimeter-tls"]
+    assert isinstance(job, dict), "job обязан быть отображением"
+    return job
+
+
+def _perimeter_steps() -> list[Any]:
+    steps = _perimeter_job()["steps"]
+    assert isinstance(steps, list), "шаги job'а обязаны быть списком"
+    return steps
+
+
+def _perimeter_triggers() -> dict[Any, Any]:
+    payload: dict[Any, Any] = _load(PERIMETER_FILE)
+    # PyYAML разбирает ключ `on:` как булево `true` — оба написания допустимы.
+    triggers = payload.get("on", payload.get(True))
+    assert isinstance(triggers, dict), f"секция триггеров не разобрана: {triggers!r}"
+    return triggers
+
+
+def _step_scripts(steps: list[Any]) -> str:
+    """Скрипты всех шагов job'а одним текстом."""
+    return "\n".join(str(step.get("run", "")) for step in steps)
+
+
+def test_проба_периметра_запускается_раз_в_сутки_и_вручную() -> None:
+    """Строка `TZ` §12.4 говорит «проверка раз в сутки»: push'ом это не обеспечивается.
+
+    `ci.yml` запускается на коммиты; в недели без коммитов суточного контроля не было бы вовсе,
+    а отказ перевода Let's Encrypt тихий ровно поэтому. Ручной запуск обязателен вторым
+    триггером: GitHub снимает автоматически заведённые `schedule` у репозитория без коммитов 60
+    суток, и «проба не сработала» обязана отличаться от «пробу нечем запустить».
+    """
+    triggers = _perimeter_triggers()
+    schedule = triggers.get("schedule")
+    assert isinstance(schedule, list), "ежедневного расписания нет"
+    assert schedule, "расписание объявлено, но пустое"
+    crons = [str(item.get("cron", "")) for item in schedule]
+    assert len(crons) == 1, f"расписание должно быть одним: {crons}"
+    cron = crons[0]
+    fields = cron.split()
+    assert len(fields) == 5, f"расписание {cron!r} обязано быть из пяти полей"
+    assert fields[3] == "*", f"расписание {cron!r}: поле месяца обязано быть звёздочкой"
+    assert (
+        fields[4] == "*"
+    ), f"расписание {cron!r} не «каждые сутки»: поле дня обязано быть звёздочкой"
+    assert "workflow_dispatch" in triggers, "ручной запуск снят — проба недоступна оператору"
+    assert (
+        "push" not in triggers
+    ), "проба периметра привязана к push: суточный контроль снова зависит от коммитов"
+    assert "pull_request" not in triggers, "проба периметра привязана к пул-реквесту"
+
+
+def test_проба_периметра_не_хранит_своих_значений_имени_порта_и_порога() -> None:
+    """Имя, порт и порог читаются из политик репозитория, а не переписаны в workflow.
+
+    Копия имени в workflow означает «алерт мерит домен, который Caddy не публикует», копия порога —
+    «алерт по одному числу, гейт по другому». Тот же урок, что с дублями границ машины
+    (`ADR-033`) и с отпечатком корня (проверка выше по этому файлу).
+    """
+    text = PERIMETER_FILE.read_text(encoding="utf-8")
+    steps = _perimeter_steps()
+    policy_steps = [
+        step
+        for step in steps
+        if "ca_policy.MIN_LEAF_DAYS_LEFT" in str(step.get("run", ""))
+        and "deploy_policy.PERIMETER_HOSTNAME" in str(step.get("run", ""))
+        and "deploy_policy.PERIMETER_PORT" in str(step.get("run", ""))
+    ]
+    assert policy_steps, (
+        "в workflow нет шага, который достаёт имя, порт и порог из политик репозитория "
+        "(ca_policy + deploy_policy)"
+    )
+    assert "steps.policy.outputs" in text, "значения не передаются шагам: их подставляют литералом"
+
+    # Литералы запрещены в исполняемой части (шаги `run` и `uses`): единственный источник значений
+    # — политики. Комментарий имя назвать вправе: оно объясняет оператору, что именно мерится, и
+    # вымарывать его — значит потерять подсказку ровно в том месте, где она нужна.
+    executable = "\n".join(f"{step.get('run', '')}\n{step.get('uses', '')}" for step in steps)
+    assert "tbot.rusiksoft.ru" not in executable, (
+        "боевое имя периметра переписано в шаг: единственный источник — "
+        "deploy_policy.PERIMETER_HOSTNAME (его же сверяет контракт о составе)"
+    )
+    for pattern in (r"--min-days-left\s+[0-9]",):
+        assert (
+            re.search(pattern, executable) is None
+        ), f"в шаге появился литерал порога по шаблону {pattern!r}: нужен вывод политики"
+
+    # Живая проба обязана брать все три значения из шага политики: у локальных серверов репетиции
+    # свои порты (127.0.0.1:18443), и запрещать литералы везде значило бы запретить подставную ЦС.
+    live_steps = [
+        str(step.get("run", ""))
+        for step in steps
+        if "perimeter-tls.json" in str(step.get("run", ""))
+    ]
+    assert live_steps, "шага живой пробы периметра нет"
+    live_text = "\n".join(live_steps)
+    for output in ("host", "port", "min_days"):
+        assert (
+            f"steps.policy.outputs.{output}" in live_text
+        ), f"живая проба не спрашивает {output} у шага политики: значение вписано литералом"
+    assert (
+        re.search(r"--host\s+(?!'\$\{\{|\$\{\{)", live_text) is None
+    ), "у живой пробы адрес вписан вручную: меряется не тот периметр, что публикует состав"
+    assert (
+        re.search(r"--port\s+(?!'\$\{\{|\$\{\{)", live_text) is None
+    ), "порт живой пробы вписан вручную"
+    assert "secrets." not in text, "проба периметра потянула секреты: доступа к площадке у неё нет"
+    permissions = _load(PERIMETER_FILE).get("permissions")
+    assert permissions == {
+        "contents": "read"
+    }, f"праза workflow шире, чем нужно для чтения репозитория: {permissions!r}"
+
+
+def test_репетиция_пробы_периметра_доказывает_оба_исхода_и_различает_причины() -> None:
+    """Красный ежедневный прогон обязан быть проверкой, а не надеждой (`ADR-032`, `ADR-007`).
+
+    Пара на своей ЦС: тот же короткий лист проходит без требования к сроку и краснеет с ним —
+    значит краснота идёт от порога, а не от доверия, сети или тайм-аута. Отдельно держится
+    недоверенная цепочка: она обязана остаться отказом по доверию и не превратиться в ярус срока
+    (иначе оператор отправится перевыпускать сертификат, которого проба не видела).
+    """
+    steps = _perimeter_job()["steps"]
+    scripts = "\n".join(str(step.get("run", "")) for step in steps)
+
+    for marker in (
+        "probe far 0",
+        "probe near-nothreshold 0",
+        "probe near 1",
+        "probe untrusted 1",
+    ):
+        assert marker in scripts, f"в репетиции нет пробы с ожидаемым исходом: {marker}"
+    assert "EXPIRY_SOON" in scripts, "разбор вывода репетиции не называет ярус остатка"
+    assert "EXPIRY_OK" in scripts, "разбор вывода репетиции не называет зелёный ярус срока"
+    assert '"unverified"' in scripts, (
+        "недоверенная цепочка не сверяется отдельным исходом: краснота по сроку и по доверию "
+        "останутся неразличимыми"
+    )
+    assert "raise SystemExit(1)" in scripts, "контроль репетиции не обязан краснеть сам"
+    assert "openssl req" in scripts, "подставной цепи с коротким и длинным листом нет"
+
+    live = [str(step.get("run", "")) for step in steps][-2]
+    assert (
+        "--expect verified" in live
+    ), "живая проба периметра не требует доверия цепочки: подмена листа осталась бы зелёной"
+    assert (
+        "--min-days-left" in live
+    ), "живая проба периметра не требует срока листа: прогон был бы зелёным всегда"
+    assert "--json" in live, "живая проба не оставляет машинного разбора в артефакте"
+    uploads = [step for step in steps if "upload-artifact" in str(step.get("uses", ""))]
+    assert uploads, "артефакт пробы не выгружается вовсе"
+    assert (
+        uploads[-1].get("if") == "always()"
+    ), "артефакт пробы не сохраняется при отказе: красный прогон нечем разбирать"

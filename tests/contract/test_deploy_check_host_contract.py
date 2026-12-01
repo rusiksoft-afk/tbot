@@ -458,3 +458,123 @@ def test_строка_состава_копий_выводится_всегда_
         "broker",
         "telegram",
     }, f"у строки состава копий не должно быть пропуска (--skip-…): {skipped}"
+
+
+# ─── Срок сертификата TLS-периметра (`ADR-036`, `T-716`) ─────────────────────────────────────
+#
+# Хозяйский вход получил строку `perimeter_cert`. Это ровно тот класс риска, из-за которого
+# `ADR-033` оставил периметр вне зоны: проверка без алерта выглядела бы зелёной строкой, за
+# которую некому отвечать. Здесь проверяется, что строка мерит то же число и то же имя, что
+# публикует состав, и что у неё нет ways промолчать.
+
+PERIMETER_WORKFLOW = ROOT / ".github" / "workflows" / "perimeter-tls.yml"
+CADDYFILE = ROOT / "deploy" / "caddy" / "Caddyfile"
+COMPOSE_PROD = ROOT / "deploy" / "compose.prod.yaml"
+
+
+def test_порог_срока_листа_живёт_в_политике_и_не_имеет_второго_числа() -> None:
+    """Число порога объявлено один раз — в `scripts/ca_policy.py`; всё остальное — псевдоним.
+
+    Это то же число, что в таблице алертов `TZ` §12.4 («< 14 суток»). Второй экземпляр числа — в
+    гейте, в пробе или в workflow — означает «алерт по одному числу, молчание проверки по
+    другому»: ровно тот механизм отказа, который `ADR-031` разобрала на дубле границ машины и
+    который `ADR-033` перенёс в раздел «политики не дублируются».
+
+    Разрешённая форма — псевдоним строго на `ca_policy.MIN_LEAF_DAYS_LEFT` (так `deploy_check.py`
+    держит привычное имя): псевдоним на что-то другое контракт ловит, потому что правая часть
+    сверяется дословно.
+    """
+    declared: list[tuple[str, str]] = []
+    for name in (
+        "ca_policy.py",
+        "deploy_policy.py",
+        "deploy_check.py",
+        "deploy_check_host.py",
+        "tls_trust_probe.py",
+        "prod_bootstrap_check.py",
+    ):
+        text = (SCRIPTS / name).read_text(encoding="utf-8")
+        for line in text.splitlines():
+            statement = line.strip()
+            if statement.startswith(("MIN_LEAF_DAYS_LEFT =", "PERIMETER_MIN_DAYS =")):
+                declared.append((name, statement))
+
+    numeric = [item for item in declared if item[1].split(" = ", 1)[1].strip().isdigit()]
+    assert numeric == [
+        ("ca_policy.py", "MIN_LEAF_DAYS_LEFT = 14")
+    ], f"число порога объявлено не один раз: {numeric}"
+    for name, statement in declared:
+        if name == "ca_policy.py":
+            continue
+        assert (
+            statement == "MIN_LEAF_DAYS_LEFT = ca_policy.MIN_LEAF_DAYS_LEFT"
+        ), f"{name}: порог объявлен не псевдонимом политики — {statement}"
+
+    # Потребители обязаны спрашивать политику, а не пересчитывать срок сами.
+    policy = (SCRIPTS / "deploy_policy.py").read_text(encoding="utf-8")
+    assert "ca_policy.evaluate_expiry" in policy, (
+        "разбор срока периметра в политике гейта не спрашивает `ca_policy.evaluate_expiry`: "
+        "у правила появился бы собственный календарь"
+    )
+
+    # Порог листа (`TZ` §12.4) и порог корня НУЦ — разные числа: подменить одно другим было бы
+    # тихим ослаблением проверки корня, которую `ADR-007` держит отдельно.
+    ca_policy = load_script("ca_policy")
+    assert (
+        ca_policy.MIN_ROOT_DAYS_LEFT > ca_policy.MIN_LEAF_DAYS_LEFT
+    ), "порог корня и порог листа совпадают или перепутаны: у корня запас измеряется месяцами"
+
+
+def test_имя_и_порт_периметра_совпадают_с_тем_что_публикуют_Caddyfile_и_состав() -> None:
+    """Гейт и ежедневная проба мерят тот же адрес, что реально опубликован, а не convenient имя.
+
+    Расхождение здесь молчаливое по построению: проба к имени, которое Caddy не объявляет,
+    краснеет «сертификата нет», а оператор идёт проверять сертификат домена, которого нет.
+    """
+    deploy_policy = load_script("deploy_policy")
+
+    sites = [
+        match.group(1)
+        for match in re.finditer(
+            r"^([A-Za-z0-9.*-]+) \{$", CADDYFILE.read_text(encoding="utf-8"), re.M
+        )
+    ]
+    assert deploy_policy.PERIMETER_HOSTNAME in sites, (
+        f"`PERIMETER_HOSTNAME` ({deploy_policy.PERIMETER_HOSTNAME}) не среди сайтов Caddyfile "
+        f"{sites}: алерт мерил бы имя, которое наружу не отдаётся"
+    )
+    assert len(sites) == 1, "в Caddyfile несколько сайтов — контракт обязан назвать каждый"
+
+    compose = yaml.safe_load(COMPOSE_PROD.read_text(encoding="utf-8"))
+    ports = [str(item) for item in compose["services"]["caddy"]["ports"]]
+    assert (
+        f"{deploy_policy.PERIMETER_PORT}:443" in ports or "443:443" in ports
+    ), f"порт {deploy_policy.PERIMETER_PORT} не опубликован службой caddy: {ports}"
+    assert deploy_policy.PERIMETER_PORT == 443, (
+        "порт периметра изменён: правь `deploy/vps/ufw.rules` и группу безопасности вместе "
+        "(стоп-лист `AGENTS.md`)"
+    )
+
+
+def test_строка_периметра_не_пропускается_а_её_отсутствие_в_выводе_запрещено() -> None:
+    """У `perimeter_cert` нет `--skip-perimeter`: «мы не смотрели» неотличимо от «всё в порядке».
+
+    Тот же аргумент, что у `backup_copies` (`ADR-035`): пропуски живут ради живых служб
+    (брокер, SOCKS-вход туннеля), а рукопожатие со своим краевым прокси ни от чего не зависит.
+    Список вне зоны при этом обязан остаться честным: наружную половину (DNS, группа
+    безопасности, `ufw`, цепочка глазами чужого клиента) хозяйский вход не измеряет.
+    """
+    host = load_script("deploy_check_host")
+    source = (SCRIPTS / "deploy_check_host.py").read_text(encoding="utf-8")
+    assert '"perimeter_cert"' in source, "строка срока листа периметра не выводится входом"
+    assert "check_perimeter_certificate" in source, "вход не вызывает разбор срока периметра"
+    assert "--skip-perimeter" not in source, "у строки периметра появился пропуск"
+    for flag in ("--perimeter-host", "--perimeter-port", "--perimeter-sni"):
+        assert flag in source, f"нельзя задать половину пробы: {flag}"
+
+    reason = dict(host.OUT_OF_SCOPE)["perimeter_external_path"]
+    for marker in ("ADR-036", "perimeter_cert", "perimeter-tls.yml", "ufw"):
+        assert marker in reason, f"в причине «вне зоны» нет ссылки на {marker}"
+
+    # Живой прогон на площадке остаётся отдельной договорённостью: срез не доказывал живую ВМ.
+    assert PERIMETER_WORKFLOW.is_file(), "ежедневный проб периметра не заведён — алерта нет"

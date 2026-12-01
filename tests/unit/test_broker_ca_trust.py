@@ -54,25 +54,36 @@ def _self_signed_ca(
     return builder.sign(key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM)
 
 
-@pytest.fixture
-def server_chain(tmp_path: Path) -> tuple[Path, Path]:
-    """Самоподписанный сертификат на `localhost` + ключ: цепочка подставного TLS-сервера."""
+def _leaf_pair(
+    tmp_path: Path,
+    name: str,
+    *,
+    not_before_days: int = -1,
+    not_after_days: int = 30,
+) -> tuple[Path, Path]:
+    """Самоподписанный сертификат на `localhost` + ключ с заданным сроком конца.
+
+    Срок обязан быть параметром: `ADR-036` требует проверять срабатывание порога на подставном
+    значении, а не ждать реального истечения листа. Отрицательное `not_after_days` законно — это
+    уже просроченный лист, и на нём видно, что именно отдаёт TLS-клиент (а не что именно хочется
+    увидеть в вердикте).
+    """
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
     now = datetime.now(UTC)
     certificate = (
         x509.CertificateBuilder()
-        .subject_name(name)
-        .issuer_name(name)
+        .subject_name(subject)
+        .issuer_name(subject)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(now - timedelta(days=1))
-        .not_valid_after(now + timedelta(days=30))
+        .not_valid_before(now + timedelta(days=not_before_days))
+        .not_valid_after(now + timedelta(days=not_after_days))
         .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
         .sign(key, hashes.SHA256())
     )
-    cert_file = tmp_path / "server.pem"
-    key_file = tmp_path / "server.key"
+    cert_file = tmp_path / f"{name}.pem"
+    key_file = tmp_path / f"{name}.key"
     cert_file.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
     key_file.write_bytes(
         key.private_bytes(
@@ -85,9 +96,25 @@ def server_chain(tmp_path: Path) -> tuple[Path, Path]:
 
 
 @pytest.fixture
-def tls_server(server_chain: tuple[Path, Path]) -> Iterator[tuple[int, Path]]:
+def server_chain(tmp_path: Path) -> tuple[Path, Path]:
+    """Цепочка с запасом срока (30 суток): штатный случай для проверок доверия."""
+    return _leaf_pair(tmp_path, "server", not_after_days=30)
+
+
+@pytest.fixture
+def server_chain_expiring(tmp_path: Path) -> tuple[Path, Path]:
+    """Цепочка с остатком меньше порога (2 суток): лист ещё живой, перевода уже нет."""
+    return _leaf_pair(tmp_path, "near", not_after_days=2)
+
+
+@pytest.fixture
+def server_chain_expired(tmp_path: Path) -> tuple[Path, Path]:
+    """Цепочка, у которой срок конца прошёл 3 суток назад."""
+    return _leaf_pair(tmp_path, "dead", not_before_days=-40, not_after_days=-3)
+
+
+def _tls_server(cert_file: Path, key_file: Path) -> Iterator[tuple[int, Path]]:
     """Подставной TLS-сервер в loopback: возвращает порт и файл цепочки."""
-    cert_file, key_file = server_chain
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -118,6 +145,21 @@ def tls_server(server_chain: tuple[Path, Path]) -> Iterator[tuple[int, Path]]:
     finally:
         listener.close()
         thread.join(timeout=3)
+
+
+@pytest.fixture
+def tls_server(server_chain: tuple[Path, Path]) -> Iterator[tuple[int, Path]]:
+    yield from _tls_server(*server_chain)
+
+
+@pytest.fixture
+def tls_server_expiring(server_chain_expiring: tuple[Path, Path]) -> Iterator[tuple[int, Path]]:
+    yield from _tls_server(*server_chain_expiring)
+
+
+@pytest.fixture
+def tls_server_expired(server_chain_expired: tuple[Path, Path]) -> Iterator[tuple[int, Path]]:
+    yield from _tls_server(*server_chain_expired)
 
 
 # --- 1. артефакт: корень, лежащий в репозитории ---------------------------------------------
@@ -394,3 +436,146 @@ def test_проверка_наличия_корня_в_pem_связке(tmp_path
     assert ok, detail
     missing, _ = probe_tool.check_anchor("1" * 64, bundle)
     assert not missing
+
+
+# --- 4. Срок действия конца цепочки в пробе (`ADR-036`, `T-716`) ----------------------------
+#
+# Проба — тот же замер, что отдаёт ежедневный проб периметра и строка `perimeter_cert` хозяйского
+# входа, поэтому здесь проверяется именно «что видно из рукопожатия», а не разбор даты (он
+# разобранный — `tests/unit/test_ca_policy_expiry.py`). Датой не торгуем: срок листа задаётся
+# фикстурой.
+
+
+def test_проба_цепочки_с_запасом_называет_ярус_и_остаток_числом(
+    tls_server: tuple[int, Path],
+) -> None:
+    """Поле срока заполняется без всякого требования: `expiry` обязан быть у живого прогона.
+
+    Если бы ярус считался только при `--min-days-left`, ежедневная проба периметра и вывод
+    ручного разбора давали бы разные ответы на один вопрос.
+    """
+    port, cert_file = tls_server
+    outcome = probe_tool.probe("127.0.0.1", port, sni="localhost", extra_ca=cert_file)
+    assert outcome.verdict == probe_tool.VERIFIED, outcome.detail
+    assert outcome.expiry == ca_policy.EXPIRY_OK
+    assert outcome.days_left is not None
+    assert ca_policy.MIN_LEAF_DAYS_LEFT <= outcome.days_left <= 30
+    assert outcome.not_after is not None
+
+
+def test_цепочка_на_исходе_доверена_но_ярус_срока_не_OK(
+    tls_server_expiring: tuple[int, Path],
+) -> None:
+    """Остаток меньше порога не ломает доверие: это разные поля и разные действия оператора.
+
+    Смешав их в одно имя, проба не различила бы «лист на исходе» (перевыпуск) и «цепочка не
+    доверена» (подмена) — а это разные шаги ранбука.
+    """
+    port, cert_file = tls_server_expiring
+    outcome = probe_tool.probe("127.0.0.1", port, sni="localhost", extra_ca=cert_file)
+    assert outcome.verdict == probe_tool.VERIFIED, outcome.detail
+    assert outcome.expiry == ca_policy.EXPIRY_SOON
+    assert outcome.days_left is not None
+    assert 0 <= outcome.days_left <= 2
+    assert ca_policy.EXPIRY_SOON in outcome.detail, "срок не назван в общем выводе пробы"
+
+
+def test_истёкшую_цепочку_клиент_не_доверяет_а_не_называет_её_сроком(
+    tls_server_expired: tuple[int, Path],
+) -> None:
+    """Замер, а не пожелание: истёкший лист приходит как `unverified`, а не как `EXPIRY_EXPIRED`.
+
+    OpenSSL обрывает рукопожатие до `getpeercert()`, поэтому срока мы не видим вовсе
+    (`EXPIRY_UNKNOWN`). Это не дыра в ярусах: и `unverified`, и `EXPIRY_EXPIRED` гейт площадки
+    красит одинаково (`ADR-036`), а сам ярус истечения — страховка разбора и путь теста с
+    подставной датой. Знание важно для ранбука: «красная проба» при истёкшем листе объясняется
+    недоверием, и оператору надо перевыпускать сертификат, а не искать в выводе слово `EXPIRED`.
+    """
+    port, cert_file = tls_server_expired
+    outcome = probe_tool.probe("127.0.0.1", port, sni="localhost", extra_ca=cert_file)
+    assert outcome.verdict == probe_tool.UNVERIFIED, outcome.detail
+    assert outcome.verify_code not in (None, 0)
+    assert "expired" in outcome.detail.lower(), f"причина недоверия не названа: {outcome.detail}"
+    assert outcome.expiry == ca_policy.EXPIRY_UNKNOWN
+    assert outcome.days_left is None
+    assert outcome.not_after is None
+
+
+def test_без_рукопожатия_ярус_срока_отдельный_и_пустой() -> None:
+    """`unreachable` не придумывает срок: ни яруса, ни остатка, ни даты быть не должно.
+
+    Иначе «сервер не отвечает» выглядел бы как «срок не разобран из-за формата», и разбор
+    начинался бы не с того конца.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sampler:
+        sampler.bind(("127.0.0.1", 0))
+        free_port = sampler.getsockname()[1]
+    outcome = probe_tool.probe("127.0.0.1", free_port, timeout=2.0)
+    assert outcome.verdict == probe_tool.UNREACHABLE
+    assert outcome.expiry == ca_policy.EXPIRY_UNKNOWN
+    assert outcome.days_left is None
+
+
+def test_порог_срока_в_командной_строке_красный_без_него_зелёный(
+    tls_server_expiring: tuple[int, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Дифференциальный контроль того же класса, что права секретов (`ADR-032`).
+
+    Та же проба того же листа: без требования к сроку — проход, с требованием — отказ с ярусом и
+    числом суток. Без первой половины краснота ежедневного прогона была бы неотличима от падения
+    пробы вообще, а без второй — порог мог бы не проверяться вовсе.
+    """
+    port, cert_file = tls_server_expiring
+    argv = [
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--sni",
+        "localhost",
+        "--extra-ca",
+        str(cert_file),
+        "--expect",
+        "verified",
+    ]
+    assert probe_tool.main(argv) == 0
+    printed = capsys.readouterr().out
+    assert ca_policy.EXPIRY_SOON in printed, "срок не назван в выводе даже без требования"
+    assert "--min-days-left" not in printed
+
+    assert probe_tool.main([*argv, "--min-days-left", str(ca_policy.MIN_LEAF_DAYS_LEFT)]) == 1
+    captured = capsys.readouterr()
+    assert ca_policy.EXPIRY_SOON in captured.err
+    assert "не проходит порог" in captured.err
+    assert "дн." in captured.err, "отказ не называет остаток в сутках"
+
+
+def test_недоверенная_цепочка_не_объясняется_нарушением_срока(
+    tls_server_expiring: tuple[int, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Краснота по недоверию обязана называть недоверие, а не срок.
+
+    Иначе единственный красный ежедневный прогон отправляет оператора перевыпускать сертификат,
+    которого не видели (подмена листа или отсутствие корня в связке — `ADR-036`).
+    """
+    port, _cert_file = tls_server_expiring
+    code = probe_tool.main(
+        [
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--sni",
+            "localhost",
+            "--expect",
+            "verified",
+            "--min-days-left",
+            str(ca_policy.MIN_LEAF_DAYS_LEFT),
+        ]
+    )
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "не измерен" in captured.err
+    assert "не подтверждён" in captured.err
+    assert "не проходит порог" not in captured.err
+    assert probe_tool.UNVERIFIED in captured.err

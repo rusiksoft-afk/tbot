@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Политика доверия к TLS брокера: какой корень НУЦ допустим и где он лежит.
+"""Политика доверия к TLS: какой корень НУЦ допустим, где он лежит и как мерится срок конца цепочки.
 
-Модуль намеренно на чистой стандартной библиотеке и без разбора X.509: его исполняют
-`scripts/deploy_check.py` (проверка площадки), `scripts/tls_trust_probe.py` (приёмочная проба)
-и CI- job «доверие TLS брокера», где зависимостей приложения нет. Так отпечаток живёт в одном
-месте: продублировать его в workflow или Dockerfile — значит однажды проверить не тот сертификат.
+Модуль намеренно на чистой стандартной библиотеке и без разбора X.509 (ни `cryptography`, ни
+ASN.1-парсера здесь нет): его исполняют `scripts/deploy_check.py` (проверка площадки),
+`scripts/tls_trust_probe.py` (приёмочная проба), `scripts/deploy_policy.py` (общие политики двух
+входов гейта) и CI-job «доверие TLS брокера», где зависимостей приложения нет. Так отпечаток живёт
+в одном месте: продублировать его в workflow или Dockerfile — значит однажды проверить не тот
+сертификат.
 
 Что закреплено и почему:
 
@@ -12,9 +14,13 @@
   подмена; по имени её не отличить (docs/research/03 §3.3).
 * значение получено по двум независимым AIA-выдачам одного корня
   (`nuc-cdp.digital.gov.ru` и `nuc-cdp.voskhod.ru`) — файлы совпали байт в байт.
-* срок действия проверяет `deploy_check.check_ca_bundle`: он работает там, где есть
+* срок действия корня проверяет `deploy_check.check_ca_bundle`: он работает там, где есть
   зависимости приложения (площадка, контейнер, dev-машина), а здесь остаётся только то, для
   чего разбор не нужен: наличие файла и его идентичность закреплённому якорю.
+* порог срока конца цепочки (`MIN_LEAF_DAYS_LEFT`), ярусы срока (`Expiry`, `evaluate_expiry`) и
+  разбор строки `getpeercert()` — тоже здесь, а не у каждого потребителя своя копия. Это то же
+  число, что в таблице алертов `TZ` §12.4: два экземпляра порога расходились бы молча — ровно тот
+  урок, из-за которого границы машины уже однажды оказались в двух файлах (`ADR-033`).
 
 Порядок действий при смене удостоверяющего центра — docs/runbook/nucc-ca.md §5.
 """
@@ -26,7 +32,10 @@ import base64
 import binascii
 import hashlib
 import re
+import ssl
 import sys
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -47,7 +56,23 @@ EXPECTED_CA_FINGERPRINT = "d26d2d0231b7c39f92cc738512ba54103519e4405d68b5bd703e9
 
 # Границы срока действия: корень меняют заранее (выдача нового — месяцы), сертификат брокера — тем более.
 MIN_ROOT_DAYS_LEFT = 90
+# `MIN_LEAF_DAYS_LEFT` — то же число, что в таблице алертов `TZ` §12.4 («срок до истечения
+# сертификата TLS-периметра < 14 суток», строка добавлена решением заказчика 2026-11-20). Порог
+# живёт здесь, а не в гейте, не в пробе и не в workflow: заведти его вторым экземпляром — значит
+# однажды получить алерт по одному числу и молчание проверки по другому (тот же урок, что с
+# дублями `FLOOR_*`, разобранный в `ADR-033`). Let's Encrypt перевыпускает лист за 30 суток до
+# конца срока, поэтому остаток меньше 14 суток означает не «скоро истечёт», а «перевыпуск
+# сломался» (`ADR-036`).
 MIN_LEAF_DAYS_LEFT = 14
+
+# Ярусы срока конца цепочки (`ADR-036`). Замкнуты четырьмя именами: пятого нет. «Срок не
+# разобран» и «срок истёк» — разные ответы, и смешивать их нельзя: тот же смысл, что у
+# `ARCHIVE_PARTIAL` в `ADR-034`, где отсутствие замера не имеет права выглядеть зелёным.
+EXPIRY_OK = "EXPIRY_OK"
+EXPIRY_SOON = "EXPIRY_SOON"
+EXPIRY_EXPIRED = "EXPIRY_EXPIRED"
+EXPIRY_UNKNOWN = "EXPIRY_UNKNOWN"
+EXPIRY_VERDICTS: tuple[str, ...] = (EXPIRY_OK, EXPIRY_SOON, EXPIRY_EXPIRED, EXPIRY_UNKNOWN)
 
 PEM_BLOCK_RE = re.compile(
     r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----",
@@ -96,6 +121,107 @@ def file_fingerprint(path: Path) -> str:
     if not ders:
         raise CaPolicyError(f"{path} не разбирается как PEM-сертификат: нет блока CERTIFICATE")
     return hashlib.sha256(ders[0]).hexdigest()
+
+
+@dataclass(frozen=True)
+class Expiry:
+    """Срок действия конца цепочки: ярус, остаток в сутках, сам момент и исходная строка.
+
+    `raw` печатается как есть: это ровно то, что отдал TLS-клиент. Строка, пересобранная из
+    разобранного значения, отличалась бы от того, что видит вторая сторона рукопожатия, и разбор
+    «почему проба и приёмка назвали разные даты» начинался бы с подозрения в коде, а не в данных.
+    """
+
+    verdict: str
+    days_left: int | None
+    not_after: datetime | None
+    min_days: int
+    raw: str = ""
+
+    @property
+    def ok(self) -> bool:
+        """Прошедшим считается только `EXPIRY_OK`: «почти истёк» и «срок не разобран» — не готовность."""
+        return self.verdict == EXPIRY_OK
+
+    def verdict_line(self) -> str:
+        """Строка вывода: машинный ярус, дата и остаток против порога.
+
+        Машинный токен обязателен: вывод гейта разбирается по строкам (`ADR-035`), и «срок в норме»
+        без токена неотличим от «срока не видели».
+        """
+        if self.not_after is None or self.days_left is None:
+            # Ветка покрывает и `EXPIRY_UNKNOWN`: именно у него оба значения пустые. Проверка
+            # строится по «значения есть», а не по имени яруса: иначе будущий ярус без даты
+            # молча ушёл бы в печать «осталось N дн.» с `None` внутри.
+            return (
+                f"{EXPIRY_UNKNOWN}: срок действия не разобран (получено {self.raw!r}) — "
+                f"порог {self.min_days} суток не измерялся"
+            )
+        return (
+            f"{self.verdict}: срок до {self.not_after:%Y-%m-%d %H:%M} UTC "
+            f"(осталось {self.days_left} дн., порог {self.min_days} дн.)"
+        )
+
+
+def parse_not_after(raw: str | None) -> datetime | None:
+    """Срок действия из `getpeercert()` — моментом в UTC, или `None`, если строки нет.
+
+    Разбор один на всех потребителей (`deploy_check.py`, `tls_trust_probe.py`, гейт площадки):
+    свой `strptime` в каждом месте отличался бы часовой зоной и отношением к пустой строке, а
+    расхождение выглядело бы как «проба видит остаток, а гейт — нет». Формат — SSL/ASN.1
+    («Feb 18 15:36:29 2027 GMT»), и `ssl.cert_time_to_seconds` трактует его как UTC.
+
+    Неразбираемая строка даёт `None`, а не «ноль суток» и не исключение: вызывающий обязан уметь
+    сказать «срок не разобран» отдельным вердиктом (`EXPIRY_UNKNOWN`).
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromtimestamp(ssl.cert_time_to_seconds(text), UTC)
+    except ValueError:
+        return None
+
+
+def days_left_until(moment: datetime, now: datetime) -> int:
+    """Остаток до момента — целыми сутками вниз.
+
+    Вниз, а не «до ближайшего»: 13.9 суток — это ещё не 14, и порог `TZ` §12.4 на таком остатке
+    обязан сработать. Отрицательное значение законно: оно означает просроченный сертификат, и
+    прятать его за нулём значило бы потерять единственный признак уже мёртвого периметра.
+    """
+    return int((moment - now).total_seconds() // 86_400)
+
+
+def evaluate_expiry(
+    not_after_raw: str | None,
+    *,
+    now: datetime | None = None,
+    min_days: int = MIN_LEAF_DAYS_LEFT,
+) -> Expiry:
+    """Ярус срока конца цепочки: один порог, один разбор строки, четыре вердикта.
+
+    Порог отсчитывается от остатка, а не от длины самого срока: «осталось меньше `min_days` суток».
+    Разбор не знает, чей это сертификат (лист брокера, корень НУЦ, лист периметра), — поэтому и у
+    `ADR-007`, и у `ADR-036` вердикт даёт одна функция, а не два похожих цикла.
+
+    `EXPIRY_UNKNOWN` возвращается и на пустой строке, и на неразбираемой: «мы не увидели срок» не
+    имеет права ни пройти как готовность, ни покрасьться как истечение — у него свой уровень отказа
+    там, где решение принимает гейт.
+    """
+    moment = parse_not_after(not_after_raw)
+    raw = (not_after_raw or "").strip()
+    if moment is None:
+        return Expiry(EXPIRY_UNKNOWN, None, None, min_days, raw)
+    current = now or datetime.now(UTC)
+    remaining = days_left_until(moment, current)
+    if moment <= current:
+        verdict = EXPIRY_EXPIRED
+    elif remaining < min_days:
+        verdict = EXPIRY_SOON
+    else:
+        verdict = EXPIRY_OK
+    return Expiry(verdict, remaining, moment, min_days, raw)
 
 
 def check_root(path: Path = CA_FILE) -> list[str]:

@@ -28,11 +28,13 @@ ModuleNotFoundError: No module named 'packages'
    `scripts/prod_bootstrap_check.py` (тот же приём, тот же отказ от новых подавлений bandit —
    базовый уровень подавлений проекта не повышается без решения заказчика).
 2. Политики не дублируются: имена слотов секретов, режимы и gid групп-читателей, форма
-   значений, границы машины и адреса брокера приходят из `scripts/deploy_policy.py`, корень НУЦ —
-   из `scripts/ca_policy.py`, часовые и ресурсные проверки — из `scripts/prod_bootstrap_check.py`,
-   счёт копий и нижняя граница архива WAL — из `scripts/backup_catalog.py` (тоже только
-   стандартная библиотека; тот же модуль спрашивают ретенция и уборка архива). Причина измерена в
-   `ADR-031`: копия политики расходится с оригиналом молча.
+   значений, границы машины и адреса брокера приходят из `scripts/deploy_policy.py`, корень НУЦ
+   и порог срока конца цепочки — из `scripts/ca_policy.py`, часовые и ресурсные проверки — из
+   `scripts/prod_bootstrap_check.py`, счёт копий и нижняя граница архива WAL — из
+   `scripts/backup_catalog.py` (тоже только
+   стандартная библиотека; тот же модуль спрашивают ретенция и уборка архива), а рукопожатие
+   периметра и ярусы его срока — из `scripts/tls_trust_probe.py` и `scripts/deploy_policy.py`
+   (`ADR-036`). Причина измерена в `ADR-031`: копия политики расходится с оригиналом молча.
 3. Вывод не содержит значений секретов: читаются наличие, размер, права и владелец, а форма
    значений описывается подсказкой формата, а не прочитанным (`REQ-sec-04`, публичный репозиторий
    `ADR-019`).
@@ -55,11 +57,13 @@ import argparse
 import json
 import os
 import socket
+from collections.abc import Callable
 from pathlib import Path
 
 import ca_policy
 import deploy_policy
 import prod_bootstrap_check
+import tls_trust_probe
 
 # Тип вердикта и уровни общие: у обоих входов «fatal» обязан означать одно и то же.
 CheckResult = prod_bootstrap_check.CheckResult
@@ -92,9 +96,12 @@ OUT_OF_SCOPE: tuple[tuple[str, str], ...] = (
         "сверяется по отпечатку, а живые цепочки брокера — по сроку листа",
     ),
     (
-        "perimeter_certificate",
-        "срок сертификата TLS-периметра `tbot.rusiksoft.ru` — отдельная задача `T-716` "
-        "(TZ §12.4, порог 14 суток), алерта там пока нет",
+        "perimeter_external_path",
+        "наружный путь до TLS-периметра `tbot.rusiksoft.ru`: DNS, группа безопасности облака, `ufw` "
+        "и цепочка, которую видит чужой клиент. Строка `perimeter_cert` этого входа мерит срок "
+        "того листа, который раздаёт этой машине её же прокси (`ADR-036`); наружную половину "
+        "доказывают ежедневный проб `.github/workflows/perimeter-tls.yml` с чужой машины и "
+        "приёмка `docs/acceptance/tls-edge.md §9`",
     ),
     (
         "container_states",
@@ -114,6 +121,9 @@ OUT_OF_SCOPE: tuple[tuple[str, str], ...] = (
 # секреты, доверие TLS, канал, система. Имена сверяются с `scripts/deploy_check.py` там, где
 # проверка общая; имена, которые здесь значат другое, названы иначе (см. ADR-033, таблица зон).
 SOCKS_PROBE_TIMEOUT_SECONDS = 5.0
+# Сколько ждать рукопожатия с краем периметра: на той же машине, где поднят прокси, соединение
+# локальное, и длинный тайм-аут только затягивает прогон в тот момент, когда края нет.
+PERIMETER_PROBE_TIMEOUT_SECONDS = 5.0
 
 
 def contour_from_environment(override: str | None) -> tuple[str, bool]:
@@ -267,6 +277,47 @@ def check_database_out_of_scope() -> CheckResult:
     return CheckResult("database", True, f"не проверяется на хосте: {reason}", WARN)
 
 
+def check_perimeter_certificate(
+    context: deploy_policy.GateContext,
+    host: str,
+    port: int,
+    sni: str | None = None,
+    *,
+    timeout: float = PERIMETER_PROBE_TIMEOUT_SECONDS,
+    probe: Callable[..., tls_trust_probe.Outcome] | None = None,
+) -> CheckResult:
+    """Срок сертификата, который раздаёт этой машине её же краевой прокси (`ADR-036`, `TZ` §12.4).
+
+    Зачем эта строка вообще появилась во втором входе. `ADR-033` оставил срок периметра вне зоны
+    обоих входов прямо: «алерта `T-716` ещё нет, и проверка без алерта выглядела бы зелёной
+    строкой, за которую некому отвечать». Алерт есть с этого среза — ежедневный проб имени с чужой
+    машины (`perimeter-tls`), а строка входа добавляет вторую половину: «что говорит моя же машина
+    перед деплоем». Разделение честное: проба с `SNI` боевого имени на локальной публикации
+    отвечает на вопрос о сроке и о доверии листа, но не о DNS, группе безопасности и `ufw` — они
+    названы в списке вне зоны.
+
+    Порог срока и ярусы берёт `deploy_policy.evaluate_perimeter_cert` (число — из
+    `scripts/ca_policy.py`, тот же разбор, что у листа брокера); здесь решается только вывод
+    `CheckResult`. `probe` — параметром, а не вызовом внутри: служебный прогон обязан подставить
+    рукопожатие с заведомо коротким листом, не подделывая дату на всей машине.
+
+    Значение `probe` разбирается при вызове, а не в сигнатуре: значение по умолчанию, связанное на
+    этапе объявления, заморозило бы конкретный объект функции, и подменить его для служебного
+    прогона было бы уже нечем (тесты краснели бы не на политике, а на этой деталь).
+    """
+    handshake = probe or tls_trust_probe.probe
+    outcome = handshake(host, port, sni=sni, timeout=timeout)
+    verdict = deploy_policy.evaluate_perimeter_cert(outcome, context, sni=sni)
+    if verdict.ok:
+        return CheckResult(
+            "perimeter_cert",
+            True,
+            verdict.detail,
+            verdict.note_severity or FATAL,
+        )
+    return CheckResult("perimeter_cert", False, verdict.detail, verdict.failure_severity)
+
+
 def check_backup_copies(context: deploy_policy.GateContext) -> CheckResult:
     """Состав копий на носителе — строка того входа, который носитель видит (`ADR-035`).
 
@@ -316,6 +367,18 @@ def collect_checks(arguments: argparse.Namespace) -> tuple[list[CheckResult], st
         )
     else:
         results.append(prod_bootstrap_check.check_broker_tls())
+    # Срок листа, который раздаёт этой машине её же прокси. Пропуска у строки нет по той же
+    # причине, что у `backup_copies` (`ADR-035`): «мы не смотрели на периметр» неотличимо от
+    # «периметр в порядке», если строку можно выключить флагом. Вне боевого контура отказ сам
+    # становится замечанием — уровень решает `context.failure_severity`.
+    results.append(
+        check_perimeter_certificate(
+            context,
+            arguments.perimeter_host,
+            arguments.perimeter_port,
+            arguments.perimeter_sni,
+        )
+    )
     if arguments.skip_telegram:
         results.append(
             CheckResult(
@@ -380,6 +443,24 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=deploy_policy.DEFAULT_SOCKS_PORT,
         help="порт SOCKS-входа туннеля (значение настроек по умолчанию)",
+    )
+    parser.add_argument(
+        "--perimeter-host",
+        default=deploy_policy.PERIMETER_PROBE_HOST,
+        help="куда мерить TLS-рукопожатие периметра с этой машины (по умолчанию — локальная "
+        f"публикация {deploy_policy.PERIMETER_PROBE_HOST}: наружный путь входит в зону входа)",
+    )
+    parser.add_argument(
+        "--perimeter-port",
+        type=int,
+        default=deploy_policy.PERIMETER_PORT,
+        help="порт TLS периметра (тот же, что публикует deploy/compose.prod.yaml)",
+    )
+    parser.add_argument(
+        "--perimeter-sni",
+        default=deploy_policy.PERIMETER_HOSTNAME,
+        help="имя в рукопожатии и в проверке подстановки: боевое имя периметра из "
+        "deploy/caddy/Caddyfile (его же мерит ежедневный проб `perimeter-tls`)",
     )
     parser.add_argument(
         "--chrony-tracking",
