@@ -360,6 +360,46 @@ def test_apply_удаляет_только_запланированное(tmp_pa
     assert {"README.txt", f"{_segment(4)}.gpg", f"{_segment(5)}.gpg"} <= left
 
 
+def test_CLI_вердикт_обязан_называть_машинное_имя_вердикта(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Оркестратор и пробы сверяют токен вердикта, а не его пересказ.
+
+    Замер CI `46569272852`: шаг ретенции искал `NO_BASE_COPY` в выводе `wal_catalog.py`, а
+    инструмент печатал только пересказ того же вердикта — «копий-основ нет — нижняя граница WAL
+    не вычисляется…». Политика отработала верно (код 3, ни один сегмент не удалён), но проба
+    покраснела с формулировкой «отказ без копии-основы оформлен без NO_BASE_COPY»: вердикт без
+    машинного имени неотличим от другого вердикта того же яруса, и сверять его нечем.
+    """
+    archive = tmp_path / "wal"
+    empty = tmp_path / "empty-bases"
+    _segments(archive, 1, 3)
+    empty.mkdir()
+    code = wal.main(["--archive-dir", str(archive), "--bases-dir", str(empty), "--apply"])
+    assert code == wal.EXIT_ALERT
+    printed = capsys.readouterr()
+    assert "NO_BASE_COPY" in printed.out + printed.err
+    assert {path.name for path in archive.iterdir()} == {
+        f"{_segment(index)}.gpg" for index in range(1, 4)
+    }
+
+
+@pytest.mark.parametrize("token", ["NO_BASE_COPY", "BOUNDARY_UNKNOWN", "PLAIN_SEGMENT_ON_CARRIER"])
+def test_вердикт_плана_содержит_машинное_имя_этого_вердикта(token: str) -> None:
+    """Каждый отказный ярус обязан называть себя в строке вердикта (`ADR-029` п. 23)."""
+    plan = wal.WalPlan(
+        boundary="(не вычислена)",
+        keep_segments=0,
+        keep=(),
+        remove=(),
+        kept_bytes=0,
+        freed_bytes=0,
+        alert=token,
+        notes=(),
+    )
+    assert token in plan.verdict
+
+
 def test_прогон_через_cli_печатает_границу_и_вердикт(tmp_path: Path) -> None:
     archive = tmp_path / "wal"
     bases = tmp_path / "bases"
