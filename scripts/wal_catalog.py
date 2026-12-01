@@ -37,9 +37,19 @@
 Потолок носителя (`ADR-002` п. 4, 20 ГиБ) здесь не переснимается: объём WAL ограничен правилом
 границы, а не возрастом, и попытка вырезать сегменты «чтобы вписаться в потолок» удалила бы WAL,
 нужный оставшейся копии. Сверка потолка — у дампов и копий-основ (`backup_catalog --tool retention`,
-`--tool base-retention`).
+`--tool base-retention`), а объём всего носителя одним замером — `--tool observe`.
 
 Коды возврата замкнуты `{0, 2, 3, 4}`: `UNEXPECTED = 1` занят `scripts/audit_verify.py`.
+
+Наблюдение за ростом носителя (`ADR-034`, `T-702` хвост `R2c`) печатается рядом с планом уборки и
+правилом уборки не является: пороги `ARCHIVE_OK` / `ARCHIVE_WARN` / `ARCHIVE_CRITICAL` измеряют
+совокупный объём `dumps` + `bases` + `wal` против потолка 20 ГиБ, а право выбирать файлы даёт
+граница копии-основы (п. 23). Отсюда два следствия, и оба проверяются тестами: код возврата этого
+инструмента наблюдение не меняет (иначе «носитель переполнен» остановило бы уборку диапазона,
+нужный оставшейся копии, — то есть тихо уменьшило бы RPO), и молча зелёного ответа о неполном
+измерении не бывает: если одного из трёх каталогов нет, выносится `ARCHIVE_PARTIAL` без вердикта о
+коридоре. Порог отвечает кодом там, где его спрашивают отдельно, — `--tool observe` в
+`scripts/backup_catalog.py`.
 """
 
 from __future__ import annotations
@@ -54,7 +64,12 @@ from typing import TextIO
 import backup_catalog
 from backup_catalog import (
     BASE_KEEP_DEFAULT,
+    CAP_BYTES_DEFAULT,
+    CarrierObservation,
     CatalogError,
+    cap_bytes_from_args,
+    observe_carrier,
+    print_observation,
     wal_boundary,
 )
 
@@ -429,8 +444,23 @@ def plan_from_carrier(
     return replace(plan, notes=plan.notes + tuple(boundary_notes))
 
 
-def print_plan(plan: WalPlan, stream: TextIO | None = None) -> None:
-    """Печать плана: первая строка — граница, дальше хранимое, удаляемое, замечания и вердикт."""
+def print_plan(
+    plan: WalPlan,
+    stream: TextIO | None = None,
+    observation: CarrierObservation | None = None,
+) -> None:
+    """Печать плана: первая строка — граница, дальше хранимое, удаляемое, замечания, наблюдение и
+    вердикт.
+
+    Наблюдение печатается **до** вердикта и со своим префиксом: вердикт плана остаётся последней
+    строкой вывода (её берут оркестратор и пробы), а две строки «вердикт …» в одном выводе без
+    префикса различал бы только человек, внимательно читающий текст.
+
+    Код возврата наблюдения здесь не участвует сознательно: уборка WAL считается границей копии-
+    основы, а не потолком носителя (`ADR-029` п. 23), и «носитель переполнен» не имеет права ни
+    остановить уборку нужного диапазона, ни превратиться в пятый код (`ADR-029` п. 8). Порог
+    отвечает кодом там, где он спрашивается отдельно, — `backup_catalog.py --tool observe`.
+    """
     out: TextIO = stream if stream is not None else sys.stdout
     print(f"граница\t{plan.boundary or '(не вычислена)'}", file=out)
     for entry in plan.keep:
@@ -439,6 +469,8 @@ def print_plan(plan: WalPlan, stream: TextIO | None = None) -> None:
         print(f"удаляем\t{removal.entry.name}\t{removal.entry.size}", file=out)
     for note in plan.notes:
         print(f"замечание: {note}", file=out)
+    if observation is not None:
+        print_observation(observation, out, prefix="наблюдение: ")
     print(plan.verdict, file=out)
 
 
@@ -472,6 +504,29 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="показать разбор содержимого архива без плана (диагностика площадки)",
     )
+    parser.add_argument(
+        "--carrier-dir",
+        type=Path,
+        help=(
+            "корень носителя для наблюдения за ростом (по умолчанию — каталог выше --archive-dir); "
+            "на код уборки он не влияет"
+        ),
+    )
+    parser.add_argument(
+        "--no-observe",
+        action="store_true",
+        help="не печатать наблюдение за носителем (порог роста — ADR-034)",
+    )
+    parser.add_argument(
+        "--cap-gib",
+        type=float,
+        help=f"потолок носителя в ГиБ для наблюдения (по умолчанию {CAP_BYTES_DEFAULT // 1024**3})",
+    )
+    parser.add_argument(
+        "--cap-bytes",
+        type=int,
+        help="то же в байтах: репетиция порога на маленьком потолке, тот же пересчёт, что у ретенции",
+    )
     return parser
 
 
@@ -497,7 +552,17 @@ def run(argv: Sequence[str] | None = None) -> int:
         keep_segments=args.keep_segments,
         boundary=args.boundary,
     )
-    print_plan(plan)
+    observation: CarrierObservation | None = None
+    if not args.no_observe:
+        # Корень носителя по умолчанию — каталог выше архива WAL: на площадке и в стенде это ровно
+        # `/var/backups/tbot`. Путь печатается в каждой строке наблюдения, поэтому «мерили
+        # разные каталоги» видно сразу, а не после того, как оператор сложит в уме два числа.
+        carrier = args.carrier_dir if args.carrier_dir is not None else args.archive_dir.parent
+        # Потолок пересчитывает общий с ретенцией функция: две формулы одной величины в двух
+        # инструментах разошлись бы при первой правке, и «ретенция считает по одному числу, а
+        # наблюдение — по другому» было бы видно только по расхождению вердиктов на площадке.
+        observation = observe_carrier(carrier, cap_bytes=cap_bytes_from_args(args))
+    print_plan(plan, observation=observation)
     if plan.alert:
         return EXIT_ALERT
     if args.apply and plan.remove:

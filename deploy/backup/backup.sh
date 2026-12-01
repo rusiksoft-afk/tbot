@@ -229,6 +229,25 @@ preflight() {
         fail_line "свободно ${free_kb} КиБ на разделе каталога дампов — дамп останавливаем, диск кончается (ADR-002 «Последствия»)"
     fi
 
+    # ─── потолок носителя: те же 20 ГиБ, что у ретенции, и порог 60/80% (`ADR-034`, `T-702` R2c) ─
+    # Свободное место раздела и объём копий на носителе — разные величины: раздел в 72 ГиБ ещё не
+    # кончился, а копия уже легла бы сверх положенных 20 ГиБ (`ADR-002` п. 4). Строка печатается у
+    # намеренно: `df` отвечает за «диск не закончится прямо сейчас», за «носитель не раздут»
+    # отвечает вердикт наблюдения, и в журнале прогона видно оба ответа.
+    #
+    # Это НЕ предпосылка дампа: `ARCHIVE_CRITICAL` и `ARCHIVE_PARTIAL` сюда только печатаются.
+    # Отказать в копии из-за переполнения носителя означало бы остаться вовсе без копий — потолок
+    # исполняет ретенция в конце прогона (её `CAP_EXCEEDED` — код 3 и алерт), а наблюдение отвечает
+    # кодом там, где его спрашивают отдельно: `python3 scripts/backup_catalog.py --tool observe`.
+    carrier_rc=0
+    carrier_report=$(python3 "$CATALOG_TOOL" --tool observe --carrier-dir "$TBOT_BACKUP_DIR" 2>&1) || carrier_rc=$?
+    carrier_verdict=$(printf '%s\n' "$carrier_report" | awk 'END {print}')
+    if [ -z "${carrier_verdict:-}" ]; then
+        note "внимание: наблюдение за потолком носителя не ответило (код $carrier_rc) — носитель сегодня не измерен; подробности: python3 scripts/backup_catalog.py --tool observe --carrier-dir $TBOT_BACKUP_DIR"
+    else
+        note "носитель: $carrier_verdict (код наблюдения $carrier_rc; покаталожная разбивка — python3 scripts/backup_catalog.py --tool observe --carrier-dir $TBOT_BACKUP_DIR)"
+    fi
+
     if [ ${#PROBLEMS[@]} -gt 0 ]; then
         return 1
     fi

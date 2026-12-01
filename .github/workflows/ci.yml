@@ -916,7 +916,17 @@ jobs:
           printf 'ci-stand-backup-key-not-secret' > "$TBOT_BACKUP_KEY_FILE"
           chmod 400 "$TBOT_BACKUP_KEY_FILE"
           export TBOT_BACKUP_COMPOSE="docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml"
-          bash deploy/backup/backup.sh --check --allow-non-root
+          # Строка наблюдения за потолком носителя обязана быть в предпосылках: df отвечает за
+          # «раздел не кончится прямо сейчас», а за 20 ГиБ носителя (ADR-002 п. 4) отвечает вердикт
+          # наблюдения, и в журнале прогона видны оба ответа (ADR-034). Каталог этого шага содержит
+          # только dumps, поэтому вердикт обязан быть PARTIAL: неполное измерение не бывает зелёным,
+          # и при этом оно не имеет права отменить предпосылки дампа (шаг зелёный — значит rc 0).
+          check_out=$(bash deploy/backup/backup.sh --check --allow-non-root)
+          printf '%s\n' "$check_out"
+          case "$check_out" in
+            *"носитель: вердикт ARCHIVE_PARTIAL"*) ;;
+            *) echo "в предпосылках дампа нет вердикта наблюдения за носителем: $check_out"; exit 1 ;;
+          esac
           bash deploy/backup/backup.sh --kind pre-deploy --allow-non-root
           bash deploy/backup/backup.sh --kind daily --allow-non-root --skip-retention
           dumps=("$TBOT_BACKUP_DIR"/dumps/*.dump.gpg)
@@ -1678,6 +1688,119 @@ jobs:
           rm -f "$TBOT_WAL_ARCHIVE_DIR/000000010000000000fffffe"
           # Разбор содержимого архива остаётся разборным: `--list` печатает вид каждого имени.
           python3 scripts/wal_catalog.py --archive-dir "$TBOT_WAL_ARCHIVE_DIR" --list | awk 'END {print}'
+      # Порог роста носителя (TZ §14.10, ADR-002 п. 4, ADR-029 п. 8, ADR-034, T-702 R2c). Проба
+      # synthetic, а не боевой каталог: ярус обязан предсказываться по массам, а не подстраиваться
+      # под вывод живого носителя, и шаг не имеет права ничего трогать на носителе стенда.
+      # Отрицательные половины обязательны: PARTIAL и отсутствие каталога обязаны отвечать кодом,
+      # иначе «шаг про порог» неотличим от шага `echo ok` (урок 46622066288).
+      - name: 'порог роста носителя: четыре яруса, код 3 у критического и частичного вердикта, уборка WAL от порога независима (TZ §14.10, ADR-002 п. 4, ADR-029 п. 8, ADR-034, T-702 R2c)'
+        run: |
+          set -euo pipefail
+          carrier=/tmp/tbot-carrier-threshold
+          rm -rf "$carrier"
+          mkdir -p "$carrier/dumps" "$carrier/bases" "$carrier/wal"
+          # Массы фиксированы: 6 МиБ дампов, 4 МиБ копии-основы, 1 МиБ сегмента WAL и 0.5 МиБ
+          # временного файла архиватора. Временный файл в объёме намеренно: место на разделе занимает
+          # уже он, а не результат mv (ADR-029 п. 15).
+          head -c 6291456 /dev/zero > "$carrier/dumps/tbot-20261201T030000Z-daily.dump.gpg"
+          head -c 4194304 /dev/zero > "$carrier/bases/tbot-base-20261201T030000Z-full.base.tar.gpg"
+          head -c 1048576 /dev/zero > "$carrier/wal/000000010000000000000002.gpg"
+          head -c 524288 /dev/zero > "$carrier/wal/.tmp.000000010000000000000003.deadbeef"
+          total=$((6291456 + 4194304 + 1048576 + 524288))
+          snapshot_before=$(cd "$carrier" && find . -type f | sort | sha256sum)
+          rc=0
+          verdict=""
+          probe_out=""
+          probe() {
+            if probe_out=$(python3 scripts/backup_catalog.py --tool observe --carrier-dir "$carrier" "$@" 2>&1); then
+              rc=0
+            else
+              rc=$?
+            fi
+            verdict=$(printf '%s\n' "$probe_out" | awk 'END {print}')
+          }
+          # Потолок по умолчанию — те же 20 ГиБ, что у ретенции: два разных числа одной величины
+          # в двух инструментах сделали бы алерт либо запоздалым, либо ложным.
+          probe
+          [ "$rc" -eq 0 ] || { echo "штатный коридор при потолке 20 ГиБ ответил кодом $rc: $verdict"; exit 1; }
+          case "$verdict" in
+            "вердикт ARCHIVE_OK"*) ;;
+            *) echo "при потолке 20 ГиБ нет яруса ARCHIVE_OK: $verdict"; exit 1 ;;
+          esac
+          case "$probe_out" in
+            *21474836480*) ;;
+            *) echo "в выводе нет потолка 20 ГиБ (ADR-002 п. 4): $probe_out"; exit 1 ;;
+          esac
+          measured=$(printf '%s\n' "$probe_out" | awk -F'\t' '$1 == "носитель" {print $2}')
+          [ "$measured" = "$total" ] || { echo "измерено $measured Б вместо $total Б: мерятся не все три каталога или не посчитан временный файл архиватора"; exit 1; }
+          probe --cap-bytes $((total * 2))
+          [ "$rc" -eq 0 ] || { echo "50 процентов потолка ответили кодом $rc"; exit 1; }
+          case "$verdict" in
+            "вердикт ARCHIVE_OK"*) ;;
+            *) echo "на 50 процентах потолка нет ARCHIVE_OK: $verdict"; exit 1 ;;
+          esac
+          probe --cap-bytes $((total * 10 / 7))
+          [ "$rc" -eq 0 ] || { echo "70 процентов потолка ответили кодом $rc — предупреждение не имеет права стоить прогону отказа"; exit 1; }
+          case "$verdict" in
+            "вердикт ARCHIVE_WARN"*) ;;
+            *) echo "на 70 процентах потолка нет ARCHIVE_WARN: $verdict"; exit 1 ;;
+          esac
+          probe --cap-bytes $((total / 2))
+          [ "$rc" -eq 3 ] || { echo "сверх 80 процентов потолок ответил кодом $rc вместо 3 (набор кодов замкнут: ADR-029 п. 8)"; exit 1; }
+          case "$verdict" in
+            "вердикт ARCHIVE_CRITICAL"*) ;;
+            *) echo "сверх 80 процентов потолка нет ARCHIVE_CRITICAL: $verdict"; exit 1 ;;
+          esac
+          # Неполное измерение — не зелёное: вердикта о коридоре при этом нет вовсе.
+          mv "$carrier/bases" "$carrier/bases.off"
+          probe
+          [ "$rc" -eq 3 ] || { echo "без каталога bases код $rc вместо 3: PARTIAL не имеет права выглядеть зелёным"; exit 1; }
+          case "$verdict" in
+            "вердикт ARCHIVE_PARTIAL"*) ;;
+            *) echo "без каталога bases нет ARCHIVE_PARTIAL: $verdict"; exit 1 ;;
+          esac
+          mv "$carrier/bases.off" "$carrier/bases"
+          probe
+          case "$verdict" in
+            "вердикт ARCHIVE_PARTIAL"*) echo "после возврата каталога вердикт остался PARTIAL: $verdict"; exit 1 ;;
+          esac
+          # Несуществующий корень — отказ по аргументам (код 2), а не «пустой носитель, всё хорошо».
+          absent_rc=0
+          absent=$(python3 scripts/backup_catalog.py --tool observe --carrier-dir "$carrier/no-such-dir" 2>&1) || absent_rc=$?
+          [ "$absent_rc" -eq 2 ] || { echo "несуществующий корень носителя ответил кодом $absent_rc вместо 2 (набор кодов замкнут: ADR-029 п. 8)"; exit 1; }
+          case "$absent" in
+            *"не существует"*) ;;
+            *) echo "отказ по несуществующему корню оформлен иначе: $absent"; exit 1 ;;
+          esac
+          # Наблюдение — мониторинг, а не правило удаления: за все пробы содержимое не изменилось.
+          snapshot_after=$(cd "$carrier" && find . -type f | sort | sha256sum)
+          [ "$snapshot_before" = "$snapshot_after" ] || { echo "наблюдение изменило содержимое носителя — ADR-034 это запрещает"; exit 1; }
+          # Код уборки WAL порог не меняет: за удаление отвечает граница копии-основы (ADR-029 п. 23).
+          wal_with=0
+          wal_without=0
+          if wal_out=$(python3 scripts/wal_catalog.py --archive-dir "$carrier/wal" --bases-dir "$carrier/bases" --cap-bytes 1 2>&1); then
+            :
+          else
+            wal_with=$?
+          fi
+          case "$wal_out" in
+            *"наблюдение: вердикт ARCHIVE_CRITICAL"*) ;;
+            *) echo "уборка WAL не напечатала наблюдение рядом с планом: $wal_out"; exit 1 ;;
+          esac
+          wal_last=$(printf '%s\n' "$wal_out" | awk 'END {print}')
+          case "$wal_last" in
+            "наблюдение:"*) echo "последняя строка уборки — наблюдение, а не план: $wal_last"; exit 1 ;;
+          esac
+          if wal_plain=$(python3 scripts/wal_catalog.py --archive-dir "$carrier/wal" --bases-dir "$carrier/bases" --no-observe 2>&1); then
+            :
+          else
+            wal_without=$?
+          fi
+          case "$wal_plain" in
+            *"наблюдение:"*) echo "--no-observe не отключил наблюдение: $wal_plain"; exit 1 ;;
+          esac
+          [ "$wal_with" = "$wal_without" ] || { echo "порог носителя изменил код уборки WAL: $wal_with против $wal_without"; exit 1; }
+          echo "порог носителя: ARCHIVE_OK, ARCHIVE_WARN, ARCHIVE_CRITICAL, ARCHIVE_PARTIAL сверены; код уборки WAL от порога независим"
       - name: корень НУЦ установлен в системный набор доверия образа
         run: |
           # Половинка AC-broker-gateway-02 «с установленным корнем соединение обязано состояться»,

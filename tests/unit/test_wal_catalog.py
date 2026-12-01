@@ -18,7 +18,10 @@
 * `keep_segments` — хвост под границей, страховка от скачка границы при удалении старейшей копии;
 * граница берётся из манифестов копий-основ (`start_wal_file` минимальной из хранимых), и `keep`
   обязан совпадать с глубиной ретенции копий, иначе архив потеряет диапазон нужный копии;
-* нет копии-основы / манифест без пригодной границы / кривая граница — коды 3 и 2, файлов не убрано.
+* нет копии-основы / манифест без пригодной границы / кривая граница — коды 3 и 2, файлов не убрано;
+* наблюдение за ростом носителя печатается рядом с планом, но правилом уборки не является
+  (`ADR-034`, хвост `T-702` `R2c`): код возврата уборки определяется границей копии-основы, и
+  «носитель переполнен» не имеет права ни остановить уборку нужного диапазона, ни ускорить её.
 """
 
 from __future__ import annotations
@@ -409,3 +412,156 @@ def test_прогон_через_cli_печатает_границу_и_верд
         ["--archive-dir", str(archive), "--bases-dir", str(bases), "--keep-segments", "0"]
     )
     assert code == wal.EXIT_OK
+
+
+# ─── наблюдение за ростом носителя рядом с планом уборки (`ADR-034`, `T-702` R2c) ─────────────
+
+
+def _carrier_dirs(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Носитель в боевой форме: `wal`, `bases` и `dumps` — три каталога одного корня."""
+    archive = tmp_path / "wal"
+    bases = tmp_path / "bases"
+    (tmp_path / "dumps").mkdir(parents=True, exist_ok=True)
+    return archive, bases, tmp_path
+
+
+def test_план_печатает_наблюдение_а_вердикт_плана_остаётся_последней_строкой(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Два вердикта в одном выводе различимы, и последний из них — про уборку.
+
+    Оркестратор и пробы берут последнюю строку вывода (`awk 'END {print}'`), поэтому наблюдение
+    печатается до неё и со своим префиксом. Иначе прогон копии-основы начал бы читать вердикт
+    потолка как вердикт границы — тот класс ошибки, где скрипт принимает решение по чужой строке.
+    """
+    archive, bases, carrier = _carrier_dirs(tmp_path)
+    _segments(archive, 1, 4)
+    _base_dir(bases, [("20261201T030000Z", _segment(3), _segment(4))])
+    code = wal.main(
+        [
+            "--archive-dir",
+            str(archive),
+            "--bases-dir",
+            str(bases),
+            "--carrier-dir",
+            str(carrier),
+            "--keep-segments",
+            "0",
+        ]
+    )
+    printed = capsys.readouterr()
+    lines = printed.out.strip().splitlines()
+    assert code == wal.EXIT_OK
+    assert lines[-1].startswith(
+        ("вердикт ", "сегментов:")
+    ), f"последняя строка обязана быть вердиктом плана уборки: {lines[-1]!r}"
+    observed = [line for line in lines if line.startswith("наблюдение: ")]
+    assert any(
+        line.startswith("наблюдение: каталог\t") for line in observed
+    ), "наблюдение обязано печататься рядом с планом уборки и со своим префиксом"
+    assert any(line.startswith("наблюдение: вердикт ARCHIVE_OK") for line in observed)
+    assert lines.index(observed[-1]) < len(lines) - 1, "вердикт плана — после наблюдения"
+
+
+def test_критический_ярус_наблюдения_не_меняет_код_уборки(tmp_path: Path) -> None:
+    """Потолок переполнен — уборка отвечает тем же кодом, что и без наблюдения.
+
+    Иначе «носитель переполнен» остановило бы уборку диапазона, нужного оставшейся копии, либо
+    заставило бы.plan_wal_retention вырезать больше. Арифметика уборки выводится из границы копии-
+    основы (`ADR-029` п. 23), а не из свободного места: превратить порог в пятый код возврата —
+    значит разрешить инструменту уменьшать RPO ради собственного зелёного цвета.
+    """
+    archive, bases, carrier = _carrier_dirs(tmp_path)
+    _segments(archive, 1, 4)
+    _base_dir(bases, [("20261201T030000Z", _segment(3), _segment(4))])
+    plan_code = wal.main(
+        [
+            "--archive-dir",
+            str(archive),
+            "--bases-dir",
+            str(bases),
+            "--carrier-dir",
+            str(carrier),
+            "--no-observe",
+            "--keep-segments",
+            "0",
+        ]
+    )
+    observed_code = wal.main(
+        [
+            "--archive-dir",
+            str(archive),
+            "--bases-dir",
+            str(bases),
+            "--carrier-dir",
+            str(carrier),
+            "--cap-bytes",
+            "1",
+            "--keep-segments",
+            "0",
+        ]
+    )
+    assert observed_code == plan_code == wal.EXIT_OK
+
+
+def test_критический_ярус_наблюдения_не_вырезает_лишних_сегментов(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Список удалений не меняется от того, что носитель упёрся в потолок.
+
+    Это та же проверка, что выше, но на `--apply`: право удалять даёт план границы, и порог не
+    имеет права его расширять. Удаление сегмента не ниже границы лишает оставшуюся копию-основу
+    WAL, то есть уменьшает глубину отката молча.
+    """
+
+    def _apply(cap_bytes: str | None) -> list[str]:
+        archive, bases, carrier = _carrier_dirs(tmp_path / (cap_bytes or "plain"))
+        _segments(archive, 1, 4)
+        _base_dir(bases, [("20261201T030000Z", _segment(3), _segment(4))])
+        argv = [
+            "--archive-dir",
+            str(archive),
+            "--bases-dir",
+            str(bases),
+            "--carrier-dir",
+            str(carrier),
+            "--apply",
+            "--keep-segments",
+            "0",
+        ]
+        if cap_bytes is not None:
+            argv += ["--cap-bytes", cap_bytes]
+        code = wal.main(argv)
+        printed = capsys.readouterr()
+        removed = sorted(
+            line.split("\t")[1] for line in printed.out.splitlines() if line.startswith("удаляем\t")
+        )
+        assert code == wal.EXIT_OK
+        assert (
+            cap_bytes is None or "вердикт ARCHIVE_CRITICAL" in printed.out
+        ), "маленький потолок обязан был дать критический ярус — иначе проверка ничего не мерит"
+        return removed
+
+    plain = _apply(None)
+    critical = _apply("1")
+    assert plain, "план обязан был что-то убрать — иначе проверка ничего не утверждает"
+    assert critical == plain
+
+
+def test_носитель_по_умолчанию_каталог_выше_архива_WAL(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Без `--carrier-dir` мерится родитель архива: на площадке это ровно `/var/backups/tbot`.
+
+    Пути печатаются в каждой строке наблюдения именно поэтому: «мерили разные каталоги» видно из
+    вывода, а не после того, как оператор сложит в уме два числа.
+    """
+    archive, bases, carrier = _carrier_dirs(tmp_path)
+    _segments(archive, 1, 2)
+    _base_dir(bases, [("20261201T030000Z", _segment(1), _segment(2))])
+    code = wal.main(
+        ["--archive-dir", str(archive), "--bases-dir", str(bases), "--keep-segments", "0"]
+    )
+    printed = capsys.readouterr()
+    assert code == wal.EXIT_OK
+    assert str(carrier) in printed.out, "наблюдение мерит корень носителя, а не архив WAL"

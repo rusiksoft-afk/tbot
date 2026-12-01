@@ -14,15 +14,21 @@
 * манифест нельзя записать кривой (версия, состав полей, форма sha256) и нельзя прочитать молча,
   если он чужой версии;
 * ярусы `hard`/`advisory` в сверке: единственное отличие счётчиков не ломает прогон, расхождение
-  структуры — ломает.
+  структуры — ломает;
+* наблюдение за ростом носителя (`ADR-034`, хвост `T-702` `R2c`): коридор 60 %/80 % от потолка
+  20 ГиБ, замкнутый набор токенов `ARCHIVE_OK` / `ARCHIVE_WARN` / `ARCHIVE_CRITICAL` /
+  `ARCHIVE_PARTIAL`, коды только `{0, 2, 3}` из общего набора `{0, 2, 3, 4}` — и полное отсутствие
+  права что-либо удалять: порог измеряет, убирают планы (`ADR-029` п. 23).
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
 import re
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -1346,3 +1352,252 @@ def test_сверка_против_манифеста_копии_основы_л
         ["--tool", "compare", "--expected-meta", str(meta), "--actual-tsv", str(actual)]
     )
     assert rc == module.EXIT_ALERT
+
+
+# ─── наблюдение за ростом носителя: порог, а не правило уборки (`ADR-034`, `T-702` R2c) ────────
+
+
+def _carrier(
+    root: Path,
+    *,
+    dumps: int = 0,
+    bases: int = 0,
+    wal_bytes: int = 0,
+    tmp_files: int = 0,
+    skip: tuple[str, ...] = (),
+) -> Path:
+    """Собрать носитель так, как его заводит хозяйский порядок: `dumps`, `bases`, `wal`.
+
+    `skip` убирает целый каталог — это состояние «носитель собран не до конца», и наблюдение обязано
+    отличать его от «каталог есть, он пуст».
+    """
+    for label in module.CARRIER_DIRS:
+        (root / label).mkdir(parents=True, exist_ok=True)
+    if dumps:
+        (root / "dumps" / "blob.bin").write_bytes(b"x" * dumps)
+    if bases:
+        (root / "bases" / "blob.bin").write_bytes(b"b" * bases)
+    if wal_bytes:
+        (root / "wal" / "blob.bin").write_bytes(b"w" * wal_bytes)
+    for index in range(tmp_files):
+        (root / "wal" / f".tmp.00000001000000000000000{index}.ABCD1234").write_bytes(b"t" * 8)
+    for label in skip:
+        shutil.rmtree(root / label)
+    return root
+
+
+def test_наблюдение_мерит_три_каталога_одним_замером(tmp_path: Path) -> None:
+    """Объём носителя — сумма `dumps` + `bases` + `wal`, а не одного каталога.
+
+    Ретенция дампов сверяется с потолком только по дампам (`ADR-002` п. 3), и этого достаточно для
+    её решения. Но физический предел один, а растёт он сегментами архива и копиями-основами:
+    наблюдение, которое мерит один каталог, показало бы зелёный коридор при полном разделе
+    (`ADR-034`).
+    """
+    _carrier(tmp_path, dumps=100, bases=200, wal_bytes=300)
+    observation = module.observe_carrier(tmp_path, cap_bytes=module.CAP_BYTES_DEFAULT)
+    assert observation.total_bytes == 600
+    assert [component.label for component in observation.components] == [
+        "dumps",
+        "bases",
+        "wal",
+    ]
+    assert all(component.measured for component in observation.components)
+    assert observation.verdict == module.ARCHIVE_OK
+
+
+@pytest.mark.parametrize("доля", [(0.60, 12 * 1024**3), (0.80, 16 * 1024**3)])
+def test_границы_коридора_числа_заказчика_a_не_выбор_программы(доля: tuple[float, int]) -> None:
+    """60 % и 80 % от 20 ГиБ — 12 ГиБ и 16 ГиБ (решение заказчика, ask
+    `282a1fdc-1284-4ef7-8b65-e3f2bbaae998`).
+
+    Числа держатся долями, а не байтами: потолок площадки — константа `ADR-002` п. 4, и при его
+    пересмотре заказчиком (`TZ` §15.5) коридор обязан пересчитаться сам, а не остаться в байтах.
+    """
+    fraction, expected_bytes = доля
+    assert int(module.CAP_BYTES_DEFAULT * fraction) == expected_bytes
+
+
+@pytest.mark.parametrize(
+    ("total_bytes", "ожидаемый_вердикт"),
+    [
+        (599, "ARCHIVE_OK"),
+        (600, "ARCHIVE_WARN"),
+        (799, "ARCHIVE_WARN"),
+        (800, "ARCHIVE_WARN"),
+        (801, "ARCHIVE_CRITICAL"),
+        (2000, "ARCHIVE_CRITICAL"),
+    ],
+    ids=[
+        "чуть_ниже_60",
+        "ровно_60",
+        "чуть_ниже_80",
+        "ровно_80_ещё_предупреждение",
+        "чуть_выше_80",
+        "за_потолком",
+    ],
+)
+def test_коридор_роста_границы_строго_больше_для_критики(
+    tmp_path: Path, total_bytes: int, ожидаемый_вердикт: str
+) -> None:
+    """Формулировка заказчика — `ok < 60 %`, `warn 60–80 %`, `critical > 80 %`: ровно на границе
+    ярус остаётся прежним.
+
+    Округление вверх («80 % — уже критично») сдвигало бы сигнал раньше обещанного, а вниз —
+    позже; и то и другое означает, что оператор видит не тот коридор, который назван решением.
+    """
+    _carrier(tmp_path, wal_bytes=total_bytes)
+    observation = module.observe_carrier(tmp_path, cap_bytes=1000)
+    assert observation.verdict == ожидаемый_вердикт
+    assert observation.total_bytes == total_bytes
+
+
+def test_наблюдение_не_имеет_права_удалять_файлы(tmp_path: Path) -> None:
+    """Критический вердикт ничего не вырезает: у наблюдения нет ни `--apply`, ни удаления.
+
+    Физическая причина — `ADR-029` п. 23: уборка WAL выводится из копии-основы, и попытка
+    «вписаться в потолок», вырезав сегменты не ниже границы, удалила бы WAL, нужный оставшейся
+    копии. Молчаливое удаление ради собственного зелёного цвета — худший исход для инструмента.
+    """
+    _carrier(tmp_path, dumps=500, wal_bytes=500)
+    before = sorted(path.name for path in (tmp_path / "dumps").iterdir())
+    code = module.main(["--tool", "observe", "--carrier-dir", str(tmp_path), "--cap-bytes", "1000"])
+    assert code == module.EXIT_ALERT
+    after = sorted(path.name for path in (tmp_path / "dumps").iterdir())
+    assert after == before
+
+
+@pytest.mark.parametrize(
+    ("verdict", "ожидаемый_код"),
+    [
+        ("ARCHIVE_OK", 0),
+        ("ARCHIVE_WARN", 0),
+        ("ARCHIVE_CRITICAL", 3),
+        ("ARCHIVE_PARTIAL", 3),
+    ],
+    ids=["ok", "warn", "critical", "partial"],
+)
+def test_коды_наблюдения_внутри_замкнутого_набора(
+    tmp_path: Path, verdict: str, ожидаемый_код: int
+) -> None:
+    """Порог не раздвигает коды возврата: `0` и `3` из общего набора `{0, 2, 3, 4}`.
+
+    `1` занят `scripts/audit_verify.py`, пятого кода у семейства инструментов нет (`ADR-029` п. 8).
+    Неполное измерение отвечает 3 намеренно: зелёный ответ о части носителя неотличим от зелёного
+    ответа о носителе, а оператор обязан видеть разницу не только в тексте.
+    """
+    if verdict == "ARCHIVE_PARTIAL":
+        _carrier(tmp_path, dumps=10, skip=("dumps",))
+    elif verdict == "ARCHIVE_CRITICAL":
+        _carrier(tmp_path, wal_bytes=900)
+    else:
+        _carrier(tmp_path, wal_bytes=10 if verdict == "ARCHIVE_OK" else 700)
+    code = module.main(["--tool", "observe", "--carrier-dir", str(tmp_path), "--cap-bytes", "1000"])
+    assert code == ожидаемый_код
+    assert ожидаемый_код in {module.EXIT_OK, module.EXIT_ALERT}
+
+
+def test_без_одного_каталога_коридор_не_выносится(tmp_path: Path) -> None:
+    """`ARCHIVE_PARTIAL`, а не `ARCHIVE_OK`: «дампов нет» и «дампам ничего не угрожает» — разные вещи.
+
+    Тот же класс дефекта, что права файла секретов с `644` (`ADR-005`): проверка выглядит зелёной,
+    а отвечает за часть предмета. Каталог заводит хозяйский порядок (`ADR-002` п. 1), и его
+    отсутствие — состояние площадки, а не нулевой объём.
+    """
+    _carrier(tmp_path, bases=10, wal_bytes=10, skip=("dumps",))
+    observation = module.observe_carrier(tmp_path, cap_bytes=module.CAP_BYTES_DEFAULT)
+    assert observation.verdict == module.ARCHIVE_PARTIAL
+    assert observation.missing == ("dumps",)
+    assert any("dumps" in note for note in observation.notes)
+
+
+def test_временные_файлы_архиватора_входят_в_объём_и_помечены(tmp_path: Path) -> None:
+    """.tmp.<сегмент>.XXXXXXXX занимает место до `mv`: без них измерение меньше действительности.
+
+    Запись сегмента атомарная (`.tmp.*` → `sync` → `mv`, `ADR-029` п. 15), поэтому временный файл —
+    это уже записанные 16 МиБ на разделе. Считать их «не носителем» значило бы недооценить рост
+    ровно на сегмент на каждую идущую архивацию.
+    """
+    _carrier(tmp_path, wal_bytes=16, tmp_files=3)
+    observation = module.observe_carrier(tmp_path, cap_bytes=module.CAP_BYTES_DEFAULT)
+    wal_component = next(item for item in observation.components if item.label == "wal")
+    assert wal_component.tmp_files == 3
+    assert wal_component.total_bytes == 16 + 3 * 8
+    assert any("временных" in note for note in observation.notes)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="симлинк без прав разработчика — только POSIX")
+def test_симлинк_не_измеряется_и_не_приписывается_носителю(tmp_path: Path) -> None:
+    """Симлинк внутри каталога копий — не байты носителя и не объект удаления (`ADR-005`).
+
+    Посчитать цель симлинка — значит приписать носителю чужие байты и получить «порог пройден»
+    там, где архив не рос; удалить по симлинку — значит удалить файл вне каталога.
+    """
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"x" * 4096)
+    carrier = _carrier(tmp_path, wal_bytes=8)
+    (carrier / "wal" / "подделка.gpg").symlink_to(outside)
+    observation = module.observe_carrier(carrier, cap_bytes=module.CAP_BYTES_DEFAULT)
+    wal_component = next(item for item in observation.components if item.label == "wal")
+    assert wal_component.total_bytes == 8
+    assert wal_component.links
+    assert outside.exists(), "наблюдение не имеет права трогать цель симлинка"
+
+
+def test_носителя_нет_это_отказ_использования(tmp_path: Path) -> None:
+    """Отсутствующий корень носителя — код 2, а не «пустой носитель, всё хорошо».
+
+    До заводки каталога хозяйским порядком спрашивать не о чём; перепутать «носителя нет» и
+    «носитель пуст» — значит получить зелёный ответ о несуществующем разделе.
+    """
+    missing = tmp_path / "нет-такого"
+    code = module.main(["--tool", "observe", "--carrier-dir", str(missing)])
+    assert code == module.EXIT_USAGE
+
+
+def test_коридор_пересчитывается_сегментами(tmp_path: Path) -> None:
+    """До предупреждающего порога остаётся ровно столько сегментов, сколько делит место.
+
+    Оператор архива думает сегментами: `archive_timeout` отдаёт сегменты (`ADR-029` п. 31), и
+    хвост под границей уборки считается сегментами (`scripts/wal_catalog.py`). Байты без этого
+    пересчёта заставляют считать в уме — а именно в уме потолок и обходят.
+    """
+    _carrier(tmp_path)
+    observation = module.observe_carrier(tmp_path, cap_bytes=20 * 1024**3)
+    assert observation.segments_to_warn == (12 * 1024**3) // module.WAL_SEGMENT_BYTES
+    assert observation.segments_to_critical == (16 * 1024**3) // module.WAL_SEGMENT_BYTES
+
+
+def test_вердикт_наблюдения_последней_строкой_и_с_машинным_токеном(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Пробы и оркестратор достают вердикт из последней строки: `awk 'END {print}'` работает и тут.
+
+    Тот же порядок, что у планов ретенции и уборки WAL (`ADR-029` п. 34): вердикт без машинного
+    имени неотличим от другого вердикта того же яруса, и сверять его нечем.
+    """
+    _carrier(tmp_path, wal_bytes=900)
+    code = module.main(["--tool", "observe", "--carrier-dir", str(tmp_path), "--cap-bytes", "1000"])
+    printed = capsys.readouterr()
+    assert code == module.EXIT_ALERT
+    last = printed.out.strip().splitlines()[-1]
+    assert last.startswith("вердикт ARCHIVE_CRITICAL")
+    assert "ARCHIVE_CRITICAL" in last
+    assert printed.out.count("каталог") == 3, (
+        "наблюдение печатает " "строку на каждый " "каталог носителя"
+    )
+
+
+def test_потолок_в_байтах_и_в_ГиБ_одна_величина() -> None:
+    """`--cap-bytes` и `--cap-gib` дают одно число: расхождение сделало бы ретенцию и наблюдение
+    разными потолками. Функция публичная: тот же пересчёт читает `scripts/wal_catalog.py`.
+
+    Проверка держит именно общий пересчёт (`_cap_bytes`), а не две независимые формулы: правка
+    одной из них изменила бы только половину политики.
+    """
+    from_bytes = module.cap_bytes_from_args(argparse.Namespace(cap_bytes=1234, cap_gib=99))
+    from_gib = module.cap_bytes_from_args(argparse.Namespace(cap_bytes=None, cap_gib=7))
+    default = module.cap_bytes_from_args(argparse.Namespace(cap_bytes=None, cap_gib=None))
+    assert from_bytes == 1234, "байты старшие: репетиция политики задаётся именно ими"
+    assert from_gib == 7 * 1024**3
+    assert default == module.CAP_BYTES_DEFAULT
