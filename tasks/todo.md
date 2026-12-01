@@ -1490,17 +1490,36 @@
     `web` — откат в него был бы самоустранением периметра; замер и разбор в `docs/runbook/stand-deploy.md §7`.
   - Файлы: `deploy/tbot.prod.env`, `docs/runbook/ghcr-pull.md §2`, `docs/adr/ADR-002-backup-and-rollback.md`
 
-- [ ] **T-718** Исполнимость гейта `make deploy-check` на хозяйской машине площадки (`TZ` §4)
+- [x] **T-718** Исполнимость гейта готовности на хозяйской машине площадки (`TZ` §4, `ADR-033`)
   - Замер 2026-12-01: `sudo python3 /opt/tbot/scripts/deploy_check.py --json` даёт
-    `ModuleNotFoundError: No module named 'packages'` (`pydantic` на хосте тоже нет) — то есть
+    `ModuleNotFoundError: No module named 'packages'` (`pydantic` на хосте тоже нет; `pip`,
+    `ensurepip` и пакет `python3-venv` на хосте отсутствуют) — то есть
     пункт чек-листа «права файлов секретов, форма DSN, digest» в этой форме на площадке не
     исполняется, а зелёный статус гейта означает «проверено в CI на файлах-подделках».
-  - Форма — за заказчиком: (а) venv с зависимостями приложения на ВМ (машина 2 vCPU / 3.8 ГиБ),
-    (б) перенос проверки внутрь контейнера с доступом к каталогу секретов, (в) признать гейт только
-    CI-проверкой и снять его с чек-листа площадки.
+  - Форма принята заказчиком 2026-12-01 (ask `7b75f420-dcfa-48c9-a013-1eafa72b6006`, вариант (г)):
+    у гейта два входа с общей политикой — полный (`scripts/deploy_check.py`, dev-машина и CI) и
+    хозяйский (`scripts/deploy_check_host.py`, только стандартная библиотека, на ВМ под `sudo`);
+    политики секретов, границы машины и адреса брокера вынесены в `scripts/deploy_policy.py`.
+    Объём — строго `T-718`: срок сертификата TLS-периметра не проверяется (`T-716`), в списке
+    вне зоны хозяйского входа он назван явно. В реестр `scripts/dev.py`/`make.ps1` хозяйский вход
+    не заводился: на ВМ нет `make`, а на dev-машине он бессмысленен (нет боевого каталога).
+  - Приёмка: хозяйский вход исполняется в CI на каталоге, собранном эталонным
+    `deploy/vps/secrets-setup.sh`, и принимает его; каталог `600 root:root` отклоняется именно как
+    дефект `ADR-005` (отдельный шаг-контроль с дампом `stat` до вердикта); строка базы —
+    «не проверяется на хосте» с указанием, где она проверяется (`pg_isready` в сети состава).
+    Прогоны: `CI 46645053279` и `Image 46645053235` (коммит `1243a3e`); полезные красные
+    прогоны — `CI 46642925295` и `CI 46644348759`, разбор в `docs/HANDOFF.md` §1.79 п. 6.
+  - Остаток: живой прогон на ВМ не выполнен (доступ среза — `readonly`, клон на `00133e0`, файла
+    входа там нет): строка `TZ` §12.7 на площадке будет исполнена в первом деплой-срезе после
+    этой головы либо отдельным разрешением на выгрузку среза в `/tmp`.
   - Контекст: `ADR-031` (сам гейт приведён к `ADR-005`/`ADR-029` п. 19 и стал строже),
     `docs/acceptance/t-702-r2c-backup-activation.md` §15, `docs/HANDOFF.md` §1.77 п. 13.
-  - Файлы: `scripts/deploy_check.py`, `docs/runbook/stand-deploy.md`, `Makefile`, `make.ps1`
+  - Файлы: `scripts/deploy_policy.py`, `scripts/deploy_check_host.py`, `scripts/deploy_check.py`,
+    `scripts/prod_bootstrap_check.py`, `.github/workflows/ci.yml`,
+    `tests/unit/test_deploy_check_host.py`, `tests/contract/test_deploy_check_host_contract.py`,
+    `tests/unit/test_deploy_check_secrets.py`, `tests/paths.py`,
+    `docs/adr/ADR-033-host-gate-without-app-dependencies.md`,
+    `docs/runbook/stand-deploy.md §8`, `docs/runbook/secrets-on-host.md`
 
 ## Позже (вне M0–M7, зафиксировано объёмом ТЗ)
 
