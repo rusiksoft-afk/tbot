@@ -214,7 +214,7 @@ def test_эталонный_каталог_проходит_а_600_root_root_о�
     files, shapes = deploy_check_host.check_secret_verdicts(context)
     assert not files.ok
     assert "db_password: права 0o600, нужно 0o640" in files.detail
-    assert files.failure_severity == deploy_policy.FATAL
+    assert files.severity == deploy_check_host.FATAL
     assert shapes.ok, "права сломаны — форма значений остаётся верной"
 
 
@@ -229,6 +229,15 @@ def test_форма_значений_не_выдаёт_пустоту_за_пр�
     assert verdict.ok
     assert verdict.note_severity == deploy_policy.WARN
     assert "не прочитано ни одного файла" in verdict.detail
+    # Тот же API, что и в POSIX-ветке с правами: уровень вердикта несёт `severity` (объект
+    # `CheckResult`), а не `failure_severity` (это поле объекта разбора `SecretVerdict`). Строка
+    # исполняется и на dev-машине, но сверяет именно форму API: на Windows права не считаются, и
+    # там уровень — замечание, а не отказ. Опечатка в имени поля стоит красным прогоном CI
+    # (замер `46642925295`: POSIX-ветка с правами её не сторожит).
+    files, shapes = deploy_check_host.check_secret_verdicts(context)
+    assert hasattr(files, "severity")
+    assert not hasattr(files, "failure_severity")
+    assert hasattr(shapes, "severity")
 
 
 def test_пропуск_живых_точек_брокера_и_канала_отмечен_замечанием(
