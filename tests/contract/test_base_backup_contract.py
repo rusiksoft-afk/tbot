@@ -635,6 +635,29 @@ def test_проба_restore_command_разделяет_идемпотентно�
     ), "каталог проб с расшифрованными сегментами остаётся в каталоге данных"
 
 
+def test_любой_вызов_gpg_в_пробе_имеет_явный_homedir() -> None:
+    """В контейнере базы корень примонтирован `read_only`: `gpg` без `--homedir` гибнет на ~/.gnupg.
+
+    Замер CI `46538990166`: проба, заводящая шифртекст файла истории, звала `gpg --batch …` без
+    `--homedir`, и шаг красился сообщением `gpg: Fatal: can't create directory
+    '/var/lib/postgresql/.gnupg': Read-only file system` — падение на подготовке исходника, а не на
+    проверке. Архиватор и `restore_command` заводят homedir в tmpfs сами; проба обязана делать то же.
+    """
+    checked = 0
+    for step in _steps():
+        text = str(step.get("run", ""))
+        for match in re.finditer(r"gpg --batch", text):
+            window = text[match.start() : match.start() + 420]
+            assert "--homedir" in window, (
+                "в пробе есть `gpg` без `--homedir`: в контейнере базы корень read_only, и gpg "
+                "попытается завести ~/.gnupg (шаг умрёт до проверки)"
+            )
+            checked += 1
+    assert (
+        checked >= 6
+    ), "проверка не нашла ожидаемого числа вызовов `gpg` в пробах: тест деградирует молча"
+
+
 def test_репетиция_PITR_доказывает_точку_остановки_двумя_маркерами() -> None:
     """Без пары «маркер до цели обязан вернуться / маркер после цели обязан исчезнуть» прогон
     подтверждает лишь то, что кластер поднялся.

@@ -1220,8 +1220,16 @@ jobs:
           # перевод линии времени, поэтому грамматика обязана пропускать его к шифртексту. Исходник
           # заводится тем же uid 999 и тем же ключом, что у архиватора: открытый файл здесь дал бы
           # отказ «не расшифровалось», и «файл истории не читается» был бы неотличим от «ключ не тот».
+          # Домашний каталог `gpg` обязан быть явным и записываемым: корень контейнера базы
+          # примонтирован `read_only`, и без `--homedir` gpg пытается завести `/var/lib/postgresql/.gnupg`
+          # и гибнет ещё до работы с ключом (замер CI 46538990166: `gpg: Fatal: can't create directory
+          # '/var/lib/postgresql/.gnupg': Read-only file system`). Под `set -e` это красный шаг, а не
+          # «ключ не тот», и разбирается он не по существу пробы. Архиватор и `restore_command` заводят
+          # свой homedir в tmpfs сами — проба обязана делать то же, иначе она готовит не тот исходник,
+          # который читает база.
           $COMPOSE exec -T -u 999:999 postgres bash -c \
-            'printf bogus-history | gpg --batch --no-tty --lock-never --pinentry-mode loopback \
+            'mkdir -m 700 -p /tmp/gpg-probe && printf bogus-history | gpg --batch --no-tty --lock-never \
+               --homedir /tmp/gpg-probe --pinentry-mode loopback \
                --passphrase-file /run/secrets/backup_key --symmetric --cipher-algo AES256 \
                --output /var/backups/tbot/wal/00000003.history.gpg'
           probe 0 "файл истории не дошёл до расшифровки" /tmp/wal-restore-command.sh 00000003.history /var/lib/postgresql/data/pg_wal/restore-probe/h.out
@@ -1245,7 +1253,7 @@ jobs:
           [ -z "$plain" ] || { echo "в архиве появились файлы не шифртекста: $plain"; exit 1; }
           # Расшифрованные копии сегментов из проб не остаются в каталоге данных: pg_wal чистится
           # при любом исходе шага (файлы принадлежат uid 999, каталог заведен им же).
-          $COMPOSE exec -T postgres bash -c 'rm -rf /var/lib/postgresql/data/pg_wal/restore-probe'
+          $COMPOSE exec -T postgres bash -c 'rm -rf /var/lib/postgresql/data/pg_wal/restore-probe /tmp/gpg-probe'
       # PITR-репетиция (`ADR-002` п. 5, `ADR-029` п. 27, задача `T-702` срез `R2b`): копия-основа
       # раскладывается во временном кластере на tmpfs и доигрывается архивом до целевой минуты.
       # Маркеры вокруг цели — единственное доказательство, что остановка по времени настоящая: без
