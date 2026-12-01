@@ -1383,6 +1383,12 @@ jobs:
           CARRIER=/tmp/tbot-carrier-r2b
           export TBOT_WAL_ARCHIVE_DIR=$CARRIER/wal
           export TBOT_BACKUP_KEY_FILE=/tmp/tbot-carrier-r2b.key
+          # Состав в этом шаге разбирается тем же префиксом, что в шагах снятие копии и PITR:
+          # у `pitr-rehearse.sh` значение по умолчанию — боевой состав площадки (`ADR-029` п. 16), и без
+          # этого экспорта проба падала на `couldn't find env file: /opt/tbot/deploy/tbot.prod.env`, то
+          # есть проверяла разбор состава, а не подменённую идентичность (замер CI 46568254498).
+          COMPOSE="docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml"
+          export TBOT_BACKUP_COMPOSE="$COMPOSE"
           fake=$(mktemp -d); chmod 700 "$fake"; mkdir -p "$fake/bases"; chmod 700 "$fake/bases"
           # Имя копии — из шифртекста, а не «последняя строка каталога»: рядом лежат `.meta` и
           # `.sha256`, и по алфавиту последним идёт именно `.sha256`, с которым проба разбирала бы
