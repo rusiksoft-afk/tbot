@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import importlib.util
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
 
 import pytest
+
+from tests.paths import run_text
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -97,9 +98,7 @@ def test_audit_verify_существует_и_не_является_заглуш
 
     script = ROOT / "scripts" / "audit_verify.py"
     assert script.is_file(), "скрипт разбора журнала обязателен (AC-identity-04, T-109)"
-    completed = subprocess.run(
-        [sys.executable, str(script), "--help"], capture_output=True, text=True, check=False
-    )
+    completed = run_text([sys.executable, str(script), "--help"], capture_output=True, check=False)
     assert completed.returncode == 0, completed.stderr
     # Коды возврата — часть контракта (`ADR-025` п. 7): разбор обязан объяснять их сам,
     # иначе «1 = находки» и «1 = проверка упала» невозможно различить в cron.
@@ -150,10 +149,9 @@ def test_команды_резервного_контура_исполняют_�
     bash = shutil.which("bash")
     if bash is None:
         pytest.skip("bash недоступен: проверять запуск скрипта нечем")
-    completed = subprocess.run(
+    completed = run_text(
         [sys.executable, str(ROOT / "scripts" / "dev.py"), "backup", "--help"],
         capture_output=True,
-        text=True,
         check=False,
     )
     assert completed.returncode == 0, completed.stderr
@@ -177,10 +175,9 @@ def test_неизвестная_команда_это_ошибка_а_не_ус�
 
 
 def test_скрипт_запускается_как_программа() -> None:
-    completed = subprocess.run(
+    completed = run_text(
         [sys.executable, str(ROOT / "scripts" / "dev.py"), "--list"],
         capture_output=True,
-        text=True,
         check=False,
     )
     assert completed.returncode == 0
@@ -191,7 +188,5 @@ def test_проверка_конфигурации_площадки_исполн
     """`deploy-check` обязан существовать как скрипт и возвращать осмысленный код."""
     script = ROOT / "scripts" / "deploy_check.py"
     assert script.is_file(), "скрипт проверки площадки обязателен (TZ §4)"
-    completed = subprocess.run(
-        [sys.executable, str(script), "--help"], capture_output=True, text=True, check=False
-    )
+    completed = run_text([sys.executable, str(script), "--help"], capture_output=True, check=False)
     assert completed.returncode == 0, completed.stderr

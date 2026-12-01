@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import re
 import shutil
-import subprocess
 from typing import Any, cast
 
 import pytest
@@ -39,6 +38,7 @@ from tests.paths import (
     POSTGRES_CONF,
     ROOT,
     load_compose_yaml,
+    run_text,
 )
 
 CI = ROOT / ".github" / "workflows" / "ci.yml"
@@ -145,9 +145,7 @@ def test_архиватор_разбирается_оболочкой_и_спр�
     assert ARCHIVER.is_file()
     code = ARCHIVER.read_text(encoding="utf-8")
     assert BASH is not None
-    parsed = subprocess.run(
-        [BASH, "-n", str(ARCHIVER)], capture_output=True, text=True, encoding="utf-8", check=False
-    )
+    parsed = run_text([BASH, "-n", str(ARCHIVER)], capture_output=True, check=False)
     assert parsed.returncode == 0, parsed.stderr
 
     match = re.search(r"sed -n '2,(\d+)p'", code)
@@ -480,11 +478,10 @@ def test_dev_ключ_закрыт_правилом_git() -> None:
     """
     assert GIT is not None
     for probe in ("deploy/secrets/backup_key", "deploy/secrets/db_password"):
-        result = subprocess.run(
+        result = run_text(
             [GIT, "check-ignore", "-q", probe],
             cwd=ROOT,
             capture_output=True,
-            text=True,
             check=False,
         )
         assert result.returncode == 0, f"{probe} не закрыт правилом git"

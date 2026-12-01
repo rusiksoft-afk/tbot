@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import os
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -45,6 +47,43 @@ def load_script(name: str) -> ModuleType:
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def run_text(
+    argv: list[str],
+    *,
+    cwd: str | Path | None = None,
+    check: bool = False,
+    timeout: float | None = None,
+    capture_output: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    """Запустить дочернюю программу и вернуть её текст в UTF-8 при любой локали хоста.
+
+    Измерено 2026-12-01: без явной кодировки `text=True` берёт кодовую страницу консоли,
+    а на Windows это cp866. Вывод `dev.py`, `backup.sh` и `restore-verify.sh` кириллический,
+    и тогда `completed.stdout` становится `None` (декодирование падает внутри самого
+    `subprocess.run`), а проверка `completed.stdout + completed.stderr` даёт `TypeError`:
+    контрактные тесты краснеют не из-за кода, а из-за локали запуска. `AGENTS.md` предписывает
+    `PYTHONUTF8=1` для запуска `pytest`, но падать из-за забытой переменной окружения тесты
+    не должны. Приём тот же, что уже применяет `tests/unit/test_keys_setup_tool.py`.
+
+    Дочерний процесс получает `PYTHONUTF8` и `PYTHONIOENCODING`: UTF-8 обязана быть и на стороне
+    записи, и на стороне чтения — одна только `encoding` перекодирует кракозябры, а не читает их.
+    Локаль-норма здесь не аргумент, а факт, поэтому `text`/`encoding` у функции не спрашиваются.
+    Список параметров закрыт: он и есть перечень того, что тесты делают с дочерним процессом
+    (подавления вместо точного типа добавлять нельзя — базовый уровень 14, `AGENTS.md`).
+    """
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    return subprocess.run(
+        argv,
+        cwd=cwd,
+        env=env,
+        capture_output=capture_output,
+        text=True,
+        encoding="utf-8",
+        check=check,
+        timeout=timeout,
+    )
 
 
 class _ComposeLoader(yaml.SafeLoader):

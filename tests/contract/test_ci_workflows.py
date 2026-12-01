@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import re
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -18,7 +17,7 @@ from typing import Any
 import pytest
 import yaml
 
-from tests.paths import COMPOSE_PROD, load_compose_yaml
+from tests.paths import COMPOSE_PROD, load_compose_yaml, run_text
 
 ROOT = Path(__file__).resolve().parents[2]
 _LIVE_DIR = Path(__file__).resolve().parents[1] / "integration"
@@ -74,10 +73,9 @@ def test_базовый_уровень_подавлений_совпадает_�
     """
     env = _load(CI_FILE).get("env", {})
     declared = int(str(env["SUPPRESSION_BASELINE"]))
-    completed = subprocess.run(
+    completed = run_text(
         [sys.executable, str(ROOT / "scripts" / "count_suppressions.py")],
         capture_output=True,
-        text=True,
         check=False,
     )
     assert completed.returncode == 0, completed.stderr

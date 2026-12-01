@@ -20,7 +20,6 @@ from __future__ import annotations
 import importlib
 import re
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -36,6 +35,7 @@ from tests.paths import (
     ROOT,
     load_compose_yaml,
     load_script,
+    run_text,
 )
 
 BACKUP_DIR = ROOT / "deploy" / "backup"
@@ -125,9 +125,7 @@ def test_скрипт_разбирается_оболочкой_без_запу�
     конвейера `pg_dump | gpg`.
     """
     assert BASH is not None
-    completed = subprocess.run(
-        [BASH, "-n", str(SCRIPT)], capture_output=True, text=True, check=False
-    )
+    completed = run_text([BASH, "-n", str(SCRIPT)], capture_output=True, check=False)
     assert completed.returncode == 0, completed.stderr
 
 
@@ -326,10 +324,9 @@ def test_каталог_дампов_вне_репозитория_и_его_ф�
     ]
     assert GIT is not None
     for name in sample:
-        completed = subprocess.run(
+        completed = run_text(
             [GIT, "check-ignore", "-q", name],
             capture_output=True,
-            text=True,
             check=False,
             cwd=str(ROOT),
         )
@@ -354,10 +351,9 @@ def test_команды_дампа_и_проверки_восстановлен�
     Docker) честный ответ — ненулевой код и перечень причин, а не ноль. Именно этот класс дефекта
     дороже всего: «`make backup` зелёный» без копии на носителе читается как «резерв есть».
     """
-    completed = subprocess.run(
+    completed = run_text(
         [sys.executable, str(DEV_CLI), "backup", "--check"],
         capture_output=True,
-        text=True,
         check=False,
     )
     printed = completed.stdout + completed.stderr

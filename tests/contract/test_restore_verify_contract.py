@@ -25,7 +25,6 @@ from __future__ import annotations
 import importlib.util
 import re
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -34,7 +33,7 @@ from typing import Any
 import pytest
 import yaml
 
-from tests.paths import ROOT, load_compose_yaml, load_script
+from tests.paths import ROOT, load_compose_yaml, load_script, run_text
 
 SCRIPT = ROOT / "deploy" / "backup" / "restore-verify.sh"
 TOOL = ROOT / "scripts" / "backup_catalog.py"
@@ -121,9 +120,7 @@ def test_скрипт_проверки_восстановления_сущест
 @pytest.mark.skipif(BASH is None, reason="bash недоступен (Windows без Git Bash)")
 def test_скрипт_разбирается_оболочкой_без_запуска() -> None:
     assert BASH is not None
-    completed = subprocess.run(
-        [BASH, "-n", str(SCRIPT)], capture_output=True, text=True, check=False
-    )
+    completed = run_text([BASH, "-n", str(SCRIPT)], capture_output=True, check=False)
     assert completed.returncode == 0, completed.stderr
 
 
@@ -577,10 +574,9 @@ def test_restore_verify_открыт_с_среза_r2c_и_честно_отка�
     restore-verify` зелёный» читается как «копия проверялась»), и отказ обязан называть путь
     боевого вызова `sudo bash deploy/backup/restore-verify.sh` — им пользуются на площадке.
     """
-    completed = subprocess.run(
+    completed = run_text(
         [sys.executable, str(DEV_CLI), "restore-verify", "--help"],
         capture_output=True,
-        text=True,
         check=False,
     )
     printed = completed.stdout + completed.stderr
@@ -592,10 +588,9 @@ def test_restore_verify_открыт_с_среза_r2c_и_честно_отка�
         "`sudo bash deploy/backup/restore-verify.sh`"
     )
 
-    отказ = subprocess.run(
+    отказ = run_text(
         [sys.executable, str(DEV_CLI), "restore-verify"],
         capture_output=True,
-        text=True,
         check=False,
     )
     текст = отказ.stdout + отказ.stderr
@@ -615,10 +610,9 @@ def test_список_команд_не_помечает_готовый_инст
     список читается как «резервного контура нет». Сам механизм метки сохранён: closed
     множество `OUT_OF_CLI` пустеет явно, а не исчезает из кода.
     """
-    completed = subprocess.run(
+    completed = run_text(
         [sys.executable, str(DEV_CLI)],
         capture_output=True,
-        text=True,
         check=False,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
@@ -651,10 +645,9 @@ def test_не_реализованная_команда_не_получает_м
     Команда, которой нет вовсе, обязана называться своими словами: иначе через месяц любая
     закрытая команда выглядит как «инструмент есть, просто не здесь».
     """
-    completed = subprocess.run(
+    completed = run_text(
         [sys.executable, str(DEV_CLI), "backtest"],
         capture_output=True,
-        text=True,
         check=False,
     )
     assert completed.returncode == 2, completed.stdout + completed.stderr
