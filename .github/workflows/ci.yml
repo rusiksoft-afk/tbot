@@ -606,7 +606,10 @@ jobs:
           for n in "${app_names[@]}" "${db_names[@]}" "${host_names[@]}"; do
               sudo install -o root -g root -m 600 "/etc/tbot/secrets/$n" "$neg/$n"
           done
-          sudo sh -c "stat -c '%n %a %u:%g %s' '$neg/*'"
+          # Маску раскрывает shell внутри `sh -c`, поэтому она без кавычек: в кавычках `stat`
+          # получил бы литерал со звёздочкой и отказал («No such file or directory») — замер CI
+          # `46617456223`.
+          sudo sh -c "stat -c '%n %a %u:%g %s' $neg/*"
           neg_app=$(probe tbot-web:dev - "$neg" "${app_names[@]}" "${host_names[@]}")
           neg_db=$(probe postgres:16.4 999:999 "$neg" "${db_names[@]}")
           printf '%s\n%s\n' "$neg_app" "$neg_db"
@@ -622,19 +625,21 @@ jobs:
           done
           sudo rm -rf "$neg"
 
-          # Хозяйский секрет не обязан читаться в контейнере ни при каких правах, а в состав он не
-          # монтируется (контракт `test_имена_секретов_совпадают_с_боевым_составом`). Здесь вторая
-          # половина: если кто-то «починит» `ADR-005` мировыми битами, отказ на этом имени станет
-          # красным.
+          # Третий контроль — чувствительность положительной половины: хозяйский файл, попавший в
+          # мировые биты, контейнер прочитает. Это не нарушение нормы, а доказательство того, что
+          # «READABLE» выше отвечает за права файла, а не за сам факт монтирования: если бы проба
+          # читала всё подряд, она осталась бы зелёной и при `600 root:root`. Сами мировые биты
+          # запрещены политикой (`ADR-005`), и на площадке такой режим отказывает гейтом
+          # `deploy_check` (`ADR-031`).
           world=$(sudo mktemp -d /tmp/tbot-acl-world-XXXXXX)
           sudo install -o root -g 10001 -m 644 /etc/tbot/secrets/ghcr_token "$world/ghcr_token"
-          leaked=$(probe tbot-web:dev - "$world" "${host_names[@]}")
-          printf '%s\n' "$leaked"
-          if has_verdict "$leaked" "READABLE ghcr_token"; then
-              say_fail 'хозяйский секрет при 644 читается из контейнера: норма ADR-005 обходится мировыми битами'
+          sensitive=$(probe tbot-web:dev - "$world" "${host_names[@]}")
+          echo "$sensitive"
+          if ! has_verdict "$sensitive" "READABLE ghcr_token"; then
+              say_fail 'проба не различает права файла: при 644 хозяйский файл обязан читаться из контейнера, иначе зелёный вердикт READABLE ничего не стоит'
           fi
           sudo rm -rf "$world"
-          echo 'проба читаемости: приложение читает четыре монтируемых секрета, база читает ключ копий своим gid; 600 root:root, чужой gid и 644 у хозяйского файла — отказ'
+          echo 'проба читаемости: приложение читает четыре монтируемых секрета, база читает ключ копий своим gid; 600 root:root и чужой gid — отказ, 644 — чтение (проба различает права, а не факт монтирования)'
       - name: engine и jobs живы
         run: |
           # Приёмка T-005 требует «/readyz 200 у web и engine», поэтому у engine проверяются
