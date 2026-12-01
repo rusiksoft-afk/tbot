@@ -550,6 +550,12 @@ if ! "$TBOT_BACKUP_DOCKER" exec -d "${PG_ENV[@]}" "$TBOT_PITR_CONTAINER" \
     exit 4
 fi
 
+# Программа раннего отказа — отдельная строка для sh внутри контейнера: команды разделены
+# переводами строк, а не обратными слешами, потому что внутри одинарных кавычек слеш с переводом
+# строки стал бы частью аргумента.
+CRASH_PROBE='grep -q "database system is shut down" "$1" ||
+             grep -v -e "database system is starting up" -e "not yet accepting connections" "$1" |
+             grep -q FATAL'
 ready=0
 crashed=0
 for _ in $(seq 1 "$TBOT_PITR_WAIT"); do
@@ -558,11 +564,19 @@ for _ in $(seq 1 "$TBOT_PITR_WAIT"); do
         ready=1
         break
     fi
-    # Ранний отказ: постмастер умер — ждать весь таймаут бессмысленно. Замер CI `46547474183`:
-    # `-c pg_hba_file=…` (такого GUC Postgres не знает) даёт `FATAL: unrecognized configuration
-    # parameter` за секунду, а прогон ждал 180 с и выглядел как «восстановление не завершилось».
-    if "$TBOT_BACKUP_DOCKER" exec "$TBOT_PITR_CONTAINER" sh -c 'grep -q FATAL /tmp/rehearsal.log' \
-        2>/dev/null; then
+    # Ранний отказ: постмастер умер — ждать весь таймаут бессмысленно. Замер CI 46547474183:
+    # параметр, которого Postgres не знает, даёт FATAL unrecognized configuration parameter за
+    # секунду, а прогон ждал 180 с и выглядел как «восстановление не завершилось».
+    #
+    # Но FATAL в журнале порождает и сама проба готовности: пока кластер доигрывает архив, каждая
+    # pg_isready получает отказ, и postmaster пишет «FATAL: the database system is starting up»
+    # (чуть позже — not yet accepting connections). Замер CI 46557514818: восстановление шло
+    # (starting backup recovery with redo LSN 0/6000028, restore_command уже вызывался за
+    # сегментами), а прогон оборвался вердиктом о завершении постмастера — grep поймал отказ
+    # нашей же пробы. Поэтому ранний отказ ставится на строку «database system is shut down»,
+    # которую postmaster пишет при выходе (и удачном, и аварийном), либо на FATAL, отказом
+    # готовности не являющийся.
+    if "$TBOT_BACKUP_DOCKER" exec "$TBOT_PITR_CONTAINER" sh -c "$CRASH_PROBE" sh /tmp/rehearsal.log 2>/dev/null; then
         crashed=1
         break
     fi
@@ -570,7 +584,7 @@ for _ in $(seq 1 "$TBOT_PITR_WAIT"); do
 done
 if [ "$ready" -ne 1 ]; then
     if [ "$crashed" -eq 1 ]; then
-        echo "не готово: постмастер временного кластера завершился с FATAL (цель ${TARGET_TIME:-конец архива}, границы $START_WAL … $STOP_WAL) — журнал ниже" >&2
+        echo "не готово: постмастер временного кластера завершился (цель ${TARGET_TIME:-конец архива}, границы $START_WAL … $STOP_WAL) — журнал ниже" >&2
     else
         echo "не готово: временный кластер не принял pg_isready за $TBOT_PITR_WAIT с — восстановление не завершилось (цель ${TARGET_TIME:-конец архива}, границы $START_WAL … $STOP_WAL)" >&2
     fi

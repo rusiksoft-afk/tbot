@@ -702,6 +702,13 @@ def test_параметры_временного_кластера_знает_pos
     `could not open file "/rehearsal_pg_hba.conf"` и
     `FATAL: could not load /rehearsal_pg_hba.conf`. Файл правил входа задаётся абсолютным путём
     внутри каталога данных, и пробой это зафиксировано.
+
+    Третья замеренная ловушка того же шага (CI `46557514818`): признак раннего отказа сам
+    оказался ложным. `grep -q FATAL` по журналу временного кластера ловит `FATAL: the database
+    system is starting up` — его postmaster пишет на отказ каждой нашей `pg_isready`, пока идёт
+    доигрывание. Восстановление шло (`restore_command` уже вызывался за сегментами), а прогон
+    умер с вердиктом о завершении постмастера. Поэтому ранний отказ ставится на строку
+    `database system is shut down` и на FATAL за пределами отказов готовности.
     """
     script = _code_only(PITR_REHEARSE)
     assert (
@@ -712,11 +719,20 @@ def test_параметры_временного_кластера_знает_pos
         "значение Postgres ищет не в каталоге данных — CI 46551523348 показал FATAL: could "
         "not load /rehearsal_pg_hba.conf"
     )
+    assert "grep -q FATAL /tmp/rehearsal.log" not in script, (
+        "ранний отказ по голому FATAL ловит и отказ собственной пробы готовности: во время "
+        "доигрывания архива postmaster пишет FATAL the database system is starting up на "
+        "каждую pg_isready — живой прогон оборван (CI 46557514818)"
+    )
+    for token in (
+        'sh -c "$CRASH_PROBE" sh /tmp/rehearsal.log',
+        'grep -q "database system is shut down"',
+        'grep -v -e "database system is starting up" -e "not yet accepting connections"',
+        "grep -q FATAL",
+    ):
+        assert token in script, f"признак завершения постмастера потерян: {token}"
     assert (
-        "grep -q FATAL /tmp/rehearsal.log" in script
-    ), "ожидание `pg_isready` не обрывается раньше по FATAL: миг отказа тонет в полном таймауте"
-    assert (
-        "не готово: постмастер временного кластера завершился с FATAL" in script
+        "не готово: постмастер временного кластера завершился" in script
     ), "сбой запуска не отличается от «восстановление не завершилось»: вердикт врёт о причине"
 
 
