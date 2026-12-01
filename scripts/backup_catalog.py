@@ -49,6 +49,16 @@
   копий и у границы копии-основы: попытка «вписаться в потолок», вырезав сегменты не ниже границы,
   удалила бы WAL, нужный оставшейся копии (`ADR-029` п. 23). Коды возврата при этом не
   раздвигаются: предупреждение отвечает 0, критический ярус — 3 (`ADR-029` п. 8).
+* **состав копий называется числами без порога возраста** (`ADR-035`, `T-702` хвост `R2c`).
+  `--tool copies` отвечает на другой вопрос — не «сколько занято», а «что лежит»: сколько копий
+  каждого класса против контрактной глубины 3+2+3 и двух копий-основ, когда снята свежайшая,
+  сколько копий без боковых файлов (их нельзя проверить), сколько имён вне грамматики и симлинков,
+  и до какой позиции архива WAL хватает хранимых копий-основ (`wal_boundary` — та же функция, которую
+  спрашивает уборка архива). Ярусы: `COPIES_OK`, `COPIES_INCOMPLETE`, `COPIES_MISSING`,
+  `COPIES_UNMEASURED`; коды — те же 0 (неполный состав — предупреждение ручной схемы) и 3
+  (копий нет вовсе / состава не видно), `2` за отсутствующий корень. Порога «копия устарела» здесь
+  нет сознательно: расписание копий-основ заводит только заказчик (`ADR-003`), и число без
+  расписания было бы числом из воздуха (`ADR-034`). Сводка ничего не удаляет и не пишет.
 """
 
 from __future__ import annotations
@@ -176,7 +186,7 @@ BASE_CLASSES: Final[tuple[str, ...]] = (BASE_CLASS_FULL,)
 #: (шифртекст испорчен, ключ подменён), единственная копия означает «восстанавливать нечем», а WAL
 #: под неё уже вырезан. Число 2 — компромисс объёма и этой страховки; контракт (`TZ` §14.10,
 #: `ADR-002` п. 3) задаёт глубину только для дампов, поэтому число предложено срезом и правится
-#: решением заказчика (`ADR-029` п. 29), а не кодом.
+#: решением заказчика (`ADR-029` п. 26), а не кодом.
 BASE_KEEP_DEFAULT: Final = 2
 
 _BASE_SUFFIX: Final = ".base.tar.gpg"
@@ -1870,6 +1880,394 @@ def observe_carrier(carrier_dir: Path, cap_bytes: int = CAP_BYTES_DEFAULT) -> Ca
     )
 
 
+# ─── состав копий: сколько копий какого класса лежит и как глубоко можно откатиться ──────────
+#
+# (`ADR-035`, `T-702` хвост `R2c`.) Наблюдение (`ADR-034`) отвечает на вопрос «сколько места занято»,
+# сводка состава — на вопрос «что именно там лежит»: сколько копий каждого класса, когда снята
+# свежайшая, есть ли копии без `.sha256`/`.meta` (такую нельзя проверить, то есть «копия есть» и
+# «копия годится» — разные утверждения), имена вне грамматики и симлинки, и до какой позиции архива
+# WAL хватает хранимых копий-основ. Вопрос задан `ADR-029` п. 35 как названный риск: копии-основы и
+# ретенция ручные, поэтому глубина отката равна возрасту старейшей копии-основы, и оператор обязан
+# видеть это до инцидента, а не после.
+#
+# Числа, с которыми сравнивается состав, — контрактные, а не выдуманные: глубина дампов
+# `KEEP_BY_KIND` (3+2+3 — `TZ` §14.10, `ADR-002` п. 3) и глубина копий-основ `BASE_KEEP_DEFAULT`
+# (`ADR-029` п. 27; то же число, что у ретенции копий-основ и у границы WAL). Порога возраста здесь
+# нет сознательно: расписание копий-основ заводит только заказчик (`ADR-003`), и порог «копия
+# устарела» без расписания был бы числом из воздуха (`ADR-034`). Возраст называется числом, но не
+# оценивается.
+#
+# Сводка ничего не удаляет и не записывает: право выбирать файлы остаётся за ретенцией копий
+# (`plan_retention`, `plan_base_retention`) и за границей копии-основы (`ADR-029` п. 23). Граница WAL
+# берётся ровно из той же функции, которую спрашивает уборка архива: две разные границы в двух
+# местах означали бы «сводка показывает одно, а уборка вырезает по другому».
+
+#: Ярусы состава. Машинный токен в последней строке — тот же порядок, что у наблюдения (`ADR-034`)
+#: и уборки WAL (`ADR-029` п. 34): прокол разбирается по токену, а не по пересказу.
+COPIES_OK: Final = "COPIES_OK"
+#: Набор неполон или брак в составе: класс ниже контрактной глубины, копия без бокового файла,
+#: имя вне грамматики, симлинк, или граница WAL не вычисляется при наличии копий-основ.
+COPIES_INCOMPLETE: Final = "COPIES_INCOMPLETE"
+#: Одного из двух классов копий нет вовсе: ни дампов, или ни одной копии-основы. Восстанавливать
+#: нечем — это не «мало», это «нечего».
+COPIES_MISSING: Final = "COPIES_MISSING"
+#: Один из трёх каталогов носителя не виден или не прочитан: считать состав не по чему. Тот же
+#: смысл, что у `ARCHIVE_PARTIAL` (`ADR-034`): зелёный ответ о части носителя неотличим от
+#: зелёного ответа о носителе.
+COPIES_UNMEASURED: Final = "COPIES_UNMEASURED"
+COPIES_VERDICTS: Final[tuple[str, ...]] = (
+    COPIES_OK,
+    COPIES_INCOMPLETE,
+    COPIES_MISSING,
+    COPIES_UNMEASURED,
+)
+
+
+@dataclass(frozen=True)
+class CensusDir:
+    """Один каталог носителя в своде состава: виден он или нет, и почему нет."""
+
+    label: str
+    path: Path
+    present: bool
+    reason: str
+
+
+@dataclass(frozen=True)
+class ClassCount:
+    """Счёт одного класса копий: сколько лежит, сколько требует контракт, когда сняты крайние.
+
+    Метки читаются из имён (`ADR-029` п. 4): `mtime` правится любой копировальной командой и
+    вчерашняя копия, перенесённая сегодня, выглядела бы свежей.
+    """
+
+    label: str
+    stored: int
+    quota: int
+    newest: datetime | None
+    oldest: datetime | None
+
+
+@dataclass(frozen=True)
+class CopyCensus:
+    """Состав копий на носителе и вердикт о нём.
+
+    `deficits` — короткие формулировки того, что не сходится (они же попадают в строку вердикта),
+    `over_quota` — классы, где копий больше контрактной глубины: это не недобор, а след того, что
+    ретенция не исполнялась, и на вердикт оно не влияет.
+    """
+
+    carrier: Path
+    now: datetime
+    directories: tuple[CensusDir, ...]
+    classes: tuple[ClassCount, ...]
+    base: ClassCount
+    #: Метка старейшей копии-основы, которую ретенция **оставляет** (`wal_boundary.kept`): именно
+    #: её возраст и есть глубина отката, а не возраст самой старой лежащей копии — той уже может не
+    #: хватать WAL, потому что граница уборки считается по оставшимся копиям (`ADR-029` п. 28).
+    rollback_moment: datetime | None
+    dump_orphans: int
+    dump_unknown: int
+    dump_links: int
+    base_orphans: int
+    base_unknown: int
+    base_links: int
+    boundary: str | None
+    boundary_alert: str | None
+    verdict: str
+    missing_dirs: tuple[str, ...]
+    empty_groups: tuple[str, ...]
+    deficits: tuple[str, ...]
+    over_quota: tuple[str, ...]
+    notes: tuple[str, ...]
+
+    @property
+    def measured(self) -> bool:
+        return not self.missing_dirs
+
+    @property
+    def dumps_stored(self) -> int:
+        return sum(item.stored for item in self.classes)
+
+    @property
+    def rollback_days(self) -> int | None:
+        """Возраст старейшей копии-основы из оставляемого ретенцией набора — глубина отката.
+
+        `ADR-029` п. 35: глубина отката равна возрасту старейшей копии-основы. Считается по тому же
+        набору, по которому считается и нижняя граница архива WAL (`wal_boundary`, `ADR-029` п. 28):
+        возраст копии, под которую архив уже убран, обещать восстановление не вправе.
+        """
+        if self.rollback_moment is None:
+            return None
+        return _age_days(self.rollback_moment, self.now)
+
+    @property
+    def alert(self) -> bool:
+        """Коду 3 подверждены два вердикта: копий нет вовсе и состава не видно.
+
+        Неполный состав отвечает 0 по той же причине, что и `ARCHIVE_WARN` (`ADR-034`): это
+        предупреждение о штатной ручной схеме, а не отказ прогона. Порог возраста, который сделал
+        бы «мало и давно» отказом, контрактом не задан (`ADR-003`, `ADR-034`).
+        """
+        return self.verdict in (COPIES_MISSING, COPIES_UNMEASURED)
+
+    @property
+    def counts_line(self) -> str:
+        parts = [f"{item.label} {item.stored}/{item.quota}" for item in self.classes]
+        parts.append(f"основы {self.base.stored}/{self.base.quota}")
+        depth = (
+            f"глубина отката ≈ {self.rollback_days} сут (возраст старейшей копии-основы, которую "
+            f"ретенция оставляет), нижняя граница WAL {self.boundary}"
+            if self.boundary is not None
+            else f"нижняя граница архива WAL не вычисляется ({self.boundary_alert or 'нет каталога bases'})"
+        )
+        return f"копии: {', '.join(parts)}; {depth}"
+
+    @property
+    def verdict_line(self) -> str:
+        counts = self.counts_line
+        if self.verdict == COPIES_UNMEASURED:
+            return (
+                f"вердикт {COPIES_UNMEASURED}: каталог носителя собран не полностью — нет "
+                f"{', '.join(self.missing_dirs)}; {counts}; код 3"
+            )
+        if self.verdict == COPIES_MISSING:
+            return (
+                f"вердикт {COPIES_MISSING}: нет {' и '.join(self.empty_groups)} — восстанавливать "
+                f"нечем; {counts}; код 3"
+            )
+        if self.verdict == COPIES_INCOMPLETE:
+            return (
+                f"вердикт {COPIES_INCOMPLETE}: {counts}; не сходится: "
+                f"{'; '.join(self.deficits)}; код 0"
+            )
+        extra = f"; сверх глубины: {', '.join(self.over_quota)}" if self.over_quota else ""
+        return f"вердикт {COPIES_OK}: {counts}{extra}; все классы на контрактной глубине; код 0"
+
+
+def _age_days(moment: datetime, now: datetime) -> int:
+    """Возраст копии в целых сутках вниз: 47 часов — это ещё вторые сутки, а не третьи.
+
+    Метка берётся из имени копии (`ADR-029` п. 4). Будущая метка (расхождение часов площадки)
+    даёт 0, а не отрицательный возраст: отрицательная глубина отката читалась бы как «копия из
+    будущего», и вывод стал бы недостоверным вместо честного «свежей считаем».
+    """
+    delta = (now - moment).total_seconds()
+    return 0 if delta <= 0 else int(delta // 86_400)
+
+
+def _label_of(moment: datetime | None) -> str:
+    """Метка копии в форме имени; пустое место печатается прочерком, а не пустой строкой."""
+    return moment.strftime(_UTC_FMT) if moment is not None else "—"
+
+
+def copy_census(
+    carrier_dir: Path,
+    *,
+    now: datetime | None = None,
+    keep: int = BASE_KEEP_DEFAULT,
+) -> CopyCensus:
+    """Собрать состав копий: что лежит в `dumps` и `bases`, и до какой границы WAL хватает архива.
+
+    Отсутствие целого каталога — не отказ инструмента, а содержательный вердикт
+    `COPIES_UNMEASURED`: счёт по тем каталогам, которые видны, всё равно печатается, но зелёным
+    он не становится (тот же приём, что у `ARCHIVE_PARTIAL` в `ADR-034`). Несуществующий корень
+    носителя — отказ по аргументам (`EXIT_USAGE`): спрашивать не о чём, и это видно по коду 2
+    (набор кодов замкнут, `ADR-029` п. 8).
+
+    `keep` — та же глубина копий-основ, что у `plan_base_retention` и `wal_boundary`: одно число на
+    ретенцию, границу и сводку. Развести его на два места значило бы получить сводку, которая
+    считает по одному набору копий, а уборка архива — по другому.
+    """
+    if not carrier_dir.exists():
+        raise CatalogError(
+            EXIT_USAGE,
+            f"каталог носителя {carrier_dir} не существует: состава копий не о чем спрашивать "
+            "(каталог заводит хозяйский порядок, ADR-002 п. 1)",
+        )
+    if carrier_dir.is_symlink() or not carrier_dir.is_dir():
+        raise CatalogError(
+            EXIT_USAGE,
+            f"{carrier_dir} — симлинк или не каталог: каталог резервных копий не должен вести "
+            "наружу (ADR-005)",
+        )
+    if keep < 1:
+        raise CatalogError(EXIT_USAGE, f"глубина копий-основ обязана быть не меньше 1; {keep}")
+    moment = now if now is not None else datetime.now(UTC)
+
+    directories: list[CensusDir] = []
+    notes: list[str] = []
+    for label in CARRIER_DIRS:
+        path = carrier_dir / label
+        if path.is_symlink():
+            directories.append(
+                CensusDir(
+                    label=label,
+                    path=path,
+                    present=False,
+                    reason="это симлинк — он ведёт наружу каталога (ADR-005)",
+                )
+            )
+        elif not path.is_dir():
+            directories.append(
+                CensusDir(
+                    label=label,
+                    path=path,
+                    present=False,
+                    reason="каталога нет, или это не каталог, или нет права на чтение",
+                )
+            )
+        else:
+            directories.append(CensusDir(label=label, path=path, present=True, reason=""))
+    missing = [directory.label for directory in directories if not directory.present]
+    for directory in directories:
+        if not directory.present:
+            notes.append(f"{directory.label}: {directory.reason} — состав по нему не считается")
+
+    classes: list[ClassCount] = []
+    base = ClassCount(label=BASE_CLASS_FULL, stored=0, quota=keep, newest=None, oldest=None)
+    dump_orphans = dump_unknown = dump_links = 0
+    base_orphans = base_unknown = base_links = 0
+    boundary: str | None = None
+    boundary_alert: str | None = None
+    rollback_moment: datetime | None = None
+
+    if CARRIER_DUMPS not in missing:
+        try:
+            snapshot = scan_catalog(carrier_dir / CARRIER_DUMPS)
+        except (CatalogError, OSError) as error:
+            missing.append(CARRIER_DUMPS)
+            reason = error.detail if isinstance(error, CatalogError) else str(error)
+            notes.append(f"dumps: каталог не прочитан ({reason}) — состав по нему не считается")
+        else:
+            dump_orphans, dump_unknown, dump_links = (
+                len(snapshot.orphans),
+                len(snapshot.unknown),
+                len(snapshot.links),
+            )
+            for kind in KINDS:
+                same = tuple(entry for entry in snapshot.entries if entry.kind == kind)
+                classes.append(
+                    ClassCount(
+                        label=kind,
+                        stored=len(same),
+                        quota=KEEP_BY_KIND[kind],
+                        newest=same[0].when if same else None,
+                        oldest=same[-1].when if same else None,
+                    )
+                )
+            for orphan in snapshot.orphans:
+                notes.append(f"{orphan.name}: {orphan.why}")
+
+    if CARRIER_BASES not in missing:
+        try:
+            bases_snapshot = scan_bases(carrier_dir / CARRIER_BASES)
+        except (CatalogError, OSError) as error:
+            missing.append(CARRIER_BASES)
+            reason = error.detail if isinstance(error, CatalogError) else str(error)
+            notes.append(f"bases: каталог не прочитан ({reason}) — состав по нему не считается")
+        else:
+            base_orphans, base_unknown, base_links = (
+                len(bases_snapshot.orphans),
+                len(bases_snapshot.unknown),
+                len(bases_snapshot.links),
+            )
+            base = replace(
+                base,
+                stored=len(bases_snapshot.entries),
+                newest=bases_snapshot.entries[0].when if bases_snapshot.entries else None,
+                oldest=bases_snapshot.entries[-1].when if bases_snapshot.entries else None,
+            )
+            for orphan in bases_snapshot.orphans:
+                notes.append(f"{orphan.name}: {orphan.why}")
+            bounds = wal_boundary(carrier_dir / CARRIER_BASES, keep=keep)
+            boundary, boundary_alert = bounds.boundary, bounds.alert
+            kept_names = set(bounds.kept)
+            kept_entries = [entry for entry in bases_snapshot.entries if entry.name in kept_names]
+            rollback_moment = kept_entries[-1].when if kept_entries else None
+            for note in bounds.notes:
+                notes.append(note)
+
+    deficits: list[str] = []
+    over_quota: list[str] = []
+    empty_groups: list[str] = []
+    if CARRIER_DUMPS not in missing and not any(counter.stored for counter in classes):
+        empty_groups.append("дампов")
+    if CARRIER_BASES not in missing and base.stored == 0:
+        empty_groups.append("копий-основ")
+    for counter in classes:
+        if counter.stored < counter.quota:
+            deficits.append(
+                f"{counter.label}: лежит {counter.stored}, контракт требует {counter.quota}"
+            )
+        elif counter.stored > counter.quota:
+            over_quota.append(f"{counter.label}: {counter.stored} против {counter.quota}")
+    if CARRIER_BASES not in missing and base.stored > base.quota:
+        over_quota.append(f"основы: {base.stored} против {base.quota}")
+        notes.append(
+            "копий-основ сверх глубины: граница уборки WAL и глубина отката считаются по "
+            f"{base.quota} свежайшим, возраст остальных на глубину не влияет (`ADR-029` п. 28)"
+        )
+    if CARRIER_BASES not in missing and 0 < base.stored < base.quota:
+        deficits.append(f"основы: лежит {base.stored}, храним {base.quota}")
+    if CARRIER_DUMPS not in missing and dump_orphans:
+        deficits.append(f"дампы: копий без боковых файлов {dump_orphans}")
+    if CARRIER_BASES not in missing and base_orphans:
+        deficits.append(f"основы: копий без боковых файлов {base_orphans}")
+    if dump_unknown:
+        deficits.append(f"дампы: имён вне грамматики {dump_unknown}")
+    if base_unknown:
+        deficits.append(f"основы: имён вне грамматики {base_unknown}")
+    if dump_links:
+        deficits.append(f"дампы: симлинков {dump_links}")
+    if base_links:
+        deficits.append(f"основы: симлинков {base_links}")
+    if boundary is None and base.stored > 0:
+        deficits.append(f"граница WAL не вычисляется ({boundary_alert or 'BOUNDARY_UNKNOWN'})")
+    if over_quota:
+        notes.append(
+            "копий сверх контрактной глубины: ретенция не исполнялась или копии приносили вручную — "
+            "удаляет их только ретенция (`plan_retention`, `plan_base_retention`)"
+        )
+    if boundary is None and base.stored == 0 and CARRIER_BASES not in missing:
+        notes.append(
+            "копий-основ нет: нижняя граница архива WAL не вычисляется, уборка архива не удаляет "
+            "ни одного сегмента (`ADR-029` п. 23)"
+        )
+
+    if missing:
+        verdict = COPIES_UNMEASURED
+    elif empty_groups:
+        verdict = COPIES_MISSING
+    elif deficits:
+        verdict = COPIES_INCOMPLETE
+    else:
+        verdict = COPIES_OK
+
+    return CopyCensus(
+        carrier=carrier_dir,
+        now=moment,
+        directories=tuple(directories),
+        classes=tuple(classes),
+        base=base,
+        rollback_moment=rollback_moment,
+        dump_orphans=dump_orphans,
+        dump_unknown=dump_unknown,
+        dump_links=dump_links,
+        base_orphans=base_orphans,
+        base_unknown=base_unknown,
+        base_links=base_links,
+        boundary=boundary,
+        boundary_alert=boundary_alert,
+        verdict=verdict,
+        missing_dirs=tuple(missing),
+        empty_groups=tuple(empty_groups),
+        deficits=tuple(deficits),
+        over_quota=tuple(over_quota),
+        notes=tuple(notes),
+    )
+
+
 # ─── вывод ────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -1915,6 +2313,56 @@ def print_observation(observation: CarrierObservation, out: TextIO, prefix: str 
     print(f"{prefix}{observation.verdict_line}", file=out)
 
 
+def print_census(census: CopyCensus, out: TextIO, prefix: str = "") -> None:
+    """Печать состава копий: каталоги, счёт по классам, брак, граница WAL, замечания, вердикт.
+
+    Вердикт — последняя строка, как у наблюдения и плана уборки: «последняя строка вывода» и
+    `awk 'END {print}'` остаются способом достать вердикт, не разбирая таблицы. Поля разделены
+    табуляцией, пустое место — прочерк: пустое поле в машинном разборе неотличимо от нуля, а
+    «копий нет» и «копий ноль» — как раз тот случай, где ноль правдив, но не про то же.
+    """
+    for directory in census.directories:
+        state = "есть" if directory.present else f"нет ({directory.reason})"
+        print(
+            f"{prefix}копии\tкаталог\t{directory.label}\t{state}\t{directory.path}",
+            file=out,
+        )
+    for counter in census.classes:
+        age = "—" if counter.newest is None else _age_days(counter.newest, census.now)
+        print(
+            f"{prefix}копии\tдамп\t{counter.label}\tлежит={counter.stored}\t"
+            f"контракт={counter.quota}\t"
+            f"свежайшая={_label_of(counter.newest)}\tвозраст_сут={age}",
+            file=out,
+        )
+    rollback = "—" if census.rollback_days is None else census.rollback_days
+    oldest_age = "—" if census.base.oldest is None else _age_days(census.base.oldest, census.now)
+    print(
+        f"{prefix}копии\tоснова\t{census.base.label}\tлежит={census.base.stored}\t"
+        f"контракт={census.base.quota}\tсвежайшая={_label_of(census.base.newest)}\t"
+        f"старейшая={_label_of(census.base.oldest)}\tвозраст_старейшей_сут={oldest_age}",
+        file=out,
+    )
+    print(
+        f"{prefix}копии\tбрак\tдампы\tсироты={census.dump_orphans}\t"
+        f"чужих_имён={census.dump_unknown}\tсимлинков={census.dump_links}",
+        file=out,
+    )
+    print(
+        f"{prefix}копии\tбрак\tосновы\tсироты={census.base_orphans}\t"
+        f"чужих_имён={census.base_unknown}\tсимлинков={census.base_links}",
+        file=out,
+    )
+    print(
+        f"{prefix}копии\tграница\tWAL\t{census.boundary or '—'}\t{census.boundary_alert or '—'}\t"
+        f"глубина_отката_сут={rollback}",
+        file=out,
+    )
+    for note in census.notes:
+        print(f"{prefix}замечание: {note}", file=out)
+    print(f"{prefix}{census.verdict_line}", file=out)
+
+
 # ─── CLI ──────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -1956,6 +2404,7 @@ def build_parser() -> argparse.ArgumentParser:
             "base-retention",
             "base-boundary",
             "observe",
+            "copies",
         ),
         help="какую часть политики исполнить",
     )
@@ -1996,7 +2445,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--carrier-dir",
         type=Path,
-        help="корень носителя (`/var/backups/tbot`): наблюдение мерит dumps, bases и wal одним замером",
+        help="корень носителя (`/var/backups/tbot`): наблюдение мерит dumps, bases и wal одним "
+        "замером, сводка состава читает dumps и bases и смотрит наличие wal (`ADR-035`)",
     )
     parser.add_argument("--base-name", help="имя шифртекста копии-основы")
     parser.add_argument("--class", dest="base_class", help="подкласс копии-основы: full")
@@ -2345,6 +2795,21 @@ def run(args: argparse.Namespace) -> int:
         observation = observe_carrier(args.carrier_dir, cap_bytes=cap_bytes_from_args(args))
         print_observation(observation, sys.stdout)
         return EXIT_ALERT if observation.alert else EXIT_OK
+
+    if args.tool == "copies":
+        if args.carrier_dir is None:
+            raise CatalogError(
+                EXIT_USAGE,
+                "--tool copies требует --carrier-dir: состав копий читается по носителю целиком "
+                "(dumps + bases + wal), а не по одному каталогу",
+            )
+        # `--keep` здесь то же число, что у ретенции копий-основ и у границы WAL: сводка, которая
+        # считает по одному набору хранимых копий, а уборка архива — по другому, врала бы про
+        # глубину отката (`ADR-029` п. 28).
+        depth = BASE_KEEP_DEFAULT if args.keep is None else args.keep
+        census = copy_census(args.carrier_dir, keep=depth)
+        print_census(census, sys.stdout)
+        return EXIT_ALERT if census.alert else EXIT_OK
 
     # --tool retention
     if args.catalog is None:

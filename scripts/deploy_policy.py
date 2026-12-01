@@ -26,9 +26,14 @@
 3. Точки брокера (`BROKER_TLS_TARGETS`) — закрытый список адресов; он же у
    `scripts/prod_bootstrap_check.py`, иначе два гейта проверяют разное множество.
 4. Значения по умолчанию, которые иначе пришлось бы угадывать без `Settings`: каталог секретов
-   площадки и адрес SOCKS-входа туннеля. Их подлинность держат контрактные проверки из
-   `tests/contract/test_deploy_check_host_contract.py` — молча разойтись с
-   `packages/common/config.py` этим значениям не разрешено.
+   площадки, каталог носителя копий и адрес SOCKS-входа туннеля. Их подлинность держат контрактные
+   проверки из `tests/contract/test_deploy_check_host_contract.py` — молча разойтись с
+   `packages/common/config.py` (первые два — с `packages/common/config.py` и с хозяйскими скриптами
+   `deploy/backup/*.sh`) этим значениям не разрешено.
+5. Разбор состава копий (`evaluate_backup_copies`) — не своя политика каталога, а вызов
+   `scripts/backup_catalog.py`: счёт классов копий, глубина по контракту и нижняя граница архива WAL
+   живут в одном месте и у ретенции, и у уборки архива, и у сводки (`ADR-029` п. 28, `ADR-035`).
+   Здесь остаётся только уровень вердикта: что блокирует деплой, а что докладывает строкой.
 """
 
 from __future__ import annotations
@@ -36,7 +41,10 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
+
+import backup_catalog
 
 # Уровни вердикта: `fatal` блокирует вывод «готово», `warn` требует решения заказчика.
 FATAL = "fatal"
@@ -57,6 +65,11 @@ BROKER_TLS_TARGETS: tuple[tuple[str, int], ...] = (
 # Значения `packages/common/config.py`, повторённые здесь без pydantic. Совпадение держит
 # контракт; расхождение означало бы, что хозяйский гейт смотрит в другой каталог, чем приложение.
 PRODUCTION_SECRETS_DIR = Path("/etc/tbot/secrets")
+# Корень носителя копий (`TZ` §14.10, `ADR-002` п. 1). Это не значение настроек приложения: каталог
+# копий приложению не монтируется и не читается им вовсе (`ADR-005`, `ADR-026`). Путь задают
+# хозяйские скрипты `deploy/backup/*.sh` (`TBOT_BACKUP_DIR:=/var/backups/tbot`), и контракт
+# сверяет его с гейтом: иначе сводка докладывала бы о пустом каталоге там, где копии лежат.
+PRODUCTION_BACKUP_CARRIER_DIR = Path("/var/backups/tbot")
 DEFAULT_SOCKS_HOST = "127.0.0.1"
 DEFAULT_SOCKS_PORT = 10800
 
@@ -70,7 +83,7 @@ CONTOUR_NAMES: tuple[str, ...] = (CONTOUR_SANDBOX, CONTOUR_PAPER, CONTOUR_PRODUC
 
 @dataclass(frozen=True)
 class GateContext:
-    """Контекст, от которого зависят правила о секретах: контур и каталог файлов.
+    """Контекст, от которого зависят правила площадки: контур, каталог секретов, каталог копий.
 
     Поле `contour` — строка из `CONTOUR_NAMES`, а не член pydantic-перечисления: хозяйский вход не
     может его построить (нет `pydantic-settings`), и сравнивать «production» по смыслу нужно с
@@ -79,6 +92,7 @@ class GateContext:
 
     contour: str
     secrets_dir: Path = PRODUCTION_SECRETS_DIR
+    backup_carrier_dir: Path = PRODUCTION_BACKUP_CARRIER_DIR
 
     @property
     def production(self) -> bool:
@@ -234,13 +248,14 @@ def slot_foreign_names(slot: SecretSlot, context: GateContext) -> tuple[str, ...
 
 
 @dataclass(frozen=True)
-class SecretVerdict:
-    """Разбор слотов секретов без привязки к уровню вердикта: уровень решает вызывающий гейт.
+class GateVerdict:
+    """Разбор политики гейта без привязки к уровню вердикта: уровень решает вызывающий гейт.
 
     `failure_severity` используется при отказе, `note_severity` — когда проверка прошла, но
     её результат нельзя читать как «проверено»: пропуск из-за не-POSIX или песочца с фиктивными
     значениями. Поле нужно ровно для того, чтобы вызывающий код не решал на глаз, что именно
-    означает зелёную строку.
+    означает зелёную строку. Форма одна для секретов и для состава копий: две формы одного и того
+    же протокола расходятся при первой же правке (`ADR-031`).
     """
 
     ok: bool
@@ -324,11 +339,11 @@ def _catalog_problems(context: GateContext) -> list[str]:
     return problems
 
 
-def evaluate_secret_files(context: GateContext) -> SecretVerdict:
+def evaluate_secret_files(context: GateContext) -> GateVerdict:
     """Наличие, права и владелец файлов секретов; содержимое не выводится (REQ-sec-04)."""
     severity = context.failure_severity
     if os.name != "posix":
-        return SecretVerdict(
+        return GateVerdict(
             ok=True,
             detail="проверка прав доступна только на POSIX",
             failure_severity=severity,
@@ -336,7 +351,7 @@ def evaluate_secret_files(context: GateContext) -> SecretVerdict:
         )
     problems = _catalog_problems(context)
     if problems:
-        return SecretVerdict(ok=False, detail="; ".join(problems), failure_severity=severity)
+        return GateVerdict(ok=False, detail="; ".join(problems), failure_severity=severity)
     present: list[str] = []
     for slot in SECRET_SLOTS:
         for name in slot_names(slot, context):
@@ -347,7 +362,7 @@ def evaluate_secret_files(context: GateContext) -> SecretVerdict:
                 continue
             present.append(f"{name} ({size} байт)")
             break
-    return SecretVerdict(
+    return GateVerdict(
         ok=True,
         detail="права по ADR-005 (600 root:root для хостовых, 640 с группой читателя для "
         "монтируемых составу, у ключа копий — gid 999): " + ", ".join(present),
@@ -355,7 +370,7 @@ def evaluate_secret_files(context: GateContext) -> SecretVerdict:
     )
 
 
-def evaluate_secret_shapes(context: GateContext) -> SecretVerdict:
+def evaluate_secret_shapes(context: GateContext) -> GateVerdict:
     """Форма значений секретов — отдельно от наличия, прав и владельца.
 
     Проверка наличия этого не ловит: замер 2026-11-20 на площадке дал зелёный `--check` по
@@ -369,7 +384,7 @@ def evaluate_secret_shapes(context: GateContext) -> SecretVerdict:
         # В песочце значения фиктивные (`deploy/README.md §2`: `dev-not-a-real-token`), и форма
         # здесь не показательна. Для бумажного и боевого контуров значения настоящие, и именно
         # там не-форма означает «деплой встанет на месте» — см. замер 2026-11-20.
-        return SecretVerdict(
+        return GateVerdict(
             ok=True,
             detail="форма значений проверяется в бумажном и боевом контурах "
             "(песочца — фиктивные)",
@@ -398,20 +413,70 @@ def evaluate_secret_shapes(context: GateContext) -> SecretVerdict:
                 )
             break
     if problems:
-        return SecretVerdict(ok=False, detail="; ".join(problems), failure_severity=severity)
+        return GateVerdict(ok=False, detail="; ".join(problems), failure_severity=severity)
     if not ok_items:
         # Ни одного файла слота не прочитано: формы не проверялись. Зелёная пустая строка здесь
         # читалась бы как «значения подходят», тогда как причина обычно в другом каталоге
         # (`--secrets-dir`) или в отсутствии доступа без root.
-        return SecretVerdict(
+        return GateVerdict(
             ok=True,
             detail=f"в {context.secrets_dir} не прочитано ни одного файла слота — "
             "форма значений не проверялась (нужен root или другой --secrets-dir)",
             failure_severity=severity,
             note_severity=WARN,
         )
-    return SecretVerdict(
+    return GateVerdict(
         ok=True,
         detail="форма значений соответствует: " + ", ".join(ok_items),
         failure_severity=severity,
     )
+
+
+def evaluate_backup_copies(
+    context: GateContext,
+    carrier_dir: Path | None = None,
+    *,
+    now: datetime | None = None,
+) -> GateVerdict:
+    """Состав копий на носителе: что докладывает гейт и с каким уровнем (`ADR-035`).
+
+    Счёт по классам, контрактная глубина 3+2+3, глубина копий-основ и нижняя граница архива WAL
+    приходят из `scripts/backup_catalog.copy_census` — того же модуля, который даёт имена ретенции и
+    границу уборки архива (`ADR-029` п. 28). Здесь решается ровно одно: что из доклада блокирует
+    деплой.
+
+    Уровни:
+
+    * «носителя не видно» (нет корня или одного из трёх каталогов) — отказ той же строгости, что и
+      прочие приготовления машины: на бою блокирующий. Каталоги заводит хозяйский порядок
+      (`ADR-002` п. 1), и их пропажа — поломка площадки, а не вариант нормы;
+    * «копий одного из классов нет вовсе» и «состав неполон или с браком» — замечание, которое
+      ничего не блокирует. Сделать их блокирующими значило бы завести порога, которого в контракте
+      нет: расписание копий-основ заводит только заказчик (`ADR-003`), порога «копия устарела» не
+      задавано (`ADR-034`), а преддеплойный дамп по `TZ` §14.10 снимается самим порядком деплоя —
+      после гейта, а не до него. Доклад обязан быть строкой с машинным токеном, а не зелёной
+      пустотой: «копий нет» и «мы не смотрели» различимы, и обе фразы — не «готово».
+
+    Сводка не читает содержимое копий и не печатает значений: имена, счёт, метки времени из имён
+    (`ADR-029` п. 4) и манифесты копий-основ (`ADR-029` п. 26) — этого достаточно для состава.
+    """
+    carrier = carrier_dir or context.backup_carrier_dir
+    try:
+        census = backup_catalog.copy_census(carrier, now=now)
+    except backup_catalog.CatalogError as error:
+        # Несуществующий корень носителя — не «копий нет, всё хорошо», а «спрашивать не о чём»:
+        # тот же класс, из которого вырос `ARCHIVE_PARTIAL` (`ADR-034`).
+        return GateVerdict(
+            ok=False,
+            detail=f"носитель {carrier}: {error.detail} — состав копий не измерялся",
+            failure_severity=context.failure_severity,
+        )
+    if census.verdict == backup_catalog.COPIES_UNMEASURED:
+        return GateVerdict(
+            ok=False,
+            detail=census.verdict_line,
+            failure_severity=context.failure_severity,
+        )
+    if census.verdict in (backup_catalog.COPIES_MISSING, backup_catalog.COPIES_INCOMPLETE):
+        return GateVerdict(ok=False, detail=census.verdict_line, failure_severity=WARN)
+    return GateVerdict(ok=True, detail=census.verdict_line)

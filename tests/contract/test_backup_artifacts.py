@@ -668,3 +668,166 @@ def test_репетиция_дампа_в_ci_не_выдаётся_за_боев
             ), "репетиция на раннере обязана снимать только root-проверку"
     header = _script_text()
     assert "На площадке они не применяются" in header
+
+
+# ─── сводка состава копий: сколько копий какого класса и до какого момента WAL (`ADR-035`) ────
+
+
+_COPIES_MARKER = "состав копий: счёт по классам"
+
+
+def test_вердикты_состава_копий_замкнуты_и_раскладываются_в_набор_кодов() -> None:
+    """Четыре вердикта состава, и у каждого — свой код из замкнутого набора.
+
+    «Копий сколько контракт требует», «неполный набор», «класса нет вовсе» и «носитель не собран»
+    — четыре разных утверждения, и разложить их надо так же, как ярусы наблюдения (`ADR-034`):
+    `COPIES_OK` и `COPIES_INCOMPLETE` стоят прогону код 0, `COPIES_MISSING` и `COPIES_UNMEASURED`
+    — код 3. Пятый код сломал бы разбор прогона у оркестратора (`ADR-029` п. 8: `{0, 2, 3, 4}`,
+    `1` занят `scripts/audit_verify.py`), а «INCOMPLETE тоже 3» запретил бы неполный набор там,
+    где расписание ручное (`ADR-003`).
+    """
+    tokens = (
+        module.COPIES_OK,
+        module.COPIES_INCOMPLETE,
+        module.COPIES_MISSING,
+        module.COPIES_UNMEASURED,
+    )
+    assert len(set(tokens)) == 4, "вердикты состава копий не замкнуты"
+    assert set(module.COPIES_VERDICTS) == set(tokens), "кортеж вердиктов разошёлся с константами"
+    text = TOOL.read_text(encoding="utf-8")
+    for token in tokens:
+        assert f'Final = "{token}"' in text, f"вердикт {token} определён в тесте, а не в модуле"
+
+    start = text.index('if args.tool == "copies":')
+    end = text.index("# --tool retention", start)
+    branch = text[start:end]
+    assert (
+        "EXIT_ALERT if census.alert else EXIT_OK" in branch
+    ), "вердикты состава обязаны раскладываться ровно в два кода — 0 и 3"
+    assert "EXIT_UNEXPECTED" not in branch, "у сводки состава не появляется пятого кода возврата"
+    assert "--carrier-dir" in branch, (
+        "сводка обязана требовать корень носителя: спросить про половину носителя — значит"
+        "докладывать о ней как о целом (`ADR-034`, `ADR-035`)"
+    )
+
+
+def test_глубина_состава_копий_приходит_из_реестра_ретенции_а_не_из_сводки() -> None:
+    """Сводить счёт по классам обязано по тем же числам, по которым ретенция решает, что удалять.
+
+    Числа 3+2+3 даёт контракт (`TZ` §14.10, `ADR-002` п. 3), глубину копий-основ — решение среза
+    (`ADR-029` п. 26). Своя константа в сводке — это «ретенция оставила два файла, а доклад
+    требует три»: расхождение видно только по тому, что зелёная строка врёт о наборе.
+    """
+    assert module.KEEP_BY_KIND == {"daily": 3, "weekly": 2, "pre-deploy": 3}, (
+        "контрактная глубина дампов (`TZ` §14.10, `ADR-002` п. 3) изменена: сводка начнёт мерить "
+        "по новому числу, а приёмка — по старому"
+    )
+    assert module.BASE_KEEP_DEFAULT == 2, "глубина копий-основ (`ADR-029` п. 26) изменена"
+
+    text = TOOL.read_text(encoding="utf-8")
+    start = text.index("def copy_census(")
+    end = text.index("def print_census(", start)
+    census = text[start:end]
+    assert "KEEP_BY_KIND[" in census, "сводка считает счёт не по реестру глубины"
+    assert "BASE_KEEP_DEFAULT" in census, "сводка не знает глубину копий-основ"
+    assert "wal_boundary(" in census, (
+        "сводка пересчитывает нижнюю границу архива WAL сама: граница доклада и граница уборки "
+        "разойдутся (`ADR-029` п. 28)"
+    )
+    for literal in ("quota=3", "quota=2", "keep=2", "keep=3"):
+        assert literal not in census, f"в своде появилась собственная глубина: {literal}"
+
+
+def test_сводка_состава_копий_не_имеет_права_удалять() -> None:
+    """Доклад о копиях не имеет права становиться правилом удаления — ни одним способом.
+
+    Право удалять дают ретенции (`plan_retention`/`apply_plan` для дампов, `plan_base_retention`
+    для копий-основ) и уборка WAL (`ADR-029` п. 23). Сводка обязана остаться читаемой: та же
+    граница, что `ADR-034` провёл для наблюдения за потолком («мониторинг, а не правило
+    удаления»), иначе появляется второй, невидимый источник удалений, который к тому же запускается
+    из гейта перед деплоем.
+    """
+    text = TOOL.read_text(encoding="utf-8")
+    census_start = text.index("def copy_census(")
+    census_end = text.index("def print_census(", census_start)
+    source = text[census_start:census_end]
+    assert "def copy_census(" in source, "сводка не собрана отдельной функцией"
+    for forbidden in ("unlink(", "rmtree(", "apply_plan", "apply_base_plan"):
+        assert forbidden not in source, f"сводка состава получила право удалять: {forbidden}"
+    ci_text = CI_FILE.read_text(encoding="utf-8")
+    step_start = ci_text.index(_COPIES_MARKER)
+    step_body = ci_text[step_start : ci_text.index("      - name:", step_start)]
+    assert "find . -type f" in step_body, "шаг не снимает слепок содержимого носителя до проб"
+    assert (
+        "изменила содержимое носителя" in step_body
+    ), "шаг не сравнивает слепки: сводка могла бы начать удалять тихо"
+
+
+def test_job_compose_smoke_мерит_состав_копий_на_четырёх_вердиктах_и_сверяет_границу() -> None:
+    """CI обязан спросить сводку на всех четырёх вердиктах и сравнить её границу с уборкой WAL.
+
+    Проба на своей загрузки-заглушке знает грамматику, удобную пробе; на CI носитель строится
+    именами и манифестами самого инструмента, поэтому проверка держит и ярусы, и числа: счёт по
+    классам обязан совпасть с реестром ретенции, а граница — с границей, по которой `wal_catalog`
+    собирает план удаления. Отрицательные половины без этого неотличимы от `echo ok`
+    (урок прогона `46622066288`).
+    """
+    steps = [step for step in _ci_smoke_steps() if _COPIES_MARKER in str(step.get("name", ""))]
+    assert len(steps) == 1, "шаг сводки состава копий в job`е compose-smoke обязан быть ровно один"
+    script = str(steps[0]["run"])
+    for token in ("COPIES_OK", "COPIES_INCOMPLETE", "COPIES_MISSING", "COPIES_UNMEASURED"):
+        assert token in script, f"в шаге нет пробы вердикта {token}"
+    assert '"$rc" -eq 3' in script, "вердикты отказа проверяются кодом 3 (`ADR-029` п. 8)"
+    assert '"$rc" -eq 0' in script, "неполный набор обязан оставаться кодом 0 (`ADR-003`)"
+    assert 'cp -a "$carrier" "$carrier.damage"' in script, (
+        "негативные половины правят сам репетиционный носитель: позитивная половина "
+        "перестала бы что-либо значить"
+    )
+    assert 'probe "$carrier.damage"' in script, "негативные половины мерят испорченный носитель"
+    assert 'probe "$carrier"' in script, "позитивная половина мерит контрактный набор"
+    assert re.search(
+        r"carrier=/tmp/[a-z-]+", script
+    ), "носитель пробы обязан быть репетиционным каталогом, а не путём площадки"
+    assert (
+        "/var/backups/tbot" not in script
+    ), "проба состава копий не имеет права трогать носитель площадки (`ADR-029` п. 23)"
+    assert (
+        "bc.KEEP_BY_KIND" in script
+    ), "глубина дампов в репетиционном носителе переписана в workflow"
+    assert "bc.BASE_KEEP_DEFAULT" in script, "число копий-основ переписано в workflow"
+    assert "bc.BASE_META_KEYS" in script, "манифест копии-основы собран не набором поля инструмента"
+    assert (
+        '$1 == "граница" {print $2; exit}' in script
+    ), "граница уборки WAL не вынимается из вывода `wal_catalog`: сравнение границ пропало"
+    assert "wal_boundary" in script, "в шаге нет уборки WAL, чью границу сравнивать"
+    assert "$boundary" in script, "граница сводки не сравнивается с границей уборки WAL"
+    assert "no-such-dir" in script, "в шаге нет пробы несуществующего корня носителя"
+    assert (
+        '"$absent_rc" -eq 2' in script
+    ), "несуществующий корень обязан давать `EXIT_USAGE`, а не пустой зелёный ответ"
+    assert "snapshot_before" in script, "слепок носителя до проб не снят"
+    assert "snapshot_after" in script, "слепок носителя после проб не сравнён"
+
+
+def test_сводка_состава_копий_оформлена_adr_и_показана_в_ранбуке() -> None:
+    """Решение «кто докладывает состав» обязано быть оформлено и доступно оператору.
+
+    Остаток приёмки `T-702` формулировал пробел буквально: количество и состав копий обязан
+    докладывать вход, который видит носитель. Выбор входа (хозяйский гейт, а не процесс `jobs` и
+    не таблица) — решение заказчика; без ADR и раздела ранбука оно остаётся устной договорённостью,
+    а следующая сессия вернётся к таблице и к слоту Alembic `0008`.
+    """
+    adr = ROOT / "docs" / "adr" / "ADR-035-copy-composition-at-the-host-gate.md"
+    assert adr.is_file(), "выбор входа, докладывающего состав копий, не оформлено ADR"
+    text = adr.read_text(encoding="utf-8")
+    for marker in ("COPIES_OK", "COPIES_INCOMPLETE", "COPIES_MISSING", "COPIES_UNMEASURED"):
+        assert marker in text, f"в ADR нет вердикта {marker}"
+    for marker in ("ADR-029", "ADR-033", "ADR-034", "ADR-003", "ADR-005", "14.10"):
+        assert marker in text, f"в ADR нет ссылки на {marker}: границы решения не описаны"
+    assert "jobs" in text, "в ADR не разобрано, почему состав докладывает не процесс `jobs`"
+
+    runbook = (ROOT / "docs" / "runbook" / "backup-carrier-capacity.md").read_text(encoding="utf-8")
+    assert "--tool copies" in runbook, "ранбук не называет команду сводки состава"
+    assert "backup_copies" in runbook, "ранбук не называет строку хозяйского гейта"
+    assert "глубина отката" in runbook, "ранбук не объясняет, зачем нужен возраст копии-основы"
+    assert "не удаляет" in runbook, "ранбук не говорит, что сводка ничего не удаляет"

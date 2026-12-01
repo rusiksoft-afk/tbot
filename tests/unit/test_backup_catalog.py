@@ -1601,3 +1601,313 @@ def test_потолок_в_байтах_и_в_ГиБ_одна_величина()
     assert from_bytes == 1234, "байты старшие: репетиция политики задаётся именно ими"
     assert from_gib == 7 * 1024**3
     assert default == module.CAP_BYTES_DEFAULT
+
+
+# ─── состав копий: сколько копий какого класса и как глубоко можно откатиться (`ADR-035`) ─────
+#
+# Наблюдение (`ADR-034`) отвечает на вопрос «сколько места занято», сводка состава — на вопрос
+# «что именно там лежит»: счёт по классам против контрактной глубины 3+2+3, копии без боковых
+# файлов, имена вне грамматики, симлинки и нижняя граница архива WAL. Держится тестами:
+#
+# * вердикты замкнуты (`COPIES_OK` / `COPIES_INCOMPLETE` / `COPIES_MISSING` / `COPIES_UNMEASURED`)
+#   и раскладываются ровно в коды {0, 3} из общего набора {0, 2, 3, 4};
+# * глубина берётся из контрактных чисел (`KEEP_BY_KIND`, `BASE_KEEP_DEFAULT`), а глубина отката —
+#   из того же набора хранимых копий-основ, по которому считается граница уборки WAL
+#   (`wal_boundary`, `ADR-029` п. 28);
+# * порога возраста копий нет: возраст называется числом, но не оценивается (`ADR-003`, `ADR-034`);
+# * сводка ничего не удаляет, не пишет и не меняет план уборки WAL.
+
+CENSUS_NOW = datetime(2026, 12, 8, 12, 0, 0, tzinfo=UTC)
+
+
+def _census_carrier(
+    root: Path,
+    *,
+    kinds: dict[str, int] | None = None,
+    bases: int = 2,
+    skip: tuple[str, ...] = (),
+) -> Path:
+    """Собрать носитель как его заводит хозяйский порядок: `dumps`, `bases`, `wal`, целые тройки.
+
+    Дампы — ноябрьские метки, копии-основы — декабрьские (`_catalog_with_trio` и `_base_trio`);
+    `CENSUS_NOW` — 8 декабря, поэтому возраст читается из имён предсказуемо.
+    """
+    for label in module.CARRIER_DIRS:
+        (root / label).mkdir(parents=True, exist_ok=True)
+    spec: dict[str, int] = {"daily": 3, "weekly": 2, "pre-deploy": 3} if kinds is None else kinds
+    for kind, count in spec.items():
+        for index in range(1, count + 1):
+            _catalog_with_trio(root / "dumps", kind, index)
+    for index in range(1, bases + 1):
+        _base_trio(root / "bases", index, _segment(0x100 * index), _segment(0x900))
+    (root / "wal" / f"{_segment(0x100)}.gpg").write_bytes(b"w" * 8)
+    for label in skip:
+        shutil.rmtree(root / label)
+    return root
+
+
+def _census_tree(root: Path) -> list[tuple[str, int]]:
+    """Снимок содержимого носителя: имена и размеры — для проверки «сводка ничего не трогает»."""
+    return sorted((str(path.relative_to(root)), path.stat().st_size) for path in root.rglob("*"))
+
+
+def test_сводка_состава_видит_все_классы_глубину_и_границу_WAL(tmp_path: Path) -> None:
+    """Полный контрактный набор — это `COPIES_OK`, и в нём посчитаны все три класса дампов.
+
+    Счёт идёт против контрактной глубины (`TZ` §14.10, `ADR-002` п. 3 — 3+2+3), а не против того,
+    что удобно напечатать: «копий много» и «копий сколько контракт требует» — разные утверждения.
+    """
+    carrier = _census_carrier(tmp_path)
+    census = module.copy_census(carrier, now=CENSUS_NOW)
+    assert census.verdict == module.COPIES_OK
+    assert [(item.label, item.stored, item.quota) for item in census.classes] == [
+        ("daily", 3, 3),
+        ("weekly", 2, 2),
+        ("pre-deploy", 3, 3),
+    ]
+    assert (census.base.stored, census.base.quota) == (2, module.BASE_KEEP_DEFAULT)
+    assert census.dump_orphans == 0
+    assert census.base_orphans == 0
+    assert census.deficits == ()
+    # Граница — самый ранний `start_wal_file` из оставляемых копий (`ADR-029` п. 28).
+    assert census.boundary == _segment(0x100)
+    assert census.boundary_alert is None
+
+
+def test_сводка_не_выдумывает_порог_возраста_копий(tmp_path: Path) -> None:
+    """Копия месячной давности — тот же `COPIES_OK`: возраст называется, но не оценивается.
+
+    Порога «копия устарела» в контракте нет: расписание копий-основ заводит только заказчик
+    (`ADR-003`), и число без расписания было бы числом из воздуха (`ADR-034`). Сводка обязана
+    назвать возраст так же, как называет счёт, — иначе зелёная строка скрывала бы глубину отката.
+    """
+    carrier = _census_carrier(tmp_path)
+    census = module.copy_census(carrier, now=datetime(2027, 6, 1, tzinfo=UTC))
+    assert census.verdict == module.COPIES_OK
+    days = census.rollback_days
+    assert days is not None
+    assert days > 150
+    assert census.deficits == ()
+
+
+def test_глубина_отката_считается_по_оставленным_копиям_а_не_по_самой_старой(
+    tmp_path: Path,
+) -> None:
+    """Старейшая лежащая копия и копия, определяющая глубину отката, — разные числа.
+
+    Третья, самая старая копия-основа сверх глубины ретенции: WAL под неё уже может быть убран,
+    потому что граница уборки считается по свежайшим `BASE_KEEP_DEFAULT` копиям (`ADR-029` п. 28).
+    Назвать глубину по копии, которую ретенция вырезает, — значит пообещать восстановление,
+    которого нет.
+    """
+    carrier = _census_carrier(tmp_path, bases=3)
+    census = module.copy_census(carrier, now=CENSUS_NOW)
+    assert census.base.stored == 3
+    oldest = census.base.oldest
+    assert oldest is not None
+    assert oldest.month == 12
+    boundary_copy = census.rollback_moment
+    assert boundary_copy is not None
+    assert boundary_copy.day == 2
+    assert census.boundary == _segment(0x200), "граница по двум оставляемым копиям"
+    assert census.rollback_days == 6  # 2 декабря 03:00 → 8 декабря 12:00
+    assert f"основы: 3 против {module.BASE_KEEP_DEFAULT}" in census.over_quota
+    assert census.verdict == module.COPIES_OK, "сверх глубины — это не недобор"
+
+
+def test_граница_WAL_сводки_и_граница_уборки_спрашивают_одно_число(tmp_path: Path) -> None:
+    """`keep` сводки — то же число, что у `wal_boundary`: две границы на один каталог невозможны.
+
+    Проверка сверяет результат с прямым вызовом `wal_boundary` — сводка обязана спрашивать его, а
+    не пересчитывать границы по-своему (`ADR-029` п. 28).
+    """
+    carrier = _census_carrier(tmp_path, bases=3)
+    for keep in (1, 2, 3):
+        census = module.copy_census(carrier, keep=keep, now=CENSUS_NOW)
+        expected = module.wal_boundary(carrier / "bases", keep=keep)
+        assert census.boundary == expected.boundary, f"keep={keep}"
+
+
+def test_класс_ниже_контрактной_глубины_это_INCOMPLETE(tmp_path: Path) -> None:
+    """Нет ни одной еженедельной копии — вердикт другой, и назван именно класс.
+
+    Ручная схема (`ADR-003`) делает недобор обычным состоянием площадки, поэтому он — замечание,
+    а не отказ прогона (код 0): блокировать его значило бы запретить деплой на машине, где
+    расписание не заведено. Но и зелёной строки быть не должно.
+    """
+    carrier = _census_carrier(tmp_path, kinds={"daily": 3, "weekly": 0, "pre-deploy": 3})
+    census = module.copy_census(carrier, now=CENSUS_NOW)
+    assert census.verdict == module.COPIES_INCOMPLETE
+    assert census.alert is False, "неполный состав не стоит прогону кода 3"
+    assert any("weekly: лежит 0" in note for note in census.deficits)
+    assert census.empty_groups == ()
+
+
+def test_копий_класса_нет_вовсе_это_отдельный_вердикт_с_кодом_3(tmp_path: Path) -> None:
+    """«Ни одной копии класса» — не «мало»: восстанавливать нечем, и это код 3.
+
+    Пустой каталог дампов и пустой каталог копий-основ названы отдельно от `COPIES_INCOMPLETE`,
+    потому что цена у них разная: без копии-основы нет глубокой точки восстановления и граница WAL
+    не вычисляется вовсе (`ADR-029` п. 23).
+    """
+    no_bases = module.copy_census(_census_carrier(tmp_path, bases=0), now=CENSUS_NOW)
+    assert no_bases.verdict == module.COPIES_MISSING
+    assert no_bases.alert is True
+    assert no_bases.boundary is None
+    assert no_bases.boundary_alert == "NO_BASE_COPY"
+    assert "копий-основ" in no_bases.empty_groups
+
+    other = _census_carrier(tmp_path)
+    for path in list((other / "dumps").glob("*")):
+        path.unlink()
+    no_dumps = module.copy_census(other, now=CENSUS_NOW)
+    assert no_dumps.verdict == module.COPIES_MISSING
+    assert "дампов" in no_dumps.empty_groups
+
+
+def test_не_хватает_каталога_носителя_вердикт_UNMEASURED(tmp_path: Path) -> None:
+    """Одного из трёх каталогов нет — вердикта о составе нет, даже если остальные посчитаны.
+
+    Тот же приём, что у `ARCHIVE_PARTIAL` (`ADR-034`): «носитель собран не до конца» и «копий нет»
+    различимы, а зелёный ответ о части носителя неотличим от зелёного ответа о носителе. Числа по
+    видимым каталогам всё равно печатаются — оператору нужно и это.
+    """
+    carrier = _census_carrier(tmp_path, skip=("wal",))
+    census = module.copy_census(carrier, now=CENSUS_NOW)
+    assert census.verdict == module.COPIES_UNMEASURED
+    assert census.alert is True
+    assert census.missing_dirs == ("wal",)
+    assert census.dump_orphans == 0
+    assert any(item.label == "daily" for item in census.classes)
+
+
+def test_несуществующий_корень_носителя_это_код_2(tmp_path: Path) -> None:
+    """Корня носителя нет — отказ по аргументам (`EXIT_USAGE`), а не «пустой каталог, всё хорошо»."""
+    with pytest.raises(module.CatalogError) as caught:
+        module.copy_census(tmp_path / "нет-такого", now=CENSUS_NOW)
+    assert caught.value.code == module.EXIT_USAGE
+
+
+def test_копия_без_бокового_файла_считается_браком_a_не_копией(tmp_path: Path) -> None:
+    """Дамп без `.sha256` — копия, которую нельзя проверить: состав обязан это показать.
+
+    «Копия лежит» и «копия годится» — разные утверждения (`ADR-029` п. 12): счёт файлов без
+    боковых файлов показал бы три ежедневные копии там, где проверяемой копия не является.
+    """
+    carrier = _census_carrier(tmp_path)
+    (carrier / "dumps" / "tbot-20261101T030000Z-daily.dump.sha256").unlink()
+    census = module.copy_census(carrier, now=CENSUS_NOW)
+    assert census.verdict == module.COPIES_INCOMPLETE
+    assert census.dump_orphans == 1
+    assert any("без боковых файлов 1" in note for note in census.deficits)
+    assert census.alert is False
+
+
+def test_чужие_имена_и_симлинки_видны_в_составе(tmp_path: Path) -> None:
+    """Имя вне грамматики и симлинк не становятся копиями, но портят вердикт.
+
+    Ровно те же границы, что у ретенции: чужое имя не удаляется, симлинк не удаляется и не
+    читается (`ADR-005`). Сводка, которая их не видит, доложила бы о наборе, которого нет.
+    """
+    carrier = _census_carrier(tmp_path)
+    (carrier / "dumps" / "ручная-выгрузка.tar.gz.gpg").write_bytes(b"y" * 7)
+    census = module.copy_census(carrier, now=CENSUS_NOW)
+    assert census.verdict == module.COPIES_INCOMPLETE
+    assert census.dump_unknown == 1
+    assert any("имён вне грамматики 1" in note for note in census.deficits)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="симлинк без прав разработчика — только POSIX")
+def test_симлинк_в_каталоге_копий_не_копия_и_не_удаляется(tmp_path: Path) -> None:
+    outside = tmp_path / "вне-носителя.bin"
+    outside.write_bytes(b"x" * 4096)
+    carrier = _census_carrier(tmp_path)
+    (carrier / "bases" / "подделка.base.tar.gpg").symlink_to(outside)
+    census = module.copy_census(carrier, now=CENSUS_NOW)
+    assert census.base_links == 1
+    assert census.verdict == module.COPIES_INCOMPLETE
+    assert outside.exists(), "сводка не имеет права трогать цель симлинка"
+
+
+def test_сводка_ничего_не_удаляет_и_не_меняет_план_уборки_WAL(tmp_path: Path) -> None:
+    """Главная граница: сводка — доклад, а не правило удаления (`ADR-029` п. 23, `ADR-034`).
+
+    Снимок дерева до и после обязан совпасть, а граница, которую сводка называет, — совпасть с
+    границей, по которой уборка архива собирает план. Расхождение выглядело бы так: сводка
+    показывает одно, удаление вырезает по другому.
+    """
+    carrier = _census_carrier(tmp_path, bases=3)
+    before = _census_tree(carrier)
+    census = module.copy_census(carrier, now=CENSUS_NOW)
+    assert _census_tree(carrier) == before, "сводка изменила содержимое носителя"
+    assert census.boundary == module.wal_boundary(carrier / "bases", keep=2).boundary
+    plan = module.plan_base_retention(module.scan_bases(carrier / "bases"), keep=2)
+    assert len(plan.remove) == 1, "ретенция по-прежнему решает сама, сколько убрать"
+    assert module.apply_base_plan(plan) > 0, "право удалять осталось у ретенции копий-основ"
+
+
+def test_возраст_копии_в_сводке_читается_из_имени_а_не_из_mtime(tmp_path: Path) -> None:
+    """`mtime` правится любой копировальной командой: возраст — по метке в имени (`ADR-029` п. 4)."""
+    carrier = _census_carrier(tmp_path)
+    old = datetime(2020, 1, 1, tzinfo=UTC).timestamp()
+    for path in (carrier / "bases").iterdir():
+        os.utime(path, (old, old))
+    census = module.copy_census(carrier, now=CENSUS_NOW)
+    assert census.rollback_days == 7, "глубина отката помечена mtime"
+    assert census.classes[0].newest is not None
+
+
+@pytest.mark.parametrize(
+    ("verdict", "expected_code"),
+    [("COPIES_OK", 0), ("COPIES_INCOMPLETE", 0), ("COPIES_MISSING", 3), ("COPIES_UNMEASURED", 3)],
+)
+def test_сводка_через_cli_отдаёт_код_вердикта_в_замкнутом_наборе(
+    tmp_path: Path, verdict: str, expected_code: int, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Своя точка вызова (`--tool copies`) обязана укладываться в {0, 2, 3, 4} (`ADR-029` п. 8)."""
+    carrier = _census_carrier(tmp_path)
+    if verdict == "COPIES_INCOMPLETE":
+        for path in list((carrier / "dumps").glob("*weekly*")):
+            path.unlink()
+    elif verdict == "COPIES_MISSING":
+        for path in list((carrier / "bases").glob("*")):
+            path.unlink()
+    elif verdict == "COPIES_UNMEASURED":
+        shutil.rmtree(carrier / "wal")
+    code = module.main(["--tool", "copies", "--carrier-dir", str(carrier)])
+    assert code == expected_code
+    last = capsys.readouterr().out.strip().splitlines()[-1]
+    assert last.startswith(f"вердикт {verdict}"), last
+
+
+def test_сводка_печатается_машинными_строками_и_вердиктом_в_конце(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Поля разделены табуляцией, пустое место — прочерк, вердикт — последняя строка вывода.
+
+    Проба достает вердикт так же, как у наблюдения и у планов (`awk 'END {print}'`), а пустое поле
+    в машинном разборе неотличимо от нуля — «копий нет» и «копий ноль» должны различаться.
+    """
+    carrier = _census_carrier(tmp_path, kinds={"daily": 3, "weekly": 0, "pre-deploy": 3})
+    code = module.main(["--tool", "copies", "--carrier-dir", str(carrier)])
+    printed = capsys.readouterr().out
+    assert code == module.EXIT_OK
+    lines = printed.strip().splitlines()
+    assert lines[-1].startswith("вердикт COPIES_INCOMPLETE")
+    kinds_printed = [line.split("\t")[2] for line in lines if line.startswith("копии\tдамп")]
+    assert kinds_printed == ["daily", "weekly", "pre-deploy"]
+    assert "свежайшая=—" in printed, "у отсутствующего класса нет метки — прочерк, а не ноль"
+    assert len([line for line in lines if line.startswith("копии\tкаталог")]) == 3
+
+
+def test_сводка_без_carrier_dir_это_ошибка_использования() -> None:
+    """Состав читается по носителю целиком: каталог дампов отдельно — половина ответа."""
+    assert module.main(["--tool", "copies"]) == module.EXIT_USAGE
+
+
+def test_кривая_глубина_копий_основ_отказывается_до_чтения_каталога(tmp_path: Path) -> None:
+    """`--keep 0` — отказ, а не «оставить ноль копий и доложить порядок»."""
+    carrier = _census_carrier(tmp_path)
+    with pytest.raises(module.CatalogError) as caught:
+        module.copy_census(carrier, keep=0, now=CENSUS_NOW)
+    assert caught.value.code == module.EXIT_USAGE

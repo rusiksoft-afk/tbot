@@ -13,12 +13,14 @@ from __future__ import annotations
 import json
 import os
 import socket
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from tests.paths import load_script
 
+backup_catalog = load_script("backup_catalog")
 deploy_check_host = load_script("deploy_check_host")
 deploy_policy = load_script("deploy_policy")
 
@@ -112,7 +114,10 @@ def test_список_вне_зоны_покрывает_известные_ра
     """Ни один из этих разрывов не закрыт хозяйским прогоном — и вывод обязан это говорить.
 
     `secret_readability_in_container` закрывает проба job'а `compose-smoke` (`ADR-032`),
-    `perimeter_certificate` — отдельная задача `T-716`, `kek_file` не сверяет ни один гейт.
+    `perimeter_certificate` — отдельная задача `T-716`, `kek_file` не сверяет ни один гейт,
+    `copy_schedule` — не закрыто по решению контракта: планировщик копий-основ заводит только
+    заказчик (`ADR-003`), порога «копия устарела» не задавано (`ADR-034`), поэтому строка
+    `backup_copies` называет возраст числом, но на возраст не жалуется (`ADR-035`).
     """
     names = {name for name, _reason in deploy_check_host.OUT_OF_SCOPE}
     assert names == {
@@ -122,6 +127,7 @@ def test_список_вне_зоны_покрывает_известные_ра
         "ca_root_expiry",
         "perimeter_certificate",
         "container_states",
+        "copy_schedule",
     }
     for _name, reason in deploy_check_host.OUT_OF_SCOPE:
         assert reason.strip(), "список вне зоны не вправе быть пустыми ярлыками"
@@ -296,6 +302,7 @@ def test_вывод_json_содержит_имя_гейта_контур_и_сп
         "clock_offset",
         "resources",
         "database",
+        "backup_copies",
     } <= names
     assert {item["name"] for item in payload["out_of_scope"]} == {
         name for name, _reason in deploy_check_host.OUT_OF_SCOPE
@@ -344,3 +351,202 @@ def test_смещение_часов_без_снимка_это_замечани
     assert line["ok"] is True
     assert line["severity"] == "warn"
     assert "chronyc tracking" in line["detail"]
+
+
+# ─── строка `backup_copies`: состав копий докладывает вход, который видит носитель (`ADR-035`) ─
+#
+# Причина, по которой эти тесты вообще нужны: глубина отката равна возрасту старейшей копии-основы
+# (`ADR-029` п. 35), копии и ретенция ручные (`ADR-003`), а процесса `jobs` на носителе быть не
+# может (нет права читать каталог копий — `TZ` §14.10, `ADR-005`). Значит остаётся хозяйский вход,
+# и у него проверяются три вещи: уровень вердикта по контуру, неразличимость «не мерили» и «копий
+# нет», и то, что у строки нет способа пропуская.
+
+CARRIER_MOMENT = datetime(2026, 12, 8, 12, 0, 0, tzinfo=UTC)
+
+
+def _carrier(
+    root: Path,
+    *,
+    kinds: dict[str, int] | None = None,
+    bases: int | None = None,
+    skip: tuple[str, ...] = (),
+) -> Path:
+    """Собрать носитель так, как его заводит хозяйственный порядок (`ADR-002` п. 1).
+
+    Имена и манифесты строятся функциями самого `scripts/backup_catalog.py`: тест, собранный
+    собственными литералами имён, проверял бы удобную ему грамматику, а не ту, что даёт
+    инструментарий целости (`ADR-029` п. 26).
+    """
+    depth = dict(backup_catalog.KEEP_BY_KIND) if kinds is None else kinds
+    keep = backup_catalog.BASE_KEEP_DEFAULT if bases is None else bases
+    for label in backup_catalog.CARRIER_DIRS:
+        if label in skip:
+            continue
+        (root / label).mkdir(parents=True, exist_ok=True)
+    for kind, count in depth.items():
+        for age in range(count):
+            name = backup_catalog.new_name(kind, CARRIER_MOMENT - timedelta(days=age + 1))
+            (root / "dumps" / name.dump_file).write_bytes(b"c" * 32)
+            (root / "dumps" / name.sha_file).write_text(
+                f"{'0' * 64}  *{name.dump_file}\n", encoding="utf-8"
+            )
+            (root / "dumps" / name.meta_file).write_text('{"meta_version": 1}\n', encoding="utf-8")
+    for age in range(keep):
+        name = backup_catalog.BaseName.new(CARRIER_MOMENT - timedelta(days=age + 1))
+        cipher = root / "bases" / name.base_file
+        cipher.write_bytes(b"b" * 32)
+        (root / "bases" / name.sha_file).write_text(
+            f"{backup_catalog.sha256_of_file(cipher)}  *{name.base_file}\n", encoding="utf-8"
+        )
+        meta: dict[str, object] = dict.fromkeys(backup_catalog.BASE_META_KEYS, 1)
+        meta["meta_version"] = backup_catalog.META_VERSION
+        meta["base_file"] = name.base_file
+        meta["cipher_sha256"] = backup_catalog.sha256_of_file(cipher)
+        meta["plain_sha256"] = "0" * 64
+        meta["start_wal_file"] = f"{0x100 * (keep - age):024X}"
+        meta["stop_wal_file"] = f"{0x900:024X}"
+        backup_catalog.write_meta(
+            root / "bases" / name.meta_file, meta, backup_catalog.BASE_META_KEYS
+        )
+    if "wal" not in skip:
+        (root / "wal" / f"{0x100:024X}.gpg").write_bytes(b"w" * 16)
+    return root
+
+
+def _copies_context(carrier: Path, contour: str = "production") -> object:
+    return deploy_policy.GateContext(
+        contour=contour, secrets_dir=carrier.parent / "secrets", backup_carrier_dir=carrier
+    )
+
+
+def test_контрактный_набор_копий_принимается_и_называет_границу_и_глубину(tmp_path: Path) -> None:
+    """Зелёная строка обязана быть читаемой: счёт, граница архива WAL и глубина отката.
+
+    Строка «COPIES_OK» без чисел не отличалась бы от строки «копий ровно столько, сколько надо»,
+    сказанной вслепую. Глубина отката — то, ради чего строка заведена: восстанавливать можно
+    только до самой старшей копии-основы, которую оставляет ретенция.
+    """
+    carrier = _carrier(tmp_path / "carrier")
+    result = deploy_check_host.check_backup_copies(_copies_context(carrier))
+    assert result.name == "backup_copies"
+    assert result.ok is True
+    assert "COPIES_OK" in result.detail
+    assert "глубина отката" in result.detail
+    assert "000000000000000000000100" in result.detail, "нижняя граница архива WAL не названа"
+
+
+def test_неполный_набор_копий_это_замечание_на_боевом_контуре(tmp_path: Path) -> None:
+    """Нет еженедельных копий — вердикт отдельный, и на бою он не блокирует.
+
+    Расписание копий заводит только заказчик (`ADR-003`), а преддеплойный дамп снимается порядком
+    деплоя после гейта (`TZ` §14.10): блокирующий отказ означал бы, что гейт требует порога,
+    которого в контракте нет. При этом молчать он не вправе.
+    """
+    carrier = _carrier(tmp_path / "carrier", kinds={"daily": 3, "weekly": 0, "pre-deploy": 3})
+    result = deploy_check_host.check_backup_copies(_copies_context(carrier))
+    assert result.ok is False
+    assert result.severity == deploy_check_host.WARN
+    assert "COPIES_INCOMPLETE" in result.detail
+    assert "weekly" in result.detail, "не назван именно недостающий класс"
+
+
+def test_разобранный_носитель_блокирует_и_называет_что_пропало(tmp_path: Path) -> None:
+    """Каталога `wal` нет — это поломка площадки, а не вариант состава копий.
+
+    Три каталога заводит хозяйственный порядок (`ADR-002` п. 1), поэтому их отсутствие — отказ
+    боевого контура. Причина обязана называть имя каталога: «сводка не собралась» без имени
+    отправляет оператора искать не там.
+    """
+    carrier = _carrier(tmp_path / "carrier", skip=("wal",))
+    result = deploy_check_host.check_backup_copies(_copies_context(carrier))
+    assert result.ok is False
+    assert result.severity == deploy_check_host.FATAL
+    assert "COPIES_UNMEASURED" in result.detail
+    assert "wal" in result.detail
+
+
+def test_носителя_нет_вовсе_и_это_отказ_а_не_пустой_список(tmp_path: Path) -> None:
+    """Пути нет — строка обязана сказать, что состав не измерялся.
+
+    Молчаливая зелёная строка на несуществующем пути была бы тем же дефектом, что «проверено всё»
+    при непроверяемой проверке: отличить «копий нет» от «смотреть некуда» можно только словами.
+    """
+    missing = tmp_path / "нет-такого-носителя"
+    result = deploy_check_host.check_backup_copies(_copies_context(missing))
+    assert result.ok is False
+    assert result.severity == deploy_check_host.FATAL
+    assert "не измерялся" in result.detail
+
+
+def test_вне_боя_отказ_носителя_становится_замечанием(tmp_path: Path) -> None:
+    """Строгость берётся из контура, а не из строки: на dev-машине носителя нет по определению.
+
+    Иначе хозяйский вход в песочце краснел бы по причине, которая к площадке отношения не имеет,
+    и оператор перестал бы отличать «здесь носителя не бывает» от «на площадке копии пропали».
+    """
+    carrier = _carrier(tmp_path / "carrier", skip=("wal",))
+    result = deploy_check_host.check_backup_copies(_copies_context(carrier, contour="sandbox"))
+    assert result.ok is False
+    assert result.severity == deploy_check_host.WARN
+    assert "COPIES_UNMEASURED" in result.detail
+
+
+def test_строка_состава_копий_есть_даже_при_двух_пропусках(
+    capsys: pytest.CaptureFixture[str], secrets_dir: Path, tmp_path: Path
+) -> None:
+    """У строки нет пропуска: живые точки брокера и SOCKS пропускаемы, а носитель — нет.
+
+    Оба пропуска существуют ровно для того, чтобы вход исполнялся там, где этих служб нет. Состав
+    копий читается файловой системой: сослаться на «службы недоступны» для него нельзя, и
+    disappearance строки из вывода неотличима от «копий нет».
+    """
+    carrier = _carrier(tmp_path / "carrier")
+    deploy_check_host.main(
+        [
+            "--json",
+            "--skip-broker",
+            "--skip-telegram",
+            "--contour",
+            "sandbox",
+            "--secrets-dir",
+            str(secrets_dir),
+            "--carrier-dir",
+            str(carrier),
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    rows = {item["name"]: item for item in payload["checks"]}
+    assert "backup_copies" in rows, "строка пропала из вывода при пропусках"
+    assert rows["backup_copies"]["ok"] is True
+    assert rows["backup_copies"]["severity"] == deploy_check_host.FATAL
+
+
+def test_без_carrier_dir_гейт_мерит_путь_политики(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """На площадке каталог не передают: значение по умолчанию обязано быть путём политики.
+
+    Ровно тот класс ошибки, что с каталогом секретов и портом SOCKS (`ADR-033`): путь, повторённый
+    без привязки к оригиналу, расходится с хозяйскими скриптами, и гейт начинает мерить пустоту,
+    докладывая о ней как о составе копий. Проверка подменяет саму константу политики — так
+    видно, что у входа нет собственного литерала пути.
+    """
+    carrier = _carrier(tmp_path / "carrier")
+    monkeypatch.setattr(deploy_policy, "PRODUCTION_BACKUP_CARRIER_DIR", carrier)
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    deploy_check_host.main(
+        [
+            "--json",
+            "--skip-broker",
+            "--skip-telegram",
+            "--contour",
+            "sandbox",
+            "--secrets-dir",
+            str(secrets),
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    row = {item["name"]: item for item in payload["checks"]}["backup_copies"]
+    assert row["ok"] is True, f"носитель политики не измерен: {row['detail'][:200]}"
+    assert "COPIES_OK" in row["detail"]

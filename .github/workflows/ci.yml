@@ -1801,6 +1801,184 @@ jobs:
           esac
           [ "$wal_with" = "$wal_without" ] || { echo "порог носителя изменил код уборки WAL: $wal_with против $wal_without"; exit 1; }
           echo "порог носителя: ARCHIVE_OK, ARCHIVE_WARN, ARCHIVE_CRITICAL, ARCHIVE_PARTIAL сверены; код уборки WAL от порога независим"
+      # Состав копий на носителе (TZ §14.10, ADR-002 п. 3, ADR-029 пп. 23 и 28, ADR-035, T-702).
+      # Отдельная проба, а не часть шага про порог: порог отвечает на вопрос «сколько места», эта
+      # проба — на вопрос «что лежит и до какого момента WAL хватает архива». Репетиционный
+      # носитель строится именами и манифестами самого инструмента: проба, собранная собственными
+      # литералами имён, проверяла бы удобную ей грамматику (урок `ADR-034` про снимок каталога).
+      # Отрицательные половины обязательны: INCOMPLETE обязан оставаться кодом 0 (иначе неполный
+      # набор при ручном расписании красил бы деплой, а порога возраста в контракте нет), а
+      # MISSING и UNMEASURED — кодом 3 (иначе «копий нет» и «носитель не собран» неотличимы от
+      # «копий ровно столько, сколько надо»). Содержимое носителя проба не меняет.
+      - name: 'состав копий: счёт по классам, глубина отката, граница WAL и три яруса вердиктов (TZ §14.10, ADR-002 п. 3, ADR-029 пп. 23 и 28, ADR-035, T-702)'
+        run: |
+          set -euo pipefail
+          carrier=/tmp/tbot-copies-census
+          rm -rf "$carrier" "$carrier.damage"
+          mkdir -p "$carrier"
+          python3 - "$carrier" <<'PYCARRIER'
+          """Репетиционный носитель: контрактный набор копий, имена и манифесты — у самого инструмента."""
+          import hashlib
+          import importlib.util
+          import sys
+          from datetime import UTC, datetime, timedelta
+          from pathlib import Path
+
+          spec = importlib.util.spec_from_file_location("bc", "scripts/backup_catalog.py")
+          assert spec and spec.loader
+          bc = importlib.util.module_from_spec(spec)
+          sys.modules["bc"] = bc
+          spec.loader.exec_module(bc)
+
+          root = Path(sys.argv[1])
+          for label in bc.CARRIER_DIRS:
+              root.joinpath(label).mkdir(parents=True, exist_ok=True)
+          moment = datetime.now(UTC)
+
+
+          def sides(catalog: Path, cipher: str, sha: str, payload: bytes) -> None:
+              catalog.joinpath(cipher).write_bytes(payload)
+              digest = bc.sha256_of_file(catalog.joinpath(cipher))
+              catalog.joinpath(sha).write_text(f"{digest}  *{cipher}\n", encoding="utf-8")
+
+
+          for kind, depth in bc.KEEP_BY_KIND.items():
+              for age in range(depth):
+                  name = bc.new_name(kind, moment - timedelta(days=age + 1))
+                  sides(root / "dumps", name.dump_file, name.sha_file, b"cipher" * 512)
+                  root.joinpath("dumps", name.meta_file).write_text(
+                      '{"meta_version": 1}\n', encoding="utf-8"
+                  )
+          for age in range(bc.BASE_KEEP_DEFAULT):
+              name = bc.BaseName.new(moment - timedelta(days=age + 1))
+              payload = b"base" * 1024
+              sides(root / "bases", name.base_file, name.sha_file, payload)
+              meta = dict.fromkeys(bc.BASE_META_KEYS, 1)
+              meta["meta_version"] = bc.META_VERSION
+              meta["kind"] = bc.KIND_BASE
+              meta["class"] = name.cls
+              meta["utc"] = name.when.strftime("%Y%m%dT%H%M%SZ")
+              meta["base_file"] = name.base_file
+              meta["cipher_bytes"] = len(payload)
+              meta["plain_bytes"] = len(payload)
+              meta["cipher_sha256"] = bc.sha256_of_file(root.joinpath("bases", name.base_file))
+              meta["plain_sha256"] = hashlib.sha256(payload).hexdigest()
+              # Граница поднимается вместе со свежестью копии: старейшая из оставляемых обязана
+              # давать самый ранний сегмент, иначе проба не различала бы «граница» и «ноль».
+              meta["start_wal_file"] = f"{0x100 * (bc.BASE_KEEP_DEFAULT - age):024X}"
+              meta["stop_wal_file"] = f"{0x900:024X}"
+              meta[bc.RECOVERY_META_KEY] = {}
+              bc.write_meta(root.joinpath("bases", name.meta_file), meta, bc.BASE_META_KEYS)
+          root.joinpath("wal", f"{0x100:024X}.gpg").write_bytes(b"w" * 1024)
+          PYCARRIER
+          snapshot_before=$(cd "$carrier" && find . -type f -printf '%p %s\n' | sort | sha256sum)
+          census=""
+          rc=0
+          probe() {
+            if census=$(python3 scripts/backup_catalog.py --tool copies --carrier-dir "$1" "${@:2}" 2>&1); then
+              rc=0
+            else
+              rc=$?
+            fi
+          }
+          # Глубина, по которой сводка считает счёт, берётся из того же реестра, что и ретенция:
+          # ожидания читаются из модуля, а не переписаны в workflow (`ADR-029` п. 26).
+          python3 - "$carrier" <<'PYDEPTH'
+          import importlib.util
+          import subprocess
+          import sys
+
+          spec = importlib.util.spec_from_file_location("bc", "scripts/backup_catalog.py")
+          assert spec and spec.loader
+          bc = importlib.util.module_from_spec(spec)
+          sys.modules["bc"] = bc
+          spec.loader.exec_module(bc)
+
+          out = subprocess.run(
+              [sys.executable, "scripts/backup_catalog.py", "--tool", "copies",
+               "--carrier-dir", sys.argv[1]],
+              capture_output=True, text=True, check=True).stdout
+          stored: dict[str, int] = {}
+          quota: dict[str, int] = {}
+          for row in (line.split("\t") for line in out.splitlines()):
+              if len(row) < 5 or row[0] != "копии":
+                  continue
+              if row[1] == "дамп":
+                  stored[row[2]] = int(row[3].split("=")[1])
+                  quota[row[2]] = int(row[4].split("=")[1])
+              elif row[1] == "основа":
+                  stored["base"] = int(row[3].split("=")[1])
+                  quota["base"] = int(row[4].split("=")[1])
+          expected = dict(bc.KEEP_BY_KIND)
+          expected["base"] = bc.BASE_KEEP_DEFAULT
+          if quota != expected:
+              print(f"квоты сводки {quota} не равны реестру ретенции {expected}", file=sys.stderr)
+              raise SystemExit(1)
+          if stored != expected:
+              print(f"посчитано {stored}, а репетиционный носитель собран по {expected}", file=sys.stderr)
+              raise SystemExit(1)
+          PYDEPTH
+          probe "$carrier"
+          last=$(printf '%s\n' "$census" | awk 'END {print}')
+          [ "$rc" -eq 0 ] || { echo "контрактный набор копий ответил кодом $rc: $last"; exit 1; }
+          case "$last" in
+            "вердикт COPIES_OK"*) ;;
+            *) echo "контрактный набор 3+2+3 и копии-основы не дали COPIES_OK: $last"; exit 1 ;;
+          esac
+          boundary=$(printf '%s\n' "$census" | awk -F'\t' '$2 == "граница" {print $4}')
+          depth=$(printf '%s\n' "$census" | awk -F'\t' '$2 == "граница" {print $6}')
+          [ "$boundary" = "000000000000000000000100" ] ||
+            { echo "граница WAL в сводке $boundary вместо старейшего start_wal_file оставляемой копии: $census"; exit 1; }
+          case "$depth" in
+            "глубина_отката_сут="[0-9]*) ;;
+            *) echo "в строке границы нет глубины отката ($depth): $census"; exit 1 ;;
+          esac
+          printf '%s\n' "$census" | grep -q 'сироты=0' ||
+            { echo "целый набор копий посчитан бракованным: $census"; exit 1; }
+          # Нижняя граница сводки и нижней границы уборки WAL — одно число: сводка обязана спрашивать
+          # `wal_boundary`, а не пересчитывать её. Разъезд выглядел бы так: сводка показывает одну
+          # границу, а уборка вырезает по другой.
+          wal_boundary=$(python3 scripts/wal_catalog.py --archive-dir "$carrier/wal" \
+            --bases-dir "$carrier/bases" | awk -F'\t' '$1 == "граница" {print $2; exit}')
+          [ "$wal_boundary" = "$boundary" ] ||
+            { echo "граница уборки WAL '$wal_boundary' не совпала со сводкой '$boundary'"; exit 1; }
+          snapshot_after=$(cd "$carrier" && find . -type f -printf '%p %s\n' | sort | sha256sum)
+          [ "$snapshot_before" = "$snapshot_after" ] ||
+            { echo "сводка состава изменила содержимое носителя — право удалять только у ретенции"; exit 1; }
+          # Негативные половины на копиях, снятых с репетиционного носителя, а не на боевом.
+          cp -a "$carrier" "$carrier.damage"
+          rm -f "$carrier.damage"/dumps/*-weekly.dump.*
+          probe "$carrier.damage"
+          last=$(printf '%s\n' "$census" | awk 'END {print}')
+          [ "$rc" -eq 0 ] || { echo "неполный набор ответил кодом $rc вместо 0: $last"; exit 1; }
+          case "$last" in
+            "вердикт COPIES_INCOMPLETE"*) ;;
+            *) echo "без еженедельных копий нет COPIES_INCOMPLETE: $last"; exit 1 ;;
+          esac
+          rm -f "$carrier.damage"/bases/*
+          probe "$carrier.damage"
+          last=$(printf '%s\n' "$census" | awk 'END {print}')
+          [ "$rc" -eq 3 ] || { echo "без копий-основ код $rc вместо 3 (набор кодов замкнут): $last"; exit 1; }
+          case "$last" in
+            "вердикт COPIES_MISSING"*) ;;
+            *) echo "без копий-основ нет COPIES_MISSING: $last"; exit 1 ;;
+          esac
+          rm -rf "$carrier.damage/wal"
+          probe "$carrier.damage"
+          last=$(printf '%s\n' "$census" | awk 'END {print}')
+          [ "$rc" -eq 3 ] || { echo "без каталога wal код $rc вместо 3: $last"; exit 1; }
+          case "$last" in
+            "вердикт COPIES_UNMEASURED"*) ;;
+            *) echo "без каталога wal нет COPIES_UNMEASURED: $last"; exit 1 ;;
+          esac
+          absent_rc=0
+          absent=$(python3 scripts/backup_catalog.py --tool copies --carrier-dir "$carrier/no-such-dir" 2>&1) || absent_rc=$?
+          [ "$absent_rc" -eq 2 ] || { echo "несуществующий корень ответил кодом $absent_rc вместо 2"; exit 1; }
+          case "$absent" in
+            *"не существует"*) ;;
+            *) echo "отказ по несуществующему корню оформлен иначе: $absent"; exit 1 ;;
+          esac
+          echo "состав копий: COPIES_OK на контрактном наборе, INCOMPLETE без блокировки, MISSING и UNMEASURED кодом 3, граница совпала с уборкой WAL"
       - name: корень НУЦ установлен в системный набор доверия образа
         run: |
           # Половинка AC-broker-gateway-02 «с установленным корнем соединение обязано состояться»,
@@ -2244,6 +2422,77 @@ jobs:
           print("OK: проверка включена, без корня НУЦ цепочка отклоняется")
           PY
 
+      # Репетиционный носитель копий (`ADR-035`): хозяйский гейт обязан докладывать состав копий, и
+      # докладывать правдиво — то есть по носителю, собранному теми же именами и манифестами, каких
+      # требует инструментарий целости (`ADR-029` п. 26). Каталог кладётся на фиксированный путь:
+      # следующие шаги смотрят на один и тот же набор при разных уровнях вердикта, и отказ
+      # «носителя нет» обязан отличаться от замечания «копий мало».
+      - name: 'репетиционный носитель копий: контрактный набор дампов и копии-основы (TZ §14.10, ADR-035)'
+        run: |
+          set -euo pipefail
+          carrier=/tmp/tbot-hostgate-carrier
+          rm -rf "$carrier"
+          mkdir -p "$carrier"
+          python3 - "$carrier" <<'PYCARRIER'
+          """Репетиционный носитель: имена и манифесты берутся у самого инструмента целости."""
+          import hashlib
+          import importlib.util
+          import sys
+          from datetime import UTC, datetime, timedelta
+          from pathlib import Path
+
+          spec = importlib.util.spec_from_file_location("bc", "scripts/backup_catalog.py")
+          assert spec and spec.loader
+          bc = importlib.util.module_from_spec(spec)
+          sys.modules["bc"] = bc
+          spec.loader.exec_module(bc)
+
+          root = Path(sys.argv[1])
+          for label in bc.CARRIER_DIRS:
+              root.joinpath(label).mkdir(parents=True, exist_ok=True)
+          moment = datetime.now(UTC)
+
+
+          def sides(catalog: Path, cipher: str, sha: str, payload: bytes) -> None:
+              catalog.joinpath(cipher).write_bytes(payload)
+              digest = bc.sha256_of_file(catalog.joinpath(cipher))
+              catalog.joinpath(sha).write_text(f"{digest}  *{cipher}\n", encoding="utf-8")
+
+
+          for kind, depth in bc.KEEP_BY_KIND.items():
+              for age in range(depth):
+                  name = bc.new_name(kind, moment - timedelta(days=age + 1))
+                  sides(root / "dumps", name.dump_file, name.sha_file, b"cipher" * 512)
+                  root.joinpath("dumps", name.meta_file).write_text(
+                      '{"meta_version": 1}\n', encoding="utf-8"
+                  )
+          for age in range(bc.BASE_KEEP_DEFAULT):
+              name = bc.BaseName.new(moment - timedelta(days=age + 1))
+              payload = b"base" * 1024
+              sides(root / "bases", name.base_file, name.sha_file, payload)
+              meta = dict.fromkeys(bc.BASE_META_KEYS, 1)
+              meta["meta_version"] = bc.META_VERSION
+              meta["kind"] = bc.KIND_BASE
+              meta["class"] = name.cls
+              meta["utc"] = name.when.strftime("%Y%m%dT%H%M%SZ")
+              meta["base_file"] = name.base_file
+              meta["cipher_bytes"] = len(payload)
+              meta["plain_bytes"] = len(payload)
+              meta["cipher_sha256"] = bc.sha256_of_file(root.joinpath("bases", name.base_file))
+              meta["plain_sha256"] = hashlib.sha256(payload).hexdigest()
+              meta["start_wal_file"] = f"{0x100 * (bc.BASE_KEEP_DEFAULT - age):024X}"
+              meta["stop_wal_file"] = f"{0x900:024X}"
+              meta[bc.RECOVERY_META_KEY] = {}
+              bc.write_meta(root.joinpath("bases", name.meta_file), meta, bc.BASE_META_KEYS)
+          root.joinpath("wal", f"{0x100:024X}.gpg").write_bytes(b"w" * 1024)
+          PYCARRIER
+          last=$(python3 scripts/backup_catalog.py --tool copies --carrier-dir "$carrier" | awk 'END {print}')
+          case "$last" in
+            "вердикт COPIES_OK"*) ;;
+            *) echo "репетиционный носитель не прошёл сводку состава копий: $last"; exit 1 ;;
+          esac
+          printf '%s\n' "$last"
+
       # Хозяйский вход гейта (`ADR-033`, `T-718`): `deploy_check.py` на площадке не исполняется,
       # поэтому проверяется тот же разбор политик, исполняемый без зависимостей приложения.
       # Каталог строится эталонным скриптом ввода — как его заводит оператор (`ADR-004`,
@@ -2253,6 +2502,7 @@ jobs:
         run: |
           set -euo pipefail
           logs=$(mktemp -d /tmp/tbot-hostgate-XXXXXX)
+          carrier=/tmp/tbot-hostgate-carrier
           catalog_fail() {
               printf 'FAIL: %s\n' "$1" >&2
               if [ -n "${2:-}" ] && [ -f "$2" ]; then
@@ -2296,7 +2546,7 @@ jobs:
           # Утверждения читаются построчно, а не по общему коду: на машине, не похожей на площадку,
           # гейт обязан отказать (ниже это и проверяется как отдельная половина контроля).
           sudo env TBOT_CONFIRM_PRODUCTION=true python3 "$PWD/scripts/deploy_check_host.py" --json \
-              --contour production --skip-broker >"$logs/gate-good.json" || true
+              --contour production --skip-broker --carrier-dir "$carrier" >"$logs/gate-good.json" || true
           python3 - "$logs/gate-good.json" <<'PY'
           import json
           import sys
@@ -2342,8 +2592,40 @@ jobs:
               if "pg_isready" not in detail:
                   problems.append("database: в строке нет указателя, где эта проверка исполняется")
 
+          # Состав копий — строка того входа, который видит носитель (`ADR-035`). На CI это
+          # репетиционный носитель контрактного набора: строка обязана быть зелёной и называть
+          # машинный токен, иначе «мы посмотрели на копии» и «мы на копии не смотрели» в выводе
+          # не различимы (тот же смысл, что у контроля `secret_readability` у `ADR-032`).
+          copies = checks.get("backup_copies", {})
+          copy_detail = str(copies.get("detail", ""))
+          if not copies:
+              problems.append(
+                  "в выводе хозяйского гейта нет строки backup_copies — состав копий никто не "
+                  "докладывает (ADR-035)"
+              )
+          else:
+              if copies.get("ok") is not True:
+                  problems.append(
+                      "backup_copies: репетиционный носитель контрактного набора не принят — "
+                      + copy_detail[:200]
+                  )
+              if "COPIES_OK" not in copy_detail:
+                  problems.append(
+                      "backup_copies: в строке нет машинного вердикта COPIES_OK — " + copy_detail[:200]
+                  )
+              if "граница WAL" not in copy_detail:
+                  problems.append(
+                      "backup_copies: строка не называет нижнюю границу архива WAL — глубина "
+                      "отката не читаема: " + copy_detail[:200]
+                  )
+
           listed = {item["name"] for item in report.get("out_of_scope", [])}
-          missing = {"database", "secret_readability_in_container", "perimeter_certificate"} - listed
+          missing = {
+              "database",
+              "secret_readability_in_container",
+              "perimeter_certificate",
+              "copy_schedule",
+          } - listed
           if missing:
               problems.append(
                   "в списке вне зоны видимости нет: " + ", ".join(sorted(missing))
@@ -2414,6 +2696,92 @@ jobs:
           printf '%s\n' '--- каталог после контроля: эталонная форма восстановлена ---'
           sudo bash deploy/vps/secrets-setup.sh --remed >"$logs/remed" 2>&1 || true
           sudo stat -c '%n %a %u:%g %s' /etc/tbot/secrets/db_password
+
+      # Контроль уровней сводки состава копий (`ADR-035`). Без него зелёная строка `backup_copies`
+      # из соседнего шага неотличима от строки, которая ничего не различает: неполный набор при
+      # ручном расписании (`ADR-003`) — обычное состояние площадки и обязано оставаться
+      # замечанием, а разобранный носитель (`dumps`, `bases` и `wal` заводит хозяйский порядок,
+      # `ADR-002` п. 1) — отказом. Проверяются оба уровня и то, что замечание не попадает в набор
+      # блокирующих строк: «не блокирует» проще всего потерять там, где уровень решается по месту.
+      - name: 'контроль: неполный набор копий — замечание, разобранный носитель — отказ (ADR-035)'
+        run: |
+          set -euo pipefail
+          logs=$(mktemp -d /tmp/tbot-hostgate-copies-XXXXXX)
+          carrier=/tmp/tbot-hostgate-carrier
+          [ -d "$carrier/dumps" ] || { echo "нет репетиционного носителя: предыдущий шаг его не собрал"; exit 1; }
+          gate() {
+              sudo env TBOT_CONFIRM_PRODUCTION=true python3 "$PWD/scripts/deploy_check_host.py" --json \
+                  --contour production --skip-broker --carrier-dir "$1" >"$2" || true
+          }
+          work=$(mktemp -d)
+          cp -a "$carrier" "$work/partial"
+          rm -f "$work/partial"/dumps/*-weekly.dump.*
+          gate "$work/partial" "$logs/gate-partial.json"
+          cp -a "$carrier" "$work/broken"
+          rm -rf "$work/broken/wal"
+          gate "$work/broken" "$logs/gate-broken.json"
+          cp -a "$carrier" "$work/intact"
+          gate "$work/intact" "$logs/gate-intact.json"
+          python3 - "$logs/gate-intact.json" "$logs/gate-partial.json" "$logs/gate-broken.json" <<'PY'
+          import json
+          import sys
+
+          intact, partial, broken = (json.load(open(p, encoding="utf-8")) for p in sys.argv[1:4])
+          problems: list[str] = []
+
+          def row(report: dict, name: str) -> dict:
+              return {item["name"]: item for item in report["checks"]}.get(name, {})
+
+          def blocking(report: dict) -> set[str]:
+              return {
+                  item["name"]
+                  for item in report["checks"]
+                  if item.get("ok") is not True and item.get("severity") == "fatal"
+              }
+
+          partial_row = row(partial, "backup_copies")
+          if "COPIES_INCOMPLETE" not in str(partial_row.get("detail", "")):
+              problems.append(
+                  "backup_copies: без еженедельных копий нет отдельного вердикта "
+                  "COPIES_INCOMPLETE: " + str(partial_row.get("detail", ""))[:200]
+              )
+          if partial_row.get("severity") != "warn":
+              problems.append(
+                  "backup_copies: неполный набор обязан быть замечанием (ADR-003: расписание "
+                  f"ручное), получено severity={partial_row.get('severity')!r}"
+              )
+          if blocking(intact) != blocking(partial):
+              problems.append(
+                  "неполный набор копий изменил набор блокирующих строк: "
+                  + ", ".join(sorted(blocking(intact) ^ blocking(partial)))
+                  + " — значит замечание красит прогон"
+              )
+
+          broken_row = row(broken, "backup_copies")
+          if "COPIES_UNMEASURED" not in str(broken_row.get("detail", "")):
+              problems.append(
+                  "backup_copies: без каталога wal нет вердикта COPIES_UNMEASURED — «не мерили» и "
+                  "«копий нет» неразличимы: " + str(broken_row.get("detail", ""))[:200]
+              )
+          if broken_row.get("ok") is not False or broken_row.get("severity") != "fatal":
+              problems.append(
+                  "backup_copies: разобранный носитель обязан блокировать боевой контур, получено "
+                  f"ok={broken_row.get('ok')!r} severity={broken_row.get('severity')!r}"
+              )
+          if "wal" not in str(broken_row.get("detail", "")):
+              problems.append(
+                  "backup_copies: отказ не называет, какой каталог пропал: "
+                  + str(broken_row.get("detail", ""))[:200]
+              )
+          if problems:
+              print("; ".join(problems), file=sys.stderr)
+              raise SystemExit(1)
+          print(
+              "OK: неполный набор копий — замечание вне набора блокирующих, разобранный носитель "
+              "— отказ с отдельным вердиктом"
+          )
+          PY
+          rm -rf "$work"
 
   broker-tls:
     name: 'доверие TLS брокера: без корня — отказ, с корнем — успех (AC-broker-gateway-02)'

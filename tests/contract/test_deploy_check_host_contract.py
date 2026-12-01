@@ -16,8 +16,10 @@
 from __future__ import annotations
 
 import ast
+import io
 import re
 import sys
+import tokenize
 
 import yaml
 
@@ -34,9 +36,15 @@ NEW_SCRIPTS = (
 
 # Соседние модули `scripts/`, которые хозяйский вход вправе импортировать. Расширение списка —
 # только вместе с объяснением в ADR: каждый новый локальный импорт тянет за собой всё своё.
+# `backup_catalog` внесён `ADR-035`: состав копий обязан считать тот же модуль, который даёт
+# имена ретенции и нижнюю границу уборки архива WAL (`ADR-029` п. 28), — третий пересчёт границ
+# означал бы сводку, которая показывает одно, пока удаление вырезает по другому. Модуль
+# беззависимостный (stdlib) и без дочерних процессов, так что вес у импорта один:
+# `tests/contract/test_backup_artifacts.py` сторожит это отдельно.
 LOCAL_MODULES = frozenset(
     {
         "_bootstrap",
+        "backup_catalog",
         "ca_policy",
         "deploy_policy",
         "prod_bootstrap_check",
@@ -103,6 +111,10 @@ def test_хозяйский_вход_не_требует_зависимосте�
     assert "deploy_policy.py" in trees, "разбор секретов обязан приходить из общего модуля"
     assert "prod_bootstrap_check.py" in trees, "часы и ресурсы обязан мерить уже проверенный код"
     assert "ca_policy.py" in trees, "якорь корня НУЦ обязан быть один (ADR-007)"
+    assert "backup_catalog.py" in trees, (
+        "состав копий обязан приходить из модуля целости, а не из пересчёта гейта: иначе счёт "
+        "по классам и глубина отката расходятся с ретенцией и границей WAL (ADR-035)"
+    )
 
 
 def test_хозяйский_вход_не_использует_дочерних_процессов() -> None:
@@ -217,22 +229,37 @@ def test_ci_исполняет_хозяйский_вход_на_эталонно
     """Хозяйский вход обязан исполняться на Linux-раннере: на dev-машине ветки с правами пропускаются.
 
     Тот же reason, что у пробы читаемости `T-715`: POSIX-ветки на Windows пропускаются, поэтому
-    «гейт принимает эталонный набор площадки» без Linux-прогона — мнение, а не проверка.
+    «гейт принимает эталонный набор площадки» без Linux-прогона — мнение, а не проверка. С `ADR-035`
+    к тому же требованию добавляется носитель: строка `backup_copies` обязана мерить реальные
+    каталоги, собранные инструментом, а не несуществующий путь по умолчанию.
+
+    Шаги выбираются маркером содержания, а не позицией: добавление шага не должно превращать
+    контракт в проверку «последний шаг — про права» (урок `T-715` про маркеры шагов).
     """
     model = yaml.safe_load(CI_FILE.read_text(encoding="utf-8"))
     steps = model["jobs"]["deploy-check"]["steps"]
     bodies = [str(step.get("run", "")) for step in steps]
     names = [str(step["name"]) for step in steps if "name" in step]
 
-    gate_steps = [index for index, body in enumerate(bodies) if "deploy_check_host.py" in body]
-    assert len(gate_steps) >= 2, (
+    def step_by(marker: str) -> str:
+        found = [body for body in bodies if marker in body]
+        assert len(found) == 1, (
+            f"шаг с маркером {marker!r} найден в {len(found)} местах job'а deploy-check: "
+            "контракту нужен один шаг, иначе утверждения читаются не про тот прогон"
+        )
+        return found[0]
+
+    carrier_step = step_by("--tool copies")
+    good = step_by("deploy/vps/secrets-setup.sh --force")
+    control = step_by("chmod 600 /etc/tbot/secrets/db_password")
+    copies_control = step_by("COPIES_INCOMPLETE")
+
+    assert len([body for body in bodies if "deploy_check_host.py" in body]) >= 2, (
         "в job `deploy-check` должен быть и прогон на эталонном каталоге, и контроль красноты: "
         "один прогон не отличает политику от случайности (урок ADR-031)"
     )
 
-    good, control = bodies[gate_steps[0]], bodies[gate_steps[-1]]
     # Положительная половина строится эталонным скриптом ввода, а не chmod'ами вручную.
-    assert "deploy/vps/secrets-setup.sh --force" in good, "каталог обязан строить эталонный скрипт"
     assert "TBOT_SECRETS_SETUP_DIR=/etc/tbot/secrets" in good, "путь боевого каталога подменён"
     assert "--contour production" in good, "без боевого контура точные режимы не проверяются"
 
@@ -251,6 +278,49 @@ def test_ci_исполняет_хозяйский_вход_на_эталонно
     assert (
         "exit 1" in control
     ), "успешный отказ гейта в контроле обязан красить шаг: `cmd || true` проглотил бы его"
+
+    # Репетиционный носитель копий: имена и манифесты берутся у самого инструмента целости, а
+    # глубина набора — из реестра ретенции. Носитель, собранный литералами имён в workflow,
+    # проверял бы удобную ему грамматику (`ADR-029` пп. 6 и 29).
+    assert (
+        "bc.KEEP_BY_KIND" in carrier_step
+    ), "глубина дампов в репетиционном носителе переписана в workflow, а не взята из реестра"
+    assert (
+        "bc.BASE_KEEP_DEFAULT" in carrier_step
+    ), "число копий-основ в репетиционном носителе переписано в workflow (ADR-029 п. 26)"
+    assert "bc.BASE_META_KEYS" in carrier_step, (
+        "манифест копии-основы обязан строиться набором полей инструмента: неполный манифест — "
+        "копия без границы WAL, и сводка приняла бы его за брак"
+    )
+    assert "вердикт COPIES_OK" in carrier_step, (
+        "репетиционный носитель не сверяется со сводкой состава сразу: следующий шаг мог бы "
+        "краснеть из-за сборки носителя, а не политики гейта"
+    )
+
+    # Гейт обязан смотреть именно на этот носитель и докладывать строку с машинным токеном;
+    # возраст копий при этом назван вне зоны видимости (порога возраста в контракте нет).
+    assert "--carrier-dir" in good, "хозяйский гейт мерит не репетиционный носитель"
+    assert '"backup_copies"' in good, (
+        "вывод гейта не сверяется со строкой состава копий: «копий нет» и «мы не смотрели» "
+        "останутся неразличимыми (ADR-035)"
+    )
+    assert "COPIES_OK" in good, "машинный вердикт сводки в выводе не проверяется"
+    assert '"copy_schedule"' in good, "оценка возраста копий не названа вне зоны видимости гейта"
+
+    # Отрицательная половина уровней: замечание не имеет права попадать в набор блокирующих строк,
+    # а разобранный носитель обязан в нём оказаться. Сверяются именно множества блокирующих строк
+    # целого прогона, а не одно слово: «не блокирует» теряется там, где уровень решается по месту.
+    assert "--carrier-dir" in copies_control, "контроль уровней мерит не тот носитель"
+    assert (
+        'severity") != "warn"' in copies_control
+    ), "неполный набор копий не проверяется как замечание"
+    assert (
+        "blocking(intact) != blocking(partial)" in copies_control
+    ), "непроверяемо, что замечание о неполном наборе не красит прогон"
+    assert (
+        "COPIES_UNMEASURED" in copies_control
+    ), "разобранный носитель не проверяется как отказ с отдельным вердиктом"
+    assert '"fatal"' in copies_control, "разобранный носитель не проверяется как блокирующий отказ"
 
     # Маркер шага уникален: иначе контракт цепляется за чужой шаг (урок T-715).
     assert len(set(names)) == len(names), f"имена шагов job'а deploy-check не уникальны: {names}"
@@ -289,3 +359,102 @@ def test_хозяйский_вход_не_печатает_значения_се
     assert "read_bytes()" in policy, "форма значений читается, но в вывод идёт только длина"
     assert "SECRET_SHAPES" in policy
     assert "SECRET_SHAPE_HINTS" in policy
+
+
+def test_вердикты_состава_копий_гейт_берёт_у_инструмента_а_не_переписывает() -> None:
+    """Ни одного литерала вердикта в политике гейта: спрашивается у инструмента целости (`ADR-035`).
+
+    Проверяются имена вне строк и комментариев (`tokenize`): текст документации называет вердикты
+    словами, и это законно, а вот `if verdict == "COPIES_OK"` в разборе — уже второй источник
+    правил. Расходуются такие копии тихо: инструмент меняет ярус, гейт продолжает печатать старый.
+
+    Набор вердиктов замкнут четыреми именами: пятый ярус — сознательная правка этого теста и
+    `ADR-035`, а не свободное творчество среза.
+    """
+    expected = {
+        "COPIES_OK",
+        "COPIES_INCOMPLETE",
+        "COPIES_MISSING",
+        "COPIES_UNMEASURED",
+    }
+    tool = load_script("backup_catalog")
+    assert set(tool.COPIES_VERDICTS) == expected
+    assert len(tool.COPIES_VERDICTS) == len(expected), "в кортеже вердиктов повтор"
+    for name in expected:
+        assert getattr(tool, name) == name, f"{name}: машинный токен разошёлся с именем константы"
+
+    for name in ("deploy_policy.py", "deploy_check_host.py"):
+        source = (SCRIPTS / name).read_text(encoding="utf-8")
+        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+        for index, token in enumerate(tokens):
+            if token.type != tokenize.NAME or not re.fullmatch(r"COPIES_[A-Z_]+", token.string):
+                continue
+            previous = tokens[index - 1] if index else None
+            owner = tokens[index - 2] if index >= 2 else None
+            owned_by_tool = (
+                previous is not None
+                and previous.type == tokenize.OP
+                and previous.string == "."
+                and owner is not None
+                and owner.string == "backup_catalog"
+            )
+            assert (
+                owned_by_tool
+            ), f"{name}: вердикт {token.string} назван без обращения к инструменту целости"
+
+
+def test_путь_носителя_по_умолчанию_совпадает_с_хозяйскими_скриптами() -> None:
+    """Хозяйский вход смотрит в тот же каталог, куда копии пишет хозяйский порядок.
+
+    Расхождение здесь молчит особенно противно: гейт отвечает «носителя нет» на полностью
+    исправной площадке (или «копий сколько надо» о пустом каталоге), и ни одна из сторон не
+    краснеет. Путь закреплён в `deploy/backup/*.sh` (`TBOT_BACKUP_DIR`), в монтировании WAL у
+    `scripts/prod_compose_check.py` и в ранбуке — сводка обязана смотреть туда же.
+    """
+    policy = load_script("deploy_policy")
+    compose_check = load_script("prod_compose_check")
+    carrier = policy.PRODUCTION_BACKUP_CARRIER_DIR.as_posix()
+    assert carrier, "путь обязан быть абсолютным"
+    assert carrier.startswith("/")
+
+    host_scripts = ("backup.sh", "base-backup.sh", "restore-verify.sh", "pitr-rehearse.sh")
+    text = "\n".join(
+        (ROOT / "deploy" / "backup" / name).read_text(encoding="utf-8")
+        for name in host_scripts
+        if (ROOT / "deploy" / "backup" / name).is_file()
+    )
+    assert carrier in text, f"носитель {carrier} не совпадает с каталогом deploy/backup/*.sh"
+
+    runbook = (ROOT / "docs" / "runbook" / "backup-carrier-capacity.md").read_text(encoding="utf-8")
+    assert carrier in runbook, "ранбук называет другой каталог носителя, чем гейт"
+    assert (
+        f"{carrier}/wal" == compose_check.ARCHIVE_HOST_DIR
+    ), "монтируется один путь, а мерится другой"
+
+
+def test_строка_состава_копий_выводится_всегда_и_имеет_пару_вне_зоны() -> None:
+    """У строки `backup_copies` нет пропуска, а у возраста копий — пары в списке вне зоны.
+
+    Первое иначе теряет смысл на площадке: `--skip-copies` (или «не передали каталог») превратил бы
+    доклад в опцию, а отсутствие строки неотличимо от «копий нет». Второе — честность: порога
+    «копия устарела» в контракте нет, расписание заводит только заказчик (`ADR-003`, `ADR-034`),
+    поэтому возраст называется числом, но не оценивается, и вход обязан сказать это списком, а не
+    молчанием.
+    """
+    host = load_script("deploy_check_host")
+    names = [name for name, _reason in host.OUT_OF_SCOPE]
+    assert len(names) == len(set(names)), "в списке вне зоны повтор имён"
+    assert "copy_schedule" in names, "оценка возраста копий не названа вне зоны видимости"
+    reason = dict(host.OUT_OF_SCOPE)["copy_schedule"]
+    for marker in ("ADR-003", "ADR-034", "ADR-035", "backup_copies"):
+        assert marker in reason, f"в причине «вне зоны» нет ссылки на {marker}"
+
+    source = (SCRIPTS / "deploy_check_host.py").read_text(encoding="utf-8")
+    assert '"backup_copies"' in source, "строка состава копий не выводится входом"
+    assert "check_backup_copies" in source, "вход не вызывает разбор состава"
+    assert "--carrier-dir" in source, "носитель нельзя указать: гейт смотрит в неизвестно что"
+    skipped = set(re.findall(r"arguments\.skip_([a-z_]+)", source))
+    assert skipped == {
+        "broker",
+        "telegram",
+    }, f"у строки состава копий не должно быть пропуска (--skip-…): {skipped}"

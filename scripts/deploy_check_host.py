@@ -29,8 +29,10 @@ ModuleNotFoundError: No module named 'packages'
    базовый уровень подавлений проекта не повышается без решения заказчика).
 2. Политики не дублируются: имена слотов секретов, режимы и gid групп-читателей, форма
    значений, границы машины и адреса брокера приходят из `scripts/deploy_policy.py`, корень НУЦ —
-   из `scripts/ca_policy.py`, часовые и ресурсные проверки — из `scripts/prod_bootstrap_check.py`.
-   Причина измерена в `ADR-031`: копия политики расходится с оригиналом молча.
+   из `scripts/ca_policy.py`, часовые и ресурсные проверки — из `scripts/prod_bootstrap_check.py`,
+   счёт копий и нижняя граница архива WAL — из `scripts/backup_catalog.py` (тоже только
+   стандартная библиотека; тот же модуль спрашивают ретенция и уборка архива). Причина измерена в
+   `ADR-031`: копия политики расходится с оригиналом молча.
 3. Вывод не содержит значений секретов: читаются наличие, размер, права и владелец, а форма
    значений описывается подсказкой формата, а не прочитанным (`REQ-sec-04`, публичный репозиторий
    `ADR-019`).
@@ -98,6 +100,13 @@ OUT_OF_SCOPE: tuple[tuple[str, str], ...] = (
         "container_states",
         "живость контейнеров состава и версия схемы: это смотрят `docker compose ps`, job `image` "
         "и `integrity-check` процесса `jobs` (`ADR-026`)",
+    ),
+    (
+        "copy_schedule",
+        "расписание копий-основ и оценка их возраста: планировщик на ВМ заводит только заказчик "
+        "(`ADR-003`), порога «копия устарела» не задавано (`ADR-034`). Строка `backup_copies` "
+        "называет возраст старейшей копии-основы числом (глубина отката), но на возраст не "
+        "жалуется и расписания не имеет (`ADR-035`)",
     ),
 )
 
@@ -258,11 +267,35 @@ def check_database_out_of_scope() -> CheckResult:
     return CheckResult("database", True, f"не проверяется на хосте: {reason}", WARN)
 
 
+def check_backup_copies(context: deploy_policy.GateContext) -> CheckResult:
+    """Состав копий на носителе — строка того входа, который носитель видит (`ADR-035`).
+
+    Смысл строки в том, что глубина отката равна возрасту старейшей копии-основы, а копии и
+    ретенция ручные (`ADR-029` п. 35): оператор обязан видеть счёт по классам, копии без боковых
+    файлов (их нельзя проверить) и нижнюю границу архива WAL до инцидента, а не в его разгар.
+    Уровень решает `deploy_policy`: отсутствие носителя — отказ, неполный состав — замечание,
+    порог возраста не заводится (`ADR-003`, `ADR-034`).
+    """
+    verdict = deploy_policy.evaluate_backup_copies(context)
+    if verdict.ok:
+        return CheckResult(
+            "backup_copies",
+            True,
+            verdict.detail,
+            verdict.note_severity or FATAL,
+        )
+    return CheckResult("backup_copies", False, verdict.detail, verdict.failure_severity)
+
+
 def collect_checks(arguments: argparse.Namespace) -> tuple[list[CheckResult], str, bool]:
     """Собрать вердикты. Возвращает строки, контур и признак «контур подтверждён»."""
     contour, confirmed = contour_from_environment(arguments.contour)
     contour_result, severity = check_contour(contour, confirmed)
-    context = deploy_policy.GateContext(contour=contour, secrets_dir=Path(arguments.secrets_dir))
+    context = deploy_policy.GateContext(
+        contour=contour,
+        secrets_dir=Path(arguments.secrets_dir),
+        backup_carrier_dir=Path(arguments.carrier_dir),
+    )
 
     results: list[CheckResult] = [
         prod_bootstrap_check.check_python(),
@@ -307,6 +340,9 @@ def collect_checks(arguments: argparse.Namespace) -> tuple[list[CheckResult], st
     results.append(prod_bootstrap_check.check_swap_in_fstab())
     results.append(prod_bootstrap_check.check_swappiness())
     results.append(prod_bootstrap_check.check_resources())
+    # Состав копий — в конце: он не меняет строгости остальных проверок, но обязан быть виден
+    # строкой. Зелёный список этого входа без него читался бы как «про копий тоже спрашивали».
+    results.append(check_backup_copies(context))
     results.append(check_database_out_of_scope())
     return results, contour, confirmed
 
@@ -326,6 +362,13 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=deploy_policy.PRODUCTION_SECRETS_DIR,
         help="каталог файлов секретов площадки (по умолчанию — тот же путь, что у настроек)",
+    )
+    parser.add_argument(
+        "--carrier-dir",
+        type=Path,
+        default=deploy_policy.PRODUCTION_BACKUP_CARRIER_DIR,
+        help="корень носителя копий (тот же путь, что у `TBOT_BACKUP_DIR` в deploy/backup/*.sh): "
+        "строка `backup_copies` докладывает состав копий (ADR-035)",
     )
     parser.add_argument(
         "--socks-host",
