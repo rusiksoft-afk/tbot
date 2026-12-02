@@ -130,6 +130,28 @@ ARCHIVER_SQL: Final = (
     "last_archived_time, last_failed_time, stats_reset FROM pg_stat_archiver"
 )
 
+#: Объём отношений схемы `public` — источник ряда `tbot_db_size_bytes{table}` (`TZ` §12.2,
+#: `T-701` срез `R2`). Список даёт каталог базы, а не перечень имён из конфига: `ADR-039` п. 3
+#: называет причиной держать позицию отклонённой «список, разросшийся или устаревший молча», и
+#: ему отвечает только источник, который перечисляет отношения сам.
+#: `pg_total_relation_size` — объём с индексами и TOAST (строка §12.2 «размер с индексом и
+#: TOAST (байты)»). `pg_partition_tree` сворачивает части в родительскую таблицу: партициони-
+#: рованных таблиц в схеме сейчас нет (`TZ` §4.4 обещает их для рыночных данных, и это задача
+#: `T-031`), но выбор сделан заранее — иначе их появление дало бы по ряду на каждую партицию
+#: плюс ряды нулевого размера у родителей, то есть раздуло бы метку `table` и показало бы
+#: пустые таблицы. `relkind IN ('r','p')` отсекает представления и последовательности (объём
+#: TOAST-таблиц уже входит в размер их владельца), `relpartbound IS NULL` отсекает сами части —
+#: они посчитаны внутри родителя.
+DB_SIZE_SQL: Final = (
+    "SELECT c.relname AS table_name, "
+    "(SELECT COALESCE(SUM(pg_total_relation_size(part.relid)), 0) "
+    "FROM pg_partition_tree(c.oid) AS part) AS total_bytes "
+    "FROM pg_catalog.pg_class AS c "
+    "JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND c.relpartbound IS NULL "
+    "ORDER BY c.relname"
+)
+
 #: Потолок носителя копий (§14.10, `ADR-002` п. 4) — 20 ГиБ. Число здесь нужно не для того, чтобы
 #: считать файлы (их задача не видит и не имеет права видеть), а чтобы проверить отношение
 #: «свободное место меньше всего потолка»: с этого момента ретенция перестаёт быть защитой
@@ -161,6 +183,11 @@ _KIND_ORDER: Final[tuple[IssueKind, ...]] = tuple(sorted(FINDING_KINDS | INFORMA
 RowsReader = Callable[[Session], Sequence[StoredRecord]]
 ArchiverReader = Callable[[Session], "ArchiverStat"]
 
+#: Шов объёмов отношений (`TZ` §12.2, `T-701` срез `R2`): живая половинка теста подсовывает
+#: настоящий каталог базы, оффлайновая — подставной, чтобы поведение при отказе замера
+#: проверялось без базы.
+SizesReader = Callable[[Session], "TableSizes"]
+
 #: Явный список того, что модуль отдаёт наружу. Он нужен не ради `import *`: при `strict` mypy
 #: не считает молча импортированное имя экспортом модуля, а оффлайновая проверка сверяет,
 #: что задача вызывает **общий** протокол добавления записи и общий читатель журнала
@@ -176,6 +203,7 @@ __all__ = [
     "CEILING_WARN",
     "CHECK_ACTION",
     "CHECK_NAME",
+    "DB_SIZE_SQL",
     "DISK_CRIT",
     "DISK_OK",
     "DISK_PATH",
@@ -193,12 +221,16 @@ __all__ = [
     "DiskUsage",
     "IntegrityOutcome",
     "RowsReader",
+    "SizesReader",
+    "TableSizes",
     "append_audit_record",
     "build_check_record",
+    "publish_db_sizes",
     "publish_disk_usage",
     "read_archiver_stat",
     "read_audit_journal",
     "read_disk_usage",
+    "read_table_sizes",
     "run_integrity_check",
     "verdict_of",
     "wal_ceiling_state",
@@ -243,6 +275,23 @@ def read_disk_usage(path: str = DISK_PATH) -> DiskUsage:
     """
     usage = shutil.disk_usage(path)
     return DiskUsage(path=path, total_bytes=int(usage.total), free_bytes=int(usage.free))
+
+
+@dataclass(frozen=True)
+class TableSizes:
+    """Объём отношений базы: пары «имя → байты» плюс причина, если пар нет.
+
+    Пустой список без причины — не «базы нет», а «схемы нет»: состояние разводится полем
+    `reason`, потому что «измерили ноль отношений» и «измерить не смогли» — разные факты для
+    человека, который смотрит на выгрузку (§8.4).
+    """
+
+    sizes: tuple[tuple[str, int], ...] = ()
+    reason: str | None = None
+
+    @property
+    def measured(self) -> bool:
+        return self.reason is None
 
 
 @dataclass(frozen=True)
@@ -429,6 +478,45 @@ def publish_disk_usage(app: str, disk: DiskUsage) -> None:
     metrics.DISK_TOTAL_BYTES.labels(app=app).set(float(disk.total_bytes))
 
 
+def read_table_sizes(session: Session) -> TableSizes:
+    """Прочитать объём отношений схемы `public` — ряд `tbot_db_size_bytes{table}`.
+
+    Три решения держатся вместе:
+
+    * Замер идёт тем же соединением и в том же снимке, что и разбор цепочки: метрика обязана
+      описывать базу, которую задача осмотрела, а не базу на момент отдельного запроса (§8.4).
+    * Роль — `tbot_app` (`SET ROLE`, `ADR-006` п. 4): `pg_total_relation_size` требует права на
+      отношение, и у роли приложения эти права на таблицы схемы есть. Отдельной роли
+      наблюдения ряд не заводится — `ADR-006` п. 5 не оставляет свободных имён под новую
+      модель прав без нового ADR.
+    * Отказ не превращается в нуль: без прав, без схемы или при закрытом соединении
+      возвращается пустой список с причиной, а метрик не появляется вовсе — зелёного ответа о
+      том, чего не видно, задача не выдаёт.
+    """
+    try:
+        rows = session.execute(text(DB_SIZE_SQL)).all()
+    except SQLAlchemyError as exc:
+        log.warning("integrity_db_size_unavailable", detail=f"{exc.__class__.__name__}: {exc}")
+        return TableSizes(reason=f"каталог объёмов не прочитан: {exc.__class__.__name__}")
+    if not rows:
+        return TableSizes(reason="каталог объёмов пуст: схема public не найдена или без таблиц")
+    return TableSizes(sizes=tuple((str(row[0]), int(row[1])) for row in rows))
+
+
+def publish_db_sizes(sizes: TableSizes) -> int:
+    """Выложить объём отношений в реестр метрик; вернуть число выложенных рядов.
+
+    При отказе замера не выкладывается ничего: отсутствие ряда и ряд со значением 0 — разные
+    утверждения, а второе означало бы «базы нет», чего никто не измерял.
+    """
+    if not sizes.measured:
+        log.warning("integrity_db_size_not_measured", detail=sizes.reason)
+        return 0
+    for name, total_bytes in sizes.sizes:
+        metrics.record_db_size(table=name, total_bytes=total_bytes)
+    return len(sizes.sizes)
+
+
 def verdict_of(report: ChainReport) -> str:
     """Вердикт разбора: находками считаются три кода, `missing_prefix` вердикт не меняет.
 
@@ -599,12 +687,13 @@ def run_integrity_check(
     rows_reader: RowsReader = read_audit_journal,
     disk_reader: Callable[[str], DiskUsage] = read_disk_usage,
     archiver_reader: ArchiverReader = read_archiver_stat,
+    sizes_reader: SizesReader = read_table_sizes,
     moment: datetime | None = None,
     run_id: str | None = None,
 ) -> IntegrityOutcome:
     """Один прогон: разбор цепочки, замер места, строка `integrity.audit_chain`.
 
-    `rows_reader`, `disk_reader` и `archiver_reader` — швы оффлайновой половинки (`tests/integration/
+    `rows_reader`, `disk_reader`, `archiver_reader` и `sizes_reader` — швы оффлайновой половинки (`tests/integration/
     test_jobs_integrity.py`): коды вердикта, набор `details` и порядок «чтение → запись»
     проверяются без базы, а живая половинка (`tests/integration/test_jobs_integrity_db.py`)
     проверяет то, чего память не показывает: пересчёт по `jsonb` и `INET`, привязку строки
@@ -625,10 +714,14 @@ def run_integrity_check(
         # любой нашей записи», а второе соединение на той же сессии вернуло бы состояние,
         # которое могло измениться между нашими же запросами.
         archiver = archiver_reader(reader)
+        # Объём отношений — тоже снимок «до любой нашей записи»: ряд метрик обязан описывать ту
+        # базу, которую задача осмотрела, а не ту, что сложилась после нашей строки проверки.
+        sizes = sizes_reader(reader)
     report = verify_chain(records, expect_genesis=True)
 
     disk = disk_reader(DISK_PATH)
     publish_disk_usage(app, disk)
+    publish_db_sizes(sizes)
     ceiling_state = wal_ceiling_state(disk)
 
     record = build_check_record(report, disk, archiver, ceiling_state, at=at, run_id=marker)

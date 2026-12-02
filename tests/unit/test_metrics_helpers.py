@@ -8,11 +8,20 @@ from packages.common import metrics
 
 
 def test_метаданные_сборки_появляются_в_выгрузке() -> None:
-    metrics.set_build_info(version="0.0.0", revision="abcdef1", build_time="2026-11-19T12:00:00Z")
+    metrics.set_build_info(
+        version="0.0.0",
+        revision="abcdef1",
+        build_time="2026-11-19T12:00:00Z",
+        contour="paper",
+    )
     body = metrics.render().decode("utf-8")
     assert "tbot_build_info{" in body
     assert 'revision="abcdef1"' in body
     assert 'version="0.0.0"' in body
+    # Метки строки `TZ` §12.2 (`T-701` срез `R2`): `commit` несёт тот же SHA, что `revision`,
+    # `contour` назван процессом. Без этой пробы метки могли бы разъехаться с ТЗ незаметно.
+    assert 'commit="abcdef1"' in body
+    assert 'contour="paper"' in body
 
 
 def test_состояние_канала_telegram_разделяется_по_путям() -> None:

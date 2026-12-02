@@ -67,7 +67,12 @@ def test_readyz_200_когда_все_проверки_пройчены() -> Non
 
 
 def test_metrics_содержит_метаданные_сборки(server: HealthServer) -> None:
-    metrics.set_build_info(version="0.0.0", revision="ci-1234", build_time="2026-11-19T00:00:00Z")
+    metrics.set_build_info(
+        version="0.0.0",
+        revision="ci-1234",
+        build_time="2026-11-19T00:00:00Z",
+        contour="sandbox",
+    )
     response = _get(server, "/metrics")
     assert response.status_code == 200
     assert "text/plain" in response.headers["content-type"]

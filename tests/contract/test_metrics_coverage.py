@@ -28,6 +28,10 @@
     правил, которые его ждут, выбор кода доставки (`system_code`) — у правил с кодами вне
     `§10.3`; вместе с ними позиция обязана называть границу суточного прогона (окна `§12.4`
     в 15 минут и 26 часов ежедневным прогоном не измеряются).
+11. метки `tbot_build_info` разобраны из готового ряда, а не из текста реестра: все имена из
+    строки `§12.2` у ряда есть, `commit` несёт ту же ревизию, что `revision`, лишние метки
+    объяснены позицией, и каждый из четырёх процессов называет контур вызовом `set_build_info`
+    (`T-701`, срез `R2`).
 
 Сами таблицы ТЗ этот тест не правит и не пересказывает: он читает их как контракт.
 """
@@ -257,6 +261,14 @@ def test_помеченное_измеренным_виден_в_выгрузк�
             # поэтому для таких рядов подтверждается только TYPE-строка выгрузки.
             continue
         declared = [*entry.tz_labels, *entry.extra_labels]
+        if not declared:
+            # Строка ТЗ меток не задаёт, и ряд не вправе принять их молча: `labels()` на
+            # семействе без меток отказывается работать, и проверка требует именно этого
+            # отказа — метки не появятся без правки реестра и строки ТЗ
+            # (`tbot_http_latency_seconds` — первый измеренный ряд без меток).
+            with pytest.raises(ValueError, match="label"):
+                family.labels(контракт="проба")
+            continue
         probe = dict.fromkeys(declared, "контракт-проба")
         family.labels(**probe)  # бросит ValueError, если имён меток или их количества не хватает
         foreign = dict(probe)
@@ -471,6 +483,51 @@ def test_решение_о_носителе_названо_позициями_к
         assert (
             entry.carrier_workflow is None
         ), f"правило {entry.tz_condition!r} ещё не заведено, но уже ссылается на workflow"
+
+
+def test_метки_сборки_разобраны_из_готового_ряда_а_не_из_текста_реестра() -> None:
+    """`tbot_build_info`: метки строки `§12.2` у ряда есть, лишние — объяснены (`T-701`, `R2`).
+
+    Позиция держалась отклонением, пока у ряда не было `commit` и `contour` (`ADR-039` п. 3).
+    Срез `R2` их принёс, поэтому проверка не верит тексту реестра на слово: она вызывает
+    `set_build_info` и разбирает метки готового ряда выгрузки. Совпадение `commit` и `revision`
+    — часть решения: у `Info` псевдонимов имён меток нет, и значение записано дважды, а не
+    переименовано (переименование сломало бы приёмки `T-007`, завязанные на `revision`).
+
+    Отдельно проверяется, что контур называет каждый процесс: четыре входа `set_build_info` без
+    аргумента `contour` слили бы четыре выгрузки в один ряд, и различить их было бы нельзя.
+    """
+    entry = next(item for item in catalog.METRIC_COVERAGE if item.name == "tbot_build_info")
+    assert (
+        entry.status == catalog.METRIC_MEASURED
+    ), "позиция сборки обязана быть измеренной: метки строки `§12.2` у ряда есть"
+    assert entry.extra_labels, "у ряда сборки есть метки сверх ТЗ — иначе нечего объяснять"
+    assert entry.note.strip(), "лишние метки сборки не объяснены текстом позиции"
+
+    metrics.set_build_info(
+        version="контракт",
+        revision="deadbee",
+        build_time="2026-12-02T00:00:00Z",
+        contour="paper",
+    )
+    lines = [line for line in _exposition().splitlines() if line.startswith("tbot_build_info{")]
+    assert lines, "в выгрузке нет ни одного ряда `tbot_build_info`"
+    labels = dict(re.findall(r'(\w+)="([^"]*)"', lines[-1]))
+    expected = {*entry.tz_labels, *entry.extra_labels}
+    assert (
+        set(labels) == expected
+    ), f"метки готового ряда {sorted(labels)} не совпали с заявленными {sorted(expected)}"
+    assert (
+        labels["commit"] == labels["revision"] == "deadbee"
+    ), "`commit` обязан нести ту же ревизию, что `revision`: псевдонимов у `Info` нет"
+    assert labels["contour"] == "paper"
+
+    for main in sorted((ROOT / "apps").glob("*/main.py")):
+        text = _read(main)
+        assert "set_build_info(**_BUILD, contour=" in text, (
+            f"{main.relative_to(ROOT)}: процесс не называет контур — четыре выгрузки ряда "
+            "`tbot_build_info` слились бы в один"
+        )
 
 
 def test_решение_о_коде_доставки_названо_позициями_с_кодами_вне_списка() -> None:

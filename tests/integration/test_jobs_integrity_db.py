@@ -41,6 +41,7 @@
 from __future__ import annotations
 
 import os
+import re
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -68,6 +69,7 @@ from apps.jobs.integrity import (
     WAL_CEILING_BYTES,
     DiskUsage,
     RowsReader,
+    read_table_sizes,
     run_integrity_check,
 )
 from packages.common import metrics
@@ -101,6 +103,16 @@ _DISK: Final = DiskUsage(path="/ci", total_bytes=100_000, free_bytes=90_000)
 #: п. 7). `connect_timeout=2` обязателен: там, где файрвол молча держит соединение вместо отказа
 #: (замер на Windows — 130.03 с на тот же адрес без параметра), проверка не должна ждать.
 _UNREACHABLE_DSN: Final = "postgresql://tbot:ci-only-password@127.0.0.1:1/tbot_ci?connect_timeout=2"
+
+#: Роль приложения: под ней ходит процесс `jobs` на площадке (`ADR-006` п. 4). Проба объёмов
+#: отношений исполняется именно ею — у владельца схемы прав больше, чем у приложения, и проверка
+#: под владельцем не поймала бы нехватку прав у той роли, которая меряет по-настоящему.
+_APP_ROLE: Final = "tbot_app"
+
+#: Строка ряда объёма отношения в тексте выгрузки (`TZ` §12.2).
+_DB_SIZE_ROW: Final = re.compile(
+    r'^tbot_db_size_bytes\{table="(?P<name>[^"]+)"\} (?P<value>[0-9.e+]+)$'
+)
 
 pytestmark = pytest.mark.skipif(
     not _DB_URL,
@@ -209,6 +221,16 @@ def _details_of(engine: Engine, row_id: int) -> dict[str, object]:
         value = session.scalar(select(AuditLogEntry.details).where(AuditLogEntry.id == row_id))
     assert isinstance(value, dict)
     return {str(key): item for key, item in value.items()}
+
+
+def _db_size_rows(body: str) -> dict[str, float]:
+    """Ряды `tbot_db_size_bytes{table}` из текста выгрузки: имя отношения → байты."""
+    rows: dict[str, float] = {}
+    for line in body.splitlines():
+        match = _DB_SIZE_ROW.match(line)
+        if match:
+            rows[match.group("name")] = float(match.group("value"))
+    return rows
 
 
 def _window_rows(engine: Engine, lo: int, hi: int) -> list[StoredRecord]:
@@ -531,6 +553,53 @@ def test_метрики_свободного_места_заполняются_�
         body = metrics.render().decode("utf-8")
         assert 'tbot_disk_free_bytes{app="jobs"} 90000.0' in body
         assert 'tbot_disk_total_bytes{app="jobs"} 100000.0' in body
+    finally:
+        _cleanup(engine, marker, (run_id,))
+
+
+def test_объём_отношений_замеряется_живой_базой_и_попадает_в_выгрузку(engine: Engine) -> None:
+    """Ряд `tbot_db_size_bytes{table}` доказан настоящей базой, а не подставным каталогом.
+
+    Оффлайновая половинка подсовывает пары «имя → байты» и потому не может доказать трёх вещи:
+
+    * запрос исполним ролью приложения: `pg_total_relation_size` требует прав на отношение, и при
+      их нехватке ряды исчезли бы из выгрузки молча — ровно ту опасность называет `ADR-039` п. 3,
+      требуя, чтобы метку `table` давал каталог базы, а не перечень имён в коде;
+    * метку `table` даёт каталог: проверка требует увидеть журнальные таблицы и не требует знать
+      список как раз так и расходится, а каталог — нет)
+    * объём ненулевой: заполненная таблица весит больше нуля.
+    """
+    marker = _marker()
+    run_id = f"{marker}-db-size"
+    ids = _seed(engine, marker, 1)
+    lo, hi = min(ids), max(ids)
+    try:
+        _run(engine, lo=lo, hi=hi, run_id=run_id)
+        sizes = _db_size_rows(metrics.render().decode("utf-8"))
+        assert sizes, "прогон не выложил ни одного ряда `tbot_db_size_bytes`"
+        for table in (ENTITY_AUDIT_LOG, "web_audit_outbox"):
+            assert table in sizes, f"таблицы {table!r} нет среди измеренных: {sorted(sizes)}"
+            assert sizes[table] > 0, f"заполненная таблица {table!r} показала нулевой объём"
+
+        # Та же проба под ролью приложения. Роль назначается `SET LOCAL ROLE` — она
+        # кончивается вместе с транзакцией, которую мы в конце отменяем:
+        # иначе соединение пула вернулось бы в следующие проверки уже другой роли,
+        # и половина живых проверок читала бы базу глазами `tbot_app` без ведома теста.
+        with engine.connect() as connection:
+            app_session = Session(bind=connection)
+            try:
+                app_session.execute(text(f'SET LOCAL ROLE "{_APP_ROLE}"'))
+                app_sizes = read_table_sizes(app_session)
+            finally:
+                app_session.rollback()
+                app_session.close()
+        assert (
+            app_sizes.measured
+        ), f"роль приложения не прочитала каталог объёмов: {app_sizes.reason}"
+        assert ENTITY_AUDIT_LOG in {name for name, _bytes in app_sizes.sizes}, (
+            f"под ролью приложения журнал не измерен: "
+            f"{sorted(name for name, _bytes in app_sizes.sizes)}"
+        )
     finally:
         _cleanup(engine, marker, (run_id,))
 

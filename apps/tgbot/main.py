@@ -181,7 +181,9 @@ def run() -> int:  # pragma: no cover — процессная обвязка (�
         return 2
 
     configure_logging(settings.log_level, json_output=settings.log_json)
-    metrics.set_build_info(**_BUILD)
+    # Метка `contour` (`TZ` §12.2; `ADR-039` п. 4 и поправка 2): ряд обязан различать
+    # контуры; источник — `settings.contour`, тот же, что у проверок готовности этого процесса.
+    metrics.set_build_info(**_BUILD, contour=settings.contour.value)
 
     stop = threading.Event()
 

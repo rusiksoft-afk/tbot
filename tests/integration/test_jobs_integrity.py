@@ -78,7 +78,9 @@ from apps.jobs.integrity import (
     ArchiverStat,
     DiskUsage,
     IntegrityOutcome,
+    TableSizes,
     build_check_record,
+    publish_db_sizes,
     publish_disk_usage,
     read_archiver_stat,
     verdict_of,
@@ -308,6 +310,19 @@ def _archiver(
     )
 
 
+def _sizes(*, fail: bool = False) -> TableSizes:
+    """Подставной каталог объёмов отношений: движок этой половинки соединения не открывает.
+
+    Имена рядов — служебные (`probe_offline_*`), а не настоящие таблицы: тот же реестр метрик
+    живёт на весь процесс, и ряды живой половинки не должны перекрывать ряды оффлайновой.
+    """
+    if fail:
+        return TableSizes(reason="каталог объёмов не прочитан (подстановка оффлайновой половинки)")
+    return TableSizes(
+        sizes=(("probe_offline_relation_a", 8192), ("probe_offline_relation_b", 4096))
+    )
+
+
 def _run(
     rows: Sequence[StoredRecord],
     monkeypatch: pytest.MonkeyPatch,
@@ -316,12 +331,14 @@ def _run(
     app: str = "jobs",
     run_id: str = "r32-offline",
     archiver: ArchiverStat | None = None,
+    sizes: TableSizes | None = None,
 ) -> tuple[IntegrityOutcome, _AppendSpy, _ReaderSpy, _ArchiverSpy, list[str]]:
     """Прогнать ежедневную задачу на подставном журнале; вернуть итог и наблюдателей.
 
-    `archiver` подставляется вместо настоящего `pg_stat_archiver`: движок этой половинки
-    соединения не открывает, а реальная проба на намеренно недосягаемом адресе означала бы
-    психологический таймаут psycopg на каждого участника прогона (замер: 130.03 с, см. `_UNREACHABLE_DSN`).
+    `archiver` и `sizes` подставляются вместо настоящих `pg_stat_archiver` и каталога базы:
+    движок этой половинки соединения не открывает, а реальная проба на намеренно недосягаемом
+    адресе означала бы психологический таймаут psycopg на каждого участника прогона (замер:
+    130.03 с, см. `_UNREACHABLE_DSN`).
     """
     calls: list[str] = []
     appender = _AppendSpy()
@@ -336,6 +353,7 @@ def _run(
             rows_reader=reader,
             disk_reader=lambda _path: disk or _disk(),
             archiver_reader=archiver_spy,
+            sizes_reader=lambda _session: sizes or _sizes(),
             moment=_T0,
             run_id=run_id,
         )
@@ -620,6 +638,44 @@ def test_замер_места_выкладывается_обеими_метр�
     body = metrics.render().decode("utf-8")
     assert 'tbot_disk_free_bytes{app="jobs"} 42000.0' in body
     assert 'tbot_disk_total_bytes{app="jobs"} 80000.0' in body
+
+
+def test_объём_отношений_выкладывается_рядами_по_таблице(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Прогон выкладывает `tbot_db_size_bytes{table}` по каждой паре из каталога.
+
+    Значение читается из текста `/metrics` — того же, что заберёт сборщик (`TZ` §12.2). Имена
+    рядов служебные: живой прогон (`tests/integration/test_jobs_integrity_db.py`) выкладывает
+    настоящие таблицы, и перекрывать их оффлайновой половинке нельзя.
+    """
+    _run(_chain(3), monkeypatch, run_id="r32-db-size", sizes=_sizes())
+    body = metrics.render().decode("utf-8")
+    assert 'tbot_db_size_bytes{table="probe_offline_relation_a"} 8192.0' in body
+    assert 'tbot_db_size_bytes{table="probe_offline_relation_b"} 4096.0' in body
+
+
+def test_отказ_замера_объёма_не_ломает_прогон_и_не_выкладывает_ряда(
+    monkeypatch: pytest.MonkeyPatch,
+    json_logs: Callable[[], list[dict[str, Any]]],
+) -> None:
+    """Каталог объёмов недоступен — прогон остаётся прогоном, а ряда метрик нет.
+
+    Разделение намеренное: объём базы — наблюдение (`TZ` §12.2), а не условие целостности
+    цепочки. Отказ наблюдения обязан быть виден (строка в журнале процесса и предупреждение),
+    но не имеет права ни превратить зелёный вердикт в красный, ни выйти рядом со значением 0:
+    отсутствие ряда и ряд «ноль байт» означают разные вещи.
+    """
+    outcome, appender, _reader, _arch, _calls = _run(
+        _chain(3), monkeypatch, run_id="r32-db-size-fail", sizes=_sizes(fail=True)
+    )
+    assert outcome.verdict == VERDICT_INTACT, "отказ наблюдения за объёмом не меняет вердикт"
+    assert len(appender.calls) == 1, "прогон обязан оставить строку о проверке"
+    assert publish_db_sizes(_sizes(fail=True)) == 0
+    events = [str(record.get("event")) for record in json_logs()]
+    assert (
+        "integrity_db_size_not_measured" in events
+    ), f"в журнале процесса нет строки об отказе замера объёма: {events}"
 
 
 def test_замер_места_настоящего_корня_правдоподобен() -> None:

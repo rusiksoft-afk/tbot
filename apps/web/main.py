@@ -38,6 +38,7 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined
 from starlette.templating import Jinja2Templates
 
 from apps.web.forms import FormBodyTooLarge
+from apps.web.http_metrics import HttpMetricsMiddleware
 from apps.web.routes import admin_users as admin_routes
 from apps.web.routes import invitations as invitation_routes
 from apps.web.routes import login as login_routes
@@ -186,6 +187,13 @@ def create_app(settings: Settings) -> FastAPI:
         политики, и она не должна отдавать текст стека наружу (§8.4).
         """
         return apply_security_headers(await call_next(request))
+
+    # Прослойка учёта обращений (`TZ` §12.2, `T-701` срез `R2`) добавляется последней, то есть
+    # стоит **внешнее** пользовательских middleware и меряет обращение целиком: учёт trace-ид и
+    # заголовки безопасности входят в измеренное время. Порядок — не косметика: добавь её раньше
+    # этих двух — и гистограмма показывала бы время маршрутизатора без накладных расходов, а
+    # отказы CSRF и лимитов в ряды не попадали бы.
+    app.add_middleware(HttpMetricsMiddleware)
 
     @app.exception_handler(SessionRedirect)
     async def _session_redirect(request: Request, exc: SessionRedirect) -> Response:
@@ -448,7 +456,9 @@ def run() -> int:  # pragma: no cover — запуск uvicorn в составе
         print(f"конфигурация отклонена: {exc}", flush=True)  # логгер ещё не настроен
         return 2
     configure_logging(settings.log_level, json_output=settings.log_json)
-    metrics.set_build_info(**_BUILD)
+    # Метка `contour` (`TZ` §12.2; `ADR-039` п. 4 и поправка 2): ряд обязан различать
+    # контуры, и источник у неё тот же, что у `DEPENDENCY_UP` и ответов `/healthz`.
+    metrics.set_build_info(**_BUILD, contour=settings.contour.value)
     if settings.contour.value == "production":
         log.warning("production_contour_web", detail="боевой контур: только после приёмки M1")
     import uvicorn

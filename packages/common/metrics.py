@@ -16,6 +16,7 @@ from prometheus_client import (
     REGISTRY,
     Counter,
     Gauge,
+    Histogram,
     Info,
     generate_latest,
 )
@@ -68,6 +69,39 @@ DISK_TOTAL_BYTES = Gauge(
 )
 
 
+# Веб-контур (`TZ` §12.2: `tbot_http_requests_total{route,status}` и
+# `tbot_http_latency_seconds`, `T-701` срез `R2`). Метка `route` приходит из прослойки
+# `apps/web/http_metrics.py` — это путь маршрута из таблицы приложения, а не строка запроса:
+# перебор несуществующих адресов иначе превратил бы сам `/metrics` в источник нагрузки.
+HTTP_REQUESTS_TOTAL = Counter(
+    "tbot_http_requests",
+    "Обращения к веб-контуре (суффикс `_total` добавляет `prometheus_client`)",
+    labelnames=("route", "status"),
+)
+
+#: Границы корзин времени ответа. `TZ` §12.2 не задаёт корзин `tbot_http_latency_seconds`, но
+#: задаёт их для `tbot_api_latency_seconds` (`buckets 0.05…5`): та же шкала держит обе
+#: гистограммы, чтобы различие «время ответа веб» и «RTT брокера» не читалось из разных сеток.
+#: Последняя граница — потолок строки `§12.4` про p95 (`> 2` с) с запасом: наблюдение обязано
+#: видеть и отказ, и «долго, но в пределах порога».
+HTTP_LATENCY_BUCKETS: Final[tuple[float, ...]] = (0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
+
+HTTP_LATENCY_SECONDS = Histogram(
+    "tbot_http_latency_seconds",
+    "Время ответа веб-контура, секунды (гистограмма)",
+    buckets=HTTP_LATENCY_BUCKETS,
+)
+
+# Ёмкость (`TZ` §12.2: `tbot_db_size_bytes{table}`): объём отношения с индексами и TOAST.
+# Ряд выкладывает ежедневная `integrity-check` процесса `jobs` (`apps/jobs/integrity.py`),
+# источник — каталог базы, а не список из конфига: список расходится с базой молча.
+DB_SIZE_BYTES = Gauge(
+    "tbot_db_size_bytes",
+    "Объём отношения базы с индексами и TOAST (байты)",
+    labelnames=("table",),
+)
+
+
 # Итоги периодических задач (`TZ` §12.2: `tbot_job_runs_total{job,state}` и
 # `tbot_job_last_success_timestamp`). Пара отвечает на разные вопросы: счётчик попыток различает
 # «задача запускалась и падала» и «задача не запускалась вовсе», а момент успеха — единственное
@@ -104,9 +138,44 @@ def record_job_attempt(*, job: str, ok: bool, moment_s: float) -> None:
         JOB_LAST_SUCCESS_TS.labels(job=job).set(moment_s)
 
 
-def set_build_info(*, version: str, revision: str, build_time: str) -> None:
-    """Заполнить `tbot_build_info`. Значения передаёт сборочный скрипт/образ, не конфиг."""
-    BUILD_INFO.info({"version": version, "revision": revision, "build_time": build_time})
+def record_http_call(*, route: str, status: str, elapsed_s: float) -> None:
+    """Отметить обращение к веб-контуре: счётчик по маршруту и статусу плюс время ответа.
+
+    `status` — строка: метка Prometheus — текст, и прослойка пишет туда и настоящие коды, и
+    служебные значения (`no-response`) без перевода чисел в строку по пути вызова.
+    """
+    HTTP_REQUESTS_TOTAL.labels(route=route, status=status).inc()
+    HTTP_LATENCY_SECONDS.observe(elapsed_s)
+
+
+def record_db_size(*, table: str, total_bytes: int) -> None:
+    """Выложить объём отношения.
+
+    Значение ставится, а не накапливается: это состояние базы на момент замера, а ежедневная
+    `integrity-check` не обязана знать, какой ряд она выкладывала раньше.
+    """
+    DB_SIZE_BYTES.labels(table=table).set(float(total_bytes))
+
+
+def set_build_info(*, version: str, revision: str, build_time: str, contour: str) -> None:
+    """Заполнить `tbot_build_info`. Значения передаёт сборочный скрипт/образ, не конфиг.
+
+    `commit` — метка строки `TZ` §12.2, и её даёт тот же git SHA, что лежит в `revision`:
+    `Info` не умеет псевдонимов, поэтому значение записано дважды, а не переименовано. Прежние
+    `revision` и `build_time` оставлены намеренно: на них завязаны приёмки `T-007` и записи
+    прогонов (`ADR-039` п. 4 про метки сверх ТЗ и про поправку 2). `contour` обязателен аргументом, а не
+    значением по умолчанию: процесс, забывший назвать контур, обязан упасть при подъёме, а не
+    слить четыре выгрузки в одну.
+    """
+    BUILD_INFO.info(
+        {
+            "version": version,
+            "revision": revision,
+            "build_time": build_time,
+            "commit": revision,
+            "contour": contour,
+        }
+    )
 
 
 def record_egress_exit(ip: str) -> None:
