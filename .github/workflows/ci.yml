@@ -3033,6 +3033,22 @@ jobs:
             --url http://127.0.0.1:8080/readyz
           compose "$work/current.env" exec -T jobs python -m packages.common.health_probe \
             --liveness --url http://127.0.0.1:9103/healthz
+          # Кольцо ключей обязан читать и тот образ, что запускается: KEK — общее состояние
+          # площадки (TZ §8.4), и прежнему образу нужны нынешние версии ключей. Форма пробы
+          # взята у job'а `compose-smoke`: путь из настроек сверяется с точкой монтирования,
+          # наружу выходят только версии ключей, значения не печатаются (§8.4 «красное правило»).
+          compose "$work/current.env" exec -T web python - <<'KEKREAD'
+          import sys
+
+          from packages.common.config import load_settings
+          from packages.common.crypto import describe_key_ring
+
+          path = load_settings().kek_file
+          if str(path) != "/run/secrets/kek_file":
+              print(f"FAIL: путь файла ключей в контейнере: {path}", file=sys.stderr)
+              raise SystemExit(1)
+          print(f"кольцо ключей прочитано образом нынешнего набора: {describe_key_ring(path)}")
+          KEKREAD
           compose "$work/current.env" exec -T web alembic current > "$work/rev-before.raw"
           tr -d '\r' < "$work/rev-before.raw" > "$work/rev-before.txt"
           echo "ревизия базы до переключения: $(tr -d '[:space:]' < "$work/rev-before.txt")"
@@ -3102,7 +3118,7 @@ jobs:
           # Граница 300 с относится и к репетиции: если на раннере переключение уходит дальше,
           # набор отката непригоден как цель отката независимо от площадки.
           if [ "$switch_s" -gt 300 ]; then
-            echo "FAIL: переключение ушло за 300 с (RTO отката по digest, `ADR-002`): ${switch_s} с" >&2
+            echo "FAIL: переключение ушло за 300 с (RTO отката по digest, ADR-002): ${switch_s} с" >&2
             exit 3
           fi
           # Это замер CI-раннера, а не площадки: RTO живой ВМ (2 vCPU / 3.8 ГиБ, образы на диске)
@@ -3142,6 +3158,22 @@ jobs:
           compose "$work/rollback.env" exec -T jobs python -m packages.common.health_probe \
             --liveness --url http://127.0.0.1:9103/healthz
           # Схема не тронута и не убежала вперёд относительно прежнего кода.
+          # Кольцо ключей обязан читать и тот образ, что запускается: KEK — общее состояние
+          # площадки (TZ §8.4), и прежнему образу нужны нынешние версии ключей. Форма пробы
+          # взята у job'а `compose-smoke`: путь из настроек сверяется с точкой монтирования,
+          # наружу выходят только версии ключей, значения не печатаются (§8.4 «красное правило»).
+          compose "$work/rollback.env" exec -T web python - <<'KEKREAD'
+          import sys
+
+          from packages.common.config import load_settings
+          from packages.common.crypto import describe_key_ring
+
+          path = load_settings().kek_file
+          if str(path) != "/run/secrets/kek_file":
+              print(f"FAIL: путь файла ключей в контейнере: {path}", file=sys.stderr)
+              raise SystemExit(1)
+          print(f"кольцо ключей прочитано образом набора отката: {describe_key_ring(path)}")
+          KEKREAD
           compose "$work/rollback.env" exec -T web alembic current > "$work/rev-after.raw"
           tr -d '\r' < "$work/rev-after.raw" > "$work/rev-after.txt"
           compose "$work/rollback.env" exec -T web alembic heads > "$work/heads-raw.txt"
@@ -3197,7 +3229,7 @@ jobs:
           set -euo pipefail
           work="$RUNNER_TEMP/rehearsal"
           {
-            echo "репетиция учебного отката версии (`T-704`, `ADR-040` поправка 1): образы обоих"
+            echo "репетиция учебного отката версии (T-704, ADR-040 поправка 1): образы обоих"
             echo "наборов получены по digest, web и jobs переключены на набор отката, прежний код"
             echo "прочитал нынешнюю схему, том базы и ревизия не тронуты."
             cat "$work/switch.txt"
@@ -3206,7 +3238,7 @@ jobs:
             echo "образы после переключения:"
             sed 's/^/  /' "$work/rollback-images.txt"
             echo "ревизия базы до: $(tr -d '[:space:]' < "$work/rev-before.txt"), после: $(tr -d '[:space:]' < "$work/rev-after.txt")"
-            echo "репетиция НЕ закрывает разворот на живой ВМ (`T-717`) и не измеряет RTO площадки."
+            echo "репетиция НЕ закрывает разворот на живой ВМ (T-717) и не измеряет RTO площадки."
           } | tee "$work/verdict.txt"
 
       - name: 'журнал контейнеров при неудаче'

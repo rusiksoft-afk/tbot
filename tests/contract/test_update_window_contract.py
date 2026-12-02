@@ -704,6 +704,53 @@ def test_perekluchenie_v_repetsii_sveryaetsya_ispolneniem_a_ne_komandoi() -> Non
     )
 
 
+def test_tekst_shagov_ne_sobiraetsya_obratnymi_kavychkami() -> None:
+    """Обратные кавычки внутри двойных — командная подстановка, а не текст вердикта.
+
+    Прогон CI `46933219735` прошёл зелёным и напечатал испорченный артефакт:
+    «репетиция учебного отката версии (,  поправка 1)» вместо `T-704` и `ADR-040`,
+    «репетиция НЕ закрывает разворот на живой ВМ ()» вместо `T-717` и две строки
+    `T-704: command not found` в журнале. Оболочка выполнила кавычки как подстановку,
+    а отказ несуществующей команды не ломает `echo` под `set -e` — то есть порченый
+    вердикт не заметил никто, включая сам job.
+    """
+    bad: list[str] = []
+    for script in _rehearsal_scripts():
+        for line in script.splitlines():
+            stripped = line.strip()
+            if not (stripped.startswith("echo ") or stripped.startswith("printf ")):
+                continue
+            if "`" in stripped:
+                bad.append(stripped[:110])
+    assert not bad, (
+        "текст шага собран в двойных кавычках с обратными кавычками: оболочка исполняет их "
+        "как командную подстановку, вердикт теряет идентификаторы задачи, решения заказчика и "
+        f"номера ADR, а шаг остаётся зелёным: {bad}"
+    )
+
+
+def test_kolco_klyuchey_chitayut_oba_nabora_a_ne_tolko_shemu() -> None:
+    """Откат обязан читать общее состояние площадки, а не только таблицы схемы.
+
+    Кольцо ключей KEK (TZ §8.4) — общее состояние: прежний образ поднимется зелёным и
+    споткнётся на первой операции шифрования, если кольцо ключей ему недоступно. Поэтому
+    проба `describe_key_ring` исполняется внутри контейнера дважды — образом нынешнего
+    набора и образом набора отката; наружу выходят только версии ключей (§8.4).
+    """
+    text = "\n".join(_rehearsal_scripts())
+    assert text.count("KEKREAD") == 4, (
+        "проба кольца ключей обязана исполняться двумя наборами ( heredoc открытия и закрытия: "
+        f"найдено маркеров {text.count('KEKREAD')} вместо 4)"
+    )
+    assert "describe_key_ring" in text, (
+        "проба обязана разбирать кольцо ключей штатным кодом приложения, а не проверять "
+        "наличие файла: зелёный запуск с недоступным KEK — это красный прогон позже"
+    )
+    assert (
+        "кольцо ключей прочитано образом набора отката" in text
+    ), "без пробы прежним образом остаётся недоказанным, что откат не ломает работу с ключами"
+
+
 def test_repetsiya_otpochena_v_politike_ranbuke_i_ci_odnim_imenem() -> None:
     runbook = (ROOT / "docs" / "runbook" / "deploy.md").read_text(encoding="utf-8")
     assert WINDOW.REHEARSAL_CI_JOB in runbook, (
