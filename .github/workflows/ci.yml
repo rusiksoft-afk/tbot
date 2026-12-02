@@ -1283,13 +1283,16 @@ jobs:
           # приложение», `ADR-018`).
           $COMPOSE exec -T postgres psql -q -X -v ON_ERROR_STOP=1 -U tbot -d tbot -f - < deploy/postgres/roles.sql
           # Посуда пробы: учётная запись и один живой сеанс. Отзыв обязан закрывать живые строки,
-          # и доказывать это надо поведению, а не нулевому числу изменённых строк.
+          # и доказывать это надо поведению, а не нулевому числу изменённых строк. `id` у `sessions`
+          # вставляют явно: значение даёт приложение (SQLAlchemy), а не база — у колонки нет
+          # `DEFAULT`, и первый прогон шага на это напал: `null value in column "id" of relation
+          # "sessions" violates not-null constraint` (CI 46814374310).
           $COMPOSE exec -T postgres psql -q -X -v ON_ERROR_STOP=1 -U tbot -d tbot -f - <<'FIXTURE'
           insert into users (id, login, role, state, password_hash)
             values (gen_random_uuid(), 'ci-compromised@example.test', 'operator', 'active',
                     '$argon2id$ci-stand-fixture-not-a-password');
-          insert into sessions (user_id, token_hash, expires_at)
-            select id, encode(sha256('ci-compromised-session'::bytea), 'hex'),
+          insert into sessions (id, user_id, token_hash, expires_at)
+            select gen_random_uuid(), id, encode(sha256('ci-compromised-session'::bytea), 'hex'),
                    now() + interval '1 hour'
               from users
              where login = 'ci-compromised@example.test';
