@@ -2993,8 +2993,10 @@ jobs:
           # дал бы зелёный разбор состава с красным чтением ключей.
           sudo python3 deploy/vps/keys_setup.py
           sudo python3 deploy/vps/keys_setup.py --check
-          stat -c '%n %a %u:%g %s' /etc/tbot/keys/kek.json
-          sudo sh -c "stat -c '%n %a %u:%g %s' /etc/tbot/secrets/* /var/backups/tbot/wal"
+          # Метаданные боевого каталога читаются под `sudo`: и каталог ключей (`700 root:root`),
+          # и каталог секретов недоступны учётке раннёра, а `--check` штатного инструмента их не
+          # печатает — без этой строки шаг не показал бы, в каких правах остались файлы.
+          sudo sh -c "stat -c '%n %a %u:%g %s' /etc/tbot/keys/kek.json /etc/tbot/secrets/* /var/backups/tbot/wal"
           # Ревизии применяются ОДИН раз — до переключения. Обратного хода миграций этот job не
           # вызывает ни при каком раскладе: `migrate` в обратную сторону — это путь восстановления
           # из копии (`docs/runbook/restore-db.md`), а не окно обновления.
