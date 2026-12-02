@@ -2657,6 +2657,9 @@ jobs:
     # появляется: их берут из истории `deploy/tbot.prod.env` (копия указателя в двух местах
     # обязательно разъедется — приём job'а `prod-config`).
     runs-on: ubuntu-latest
+    # Потолок по часам: job тянет два набора образов и поднимает контур дважды — без
+    # потолка зависший прогон держал бы раннёр часами, а вердикт не появился бы вовсе.
+    timeout-minutes: 40
     permissions:
       contents: read
       packages: read
@@ -2936,9 +2939,25 @@ jobs:
           fi
           # Образы, которые запускаются, забираются целиком: отдельный pull отличает «манифест
           # есть» от «слои тянутся», и отказ виден до подъёма контура, а не внутри него.
+          # Канал до реестра повторяется: прогон CI `46932600289` отвергся посреди выкачки на
+          # `httpReadSeeker ... Get .../blobs/...: EOF` — готовность манифеста ещё не значит,
+          # что носитель отдал все блобы. Повтор сетевой выборки не меняет ни состава набора,
+          # ни строгости проверки: образ обязан быть получен именно по digest того же пина.
           for setname in current rollback; do
             for pkg in web jobs; do
-              docker pull "ghcr.io/rusiksoft-afk/tbot-${pkg}@$(env_value "TBOT_${pkg^^}_DIGEST" "$work/$setname.env")"
+              image=ghcr.io/rusiksoft-afk/tbot-${pkg}@$(env_value "TBOT_${pkg^^}_DIGEST" "$work/$setname.env")
+              attempt=0
+              until docker pull "$image" >"$work/pull-${pkg}-${setname}.log" 2>&1; do
+                attempt=$((attempt + 1))
+                if [ "$attempt" -ge 3 ]; then
+                  tail -20 "$work/pull-${pkg}-${setname}.log" >&2
+                  echo "FAIL: слой набора не вычан по digest: $image — повторные обращения к каналу не помогли" >&2
+                  exit 1
+                fi
+                echo "канал оборвался, повтор ${attempt}/2: $(tail -1 "$work/pull-${pkg}-${setname}.log")"
+                sleep 15
+              done
+              tail -1 "$work/pull-${pkg}-${setname}.log"
             done
           done
 
