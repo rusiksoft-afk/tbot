@@ -28,16 +28,21 @@
 соединения с заполненным `revoked_at`. Переносить эти проверки в память нельзя: память не знает ни
 `INSERT`, ни ограничений схемы, ни фиксации транзакции.
 
-Время здесь не замораживается: файлу нужны состояния «до/после смены пароля», а не переходы через
-границы idle и окон счётчика. Проверки с границами времени — там, где они задуманы
-(`test_web_sessions_page.py` с `Clock`, живые файлы с базой).
+Время замораживается точечно: фикстура `clock` стоит только проверкам счётчика частоты
+(§8.3), остальному файлу нужны состояния «до/после смены пароля», а не переходы через границы
+idle. Причина ровно та же, что у `test_web_rate_limit.py`: окно лимита выравнивается по эпохе
+(`align_window_start`, `ADR-007`), и 60 последовательных мутаций на настоящих часах пересекают
+границу минутного окна — предел `429` начинает зависеть от секунды запуска прогона. Так падал
+CI `46929046833`: 60 мутаций отдали `400`, а 61-я получила `400` уже в свежем окне. Проверки с
+границами времени — там, где они задуманы (`test_web_sessions_page.py` с `Clock`, живые файлы
+с базой).
 """
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Iterator
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Final
 from uuid import UUID
 
@@ -45,6 +50,10 @@ import pytest
 from fastapi.testclient import TestClient
 from httpx import Response
 
+import apps.web.routes.login as login_routes
+import apps.web.routes.sessions as session_routes
+import apps.web.security.rate_limit as rate_limit_module
+import apps.web.security.sessions as security_sessions
 from apps.web.routes.profile import (
     EMPTY_FORM_DETAIL,
     FIELD_CURRENT_PHRASE,
@@ -56,6 +65,7 @@ from apps.web.routes.profile import (
     WRONG_CURRENT_DETAIL,
 )
 from apps.web.security.csrf import CSRF_FORM_FIELD, expected_token
+from apps.web.security.rate_limit import MUTATION_USER_SCOPE
 from apps.web.security.sessions import (
     LOGIN_PATH,
     SECURITY_PATH,
@@ -121,7 +131,42 @@ def client(store: MemoryStore, settings: Settings) -> Iterator[TestClient]:
         yield test_client
 
 
-# ─── помощники ────────────────────────────────────────────────────────────────────────────────
+# ─── часы для проверок счётчика частоты ────────────────────────────────────────────────────
+
+#: Момент заморозки обязан быть «сейчас или чуть раньше», а не датой из прошлого: там, где
+#: тест вызывает доменные функции напрямую, домен сравнивает `created_at` созданной
+#: приложением сессии с реальными часами и на будущее расхождение отвечает отказом
+#: (`ensure_session_active`) — тот же урок, что у `test_web_rate_limit.py`.
+FROZEN = datetime.now(UTC).replace(microsecond=0)
+
+
+class Clock:
+    """Подменённое «сейчас»: окно счётчика задаёт тест, а не секунда запуска прогона."""
+
+    def __init__(self, start: datetime) -> None:
+        self.now = start
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
+    """Замораживает `utc_now()` во всех модулях среза, где его вызывают.
+
+    Подменяются четыре модуля, а не один: момент берут маршрут входа, слой сессий (проверка
+    срока и продление idle), маршрут мутации и механизм лимитов (выравнивание окна). С одним
+    подменённым модулем половина проверок жила бы в реальном времени, а вывод по ним был бы
+    неотличим от случайности: предельная мутация упала бы `429` или `400` в зависимости от
+    того, на какую секунду минутного окна пришлось выполнение (CI `46929046833`).
+    """
+    fake = Clock(FROZEN)
+    for module in (login_routes, session_routes, security_sessions, rate_limit_module):
+        monkeypatch.setattr(module, "utc_now", fake)
+    return fake
+
+
+# ─── помощники ────────────────────────────────────────────────────────────────
 
 
 def _войти(client: TestClient) -> str:
@@ -662,31 +707,47 @@ def test_чужая_учётная_запись_не_затронута(client: 
 # ─── счётчик частоты (§8.3, `ADR-007`) ───────────────────────────────────────────────────────
 
 
-def test_мутация_учтена_счётчиком_пользователя(client: TestClient, store: MemoryStore) -> None:
+def test_мутация_учтена_счётчиком_пользователя(
+    clock: Clock, client: TestClient, store: MemoryStore
+) -> None:
     """§8.3: 60 мутаций в минуту на пользователя; ключ — `id` учётной записи, а не адреса."""
+    assert clock() == FROZEN, "момент фикстуры разошёлся с ожиданиями модуля"
     secret = _войти(client)
     record = _полный(store, secret)
     _пустая_мутация(client, _токен(secret, record))
     окна = {(scope, key): attempts for (scope, key, _start), attempts in store.buckets().items()}
-    assert окна.get(("mutation_user", str(record.user_id))) == 1
+    assert окна.get((MUTATION_USER_SCOPE, str(record.user_id))) == 1
 
 
 def test_шестьдесят_первая_мутация_в_окне_отказывается_429(
-    client: TestClient, store: MemoryStore
+    clock: Clock, client: TestClient, store: MemoryStore
 ) -> None:
     """Предел счётчика достижим на настоящем маршруте, а не только на щупе.
 
     Форма заведомо пустая: отказ по пустоте дёшев (без сравнения Argon2id), а счётчик уже посчитан
     — ровно так же, как на входе в срезе `R3d`. Так проверка утверждает, что лимит стоит **до**
     дорогой работы.
+
+    Часы заморожены фикстурой `clock`, и то, что заморозка дошла до счётчика, проверяется: все
+    учтённые обращения обязаны остаться в одном окне. На реальных часах 60 последовательных
+    мутаций пересекают границу минутного окна (`align_window_start`, `ADR-007`), и тогда
+    61-я обращается в свежее окно — CI `46929046833` отвергся именно так: вместо `429` пришло
+    `400`, и вердикт зависел от секунды запуска прогона.
     """
     secret = _войти(client)
+    assert clock() == FROZEN, "момент фикстуры разошёлся с ожиданиями модуля"
     record = _полный(store, secret)
     presented = _токен(secret, record)
 
     for попытка in range(60):
         ответ = _пустая_мутация(client, presented)
         assert ответ.status_code == 400, f"предел сработал раньше: попытка {попытка + 1}"
+
+    старты = {start for (scope, _key, start) in store.buckets() if scope == MUTATION_USER_SCOPE}
+    assert len(старты) == 1, (
+        f"учтённые мутации разошлись по {len(старты)} окнам частоты: счётчик проверялся на"
+        " реальных часах, и предел зависел бы от секунды запуска прогона"
+    )
 
     сорок_первый = _пустая_мутация(client, presented)
     assert сорок_первый.status_code == 429, сорок_первый.text
