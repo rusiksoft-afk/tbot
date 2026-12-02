@@ -600,6 +600,28 @@ def test_digesty_nabora_repetsii_chitayutsya_iz_istorii_a_ne_iz_workflow() -> No
         assert service in text, f"job репетиции не разбирает {service}: набор отката неполный"
 
 
+def test_piny_nabora_peredayutsya_file_a_ne_peremennymi_shaga() -> None:
+    """Шаги CI не наследуют переменных: общее состояние job живёт файлами в `$work`.
+
+    Первый прогон репетиции (CI `46926604627`) упал на `CUR_PIN: unbound variable`: пин был
+    заведён в одном шаге, а прочитан в другом. Под `set -euo pipefail` это красный прогон, но
+    молча зелёный вариант был хуже: `ls_tree "$CUR_PIN"` с пустым значением напечатал бы два
+    пустых списка и «совпадение» ревизий.
+    """
+    joined = chr(10).join(_rehearsal_scripts())
+    for marker in (
+        'echo "$pin_now" > "$work/current-pin.txt"',
+        'echo "$pin_prev" > "$work/rollback-pin.txt"',
+        'cat "$work/current-pin.txt"',
+        'cat "$work/rollback-pin.txt"',
+    ):
+        assert marker in joined, f"job репетиции потерял передачу пина файлом: {marker!r}"
+    assert re.search(r"\$\{?(CUR_PIN|RB_PIN)", joined) is None, (
+        "переменная шага прочитана в другом шаге: значения между шагами не живут, и при пустом"
+        " значении сверка ревизий стала бы зелёной на пустоте"
+    )
+
+
 def test_job_repetsii_ne_podnimaet_proxy_i_ne_vernyayet_migracii() -> None:
     """Подъём `caddy` из CI выпускал бы сертификат боевого домена, а откат схемы — не окно."""
     text = "\n".join(_rehearsal_scripts())
