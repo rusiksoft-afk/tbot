@@ -1136,6 +1136,221 @@ jobs:
             bash deploy/backup/restore-verify.sh --allow-non-root
           rm -rf "$broken"
           rm -rf "$TBOT_BACKUP_DIR" "$TBOT_BACKUP_KEY_FILE"
+      # Процедура `restore-db` из таблицы `TZ` §12.6 («выбор дампа → восстановление в отдельный
+      # контейнер → проверка контрольных запросов → переключение»); раздел оператора —
+      # docs/runbook/restore-db.md. Шаги `T-702` доказывали машинерию по отдельности (`backup.sh`,
+      # `restore-verify.sh`); здесь проверяется порядок, которым пользуется оператор, и ровно то,
+      # чего раньше доказано не было: копия выбирается списком инструмента, а не именем из памяти;
+      # копия проверена до того, как что-либо восстановлено; отказы читаются кодами 2 и 3, а не
+      # «красным шагом»; сводка состава объясняет, почему глубина отката недоступна; и боевой
+      # кластер из процедуры не изменился ни том, ни набор баз. Четвёртая половина процедуры
+      # («переключение») здесь не исполняется и не изображается исполненной: разворот боевого
+      # тома требует отдельного решения заказчика (`ADR-038`, `ADR-002` п. 3).
+      - name: 'восстановление базы по ранбуку: копия выбрана списком, проверена до восстановления и не тронула боевой том (TZ §12.6, ADR-029 пп. 12–17, T-703)'
+        run: |
+          set -euo pipefail
+          COMPOSE="docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml"
+          carrier=$(mktemp -d)
+          key=$(mktemp)
+          # Каталог носителя заводится так, как его заводит хозяйский порядок: `mktemp -d` даёт
+          # 755, и проверка прав отказала бы репетиции законно (урок среза `R1`).
+          mkdir -p "$carrier/dumps" "$carrier/bases" "$carrier/wal"
+          chmod 700 "$carrier" "$carrier/dumps" "$carrier/bases" "$carrier/wal"
+          printf 'ci-stand-backup-key-not-secret' > "$key"
+          chmod 400 "$key"
+          export TBOT_BACKUP_DIR="$carrier" TBOT_BACKUP_KEY_FILE="$key"
+          export TBOT_BACKUP_COMPOSE="$COMPOSE"
+          # Снимок боевого контура до процедуры: идентичность контейнера, имя тома данных и набор
+          # баз. Именно эти три вещи процедура не имеет права изменить.
+          db_id=$(docker inspect -f '{{.Id}}' "$($COMPOSE ps -q postgres)")
+          db_volume=$($COMPOSE ps -q postgres | xargs -r docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}')
+          db_count=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select count(*) from pg_database')
+          if [ -z "$db_id" ] || [ -z "$db_volume" ]; then
+            echo "не снят снимок боевого кластера: контейнер=$db_id том=$db_volume"
+            exit 1
+          fi
+          bash deploy/backup/backup.sh --kind pre-deploy --allow-non-root --skip-retention
+          bash deploy/backup/backup.sh --kind daily --allow-non-root --skip-retention
+          # Шаг 1 процедуры — выбор копии. Оператор читает вывод инструмента: `--tool list`
+          # перечисляет копии по убыванию свежести (первая строка — самая свежая, `ADR-029` п. 28),
+          # `--tool copies` докладывает состав и глубину отката.
+          listing=$(python3 scripts/backup_catalog.py --tool list --catalog "$carrier/dumps")
+          listed=$(printf '%s\n' "$listing" | awk 'NF { n++ } END { print n + 0 }')
+          [ "$listed" -eq 2 ] || { echo "инструмент перечислил $listed копий, ожидалось 2"; exit 1; }
+          newest=$(printf '%s\n' "$listing" | awk 'NR == 1 { print $3 }')
+          case "$newest" in
+            *.dump.gpg) ;;
+            *) echo "первая строка списка не похожа на имя копии: $newest"; exit 1 ;;
+          esac
+          # Шаг 2 — копия проверяется до восстановления. Годная копия отвечает 0; копии, которой
+          # нет в каталоге, — вердиктом `COPY_UNUSABLE` кодом 3; имени вне грамматики — кодом 2
+          # («отказал аргумент», а не «копия плохая»). Три разных ответа обязаны читаться.
+          python3 scripts/backup_catalog.py --tool verify --catalog "$carrier/dumps" --dump-name "$newest"
+          bash deploy/backup/restore-verify.sh --check --allow-non-root --dump "$newest"
+          probe() {
+            # probe <ожидается-код> <почему-обязан-отказать> <аргументы команды>
+            expected=$1; why=$2; shift 2
+            rc=0
+            out=$("$@" 2>&1) || rc=$?
+            if [ "$rc" -ne "$expected" ]; then
+              echo "$why: ожидался код $expected, получено $rc"
+              echo "$out"
+              exit 1
+            fi
+            echo "$why: отказ кодом $rc, как ожидалось"
+          }
+          probe 2 "имя копии с путём принято" bash deploy/backup/restore-verify.sh --check --allow-non-root --dump "../outside.dump.gpg"
+          probe 3 "копия, которой нет в каталоге, принята" bash deploy/backup/restore-verify.sh --check --allow-non-root --dump tbot-20200101T000000Z-daily.dump.gpg
+          # Шаг 3 — восстановление во временном кластере и сверка контрольных значений тем же
+          # реестром, что снимался при дампе (deploy/backup/control_queries.toml).
+          if ! verify_log=$(bash deploy/backup/restore-verify.sh --allow-non-root --dump "$newest" 2>&1); then
+            printf '%s\n' "$verify_log"
+            echo "восстановление годной копии завершилось отказом"
+            exit 1
+          fi
+          printf '%s\n' "$verify_log"
+          case "$verify_log" in
+            *"вердикт: контрольные значения совпали"*) ;;
+            *) echo "в выводе нет вердикта сверки контрольных значений"; exit 1 ;;
+          esac
+          # Сводка состава на носителе без копий-основ: PITR нет, и это отдельный вердикт кодом 3,
+          # а не зелёная пустота: «копий-основ нет» и «мы не смотрели» различимы (`ADR-035`).
+          census_rc=0
+          census=$(python3 scripts/backup_catalog.py --tool copies --carrier-dir "$carrier" 2>&1) || census_rc=$?
+          printf '%s\n' "$census"
+          [ "$census_rc" -eq 3 ] || { echo "сводка без копий-основ вернула код $census_rc, ожидался 3"; exit 1; }
+          case "$census" in
+            *COPIES_MISSING*) ;;
+            *) echo "в сводке нет вердикта COPIES_MISSING"; exit 1 ;;
+          esac
+          case "$census" in
+            *"нижняя граница архива WAL не вычисляется"*) ;;
+            *) echo "сводка не объясняет, почему глубина отката недоступна"; exit 1 ;;
+          esac
+          # Инвариант процедуры: боевой кластер не изменился. Посуда проверки удалена, следов
+          # открытого дампа на носителе нет (`ADR-029` пп. 3 и 14).
+          after_id=$(docker inspect -f '{{.Id}}' "$($COMPOSE ps -q postgres)")
+          after_volume=$($COMPOSE ps -q postgres | xargs -r docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}')
+          after_count=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select count(*) from pg_database')
+          if [ "$after_id" != "$db_id" ] || [ "$after_volume" != "$db_volume" ] || [ "$after_count" != "$db_count" ]; then
+            echo "боевой кластер изменился: контейнер $db_id → $after_id, том $db_volume → $after_volume, баз $db_count → $after_count"
+            exit 1
+          fi
+          leftover_container=$(docker ps -a --filter 'name=tbot-restore-verify' --format '{{.Names}}')
+          [ -z "$leftover_container" ] || { echo "контейнер проверки не удалён: $leftover_container"; exit 1; }
+          leftovers=$(find "$carrier" -mindepth 1 \( -name '.verify.*' -o -name '*.dump' -o -name '*.part' \))
+          [ -z "$leftovers" ] || { echo "в каталоге остались файлы прогона: $leftovers"; exit 1; }
+          rm -rf "$carrier" "$key"
+          echo 'OK: restore-db проверена на стенде: выбор копии списком, проверка до восстановления, коды отказов 2 и 3, сверка контрольных значений, сводка состава с объяснением границы WAL; том и набор баз боевого кластера не изменились; половина «переключение» на стенде не исполняется (docs/runbook/restore-db.md, ADR-038)'
+      # Процедура `compromised-token` из таблицы `TZ` §12.6 и уровень `S1` `TZ` §15.5; раздел
+      # оператора — docs/runbook/compromised-token.md. На стенде проверяются только те шаги,
+      # которые сегодня существует чем исполнить: остановка исходящего контура и возврат его в
+      # работу, закрытие живых сеансов ролью приложения (граница append-only при этом обязана
+      # устоять) и разбор цепочки журнала той же командой, которой ранбук лечит площадку. Чего
+      # здесь нет и не может быть: отзыва токена брокера (учётных данных брокера в базе нет —
+      # `T-108`), выключателя `kill-switch` (`T-110`, `T-304`) и записи об инциденте
+      # (`docs/incidents/` — следующий срез `T-703`). Все три отсрочки держит закрытым перечнем
+      # контракт tests/contract/test_runbook_procedures.py (`ADR-038`).
+      - name: 'компрометация учётной записи по ранбуку: контур остановлен и возвращён, живые сеансы закрыты ролью приложения, журнал её правке не поддаётся (TZ §12.6, §15.5 S1, T-703)'
+        run: |
+          set -euo pipefail
+          COMPOSE="docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml"
+          # Шаг 1 — то, что может действовать наружу, останавливается первым. Своевременных
+          # стратегий ещё нет (`T-402`), поэтому рубильник сегодня — процесс `engine`. Проверка
+          # обратима: контур возвращается в готовность, иначе ранбук описывал бы одностороннюю
+          # команду, а не процедуру.
+          $COMPOSE exec -T engine python -m packages.common.health_probe --liveness --url http://127.0.0.1:9101/healthz
+          $COMPOSE stop engine
+          engine_state=$(docker inspect -f '{{.State.Status}}' "$($COMPOSE ps -aq engine)")
+          [ "$engine_state" = "exited" ] || { echo "engine не остановлен: $engine_state"; exit 1; }
+          # Остановка торгового контура не имеет права задеть периметр и базу: их готовность
+          # проверяется при остановленном `engine`.
+          $COMPOSE exec -T web python -m packages.common.health_probe --url http://127.0.0.1:8080/readyz
+          $COMPOSE exec -T postgres pg_isready -U tbot -d tbot >/dev/null
+          $COMPOSE up -d engine
+          engine_ready=0
+          for _ in $(seq 1 45); do
+            if $COMPOSE exec -T engine python -m packages.common.health_probe --liveness --url http://127.0.0.1:9101/healthz >/dev/null 2>&1; then
+              engine_ready=1
+              break
+            fi
+            sleep 2
+          done
+          [ "$engine_ready" -eq 1 ] || { echo "engine не вернулся в готовность после возврата контура"; exit 1; }
+          # Шаг 2 — закрытие доступа. Права в стенде применяются тем же файлом прав, что и на
+          # площадке: до этого шага deploy/postgres/roles.sql в dev-стенде не исполнялся, и роли
+          # приложения в нём вообще не существовало (порядок площадки — «миграции → `roles.sql` →
+          # приложение», `ADR-018`).
+          $COMPOSE exec -T postgres psql -q -X -v ON_ERROR_STOP=1 -U tbot -d tbot -f - < deploy/postgres/roles.sql
+          # Посуда пробы: учётная запись и один живой сеанс. Отзыв обязан закрывать живые строки,
+          # и доказывать это надо поведению, а не нулевому числу изменённых строк.
+          $COMPOSE exec -T postgres psql -q -X -v ON_ERROR_STOP=1 -U tbot -d tbot -f - <<'FIXTURE'
+          insert into users (id, login, role, state, password_hash)
+            values (gen_random_uuid(), 'ci-compromised@example.test', 'operator', 'active',
+                    '$argon2id$ci-stand-fixture-not-a-password');
+          insert into sessions (user_id, token_hash, expires_at)
+            select id, encode(sha256('ci-compromised-session'::bytea), 'hex'),
+                   now() + interval '1 hour'
+              from users
+             where login = 'ci-compromised@example.test';
+          FIXTURE
+          live_before=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select count(*) from sessions where revoked_at is null')
+          [ "$live_before" -ge 1 ] || { echo "в стенде нет живого сеанса для пробы отзыва"; exit 1; }
+          # Отзыв живых сеансов ролью приложения: на `sessions` у неё полный DML (п. 4 файла
+          # прав). Роль проверяется пересестьем `SET ROLE`, а не паролем: объектные права те же,
+          # а значения секретов в прогоне не участвуют (`ADR-004`).
+          revoke_rc=0
+          $COMPOSE exec -T postgres psql -q -X -v ON_ERROR_STOP=1 -U tbot -d tbot <<'REVOKE' || revoke_rc=$?
+          set role tbot_app;
+          update sessions set revoked_at = now() where revoked_at is null;
+          REVOKE
+          [ "$revoke_rc" -eq 0 ] || { echo "отзыв сеансов ролью приложения отказал (код $revoke_rc)"; exit 1; }
+          live_after=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c 'select count(*) from sessions where revoked_at is null')
+          [ "$live_after" = "0" ] || { echo "живые сеансы остались после отзыва: $live_after"; exit 1; }
+          # Граница следа: та же роль не может ни исправить строку журнала, ни вырезать её, ни
+          # очистить таблицу — след инцидента переживает отзыв сеансов (п. 4 и 4.1 файла прав,
+          # `ADR-025`, `ADR-028`; код отказа `42501`).
+          journal_probe() {
+            # journal_probe <что пробуем> <SQL>; отказ обязан быть классом «permission denied».
+            why=$1; sql=$2; rc=0
+            out=$($COMPOSE exec -T postgres psql -X -v ON_ERROR_STOP=1 -U tbot -d tbot -c "set role tbot_app; $sql" 2>&1) || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "$why: оператор прошёл под ролью приложения — append-only не держится"
+              exit 1
+            fi
+            case "$out" in
+              *"permission denied for table"*) ;;
+              *) echo "$why: отказ не того класса (код $rc): $out"; exit 1 ;;
+            esac
+            echo "$why: отказ как ожидалось"
+          }
+          journal_probe "правка строки журнала" "update audit_log set details = '{}'::jsonb"
+          journal_probe "вырез строки журнала" "delete from audit_log"
+          journal_probe "очистка журнала" "truncate audit_log"
+          journal_probe "правка решателей уведомлений" "update web_audit_outbox set outcome = 'muted'"
+          # Шаг 4 — разбор цепочки журнала командой из ранбука: `scripts/` в образ не входят
+          # (`deploy/Dockerfile` их не копирует), поэтому каталог монтируется read-only, а адрес
+          # базы и роль берутся из состава (`/run/secrets/db_url`, `ADR-025` п. 7). Журнал стенда
+          # пуст — вердикт обязан быть вынесен («цепочка цела» при нуле строк), а не «проверка не
+          # состоялась» (код 3).
+          chain_rc=0
+          chain_out=$($COMPOSE run --rm -v "$GITHUB_WORKSPACE/scripts:/srv/tbot/scripts:ro" web python3 scripts/audit_verify.py < /dev/null 2>&1) || chain_rc=$?
+          printf '%s\n' "$chain_out"
+          [ "$chain_rc" -eq 0 ] || { echo "разбор цепочки вернул код $chain_rc, ожидался 0"; exit 1; }
+          case "$chain_out" in
+            *"вердикт: цепочка цела; код 0"*) ;;
+            *) echo "разбор цепочки не вынес вердикт «цела» для пустого журнала"; exit 1 ;;
+          esac
+          # Посуда пробы убрана: счётчики контрольных значений (`control_queries.toml`) следующих
+          # шагов не должны переезжать через фикстуру.
+          $COMPOSE exec -T postgres psql -q -X -v ON_ERROR_STOP=1 -U tbot -d tbot -f - <<'CLEANUP'
+          delete from sessions
+           where user_id in (select id from users where login = 'ci-compromised@example.test');
+          delete from users where login = 'ci-compromised@example.test';
+          CLEANUP
+          leftovers=$($COMPOSE exec -T postgres psql -U tbot -d tbot --no-psqlrc -At -c "select count(*) from users where login = 'ci-compromised@example.test'")
+          [ "$leftovers" = "0" ] || { echo "фикстура пробы не удалена: $leftovers строк"; exit 1; }
+          echo 'OK: compromised-token проверена на стенде в той половине, которая сегодня существует: контур остановлен и возвращён, живые сеансы закрыты ролью приложения, журнал её правке не поддаётся, цепочка разобрана командой из ранбука; отсрочки (токен брокера, kill-switch, запись инцидента) названы в docs/runbook/compromised-token.md и держатся контрактом'
       # Подготовка к срезке `R2b`: стол пробы создаётся ДО копии-основы. Жёсткий штамп `public_tables`
       # из `deploy/backup/control_queries.toml` обязан совпасть у манифеста копии и у восстановленной
       # базы, поэтому стол, заведённый после копии, отказывал бы репетицию PITR по сверке — не из-за
@@ -2486,12 +2701,28 @@ jobs:
               bc.write_meta(root.joinpath("bases", name.meta_file), meta, bc.BASE_META_KEYS)
           root.joinpath("wal", f"{0x100:024X}.gpg").write_bytes(b"w" * 1024)
           PYCARRIER
-          last=$(python3 scripts/backup_catalog.py --tool copies --carrier-dir "$carrier" | awk 'END {print}')
-          case "$last" in
+          # Код читается без конвейера (`| awk` дал бы код `awk` — урок `ADR-029`), а вердикт
+          # достаётся последней строкой (`print_census`). Сводка обязана назвать и глубину
+          # отката, и возраст, который её даёт: именно это число оператор читает перед
+          # восстановлением («как далеко можно откатиться»), и «вердикт есть» без числа было бы
+          # неполным докладом (`ADR-029` п. 35, `ADR-035`, `TZ` §12.6).
+          census_rc=0
+          census=$(python3 scripts/backup_catalog.py --tool copies --carrier-dir "$carrier") || census_rc=$?
+          [ "$census_rc" -eq 0 ] || { echo "сводка состава копий вернула код $census_rc, ожидался 0"; exit 1; }
+          verdict=$(printf '%s\n' "$census" | awk 'END { print }')
+          case "$verdict" in
             "вердикт COPIES_OK"*) ;;
-            *) echo "репетиционный носитель не прошёл сводку состава копий: $last"; exit 1 ;;
+            *) echo "репетиционный носитель не прошёл сводку состава копий: $verdict"; exit 1 ;;
           esac
-          printf '%s\n' "$last"
+          printf '%s\n' "$census"
+          case "$census" in
+            *"глубина отката ≈"*) ;;
+            *) echo "сводка не назвала глубину отката"; exit 1 ;;
+          esac
+          case "$census" in
+            *"возраст старейшей копии-основы"*) ;;
+            *) echo "сводка не объяснила, из чего считается глубина отката"; exit 1 ;;
+          esac
 
       # Хозяйский вход гейта (`ADR-033`, `T-718`): `deploy_check.py` на площадке не исполняется,
       # поэтому проверяется тот же разбор политик, исполняемый без зависимостей приложения.
