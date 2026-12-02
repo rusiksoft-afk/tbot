@@ -1,74 +1,111 @@
-"""Контракт на инструмент окна обновления `scripts/update_window.py` (`T-704`, `TZ` §12.7).
+"""Контракт на инструмент окна обновления `scripts/update_window.py` (`T-704`, `ADR-040`).
 
 Задача держит три вещи, которые раньше жили в памяти оператора: пару «прогон → коммит» для
 дайджестов, набор отката из истории и правило совместимости миграций («миграции M-й версии не
 должны ломать чтение предыдущей версии один релиз», расширяющие и сужающие — раздельно).
-Проверяется и обратное: инструмент не имеет права ничего разворачивать (ни `docker`, ни `psql`)
-и не имеет права «смягчать» классификацию ревизий.
+Проверяется и обратное: инструмент политики не имеет права ничего разворачивать и не имеет
+права «смягчать» классификацию ревизий.
+
+Слой фактов. Инструмент — политика: он читает рабочий каталог и переданный ему JSON фактов, а
+git вызывает вызывающий слой (`scripts/dev.py`, шаг CI, этот тест). Поэтому тест собирает факты
+настоящим сборщиком (`dev.window_facts()`) и передаёт их политике: проверяются оба слоя, а не
+подделка под них.
 
 Что проверяется:
 
-1. правило пары подтверждается на реальной истории, и пин меняет только боевой env-файл;
+1. правило пары подтверждается на реальной истории, пин меняет только боевой env-файл;
 2. набор отката читается из истории, грамматики дайджестов соблюдены, прикладные образы
    предыдущего пина отличаются от нынешних;
-3. классификация операций замкнута: расширяющие, сужающие, данные, вне перечня; синтетические
-   ревизии обязывают отказать в откате по digest, а не пропустить;
-4. ни одна ревизия репозитория не содержит операции вне перечня и сужающей операции в `upgrade()`;
-5. инструмент не исполняет разворачивание: дочерние процессы — только `git`;
-6. порядок окна (`--plan`) называет обязательные элементы `TZ` §12.7 и границы допусков, и не
-   изображает исполненным учебный откат;
-7. каждый ранбук, на который ссылается код (`scripts/dev.py`, сам инструмент, `deploy/README.md`),
-   существует: ссылка на несуществующий ранбук — это ровно тот дефект, который молча
-   превращает процедуру в вымышленную;
-8. коды возврата замкнуты `{0, 2, 3, 4}`, единица не возвращается (она занята находками
-   `scripts/audit_verify.py`).
+3. отсутствие истории и нечитаемые факты — код `4`, а не «предпосылка пройдена»; неверные
+   аргументы — код `2`;
+4. классификация операций замкнута: синтетические сужающая, смешанная и «вне перечня» ревизии
+   обязывают отказать, переписка данных — предупредить; ни одна ревизия репозитория за перечень
+   не выходит и не теряет файл ревизии;
+5. инструмент политики не поднимает процессов, а dev-обёртка не плодит вызовов `subprocess`
+   (иначе росло бы число подавлений bandit — `AGENTS.md`);
+6. порядок окна (`--plan`) называет обязательные элементы `TZ` §12.7 и не изображает учебный
+   откат исполненным;
+7. каждая ссылка кода на ранбук ведёт в существующий файл, ранбук окна и инструмент ссылаются
+   друг на друга, а job `тесты и покрытие` читает полную историю (иначе предпосылки окна в CI
+   неизмеримы).
 """
 
 from __future__ import annotations
 
 import ast
+import json
 import re
-from typing import Final
+from collections.abc import Callable
+from pathlib import Path
+from typing import Final, cast
 
 import pytest
+import yaml
 
 from tests.paths import ROOT, SCRIPTS, load_script
 
 WINDOW = load_script("update_window")
+DEV = load_script("dev")
 DEV_CLI: Final = SCRIPTS / "dev.py"
 README: Final = ROOT / "deploy" / "README.md"
 MIGRATIONS: Final = ROOT / "migrations" / "versions"
+CI_YAML: Final = ROOT / ".github" / "workflows" / "ci.yml"
 RUNBOOK_REF: Final = re.compile(r"docs/runbook/([a-z0-9][a-z0-9-]*\.md)")
 
 
-def _run(argv: list[str]) -> int:
-    return int(WINDOW.main(argv))
+def _facts_doc() -> dict[str, object]:
+    """Факты окна, собранные настоящим сборщиком (`dev.window_facts`).
+
+    Тест берёт именно боевой сборщик, а не рисует документ руками: иначе проверялась бы
+    подделка под формат, а не то, что площадка получает настоящие факты.
+    """
+    gather = cast("Callable[[], dict[str, object]]", DEV.window_facts)
+    return gather()
+
+
+def _facts_file(tmp_path: Path, doc: dict[str, object] | str | None = None) -> str:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    path = tmp_path / "facts.json"
+    text = doc if isinstance(doc, str) else json.dumps(doc, ensure_ascii=True)
+    path.write_text(text, encoding="utf-8")
+    return str(path)
+
+
+def _run(tmp_path: Path, *argv: str, doc: dict[str, object] | str | None = None) -> int:
+    facts = _facts_file(tmp_path, doc if doc is not None else _facts_doc())
+    return int(WINDOW.main([*argv, "--facts", facts]))
 
 
 # ─────────────────────────────── пара и набор отката ───────────────────────────────
-def test_пара_прогон_коммит_подтверждается_на_реальной_истории() -> None:
-    assert _run(["--check"]) == WINDOW.CODE_OK, (
+def test_пара_прогон_коммит_подтверждается_на_реальной_истории(tmp_path: Path) -> None:
+    assert _run(tmp_path, "--check") == WINDOW.CODE_OK, (
         "правило пары «прогон → коммит» не подтверждено: на площадке описан набор образов, "
         "который нельзя соотнести с исходным кодом"
     )
 
 
 def test_коммит_пина_меняет_только_боевой_env() -> None:
-    pins = WINDOW.pin_commits()
-    assert len(pins) >= 2, f"коммитов-пинов дайджестов в истории: {len(pins)}"
-    pin_sha, subject = pins[0]
-    assert WINDOW.changed_files(pin_sha) == [
+    pins = _facts_doc()["pins"]
+    assert isinstance(pins, list)
+    assert len(pins) >= 2, f"коммитов-пинов дайджестов: {len(pins)}"
+    pin = pins[0]
+    assert pin["changed_files"] == [
         WINDOW.ENV_FILE
-    ], f"пин {pin_sha[:7]} ({subject!r}) затронул не только {WINDOW.ENV_FILE}"
-    assert WINDOW.PIN_SUBJECT_RE.search(
-        subject
-    ), f"заголовок пина {subject!r} не сообщает пару «сборка → прогон»"
+    ], f"пин {str(pin['sha'])[:7]} ({pin['subject']!r}) затронул не только {WINDOW.ENV_FILE}"
+    assert (
+        WINDOW.build_of_subject(str(pin["subject"])) is not None
+    ), f"заголовок пина {pin['subject']!r} не сообщает пару «сборка → прогон»"
+    assert pin["build_is_ancestor"] is True, "коммит сборки не подтверждён как предок пина"
+    assert pin["is_ancestor_of_head"] is True, "пин не является предком головы ветки"
 
 
 def test_набор_отката_отличается_от_нынешнего_и_грамотен() -> None:
-    pins = WINDOW.pin_commits()
-    current = WINDOW.env_digests_at(pins[0][0])
-    previous = WINDOW.env_digests_at(pins[1][0])
+    doc = _facts_doc()
+    pins = doc["pins"]
+    assert isinstance(pins, list)
+    assert len(pins) >= 2
+    current = WINDOW.parse_digests(str(pins[0]["env_text"]))
+    previous = WINDOW.parse_digests(str(pins[1]["env_text"]))
     for var in WINDOW.DIGEST_VARS.values():
         assert var in current, f"в текущем пине нет переменной {var}"
         assert WINDOW.DIGEST_RE.match(current[var]), f"{var}: дайджест не похож на sha256"
@@ -83,11 +120,52 @@ def test_набор_отката_отличается_от_нынешнего_и
     )
 
 
-def test_несуществующая_точка_отката_отказывается_кодом_аргументов() -> None:
-    assert _run(["--rollback-plan", "--to", "0000000000000000000000000000000000000000"]) == (
-        WINDOW.CODE_ARGS
+def test_откат_по_предыдущему_пину_не_запрещён_схемой(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = _run(tmp_path, "--rollback-plan")
+    out = capsys.readouterr().out
+    assert code == WINDOW.CODE_OK, out
+    assert "набор отката" in out, out
+    assert "sha256:" in out, out
+    assert "ревизий Alembic не добавлено" in out or "ревизии расширяющие" in out, out
+
+
+# ─────────────────────────── факты и аргументы: границы отказа ───────────────────────────
+def test_без_фактов_режимы_предпосылок_отказываются_кодом_аргументов() -> None:
+    for mode in ("--check", "--migrations", "--rollback-plan"):
+        assert (
+            int(WINDOW.main([mode])) == WINDOW.CODE_ARGS
+        ), f"{mode} без документа фактов не имеет права изображать проверку"
+
+
+def test_истории_нет_или_факты_нечитаемы_это_код_неизмерено(tmp_path: Path) -> None:
+    one_pin = _facts_doc()
+    pins = one_pin["pins"]
+    assert isinstance(pins, list)
+    one_pin["pins"] = pins[:1]
+    assert (
+        _run(tmp_path, "--check", doc=one_pin) == WINDOW.CODE_PRECONDITIONS
+    ), "один пин в истории — окно неизмеримо (мелкий клон), и молчать об этом нельзя"
+    assert _run(tmp_path, "--check", doc="{не json") == WINDOW.CODE_PRECONDITIONS
+    broken = _facts_doc()
+    pins = broken["pins"]
+    assert isinstance(pins, list)
+    bad_pin = dict(pins[0])
+    bad_pin["sha"] = "привет"
+    broken["pins"] = [bad_pin]
+    assert _run(tmp_path, "--check", doc=broken) == WINDOW.CODE_PRECONDITIONS
+
+
+def test_неверная_точка_отката_отказывается_кодом_аргументов(tmp_path: Path) -> None:
+    assert _run(tmp_path, "--rollback-plan", "--to", "привет") == WINDOW.CODE_ARGS
+    assert _run(tmp_path, "--migrations", "--to", "0" * 40) == WINDOW.CODE_PRECONDITIONS, (
+        "хэш корректной грамматики, которого факты не покрывают, — это «не измерено», "
+        "а не «правило нарушено»"
     )
-    assert _run(["--check", "--to", "HEAD"]) == WINDOW.CODE_ARGS
+    with pytest.raises(SystemExit) as caught:
+        WINDOW.main(["--check", "--to", "HEAD"])
+    assert caught.value.code == WINDOW.CODE_ARGS
 
 
 # ─────────────────────────────── классификация ревизий ───────────────────────────────
@@ -123,7 +201,7 @@ def test_сужающая_ревизия_запрещает_откат_по_dige
 
 def test_смешанная_ревизия_нарушает_разделение_расширяющих_и_сужающих() -> None:
     source = _src(
-        '    op.create_table("t", sa.Column("a", sa.Text()))\n' '    op.drop_column("users", "x")\n'
+        '    op.create_table("t", sa.Column("a", sa.Text()))\n    op.drop_column("users", "x")\n'
     )
     violations, _ = WINDOW.migration_verdict([("migrations/versions/0099_mix.py", source)])
     assert any("раздельно" in note for note in violations), violations
@@ -159,6 +237,12 @@ def test_данные_переписываются_это_предупрежде
     assert any("статически не проверяется" in note for note in warnings), warnings
 
 
+def test_downgrade_не_классифицируется_как_нарушение() -> None:
+    """Обратный ход ревизии — отдельная процедура, правило `TZ` §12.7 смотрит на `upgrade()`."""
+    source = _src('    pass\n\n\ndef downgrade() -> None:\n    op.drop_table("t")\n')
+    assert not WINDOW.classify_upgrade(source)
+
+
 def test_ревизии_репозитория_укладываются_в_замкнутый_перечень() -> None:
     files = sorted(MIGRATIONS.glob("*.py"))
     assert files, "каталог ревизий пуст — контракт теряет предмет"
@@ -172,30 +256,87 @@ def test_ревизии_репозитория_укладываются_в_за�
         ), f"{path.name}: сужающая операция в upgrade() — {classes[WINDOW.CLASS_NARROWING]}"
 
 
-def test_downgrade_не_классифицируется_как_нарушение() -> None:
-    """Обратный ход ревизии — отдельная процедура, правило `TZ` §12.7 смотрит на `upgrade()`."""
-    source = _src('    pass\n\n\ndef downgrade() -> None:\n    op.drop_table("t")\n')
-    classes = WINDOW.classify_upgrade(source)
-    assert not classes, classes
+def test_файл_ревизии_не_исчезает_между_пинами() -> None:
+    """Слоты Alembic не пересобираются (`ADR-022`): исчезнувший файл ревизии — отдельное нарушение."""
+    facts = WINDOW.load_facts(json.dumps(_facts_doc(), ensure_ascii=False))
+    target = facts.pins[1]
+    added, removed = WINDOW.added_revisions(facts, target)
+    assert removed == [], f"файлы ревизий исчезли из истории: {removed}"
+    assert all(Path(path).is_file() for path, _ in added), "добавленная ревизия без исходника"
 
 
-# ─────────────────────────── границы инструмента и коды возврата ───────────────────
-def test_инструмент_не_исполняет_разворачивание_и_не_ходит_в_базу() -> None:
+def test_несовместимость_схемы_обязывает_отказаться_от_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Ревизия с `drop_column` между пинами — отказ кодом `3` и маршрут в `restore-db`.
+
+    Подставной каталог ревизий живёт во временной папке: писать в настоящий
+    `migrations/versions/` значило бы на время оставить в рабочем дереве лишнюю ревизию —
+    её увидел бы соседний контракт про голову Alembic.
+    """
+    probe = tmp_path / WINDOW.MIGRATIONS_DIR / "0099_probe_drop_column.py"
+    probe.parent.mkdir(parents=True, exist_ok=True)
+    probe.write_text(_src('    op.drop_column("users", "x")\n'), encoding="utf-8")
+    monkeypatch.setattr(WINDOW, "ROOT", tmp_path)
+    doc = _facts_doc()
+    doc["head_migration_names"] = ["0099_probe_drop_column.py"]
+    code = _run(tmp_path, "--migrations", doc=doc)
+    out = capsys.readouterr().out
+    assert code == WINDOW.CODE_INCOMPATIBLE, out
+    assert "restore-db" in out, "отказ обязан вести в процедуру восстановления базы"
+
+
+# ─────────────────────────── границы слоя и коды возврата ───────────────────────────
+def test_политика_окна_не_поднимает_процессов() -> None:
+    """`update_window.py` не имеет права вызывать git/docker/psql: факты собирает вызывающий слой."""
     tree = ast.parse((SCRIPTS / "update_window.py").read_text(encoding="utf-8"))
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
-        if name in {"psql", "docker", "alembic"}:
-            raise AssertionError(f"инструмент окна вызывает {name} — разворачивание не его дело")
-        if name == "run":
-            first = node.args[0].elts[0] if isinstance(node.args[0], ast.List) else None
-            value = first.value if isinstance(first, ast.Constant) else None
-            assert value == "git", (
-                "дочерний процесс инструмента окна обязан быть `git`: план и предпосылки "
-                "не имеют права ничего менять"
+        if isinstance(node, ast.Import):
+            names = {alias.name for alias in node.names}
+            assert "subprocess" not in names, (
+                "политика окна не поднимает процессов: git принадлежит сборщику фактов "
+                "(`scripts/dev.py`, шаг CI, тесты)"
             )
+            assert "os" not in names, "политика окна не поднимает процессов и не ходит в оболочку"
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            assert name not in {
+                "system",
+                "popen",
+                "execv",
+                "execvp",
+                "spawnve",
+            }, f"политика окна вызывает {name}: разворачивание и сбор истории — не её дело"
+
+
+def test_dev_обёртка_не_плодит_вызовов_subprocess() -> None:
+    """Один обоснованный `subprocess.run` в `dev.py` — граница, иначе растёт база подавлений."""
+    tree = ast.parse(DEV_CLI.read_text(encoding="utf-8"))
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "run"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "subprocess"
+    ]
+    assert len(calls) == 1, (
+        "в dev-обёртке появился второй вызов subprocess.run: новое подавление bandit недопустимо "
+        "(`AGENTS.md`: базовый уровень 14, рост ловит job quality / suppress-growth)"
+    )
+    imports = [
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+        if alias.name == "subprocess"
+    ]
+    assert len(imports) == 1, "процессы в scripts/ собирает один слой с разобранным обоснованием"
+    assert "window_facts" in DEV_CLI.read_text(
+        encoding="utf-8"
+    ), "сборщик фактов окна должен жить в dev-обёртке, а не в политике"
 
 
 def test_коды_возврата_замкнуты_и_единица_не_возвращается() -> None:
@@ -215,37 +356,26 @@ def test_коды_возврата_замкнуты_и_единица_не_во�
     assert 1 not in returns, f"единица возвращена ({returns}): она занята находками audit_verify"
 
 
-def test_план_окна_называет_обязательные_элементы_и_границы(
+def test_план_окна_не_требует_фактов_и_называет_обязательные_элементы(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert _run(["--plan"]) == WINDOW.CODE_OK
+    assert int(WINDOW.main(["--plan"])) == WINDOW.CODE_OK
     out = capsys.readouterr().out
-    required = (
+    for marker in (
         "alembic upgrade --sql",
-        "Blue/green",
+        "blue/green",
         "разрешения оператора",
         "deploy-check",
         "digest",
         "pre-deploy-копия",
-    )
-    for marker in required:
+    ):
         assert marker in out, f"план окна не называет обязательный элемент `TZ` §12.7: {marker!r}"
     assert "T-704" in out, "план окна не называет учебный откат на стенде как неисполненный"
     assert "T-717" in out, "план окна не называет кросс-версионный откат как неисполненный"
     assert "не исполняются" in out, "план окна изображает откат исполненным"
 
 
-def test_откат_по_предыдущему_пину_не_запрещён_схемой(capsys: pytest.CaptureFixture[str]) -> None:
-    code = _run(["--rollback-plan"])
-    out = capsys.readouterr().out
-    assert code in {WINDOW.CODE_OK, WINDOW.CODE_INCOMPATIBLE}, out
-    if code == WINDOW.CODE_OK:
-        assert "ревизии расширяющие" in out or "схема совпадает" in out, out
-    else:
-        assert "restore-db" in out, "отказ обязан вести в процедуру восстановления базы"
-
-
-# ─────────────────────────── ссылки на ранбуки существуют ───────────────────────────
+# ─────────────────────────── ссылки, ранбуки, CI ───────────────────────────
 def test_каждая_ссылка_кода_на_ранбук_ведёт_в_существующий_файл() -> None:
     sources = {
         "scripts/dev.py": DEV_CLI,
@@ -275,5 +405,25 @@ def test_план_окна_и_ранбук_ссылаются_друг_на_др
     plan = (ROOT / "docs" / "runbook" / "deploy.md").read_text(encoding="utf-8")
     assert "update_window.py" in plan, "ранбук окна не называет инструмент предпосылок"
     assert "stand-deploy.md" in plan, "ранбук окна обязан оставить команды в существующем ранбуке"
+    assert "--facts" in plan, "ранбук окна не описывает, откуда берутся факты истории"
     tool = (SCRIPTS / "update_window.py").read_text(encoding="utf-8")
     assert "docs/runbook/deploy.md" in tool, "инструмент не знает, где лежит процедура окна"
+
+
+def test_job_testov_chitaet_polnuyu_istoriyu() -> None:
+    """Предпосылки окна читают историю пинов: при `fetch-depth: 1` они неизмеримы даже в CI."""
+    data = yaml.safe_load(CI_YAML.read_text(encoding="utf-8"))
+    jobs = data["jobs"]
+    target = [job for job in jobs.values() if job.get("name") == "тесты и покрытие"]
+    assert len(target) == 1, "job `тесты и покрытие` не найден — контракт теряет предмет"
+    checkouts = [
+        step
+        for step in target[0]["steps"]
+        if str(step.get("uses", "")).startswith("actions/checkout")
+    ]
+    assert len(checkouts) == 1, "в job'е тестов ожидается ровно один checkout"
+    with_block = checkouts[0].get("with") or {}
+    assert with_block.get("fetch-depth") == 0, (
+        "job тестов обязан брать полную историю: правило пары «прогон → коммит» проверяется по "
+        "истории файла дайджестов, и в мелком клоне инструмент честно вернёт код 4"
+    )

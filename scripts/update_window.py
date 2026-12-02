@@ -1,9 +1,9 @@
 """Окно обновления и откат по digest (`TZ` §12.7, задача `T-704`).
 
-Инструмент **ничего не деплоит**: он проверяет предпосылки окна обновления и печатает план —
-что уже готово, чего не хватает и где граница полномочий. Ручной запуск на площадке остаётся
-порядком `docs/runbook/stand-deploy.md`, а команды — там же; этот модуль отвечает за три вещи,
-которые раньше делались «по памяти оператора»:
+Инструмент **ничего не деплоит и не поднимает процессов**: он проверяет предпосылки окна
+обновления и печатает план — что уже готово, чего не хватает и где граница полномочий. Ручной
+запуск на площадке остаётся порядком `docs/runbook/stand-deploy.md`, а команды — там же; этот
+модуль отвечает за три вещи, которые раньше делались «по памяти оператора»:
 
 1. **Правило пары «прогон → коммит».** Дайджесты в `deploy/tbot.prod.env` обязан переснимать
    отдельный коммит, который не меняет ничего кроме этого файла, а собраны они из коммита,
@@ -16,16 +16,46 @@
    предыдущей версии один релиз, расширяющие и сужающие ревизии — отдельно. Откат по образам
    безопасен ровно тогда, когда все ревизии, добавившиеся после сборки целевого набора,
    расширяющие. Если среди них сужающая — прежнему коду нечего читать, и откат возможен только
-   через восстановление базы (`docs/runbook/restore-db.md`), а не через `up -d` со старымdigest.
+   через восстановление базы (`docs/runbook/restore-db.md`), а не через `up -d` со старым
+   digest.
+
+Граница слоя. Модуль — политика: он читает только рабочий каталог (`migrations/versions/`) и
+переданный ему документ фактов. git вызывает вызывающий слой — `scripts/dev.py` (глагол
+`deploy`), шаг CI и контрактные тесты: так работа с процессами остаётся в одном месте с уже
+разобранным обоснованием, а правило совместимости можно проверить без docker и без права что
+либо менять (тот же приём, что у `scripts/deploy_policy.py` поверх `scripts/deploy_check.py` и
+у `scripts/backup_catalog.py` поверх хозяйских shell-скриптов).
+
+Факты окна (`--facts <файл|->`, JSON):
+
+    {
+      "head": "<sha головы>",
+      "head_migration_names": ["0002_identity_access.py", …],
+      "pins": [
+        {"sha": "<40 hex>", "subject": "<заголовок коммита-пина>",
+         "env_text": "<содержимое deploy/tbot.prod.env в этом коммите>",
+         "changed_files": ["deploy/tbot.prod.env"],
+         "migration_names": ["….py", …],
+         "build_is_ancestor": true | false | null,
+         "is_ancestor_of_head": true | false}
+      ]
+    }
+
+Пин — коммит, менявший `deploy/tbot.prod.env`, от нового к старому. `build_is_ancestor` — ответ
+на вопрос «является ли коммит сборки из заголовка предком этого пина»; `null` означает «ответа
+нет», и тогда предпосылка считается не измеренной, а не выполненной. Кто собирает факты, обязан
+собирать их полным клоном (`fetch-depth`): при мелком клоне пинов будет меньше двух, и
+инструмент честно откажет кодом `4`.
 
 Классификация ревизий замкнута: неизвестная операция или неизвестная форма SQL — это отказ, а не
 «сочтём расширяющей». Перечень расширяющих и сужающих операций правится только осознанно, и
-контракт `tests/contract/test_update_window_contract.py` краснеет, если ревизия принесла операцию
-вне перечня: молчаливая «мягкая» классификация как раз и ломает правило совместимости.
+контракт `tests/contract/test_update_window_contract.py` краснеет, если ревизия принесла
+операцию вне перечня: молчаливая «мягкая» классификация как раз и ломает правило совместимости.
 
-Коды возврата замкнуты: `0` — предпосылки окна собраны, `2` — неверные аргументы,
-`3` — правило `TZ` §12.7 нарушено (откат по digest недопустим), `4` — предпосылки не измерены
-(нет истории, нет файла, классификация не замкнута). `1` не используется: он занят находками
+Коды возврата замкнуты: `0` — предпосылки окна собраны, `2` — неверные аргументы (в том числе
+режим, требующий фактов, без `--facts`), `3` — правило `TZ` §12.7 нарушено (откат по digest
+недопустим), `4` — предпосылки не измерены (история не собрана или не покрывает запрошенную
+цель, факты нечитаемы, классификация не замкнута). `1` не используется: он занят находками
 `scripts/audit_verify.py`.
 """
 
@@ -33,10 +63,11 @@ from __future__ import annotations
 
 import argparse
 import ast
+import json
 import re
-import subprocess
 import sys
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
@@ -63,9 +94,12 @@ DIGEST_VARS: Final = {
     "caddy": "CADDY_DIGEST",
 }
 DIGEST_RE: Final = re.compile(r"^sha256:[0-9a-f]{64}$")
+SHA_RE: Final = re.compile(r"^[0-9a-f]{7,40}$")
 
-#: Заголовок коммита-пинa, как его заводит порядок пересъёмки дайджестов
+#: Заголовок коммита-пина, как его заводит порядок пересъёмки дайджестов
 #: (`docs/runbook/ghcr-pull.md §2`): дайджесты собраны с такого-то коммита таким-то прогоном.
+#: Регулярка живёт здесь, а не в сборщике фактов: правило пары — часть политики окна, и сборщик
+#: спрашивает у политики, какой коммит считать сборкой, а не решает это сам.
 PIN_SUBJECT_RE: Final = re.compile(
     r"пересняты с (?P<build>[0-9a-f]{7,40}) \(run (?:Image )?(?P<run>\d+)\)"
 )
@@ -99,7 +133,7 @@ NARROWING_OPS: Final = frozenset(
         "rename_table",
     }
 )
-#: Имя помощника именов — не операция изменения схемы.
+#: Имя помощника имён ревизий — не операция изменения схемы.
 NON_OPS: Final = frozenset({"f"})
 
 NARROWING_SQL_RE: Final = re.compile(
@@ -119,18 +153,124 @@ CLASS_DATA: Final = "данные"
 CLASS_UNKNOWN: Final = "вне перечня"
 
 
-def _git(*args: str) -> str:
-    """git в каталоге репозитория; вывод — текст, ошибка — исключение вызывающего."""
-    completed = subprocess.run(
-        ["git", "-C", str(ROOT), *args],
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
+# ──────────────────────────────── факты окна ────────────────────────────────
+class FactsError(ValueError):
+    """Документ фактов нечитаем: предпосылки окна не измерены, а не выполнены."""
+
+
+@dataclass(frozen=True)
+class PinFact:
+    """Коммит, менявший боевой env-файл, вместе с ответами сборщика о родословной."""
+
+    sha: str
+    subject: str
+    env_text: str
+    changed_files: tuple[str, ...]
+    migration_names: tuple[str, ...]
+    build_is_ancestor: bool | None
+    is_ancestor_of_head: bool
+
+
+@dataclass(frozen=True)
+class Facts:
+    """Снимок истории, собранный вызывающим слоем: голова, её ревизии и пины дайджестов."""
+
+    head: str
+    head_migration_names: tuple[str, ...]
+    pins: tuple[PinFact, ...]
+
+
+def build_of_subject(subject: str) -> str | None:
+    """Коммит сборки из заголовка пина; `None` — заголовок пары не сообщает."""
+    match = PIN_SUBJECT_RE.search(subject)
+    return match.group("build") if match else None
+
+
+def run_of_subject(subject: str) -> str | None:
+    """Номер прогона `Image`, из которого взяты дайджесты; `None` — заголовок его не называет."""
+    match = PIN_SUBJECT_RE.search(subject)
+    return match.group("run") if match else None
+
+
+def _as_str(value: object, label: str) -> str:
+    if not isinstance(value, str):
+        raise FactsError(f"{label}: ожидалась строка, получено {type(value).__name__}")
+    return value
+
+
+def _as_names(value: object, label: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise FactsError(f"{label}: ожидался список имён")
+    return tuple(value)
+
+
+def _as_tri_state(value: object, label: str) -> bool | None:
+    if value is None or isinstance(value, bool):
+        return value
+    raise FactsError(f"{label}: ожидался ответ true/false/null")
+
+
+def _as_bool(value: object, label: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    raise FactsError(f"{label}: ожидался true/false")
+
+
+def _pin_from(data: object, position: int) -> PinFact:
+    if not isinstance(data, dict):
+        raise FactsError(f"пин {position}: ожидалось отображение")
+    sha = _as_str(data.get("sha"), f"пин {position}.sha")
+    if not SHA_RE.match(sha):
+        raise FactsError(f"пин {position}.sha: грамматики коммита нарушена — {sha!r}")
+    return PinFact(
+        sha=sha,
+        subject=_as_str(data.get("subject"), f"пин {position}.subject"),
+        env_text=_as_str(data.get("env_text"), f"пин {position}.env_text"),
+        changed_files=_as_names(data.get("changed_files", []), f"пин {position}.changed_files"),
+        migration_names=_as_names(
+            data.get("migration_names", []), f"пин {position}.migration_names"
+        ),
+        build_is_ancestor=_as_tri_state(
+            data.get("build_is_ancestor"), f"пин {position}.build_is_ancestor"
+        ),
+        is_ancestor_of_head=_as_bool(
+            data.get("is_ancestor_of_head"), f"пин {position}.is_ancestor_of_head"
+        ),
     )
-    return completed.stdout
 
 
+def load_facts(raw: str) -> Facts:
+    """Разобрать документ фактов; любая нечитаемость — `FactsError`, а не «предпосылка пройдена»."""
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise FactsError(f"JSON не разбирается: {exc.msg} (строка {exc.lineno})") from exc
+    if not isinstance(data, dict):
+        raise FactsError("ожидался документ верхнего уровня-отображение")
+    pins_raw = data.get("pins")
+    if not isinstance(pins_raw, list):
+        raise FactsError("`pins`: ожидался список коммитов-пинов")
+    pins = tuple(_pin_from(item, index) for index, item in enumerate(pins_raw))
+    return Facts(
+        head=_as_str(data.get("head"), "head"),
+        head_migration_names=_as_names(
+            data.get("head_migration_names", []), "head_migration_names"
+        ),
+        pins=pins,
+    )
+
+
+def read_facts_arg(path: str) -> str:
+    """Прочитать факты из файла или из stdin (`-`)."""
+    if path == "-":
+        return sys.stdin.read()
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise FactsError(f"файл фактов {path!r} не читается: {exc.strerror or exc}") from exc
+
+
+# ─────────────────────────── дайджесты и правила пина ───────────────────────────
 def parse_digests(env_text: str) -> dict[str, str]:
     """Переменные дайджестов из боевого env-файла (комментарии и пустые строки игнорируются)."""
     found: dict[str, str] = {}
@@ -144,35 +284,78 @@ def parse_digests(env_text: str) -> dict[str, str]:
     return found
 
 
-def env_digests_at(ref: str) -> dict[str, str]:
-    return parse_digests(_git("show", f"{ref}:{ENV_FILE}"))
+def check_pin(facts: Facts) -> int:
+    """Проверяет пару «прогон → коммит», грамматику дайджестов и отличие от предыдущего пина."""
+    if len(facts.pins) < 2:
+        print(
+            f"предпосылка не измерена: коммитов-пинов в истории {len(facts.pins)}, нужно не "
+            "меньше двух; сборщик фактов обязан читать полную историю (мелкий клон с "
+            "fetch-depth: 1 делает окно неизмеримым)"
+        )
+        return CODE_PRECONDITIONS
+    pin, prev = facts.pins[0], facts.pins[1]
+    code = CODE_OK
 
+    if pin.changed_files != (ENV_FILE,):
+        print(
+            f"нарушение пары: пин {pin.sha[:7]} меняет не только {ENV_FILE} — "
+            f"{', '.join(pin.changed_files) or 'ни одного файла'}"
+        )
+        code = CODE_INCOMPATIBLE
 
-def pin_commits() -> list[tuple[str, str]]:
-    """Коммиты, менявшие `deploy/tbot.prod.env`, от нового к старому: (sha, заголовок)."""
-    raw = _git("log", "--format=%H%x09%s", "--", ENV_FILE)
-    out: list[tuple[str, str]] = []
-    for line in raw.splitlines():
-        sha, _, subject = line.partition("\t")
-        if sha:
-            out.append((sha.strip(), subject.strip()))
-    return out
-
-
-def changed_files(ref: str) -> list[str]:
-    raw = _git("show", "--pretty=format:", "--name-only", "--no-renames", ref)
-    return [line.strip() for line in raw.splitlines() if line.strip()]
-
-
-def is_ancestor(older: str, newer: str) -> bool:
-    done = subprocess.run(
-        ["git", "-C", str(ROOT), "merge-base", "--is-ancestor", older, newer],
-        capture_output=True,
-        text=True,
+    build = build_of_subject(pin.subject)
+    if build is None:
+        print(f"заголовок пина {pin.sha[:7]} не сообщает пару «сборка → прогон»: {pin.subject!r}")
+        return CODE_PRECONDITIONS
+    run = run_of_subject(pin.subject)
+    print(
+        f"пин {pin.sha[:7]} (прогон Image {run}) собран из {build}; предыдущий пин {prev.sha[:7]}"
     )
-    return done.returncode == 0
+    if pin.build_is_ancestor is None:
+        print(f"предпосылка не измерена: сборщик не ответил, предок ли {build} пина {pin.sha[:7]}")
+        return CODE_PRECONDITIONS
+    if not pin.build_is_ancestor:
+        print(f"нарушение пары: {build} не является предком пина {pin.sha[:7]}")
+        code = CODE_INCOMPATIBLE
+    if not pin.is_ancestor_of_head:
+        print(
+            f"предпосылка не измерена: пин {pin.sha[:7]} не является предком HEAD — окно "
+            "сверяется по другой ветке"
+        )
+        return CODE_PRECONDITIONS
+
+    current = parse_digests(pin.env_text)
+    previous = parse_digests(prev.env_text)
+    missing = [var for var in DIGEST_VARS.values() if var not in current]
+    if missing:
+        print(f"в файле {ENV_FILE} нет переменных дайджестов: {', '.join(missing)}")
+        return CODE_PRECONDITIONS
+    bad = [f"{name}={value}" for name, value in current.items() if not DIGEST_RE.match(value)]
+    if bad:
+        print(f"грамматика дайджеста нарушена: {'; '.join(bad)}")
+        code = CODE_INCOMPATIBLE
+
+    changed = [
+        service
+        for service in APP_SERVICES
+        if current.get(DIGEST_VARS[service]) != previous.get(DIGEST_VARS[service])
+    ]
+    kept = [service for service in APP_SERVICES if service not in changed]
+    print(f"образов меняется: {len(changed)} ({', '.join(changed) or 'ни одного'})")
+    if kept:
+        print(f"образы без изменений против предыдущего пина: {', '.join(kept)}")
+    if not changed:
+        print(
+            "предпосылка не подтверждена: пин переснят, но ни один прикладной образ не "
+            "изменился — либо дайджесты взяты из того же прогона, либо сборка не изменилась"
+        )
+        code = CODE_PRECONDITIONS
+    if code == CODE_OK:
+        print("пара «прогон → коммит» подтверждена, набор отката читаем из истории")
+    return code
 
 
+# ────────────────────────── классификация операций ревизий ──────────────────────────
 def _functions(tree: ast.Module) -> dict[str, ast.FunctionDef]:
     return {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
 
@@ -218,6 +401,19 @@ def _classify_execute(sql: str) -> str:
     return CLASS_UNKNOWN
 
 
+def _call_sql(call: ast.Call) -> str:
+    """Текст аргумента `op.execute(...)`: смежные строковые литералы ast склеивает сам."""
+    return " ".join(
+        node.value
+        for node in call.args
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    )
+
+
+def _one_line(text: str) -> str:
+    return " ".join(text.split())[:120]
+
+
 def classify_upgrade(source: str) -> dict[str, list[str]]:
     """Классы операций `upgrade()` ревизии: {класс: описание операций}.
 
@@ -245,31 +441,6 @@ def classify_upgrade(source: str) -> dict[str, list[str]]:
         else:
             buckets[CLASS_UNKNOWN].append(f"op.{name}")
     return {kind: items for kind, items in buckets.items() if items}
-
-
-def _call_sql(call: ast.Call) -> str:
-    """Текст аргумента `op.execute(...)`: смежные строковые литералы ast склеивает сам."""
-    return " ".join(
-        node.value
-        for node in call.args
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
-    )
-
-
-def _one_line(text: str) -> str:
-    return " ".join(text.split())[:120]
-
-
-def revisions_added(from_ref: str, to_ref: str) -> list[tuple[str, str]]:
-    """Пары (путь, исходник) файлов ревизий, добавленных между двумя коммитами."""
-    raw = _git("diff", "--name-status", "--no-renames", from_ref, to_ref, "--", MIGRATIONS_DIR)
-    added: list[tuple[str, str]] = []
-    for line in raw.splitlines():
-        status, _, path = line.partition("\t")
-        path = path.strip()
-        if status.strip().startswith("A") and path.endswith(".py"):
-            added.append((path, _git("show", f"{to_ref}:{path}")))
-    return added
 
 
 def migration_verdict(revisions: Iterable[tuple[str, str]]) -> tuple[list[str], list[str]]:
@@ -302,99 +473,79 @@ def migration_verdict(revisions: Iterable[tuple[str, str]]) -> tuple[list[str], 
     return violations, warnings
 
 
-def check_pin() -> int:
-    """Проверяет пару «прогон → коммит», грамматику дайджестов и отличие от предыдущего пина."""
-    pins = pin_commits()
-    if len(pins) < 2:
-        print(
-            f"предпосылка не измерена: коммитов-пинов в истории {len(pins)}, нужно не меньше двух"
-        )
-        return CODE_PRECONDITIONS
-    pin_sha, pin_subject = pins[0]
-    prev_sha, prev_subject = pins[1]
-    code = CODE_OK
+def added_revisions(facts: Facts, target: PinFact) -> tuple[list[tuple[str, str]], list[str]]:
+    """(пары (путь, исходник) добавленных ревизий, имена исчезнувших файлов ревизий).
 
-    files = changed_files(pin_sha)
-    if files != [ENV_FILE]:
-        print(
-            f"нарушение пары: пин {pin_sha[:7]} меняет не только {ENV_FILE} — "
-            f"{', '.join(files) or 'файлов нет'}"
-        )
-        code = CODE_INCOMPATIBLE
+    Добавленные — имена ревизий головы, которых нет в целевом наборе. Исчезнувшие файлы
+    ревизий — отдельное нарушение: слоты Alembic не пересобираются (`ADR-022`), и молча
+    проглотить исчезновение нельзя: набор ревизий целевого образа при этом перестаёт быть
+    подмножеством нынешнего, и «совместима ли схема» становится вопросом без ответа.
+    """
+    target_names = set(target.migration_names)
+    head_names = set(facts.head_migration_names)
+    added: list[tuple[str, str]] = []
+    for name in sorted(head_names - target_names):
+        path = ROOT / MIGRATIONS_DIR / name
+        if not path.is_file():
+            raise FactsError(f"исходник ревизии {MIGRATIONS_DIR}/{name} не найден в рабочем дереве")
+        added.append((f"{MIGRATIONS_DIR}/{name}", path.read_text(encoding="utf-8")))
+    return added, sorted(target_names - head_names)
 
-    match = PIN_SUBJECT_RE.search(pin_subject)
-    if match is None:
-        print(f"заголовок пина {pin_sha[:7]} не сообщает пару «сборка → прогон»: {pin_subject!r}")
-        return CODE_PRECONDITIONS
-    build = match.group("build")
+
+def resolve_target(facts: Facts, target: str | None) -> tuple[PinFact | None, int]:
+    """Цель отката: предыдущий пин по умолчанию или пин/голова по запрошенному коммиту."""
+    if target is None:
+        if len(facts.pins) < 2:
+            print("предпосылка не измерена: нужен предыдущий пин дайджестов")
+            return None, CODE_PRECONDITIONS
+        return facts.pins[1], CODE_OK
+    if not SHA_RE.match(target):
+        print(f"целевой коммит {target!r} не похож на хэш (нужно 7–40 шестнадцатеричных знаков)")
+        return None, CODE_ARGS
+    if facts.head.startswith(target):
+        return (
+            PinFact(
+                sha=facts.head,
+                subject="голова ветки (не пин дайджестов)",
+                env_text="",
+                changed_files=(),
+                migration_names=facts.head_migration_names,
+                build_is_ancestor=None,
+                is_ancestor_of_head=True,
+            ),
+            CODE_OK,
+        )
+    matches = [pin for pin in facts.pins if pin.sha.startswith(target)]
+    if matches:
+        return matches[0], CODE_OK
     print(
-        f"пин {pin_sha[:7]} (прогон Image {match.group('run')}) собран из {build}; "
-        f"предыдущий пин {prev_sha[:7]}"
+        f"предпосылка не измерена: факты окна не покрывают цель {target[:7]} — сборщик фактов "
+        "обязан читать полную историю файла дайджестов"
     )
-    if not is_ancestor(build, pin_sha):
-        print(f"нарушение пары: {build} не является предком пина {pin_sha[:7]}")
-        code = CODE_INCOMPATIBLE
-    if not is_ancestor(pin_sha, "HEAD"):
-        print(
-            f"предпосылка не измерена: пин {pin_sha[:7]} не является предком HEAD — окно сверяется по другой ветке"
-        )
-        return CODE_PRECONDITIONS
-
-    current = env_digests_at(pin_sha)
-    previous = env_digests_at(prev_sha)
-    missing = [var for var in DIGEST_VARS.values() if var not in current]
-    if missing:
-        print(f"в файле {ENV_FILE} нет переменных дайджестов: {', '.join(missing)}")
-        return CODE_PRECONDITIONS
-    bad = [
-        f"{name}={current[name]}" for name, value in current.items() if not DIGEST_RE.match(value)
-    ]
-    if bad:
-        print(f"грамматика дайджеста нарушена: {'; '.join(bad)}")
-        code = CODE_INCOMPATIBLE
-
-    changed = [
-        service
-        for service in APP_SERVICES
-        if current.get(DIGEST_VARS[service]) != previous.get(DIGEST_VARS[service])
-    ]
-    kept = [service for service in APP_SERVICES if service not in changed]
-    print(f"образов меняется: {len(changed)} ({', '.join(changed) or 'ни одного'})")
-    if kept:
-        print(f"образы без изменений против предыдущего пина: {', '.join(kept)}")
-    if not changed:
-        print(
-            "предпосылка не подтверждена: пин переснят, но ни один прикладной образ не изменился — "
-            "либо дайджесты взяты из того же прогона, либо сборка не принесла изменений"
-        )
-        code = CODE_PRECONDITIONS
-    if code == CODE_OK:
-        print("пара «прогон → коммит» подтверждена, набор отката читаем из истории")
-    return code
+    return None, CODE_PRECONDITIONS
 
 
-def check_migrations(target: str | None) -> int:
-    """Совместимость схемы между сборкой целевого набора образов и текущим пин-коммитом."""
-    pins = pin_commits()
-    if not pins:
-        print("коммитов-пинов в истории нет — окно не измерено")
-        return CODE_PRECONDITIONS
-    # По умолчанию — тот же набор, на который откатываются: предыдущий пин дайджестов.
-    target_ref = target or (pins[1][0] if len(pins) > 1 else pins[0][0])
+def check_migrations(facts: Facts, target: str | None) -> int:
+    """Совместимость схемы между сборкой целевого набора образов и текущим пином."""
+    pin, code = resolve_target(facts, target)
+    if pin is None:
+        return code
     try:
-        target_sha = _git("rev-parse", "--verify", f"{target_ref}^{{commit}}").strip()
-    except subprocess.CalledProcessError:
-        print(f"целевой коммит {target_ref!r} не найден")
-        return CODE_ARGS
-    current_sha = pins[0][0]
-    added = revisions_added(target_sha, current_sha)
-    if not added:
-        print(
-            f"между {target_sha[:7]} и {current_sha[:7]} ревизий Alembic не добавлено — схема совпадает"
-        )
-        return CODE_OK
+        added, removed = added_revisions(facts, pin)
+    except FactsError as exc:
+        print(f"предпосылка не измерена: {exc}")
+        return CODE_PRECONDITIONS
     violations, warnings = migration_verdict(added)
-    print(f"ревизий добавлено: {len(added)} ({', '.join(Path(path).name for path, _ in added)})")
+    for name in removed:
+        violations.append(
+            f"{name}: файл ревизии исчез из истории — слоты Alembic не пересобираются "
+            "(`ADR-022`), совместимость схемы не проверяема"
+        )
+    if not added and not removed:
+        print(f"между {pin.sha[:7]} и головой ревизий Alembic не добавлено — схема совпадает")
+        return CODE_OK
+    if added:
+        print(f"ревизий добавлено: {len(added)} ({', '.join(Path(p).name for p, _ in added)})")
     for note in warnings:
         print(f"предупреждение: {note}")
     for note in violations:
@@ -409,29 +560,22 @@ def check_migrations(target: str | None) -> int:
     return CODE_OK
 
 
-def rollback_plan(target: str | None) -> int:
+def rollback_plan(facts: Facts, target: str | None) -> int:
     """Набор отката: предыдущий пин дайджестов, совместимость схемы и формы команд."""
-    pins = pin_commits()
-    if len(pins) < 2:
-        print("предпосылка не измерена: нужен предыдущий пин дайджестов")
-        return CODE_PRECONDITIONS
-    if target is None:
-        target_sha, target_subject = pins[1]
-    else:
-        try:
-            target_sha = _git("rev-parse", "--verify", f"{target}^{{commit}}").strip()
-            target_subject = _git("log", "-1", "--format=%s", target_sha).strip()
-        except subprocess.CalledProcessError:
-            print(f"целевой коммит {target!r} не найден")
-            return CODE_ARGS
-    digests = env_digests_at(target_sha)
+    pin, code = resolve_target(facts, target)
+    if pin is None:
+        return code
+    digests = parse_digests(pin.env_text)
     if len(digests) < len(DIGEST_VARS):
-        print(f"в пине {target_sha[:7]} не хватает переменных дайджестов")
+        print(
+            f"предпосылка не измерена: в {pin.sha[:7]} не хватает переменных дайджестов "
+            f"(есть {len(digests)} из {len(DIGEST_VARS)})"
+        )
         return CODE_PRECONDITIONS
-    print(f"набор отката: пин {target_sha[:7]} — {target_subject}")
+    print(f"набор отката: пин {pin.sha[:7]} — {pin.subject}")
     for service in APP_SERVICES:
         print(f"  {service}: {digests[DIGEST_VARS[service]]}")
-    compat = check_migrations(target_sha)
+    compat = check_migrations(facts, pin.sha)
     if compat == CODE_INCOMPATIBLE:
         print("откат по образам запрещён из-за совместимости миграций — см. предыдущий разбор")
         return CODE_INCOMPATIBLE
@@ -455,75 +599,90 @@ def rollback_plan(target: str | None) -> int:
 def print_plan() -> int:
     """Порядок окна обновления `TZ` §12.7 с границами: что здесь, что на площадке, чей допуск."""
     print(
-        f"окно обновления по `TZ` §12.7 (план; команды — {RUNBOOK} и docs/runbook/stand-deploy.md)"
-    )
-    steps: tuple[str, ...] = (
-        "1. До первого шага — зелёный гейт готовности: `make deploy-check` (полный вход) и "
-        "хозяйский вход `scripts/deploy_check_host.py` на площадке; версии, сертификаты, NTP "
-        "offset, свободный диск, доступность обоих контуров, срок токенов, целостность аудита",
-        "2. До переключения — обязательная сухая прогонка миграций (`TZ` §12.7): прогон "
-        "`alembic upgrade --sql` на наборе ревизий, которых нет в базе площадки; apply — только "
-        "после неё, порядок «миграции → права ролей → приложение»",
-        "3. Копия перед деплоем: `deploy/backup/backup.sh --check`, затем pre-deploy-копия "
-        "(`ADR-029`); без неё окно не начинается",
-        "4. Образы — только по digest из зелёного прогона `Image`; пара «прогон → коммит» "
-        "подтверждается этим инструментом (`--check`)",
-        "5. Blue/green: поднимается новая версия `web` на прежней базе, прежний контейнер "
-        "снимается после пробы готовности; том базы не пересоздаётся",
-        "6. `engine` перезапускается в торговое окно только с разрешения оператора; вне окна — "
-        "перезапуск откладывается, и это не «забыли», а граница `TZ` §12.7",
-        "7. Точка отката обязана быть названа до переключения: предыдущий пин дайджестов "
-        "(`--rollback-plan`), оба набора образов на диске, проверка совместимости миграций "
-        "(`--migrations`)",
-        "8. Приёмка после: гейт, пробы периметра и готовности, живые строки хозяйского входа, "
-        "протокол в `docs/acceptance/`",
-    )
-    for step in steps:
-        print(f"  {step}")
-    print(
-        "границы: действия на площадке — только с допуском заказчика (`ADR-001`, `ADR-003`); "
-        "перезапуск `engine` в торговое окно — с разрешения оператора; учебный откат версии "
-        "на стенде (`T-704`) и кросс-версионный откат на площадке (`T-717`) без этих допусков "
-        "не исполняются и не изображаются исполненными"
+        "ПОРЯДОК ОКНА ОБНОВЛЕНИЯ (`TZ` §12.7, `docs/runbook/deploy.md`)\n"
+        "  0. допуск: действия на боевой ВМ — только решением заказчика (`ADR-001`, `ADR-003`);\n"
+        "     перезапуск `engine` в торговое окно — с разрешения оператора (`TZ` §12.7).\n"
+        "     Планировщика деплоя в репозитории нет и не будет без отдельного решения.\n"
+        "  1. До первого шага — зелёный гейт готовности: `make deploy-check` (полный вход) и\n"
+        "     хозяйский вход `scripts/deploy_check_host.py` на площадке; версии, сертификаты,\n"
+        "     NTP offset, свободный диск, доступность обоих контуров, срок токенов, целостность\n"
+        "     аудита, состав копий.\n"
+        "  2. Сухая прогонка миграций до переключения (`TZ` §12.7): набор ревизий, которых нет в\n"
+        "     базе, прогоняется `alembic upgrade --sql` до apply; apply — только после. Порядок\n"
+        "     «миграции → `roles.sql` ролью-владельцем схемы → приложение» не переставляется\n"
+        "     (`ADR-018`).\n"
+        "  3. Копия перед деплоем: `deploy/backup/backup.sh --check` (код `0`), затем\n"
+        "     pre-deploy-копия (`ADR-029`). Без копии окно не начинается: откат по образам не\n"
+        "     восстанавливает схему.\n"
+        "  4. Образы — только по digest зелёного прогона `Image`; дайджесты переснимаются\n"
+        "     отдельным коммитом-пином, который меняет только `deploy/tbot.prod.env` (`--check`).\n"
+        "  5. Переключение: blue/green для `web` на прежней базе и прежнем томе; `up -d` со\n"
+        "     списком сервисов; `engine`/`tgbot` вне торгов не поднимаются без разрешения.\n"
+        "  6. Приёмка: пробы периметра и готовности снаружи (`docs/runbook/stand-deploy.md §6`),\n"
+        "     живые строки хозяйского входа, запись в `docs/acceptance/`.\n"
+        "  7. Откат: предыдущий пин дайджестов (`--rollback-plan`), том базы не трогается, схемы\n"
+        "     совместимы (`--migrations`). Учебный откат версии на стенде (`T-704`) и\n"
+        "     кросс-версионный откат на площадке (`T-717`) не исполняются: нужны допуски\n"
+        "     заказчика (`docs/HANDOFF.md §4`).\n"
+        "  8. Инструмент предпосылок окон не разворачивает: git вызывает вызывающий слой\n"
+        "     (`scripts/dev.py`, шаг CI, тесты), а проверка наличия образов и сами команды — на\n"
+        "     площадке."
     )
     return CODE_OK
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="update_window.py",
-        description="Проверка предпосылок окна обновления и плана отката (`TZ` §12.7).",
+        description=(
+            "Предпосылки окна обновления и план (`TZ` §12.7). Разворачивания нет: инструмент "
+            "читает рабочий каталог и документ фактов, который собирает вызывающий слой."
+        ),
     )
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--check", action="store_true", help="пара «прогон → коммит» и набор образов")
-    mode.add_argument(
-        "--migrations", action="store_true", help="совместимость схемы с версией отката"
-    )
+    mode.add_argument("--plan", action="store_true", help="порядок окна и границы допусков")
+    mode.add_argument("--check", action="store_true", help="пара «прогон → коммит» и набор отката")
+    mode.add_argument("--migrations", action="store_true", help="совместимость схемы по ревизиям")
     mode.add_argument("--rollback-plan", action="store_true", help="набор отката и формы команд")
-    mode.add_argument("--plan", action="store_true", help="порядок окна обновления `TZ` §12.7")
+    parser.add_argument(
+        "--facts",
+        metavar="ФАЙЛ|-",
+        help="документ фактов истории (JSON); обязателен для --check/--migrations/--rollback-plan",
+    )
     parser.add_argument(
         "--to",
+        metavar="КОММИТ",
         dest="target",
-        default=None,
-        help="коммит, к которому откатываются (по умолчанию — предыдущий пин дайджестов)",
+        help="целевой коммит отката (только с --migrations или --rollback-plan)",
     )
-    parser.add_argument(
-        "--from",
-        dest="source",
-        default=None,
-        help="коммит сборки, от которого считаются ревизии (для --migrations)",
-    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
-    if args.target is not None and not (args.rollback_plan or args.migrations):
-        print("--to имеет смысл только с --rollback-plan или --migrations")
+    if args.target is not None and not (args.migrations or args.rollback_plan):
+        # `parser.error` не возвращается: он печатает разбор в stderr и завершает процесс кодом 2.
+        parser.error("--to исполняется только вместе с --migrations или --rollback-plan")
+    if args.plan:
+        return print_plan()
+    if args.facts is None:
+        print(
+            "предпосылки окна не измерены: этому режиму нужен документ фактов (--facts "
+            "ФАЙЛ|-); его собирает вызывающий слой (`scripts/dev.py deploy`, шаг CI, тесты) — "
+            "сам инструмент git не вызывает"
+        )
         return CODE_ARGS
+    try:
+        facts = load_facts(read_facts_arg(args.facts))
+    except FactsError as exc:
+        print(f"предпосылки окна не измерены: {exc}")
+        return CODE_PRECONDITIONS
     if args.check:
-        return check_pin()
+        return check_pin(facts)
     if args.migrations:
-        return check_migrations(args.source or args.target)
-    if args.rollback_plan:
-        return rollback_plan(args.target)
-    return print_plan()
+        return check_migrations(facts, args.target)
+    return rollback_plan(facts, args.target)
 
 
 if __name__ == "__main__":

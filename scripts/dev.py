@@ -11,12 +11,17 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess  # nosec B404 — обёрпка dev-команд: argv строятся в этом файле, shell не используется
 import sys
+import tempfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import BinaryIO
+
+import update_window
 
 ROOT = Path(__file__).resolve().parent.parent
 MIN_PYTHON = (3, 12)
@@ -48,13 +53,22 @@ BACKUP_SCRIPTS: dict[str, str] = {
 Handler = Callable[[Sequence[str]], int]
 
 
-def run(argv: Sequence[str], *, env: dict[str, str] | None = None) -> int:
+def run(
+    argv: Sequence[str], *, env: dict[str, str] | None = None, stdout: BinaryIO | None = None
+) -> int:
+    """Запустить команду в корне репозитория; вернуть её код (127 — если инструмента нет).
+
+    `stdout` — файл для вывода команды: он нужен сборщику фактов окна (`_git_out`). Параметр
+    добавлен к уже существующему вызову, а не новым `subprocess.run`: одно подавление bandit в
+    этом файле уже обосновано (argv строятся здесь, shell не используется), а новое означало бы
+    рост числа подавлений — `AGENTS.md` этого не допускает.
+    """
     """Запустить команду в корне репозитория; вернуть её код (127 — если инструмента нет)."""
     printable = " ".join(argv)
     print(f"$ {printable}", flush=True)
     try:
         completed = subprocess.run(  # nosec B603 — список аргументов из реестра команд, shell=False
-            list(argv), cwd=ROOT, env={**os.environ, **(env or {})}, check=False
+            list(argv), cwd=ROOT, env={**os.environ, **(env or {})}, check=False, stdout=stdout
         )
     except FileNotFoundError:
         print(f"не найдена программа: {argv[0]}", file=sys.stderr)
@@ -169,9 +183,10 @@ def cmd_deploy(_args: Sequence[str]) -> int:
     """План окна обновления и его предпосылки; разворачивания по-прежнему нет (`TZ` §12.7, `ADR-003`).
 
     Граница сохранена намеренно: ручной деплой — решение заказчика, планировщик деплоя в
-    репозитории не заводится. Команда печатает порядок окна и вызывает `scripts/update_window.py`
-    (пара «прогон → коммит», совместимость миграций, набор отката) — то, что раньше держалось
-    только в памяти оператора и в ранбуке.
+    репозитории не заводится. Команда печатает порядок окна и вызывает
+    `scripts/update_window.py` (пара «прогон → коммит», совместимость миграций, набор отката) —
+    то, что раньше держалось только в памяти оператора и в ранбуке. Факты истории собирает этот
+    файл: инструмент окна — политика, и процессов он не поднимает (`ADR-040`).
     """
     print(
         "Боевой деплой исполняется вручную по docs/runbook/deploy.md (TZ §12.7): образы только "
@@ -181,11 +196,105 @@ def cmd_deploy(_args: Sequence[str]) -> int:
         "команды нет; ниже — план окна и предпосылки по истории репозитория.",
         file=sys.stderr,
     )
-    for mode in ("--plan", "--check", "--migrations", "--rollback-plan"):
-        code = run([sys.executable, str(ROOT / "scripts" / "update_window.py"), mode])
-        if code != 0:
-            return code
+    code = run(_window_tool("--plan"))
+    if code != 0:
+        return code
+    with tempfile.TemporaryDirectory(prefix="tbot-window-") as raw:
+        facts_path = Path(raw) / "facts.json"
+        facts_path.write_text(json.dumps(window_facts(), ensure_ascii=True), encoding="utf-8")
+        for mode in ("--check", "--migrations", "--rollback-plan"):
+            code = run(_window_tool(mode, "--facts", str(facts_path)))
+            if code != 0:
+                return code
     return 0
+
+
+def _window_tool(*args: str) -> list[str]:
+    return [sys.executable, str(ROOT / "scripts" / "update_window.py"), *args]
+
+
+def _git_out(*args: str) -> tuple[int, str]:
+    """git → (код, вывод): факты истории для плана окна (`ADR-040`).
+
+    Процессы собирает только dev-обёртка: `scripts/update_window.py` — политика, а новый
+    `subprocess` в `scripts/` означал бы новое подавление bandit, рост числа подавлений запрещён
+    `AGENTS.md`. Вывод перенаправляется в файл, а не в канал: git пишет в него свои байты, и
+    UTF-8 сохраняется при любой кодовой странице консоли (иначе заголовки коммитов с кириллицей
+    превращаются в кракозябры — тот же артефакт запуска, что уже разбирался для `backup.sh`).
+    """
+    with tempfile.TemporaryDirectory(prefix="tbot-window-git-") as raw:
+        path = Path(raw) / "stdout.txt"
+        with path.open("wb") as handle:
+            code = run(["git", "-C", str(ROOT), *args], stdout=handle)
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+    return code, text
+
+
+def _migration_names(ref: str) -> list[str]:
+    """Имена файлов ревизий в указанном коммите (`ADR-022`: слоты не пересобираются)."""
+    code, text = _git_out("ls-tree", "--name-only", ref, "--", "migrations/versions")
+    if code != 0:
+        return []
+    return [Path(line.strip()).name for line in text.splitlines() if line.strip().endswith(".py")]
+
+
+def _is_ancestor(older: str, newer: str) -> bool | None:
+    """Ответ про родословную: `None` — замера не было (git отказал), а не «не предок»."""
+    code, _ = _git_out("merge-base", "--is-ancestor", older, newer)
+    if code == 0:
+        return True
+    if code == 1:
+        return False
+    return None
+
+
+def window_facts() -> dict[str, object]:
+    """Собрать документ фактов окна: голова, её ревизии и пины дайджестов с родословной.
+
+    Формат задаёт политика: регулярка заголовка пина живёт в `scripts/update_window.py`, и
+    сборщик не решает сам, какой коммит считать сборкой, а спрашивает у политики. Мелкий клон
+    здесь не прячут: пинов окажется меньше двух, и инструмент честно вернёт код `4` вместо
+    «предпосылки собраны».
+    """
+    head_code, head_text = _git_out("rev-parse", "HEAD")
+    head = head_text.strip() if head_code == 0 else ""
+    pins: list[dict[str, object]] = []
+    log_code, log_text = _git_out("log", "--format=%H%x09%s", "--", update_window.ENV_FILE)
+    if log_code == 0:
+        for line in log_text.splitlines():
+            sha, _, subject = line.partition("	")
+            sha = sha.strip()
+            if len(sha) != 40:
+                continue
+            subject = subject.strip()
+            show_code, changed_text = _git_out(
+                "show", "--pretty=format:", "--name-only", "--no-renames", sha
+            )
+            env_code, env_text = _git_out("show", f"{sha}:{update_window.ENV_FILE}")
+            build = update_window.build_of_subject(subject)
+            pins.append(
+                {
+                    "sha": sha,
+                    "subject": subject,
+                    "env_text": env_text if env_code == 0 else "",
+                    "changed_files": (
+                        [line.strip() for line in changed_text.splitlines() if line.strip()]
+                        if show_code == 0
+                        else []
+                    ),
+                    "migration_names": _migration_names(sha),
+                    "build_is_ancestor": None if build is None else _is_ancestor(build, sha),
+                    "is_ancestor_of_head": bool(_is_ancestor(sha, "HEAD")),
+                }
+            )
+    return {
+        "head": head,
+        "head_migration_names": _migration_names(head) if head else [],
+        "pins": pins,
+    }
 
 
 def cmd_ci_local(_args: Sequence[str]) -> int:

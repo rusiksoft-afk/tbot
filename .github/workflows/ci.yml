@@ -69,6 +69,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Правило пары «прогон → коммит» (`ADR-040`) читает историю файла
+          # дайджестов: в мелком клоне пинов меньше двух, и предпосылки окна стали бы
+          # неизмеримыми (код 4) вместо проверки.
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
