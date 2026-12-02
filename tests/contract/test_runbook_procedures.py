@@ -20,8 +20,11 @@
    задачи, и не имеют права появляться в блоках команд);
 5. имена событий журнала, названные ранбуками, лежат в закрытом реестре `TZ` §8.7, а адреса веб-
    страниц и мутаций — в `apps/web`;
-6. отсрочка описана в `ADR-038`, а каталог инцидентов `docs/incidents/` — до своего среза
-   отсутствует (ранбук обязан называть это отсрочкой, а не местом, куда «надо писать»).
+6. отсрочка описана в `ADR-038`; каталог записей инцидентов `docs/incidents/` заведён вторым
+   срезом `T-703` и с этого момента держится собственными проверками: индекс, шаблон, грамматику
+   имени записи, четыре поля `TZ` §15.5 и номер задачи на устранение корня;
+7. номера задач, на которые ссылается реестр отсрочек и каталог, существуют в `tasks/todo.md` —
+   ссылка на несуществующую задачу не может быть основанием отсрочки.
 
 Расписание ежедневной проверки срока сертификата периметра здесь не держится: это не процедура
 `TZ` §12.6, а отдельный workflow, и его сторожит `tests/contract/test_ci_workflows.py`.
@@ -45,8 +48,11 @@ RUNBOOK_DIR: Final = ROOT / "docs" / "runbook"
 ADR_REGISTRY: Final = ROOT / "docs" / "adr" / "ADR-038-runbook-registry-and-deferred-procedures.md"
 TZ_DEVOPS: Final = ROOT / "docs" / "tz" / "12-observability-and-ops.md"
 INCIDENTS_DIR: Final = ROOT / "docs" / "incidents"
+INCIDENTS_INDEX: Final = INCIDENTS_DIR / "README.md"
+INCIDENTS_TEMPLATE: Final = INCIDENTS_DIR / "TEMPLATE.md"
 WEB_DIR: Final = ROOT / "apps" / "web"
 DEV_CLI: Final = ROOT / "scripts" / "dev.py"
+TODO_FILE: Final = ROOT / "tasks" / "todo.md"
 
 STATUS_READY: Final = "готова"
 STATUS_DEFERRED: Final = "отложена"
@@ -123,7 +129,8 @@ PROCEDURES: Final[tuple[Procedure, ...]] = (
         name="incident-order-unknown",
         status=STATUS_DEFERRED,
         reason=(
-            "нет машинерии разбора сделки и сверки с отчётом брокера — `T-305`, `T-306`, `T-311`"
+            "нет машинерии разбора сделки и сверки с отчётом брокера — `T-305`, `T-306`; "
+            "синхронизации портфеля и расчётного контура нет — `T-301`, `T-302`"
         ),
     ),
     Procedure(
@@ -150,9 +157,12 @@ PROCEDURES: Final[tuple[Procedure, ...]] = (
     ),
 )
 
-#: Пути, которые ранбуки называют намеренно несуществующими (позиция отсрочки). Если путь
-#: появится, тест краснеет: исключение обязано быть снятым тем же срезом, что завёл файл.
-FUTURE_PATHS: Final = {"docs/incidents": "следующий срез `T-703` (шаблон и эскалация `TZ` §15.5)"}
+#: Пути, которые разделы оператора называют намеренно несуществующими (позиция отсрочки). Если
+#: путь появится, тест краснеет: исключение обязано быть снятым тем же срезом, что завёл файл.
+#: Позиция `docs/incidents` снята вторым срезом `T-703`: каталог, индекс и шаблон заведены и
+#: проверяются тестами ниже. Перечень пуст — и обязан оставаться пустым, пока никто не заводил
+#: новой отсрочки вида «места, куда писать, ещё нет».
+FUTURE_PATHS: Final[dict[str, str]] = {}
 
 #: Глаголы `make`, которых в реестре `scripts/dev.py` ещё нет и которые ранбуки поминают только
 #: как отсрочку. Появится глагол — исключение снимается; появиться в блоке команд — красное.
@@ -172,6 +182,21 @@ DEFERRAL_MARKERS: Final = (
     "негде",
     "не чем",
 )
+
+#: Файлы каталога записей, которые записями не являются: индекс и шаблон.
+CATALOG_FILES: Final = frozenset({"README.md", "TEMPLATE.md"})
+
+#: Грамматика имени записи: дата обнаружения в UTC, уровень `TZ` §15.5, латинская метка. Порядок
+#: каталога задаёт имя файла, отдельного нумератора в реестре нет.
+RECORD_NAME: Final = re.compile(r"^\d{4}-\d{2}-\d{2}-S[123]-[a-z0-9][a-z0-9-]*\.md$")
+
+#: Четыре поля замкнутого предложения `TZ` §15.5: «(хронология, влияние, корень, меры)». Поле
+#: ищется по заголовку раздела: переименованное поле — это уже не поле контракта.
+REQUIRED_RECORD_HEADINGS: Final = ("хронология", "влияние", "корень", "меры")
+
+#: Пометки, которыми разделы первого среза описывали отсутствие каталога. Возле ссылки на каталог
+#: их быть не может: пережившая свой срез отсрочка читается как «сделано, но не описано».
+CATALOG_DEFERRAL_MARKERS: Final = ("ещё нет", "каталога и шаблона нет", "следующий срез")
 
 FENCED_BLOCK: Final = re.compile(r"```(?:bash|sh|sql|console|text)?\n(.*?)```", re.DOTALL)
 REPO_PATH: Final = re.compile(
@@ -230,6 +255,49 @@ def _web_source_text() -> str:
         for path in sorted(WEB_DIR.rglob("*.py"))
         if "__pycache__" not in path.parts
     )
+
+
+def _catalog_texts() -> dict[str, str]:
+    texts: dict[str, str] = {}
+    for path in (INCIDENTS_INDEX, INCIDENTS_TEMPLATE):
+        texts[str(path.relative_to(ROOT))] = _read(path)
+    return texts
+
+
+def _operator_texts() -> dict[str, str]:
+    """Всё, что читает оператор на площадке: готовые разделы `TZ` §12.6 и каталог записей."""
+    return {**_runbook_texts(), **_catalog_texts()}
+
+
+def _heading_lines(text: str) -> list[str]:
+    """Заголовки markdown нижним регистром — по ним сверяются обязательные разделы записи."""
+    return [
+        line.lstrip("#").strip().lower()
+        for line in text.splitlines()
+        if line.lstrip().startswith("#")
+    ]
+
+
+def _incident_records() -> list[Path]:
+    """Файлы записей каталога: индекс и шаблон записями не считаются."""
+    if not INCIDENTS_DIR.is_dir():
+        return []
+    return sorted(
+        path
+        for path in INCIDENTS_DIR.iterdir()
+        if path.is_file() and path.suffix == ".md" and path.name not in CATALOG_FILES
+    )
+
+
+def _deferred_mentions(text: str) -> list[str]:
+    """Что из отложенной машины названо в тексте: имена процедур и отложенные механизмы."""
+    deferred_names = {
+        procedure.name for procedure in PROCEDURES if procedure.status == STATUS_DEFERRED
+    }
+    deferred_machines = ("kill-switch", "flatten", "токен брокера", "токена у брокера")
+    mentioned = [name for name in deferred_names if f"`{name}`" in text]
+    mentioned += [machine for machine in deferred_machines if machine in text]
+    return sorted(set(mentioned))
 
 
 def _dev_command_verbs() -> set[str]:
@@ -310,7 +378,7 @@ def test_ADR_реестра_описывает_каждую_позицию_и_е
             f"`{procedure.name}`" in text
         ), f"`ADR-038` не упоминает процедуру `{procedure.name}` — реестр и контракт разошлись"
     assert "переключен" in text, "`ADR-038` не описывает границу «переключение не исполнено»"
-    assert "docs/incidents" in text, "`ADR-038` не описывает отсрочку каталога инцидентов"
+    assert "docs/incidents" in text, "`ADR-038` не описывает каталог записей инцидентов"
     assert "host_readonly" in text, "`ADR-038` не описывает границу доступа к площадке"
 
 
@@ -330,10 +398,10 @@ def _path_declared_in_repo(raw: str) -> bool:
     return False
 
 
-def test_пути_и_глаголы_make_из_ранбуков_существуют() -> None:
-    """Ни одна команда готового раздела не ссылается на несуществующий инструмент."""
+def test_пути_и_глаголы_make_из_разделов_оператора_существуют() -> None:
+    """Ни одна команда готового раздела и ни одна ссылка каталога не ведёт в никуда."""
     verbs = _dev_command_verbs()
-    for runbook, text in _runbook_texts().items():
+    for runbook, text in _operator_texts().items():
         command_blocks = "\n".join(FENCED_BLOCK.findall(text))
         for raw in REPO_PATH.findall(text):
             path = raw.rstrip("/.")
@@ -363,9 +431,9 @@ def test_пути_и_глаголы_make_из_ранбуков_существу�
             )
 
 
-def test_события_журнала_из_ранбуков_лежат_в_закрытом_реестре() -> None:
+def test_события_журнала_из_разделов_оператора_лежат_в_закрытом_реестре() -> None:
     """Имена `action = '…'` обязаны быть из `AUDIT_ACTIONS`: журнал описан закрытым перечнем."""
-    for runbook, text in _runbook_texts().items():
+    for runbook, text in _operator_texts().items():
         for action in AUDIT_ACTION.findall(text):
             assert action in AUDIT_ACTIONS, (
                 f"раздел `{runbook}` называет событие `{action}`, которого нет в закрытом "
@@ -373,10 +441,10 @@ def test_события_журнала_из_ранбуков_лежат_в_за�
             )
 
 
-def test_адреса_страниц_и_мутаций_из_ранбуков_объявлены_в_web() -> None:
+def test_адреса_страниц_и_мутаций_из_разделов_оператора_объявлены_в_web() -> None:
     """Семейство адресов из раздела обязано существовать в `apps/web` — маршрут нельзя выдумать."""
     sources = _web_source_text()
-    for runbook, text in _runbook_texts().items():
+    for runbook, text in _operator_texts().items():
         for path in set(WEB_PATH.findall(text)):
             parts = [part for part in path.split("/") if part]
             family = "/" + "/".join(parts[:2]) if len(parts) >= 2 else path
@@ -386,17 +454,14 @@ def test_адреса_страниц_и_мутаций_из_ранбуков_о�
             )
 
 
-def test_готовый_ранбук_не_обещает_исполненность_отложенного() -> None:
-    """Если готовый раздел поминает отложенную машину, он обязан назвать это отсрочкой."""
-    deferred_names = {p.name for p in PROCEDURES if p.status == STATUS_DEFERRED}
-    deferred_machines = ("kill-switch", "flatten", "токен брокера", "токена у брокера")
-    for runbook, text in _runbook_texts().items():
-        mentioned = [name for name in deferred_names if f"`{name}`" in text]
-        mentioned += [machine for machine in deferred_machines if machine in text]
+def test_раздел_оператора_не_обещает_исполненность_отложенного() -> None:
+    """Если раздел поминает отложенную машину, он обязан назвать это отсрочкой."""
+    for runbook, text in _operator_texts().items():
+        mentioned = _deferred_mentions(text)
         if not mentioned:
             continue
         assert any(marker in text for marker in DEFERRAL_MARKERS), (
-            f"раздел `{runbook}` упоминает отложенное ({', '.join(sorted(set(mentioned)))}), "
+            f"раздел `{runbook}` упоминает отложенное ({', '.join(mentioned)}), "
             "но не помечает это словами отсрочки"
         )
         assert TASK_ID.search(
@@ -404,19 +469,127 @@ def test_готовый_ранбук_не_обещает_исполненнос�
         ), f"раздел `{runbook}` упоминает отложенное без номера блокирующей задачи"
 
 
-def test_каталог_инцидентов_и_шаблон_пока_не_заведены() -> None:
-    """Отсрочка каталога `docs/incidents/` держится фактом его отсутствия в репозитории."""
-    assert not INCIDENTS_DIR.exists(), (
-        "каталог `docs/incidents/` появился: снимите позицию отсрочки в контракте, в `ADR-038` "
-        "и в `docs/runbook/compromised-token.md` — и назовите шаблон записи инцидента"
+def test_каталог_записей_инцидентов_заведён_и_обещает_поля_TZ() -> None:
+    """Отсрочка первого среза снята: индекс, шаблон и разбор эскалации `TZ` §15.5 лежат файлами."""
+    assert INCIDENTS_DIR.is_dir(), (
+        "каталога `docs/incidents/` нет, хотя `TZ` §15.5 требует записей по каждому `S1`/`S2`: "
+        "второй срез `T-703` его завёл, а вернуть отсрочку можно только вместе с удалением записей"
     )
-    text = _read(ROOT / "docs/runbook/compromised-token.md")
+    index = _read(INCIDENTS_INDEX)
+    template = _read(INCIDENTS_TEMPLATE)
+
+    # Индекс обязан быть честным: пустой каталог не должен читаться как «инцидентов не было»,
+    # а заведённая запись обязана стоять в индексе — иначе каталог не отвечает на вопрос, что
+    # уже случалось, и приёмка не видит накопленного опыта.
+    records = _incident_records()
+    if not records:
+        assert "записей нет" in index.lower(), (
+            "записей в каталоге нет, а индекс этого не говорит: молчаливый индекс выглядит как "
+            "«ни одного инцидента», и проверяющий не отличит отсутствие записей от их потери"
+        )
+    for path in records:
+        assert path.name in index, (
+            f"запись `{path.name}` лежит в каталоге, но её нет в индексе: запись обязана "
+            "попадать в индекс тем же срезом, что её завёл"
+        )
+
+    for level in ("S1", "S2", "S3"):
+        assert f"`{level}`" in index, (
+            f"индекс каталога не разбирает уровень `{level}` из `TZ` §15.5: уровень записи обязан "
+            "выбираться по признакам, а не по настроению"
+        )
     assert (
-        "docs/incidents" in text
-    ), "ранбук `compromised-token` обязан называть место записи инцидента и его отсрочку"
+        "не считается закрытым" in index
+    ), "индекс не воспроизводит границу `TZ` §15.5: без записи инцидент не закрыт"
     assert (
-        "ещё нет" in text or "отложено" in text or "следующий срез" in text
-    ), "отсрочка каталога инцидентов в разделе не помечена"
+        "устранение корня" in index
+    ), "индекс не обещает задачу на устранение корня — второго требования `TZ` §15.5 нет"
+    for field in REQUIRED_RECORD_HEADINGS:
+        assert field in index.lower(), f"индекс не перечисляет поле `{field}` из `TZ` §15.5"
+        assert any(
+            field in heading for heading in _heading_lines(template)
+        ), f"в шаблоне нет раздела «{field}»: четыре поля `TZ` §15.5 в записи не переименовываются"
+
+
+def test_шаблон_записи_помечает_отсрочки_и_не_выдаёт_их_за_исполненные() -> None:
+    """Шаблон обязан напоминать, что часть `S1`/`S2` исполнить нечем, и называть блокировщиков."""
+    template = _read(INCIDENTS_TEMPLATE)
+    mentioned = _deferred_mentions(template)
+    assert mentioned, (
+        "шаблон не перечисляет отсроченной машины: запись об `S1`, написанная по нему, выйдет "
+        "без раздела о том, что исполнить было нечем"
+    )
+    assert any(
+        marker in template for marker in DEFERRAL_MARKERS
+    ), f"шаблон называет отложенное ({', '.join(mentioned)}), но не словами отсрочки"
+    assert TASK_ID.search(template), "шаблон называет отсрочки без номеров блокирующих задач"
+
+
+def test_записи_инцидентов_имеют_грамматику_имени_разделы_и_задачу_корня() -> None:
+    """Если запись появилась — она обязана быть записью контракта, а не конспектом."""
+    for path in _incident_records():
+        relative = str(path.relative_to(ROOT))
+        assert RECORD_NAME.match(path.name), (
+            f"имя `{relative}` не соответствует грамматике `ГГГГ-ММ-ММ-S<N>-<метка>.md`: порядок "
+            "каталога задаёт имя, а уровень обязан быть виден из него"
+        )
+        text = path.read_text(encoding="utf-8")
+        headings = _heading_lines(text)
+        for field in REQUIRED_RECORD_HEADINGS:
+            assert any(
+                field in heading for heading in headings
+            ), f"в записи `{relative}` нет раздела «{field}» — поля `TZ` §15.5 обязательны"
+        assert TASK_ID.search(text), (
+            f"запись `{relative}` не называет задачу на устранение корня: без неё `TZ` §15.5 "
+            "инцидент не закрыт"
+        )
+        mentioned = _deferred_mentions(text)
+        if mentioned:
+            assert any(marker in text for marker in DEFERRAL_MARKERS), (
+                f"запись `{relative}` упоминает отложенное ({', '.join(mentioned)}), "
+                "но не помечает это словами отсрочки"
+            )
+
+
+def test_отсрочка_каталога_инцидентов_снята_во_всех_трёх_местах() -> None:
+    """Каталог заведён: отсрочка обязана исчезнуть из перечня, оформления и раздела оператора."""
+    assert "docs/incidents" not in FUTURE_PATHS, (
+        "исключение `docs/incidents` вернулось в перечень отсрочек: каталог заведён вторым срезом "
+        "`T-703`, и проверка путей краснеет на существующем пути"
+    )
+    for runbook, text in _runbook_texts().items():
+        for match in re.finditer(re.escape("docs/incidents"), text):
+            window = text[max(0, match.start() - 240) : match.end() + 240]
+            stale = [marker for marker in CATALOG_DEFERRAL_MARKERS if marker in window]
+            assert not stale, (
+                f"в разделе `{runbook}` рядом со ссылкой на каталог осталась пометка отсрочки "
+                f"{stale}: каталог и шаблон заведены, отсрочку нужно снять словами среза"
+            )
+    adr = _read(ADR_REGISTRY)
+    for catalog_file in sorted(CATALOG_FILES):
+        assert catalog_file in adr, (
+            f"`ADR-038` не называет файл каталога `{catalog_file}`: оформление переживает свой "
+            "срез и обязано описывать заведённое, а не только отсрочку"
+        )
+
+
+def test_номера_задач_из_реестра_и_каталога_живые() -> None:
+    """Основание отсрочки обязано быть задачей из `tasks/todo.md`, а не выдуманным номером."""
+    known = set(re.findall(r"\*\*(T-\d{3})\*\*", _read(TODO_FILE)))
+    assert known, "не удалось разобрать перечень задач в `tasks/todo.md`"
+    sources: dict[str, str] = {
+        "перечень процедур": "\n".join(
+            f"{procedure.name}: {procedure.reason}" for procedure in PROCEDURES
+        ),
+        **_operator_texts(),
+    }
+    for source, text in sources.items():
+        for task in sorted(set(TASK_ID.findall(text))):
+            assert task in known, (
+                f"`{task}` (источник: {source}) назван основанием или блокировщиком, но среди "
+                "позиций `tasks/todo.md` такой задачи нет: отсрочка на несуществующую задачу "
+                "тихо превращается в вечную"
+            )
 
 
 def test_периметр_алерт_остаётся_вне_реестра_процедур() -> None:
