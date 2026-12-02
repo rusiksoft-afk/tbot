@@ -234,8 +234,15 @@ def _git_out(*args: str) -> tuple[int, str]:
 
 
 def _migration_names(ref: str) -> list[str]:
-    """Имена файлов ревизий в указанном коммите (`ADR-022`: слоты не пересобираются)."""
-    code, text = _git_out("ls-tree", "--name-only", ref, "--", "migrations/versions")
+    """Имена файлов ревизий в указанном коммите (`ADR-022`: слоты не пересобираются).
+
+    Путь пишется со слэшем на конце: `git ls-tree --name-only <ref> -- migrations/versions`
+    возвращает строку самого подкаталога (измерено 2026-12-02), и тогда список имён вышел бы
+    пустым — а пустой список означает для политики «ревизий не добавлялось», то есть
+    пустое «схема совпадает». Пустоту ловит и сам инструмент (страховка в
+    `scripts/update_window.py`), но собирать её молча сборщик не имеет права.
+    """
+    code, text = _git_out("ls-tree", "--name-only", ref, "migrations/versions/")
     if code != 0:
         return []
     return [Path(line.strip()).name for line in text.splitlines() if line.strip().endswith(".py")]

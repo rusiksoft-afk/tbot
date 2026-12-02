@@ -530,6 +530,15 @@ def check_migrations(facts: Facts, target: str | None) -> int:
     pin, code = resolve_target(facts, target)
     if pin is None:
         return code
+    if not facts.head_migration_names:
+        on_disk = sorted((ROOT / MIGRATIONS_DIR).glob("*.py"))
+        if on_disk:
+            print(
+                f"предпосылка не измерена: в фактах у головы нет ни одного имени ревизии, а в "
+                f"рабочем дереве их {len(on_disk)} — пустой список сделал бы вердикт «схема "
+                "совпадает» пустым"
+            )
+            return CODE_PRECONDITIONS
     try:
         added, removed = added_revisions(facts, pin)
     except FactsError as exc:
