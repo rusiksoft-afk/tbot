@@ -1,0 +1,622 @@
+"""Замкнутый реестр покрытия метрик `TZ` §12.2 и правил `TZ` §12.4 (`T-701`, `ADR-039`).
+
+Зачем он нужен: таблица §12.2 перечисляет 24 ряда метрик, а §12.4 — 13 правил, и большая часть
+ряда ещё не имеет источника (клиента брокера, стримов, риск-гейта и стратегий в репозитории нет).
+Без перечня прогресс `T-701` неотличим от «метрики почти есть»: семейство `tbot_disk_free_bytes`
+лежит рядом с `tbot_order_unknown_total`, и на глаз оба выглядят «уже сделанными».
+
+Реестр — данные, проверка — `tests/contract/test_metrics_coverage.py`: она разбирает обе таблицы
+ТЗ и сверяет их с этим перечнем текстом ячеек, поэтому правка ТЗ (её делает только заказчик)
+обязательно требует осознанной правки реестра, а не молчаливого расхождения.
+
+Три статуса метрик (`ADR-039` п. 3):
+
+* `измерено` — семейство объявлено в `packages/common/metrics.py`, ряд появляется в `/metrics`,
+  значение пишет какой-то процесс (в `basis` названо, где именно);
+* `отклонение` — ряд реализован, но не совпадает с ТЗ (метки, тип); расхождение названо текстом,
+  а не спрятано: молча «починить» его нельзя, потому что на имена меток опираются готовые
+  приёмки и дашборды;
+* `нет источника` — семейства нет, и это честно: в `basis` сказано, чего именно не хватает,
+  а в `owner` — живая задача из `tasks/todo.md`, которая источник принесёт.
+
+Четыре статуса правил (§12.4, `ADR-039` п. 4): `ждёт носитель алертов`, `нет источника`,
+`измерено вне боевого контура`, `правило заведено`. Файлов правил (`deploy/prometheus/`) в
+репозитории нет до решения заказчика о носителе (`TZ` §14: Prometheus + Alertmanager внутри
+compose-сети либо внешний статус-монитор): YAML с правилами, которые никто не оценивает,
+выглядел бы как закрытая задача.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Final
+
+# ───────────────────────────────── статусы метрик §12.2 ─────────────────────────────────
+METRIC_MEASURED: Final = "измерено"
+METRIC_DEVIATION: Final = "отклонение"
+METRIC_NO_SOURCE: Final = "нет источника"
+METRIC_STATUSES: Final = frozenset({METRIC_MEASURED, METRIC_DEVIATION, METRIC_NO_SOURCE})
+
+# ───────────────────────────────── статусы правил §12.4 ─────────────────────────────────
+#: Ряд измерим, но правило никто не оценивает: носителя алертов нет (`TZ §14`, `ADR-039` п. 4).
+ALERT_NO_CARRIER: Final = "ждёт носитель алертов"
+#: У правила нет измеряемого источника (дайджест, расхождение часов).
+ALERT_NO_SOURCE: Final = "нет источника"
+#: Правило исполнено вне боевого контура — ежедневный job CI и проба на площадке (`ADR-036`).
+ALERT_ELSEWHERE: Final = "измерено вне боевого контура"
+#: Появится вместе с файлом правил, когда заказчик выберет носитель.
+ALERT_RULE: Final = "правило заведено"
+ALERT_STATUSES: Final = frozenset({ALERT_NO_CARRIER, ALERT_NO_SOURCE, ALERT_ELSEWHERE, ALERT_RULE})
+
+#: Куда лягут файлы правил, когда носитель выбран (проверка «каталог есть ↔ статус есть»).
+PROMETHEUS_RULES_DIR: Final = "deploy/prometheus"
+
+#: Источники кодов оповещений, на которые ссылается §12.4: закрытый список push-кодов `TZ` §10.3
+#: и закрытый реестр риск-кодов `TZ` §6. Строка §12.4 про расхождение часов названа в §6 (п. 32),
+#: но в списке §10.3 такого кода нет — расхождение ТЗ намеренно зафиксировано позицией ниже.
+CODE_SOURCE_PUSH: Final = "TZ §10.3"
+CODE_SOURCE_RISK: Final = "TZ §6"
+#: Код назван только таблицей алертов `§12.4`, а закрытого списка оповещений `§10.3` (или
+#: реестра риск-кодов `§6`) он не имеет: `DATA_STALE` и `API_BUDGET_LOW`. Расхождение двух
+#: таблиц ТЗ зафиксировано позицией и передано заказчику: `TZ` правит только заказчик.
+CODE_SOURCE_ALERT_ONLY: Final = "только TZ §12.4"
+
+#: §12.4 пишет `tbot_job_last_success`, а §12.2 — `tbot_job_last_success_timestamp`: ряд один,
+#: формулировка в таблице алертов короче. Алиас записан, а не «подогнан молча».
+ALERT_METRIC_ALIASES: Final = {"tbot_job_last_success": "tbot_job_last_success_timestamp"}
+
+
+@dataclass(frozen=True)
+class MetricCoverage:
+    """Позиция реестра: один ряд таблицы §12.2 (строка ТЗ даёт и имя, и тип, и метки)."""
+
+    #: Ячейка «Метрика» строки §12.2 ровно так, как она напечатана в ТЗ. Две метрики в одной
+    #: строке дают две позиции с одинаковой ячейкой — контракт требует, чтобы каждая из них была
+    #: закрыта отдельной позицией.
+    tz_row: str
+    #: Имя ряда, к которому относится позиция (после раскрытия `{a,b,c}`).
+    name: str
+    #: Ячейка «Тип» той же строки ТЗ (целиком, вместе с уточнением в скобках).
+    tz_kind: str
+    #: Какая часть ячейки «Тип» относится именно к этому ряду: `counter` / `gauge` / `histogram`.
+    kind: str
+    #: Метки, которые требует ТЗ (пусто — меток нет).
+    tz_labels: tuple[str, ...]
+    #: Метки сверх ТЗ: обязаны быть объяснены в `note` (`ADR-039` п. 3).
+    extra_labels: tuple[str, ...]
+    status: str
+    #: Имя объявления в `packages/common/metrics.py` (для `измерено` и `отклонение`).
+    family: str | None
+    #: Чем подтверждён статус: где значение пишут (для `измерено`) или чего не хватает (для `нет источника`).
+    basis: str
+    #: Живая задача из `tasks/todo.md`, которая закрывает позицию.
+    owner: str
+    note: str = ""
+
+
+@dataclass(frozen=True)
+class AlertCoverage:
+    """Позиция реестра: одна строка таблицы §12.4 (три ячейки сверяются текстом)."""
+
+    tz_condition: str
+    tz_duration: str
+    tz_code: str
+    #: Откуда код: список push-кодов `TZ` §10.3 или реестр риск-кодов `TZ` §6.
+    code_source: str
+    status: str
+    #: Носитель сегодня: текстом — что именно измеряет и где, либо «носителя нет».
+    carrier: str
+    #: Файл workflow, если правило исполнено вне боевого контура (`ADR-036`).
+    carrier_workflow: str | None
+    #: Живая задача из `tasks/todo.md`, которая закрывает позицию.
+    owner: str
+    basis: str
+    note: str = ""
+
+
+# ─────────────────────────────── §12.2: 24 ряда метрик ────────────────────────────────
+METRIC_COVERAGE: tuple[MetricCoverage, ...] = (
+    # Ряды брокерского контура: клиента `Tinkoff Invest` в репозитории нет, поэтому ни бюджета,
+    # ни ошибок, ни RTT измерять нечем. Публикатор — `T-207`.
+    MetricCoverage(
+        "`tbot_api_requests_total{service,method,kind}`",
+        "tbot_api_requests_total",
+        "counter",
+        "counter",
+        ("service", "method", "kind"),
+        (),
+        METRIC_NO_SOURCE,
+        None,
+        "нет клиента брокера и счётчика обращений — `T-201`, `T-202`",
+        "T-202",
+    ),
+    MetricCoverage(
+        "`tbot_api_budget_remaining{service}`",
+        "tbot_api_budget_remaining",
+        "gauge",
+        "gauge",
+        ("service",),
+        (),
+        METRIC_NO_SOURCE,
+        None,
+        "token bucket по сервисам не построен — `T-202`; без него остаток бюджета выдумывать нельзя",
+        "T-202",
+        "правило §12.4 `API_BUDGET_LOW` ждёт этот же ряд",
+    ),
+    MetricCoverage(
+        "`tbot_api_errors_total{kind,contour}`",
+        "tbot_api_errors_total",
+        "counter",
+        "counter",
+        ("kind", "contour"),
+        (),
+        METRIC_NO_SOURCE,
+        None,
+        "классификации ответов брокера (401/403/429/5xx) нет — `T-201`",
+        "T-201",
+    ),
+    MetricCoverage(
+        "`tbot_api_latency_seconds{method}`",
+        "tbot_api_latency_seconds",
+        "histogram (buckets 0.05…5)",
+        "histogram",
+        ("method",),
+        (),
+        METRIC_NO_SOURCE,
+        None,
+        "замеров RTT до брокера нет — `T-201`; границы корзин задаёт ТЗ, их обязан принести "
+        "тот же срез, что и счётчик",
+        "T-201",
+    ),
+    MetricCoverage(
+        "`tbot_stream_connected{type}`",
+        "tbot_stream_connected",
+        "gauge (0/1)",
+        "gauge",
+        ("type",),
+        (),
+        METRIC_NO_SOURCE,
+        None,
+        "стримов котировок/портфеля нет — `T-205`",
+        "T-205",
+        "правило §12.4 `STREAM_DISCONNECTED` ждёт этот же ряд",
+    ),
+    MetricCoverage(
+        "`tbot_stream_reconnects_total{type}`",
+        "tbot_stream_reconnects_total",
+        "counter",
+        "counter",
+        ("type",),
+        (),
+        METRIC_NO_SOURCE,
+        None,
+        "переподключений считать нечем: reconnect/backoff появится вместе со стримами — `T-205`",
+        "T-205",
+    ),
+    MetricCoverage(
+        "`tbot_market_data_lag_ms{uid,interval}`",
+        "tbot_market_data_lag_ms",
+        "gauge",
+        "gauge",
+        ("uid", "interval"),
+        (),
+        METRIC_NO_SOURCE,
+        None,
+        "свежести данных нет: подписок и догрузки пропусков нет — `T-205`",
+        "T-205",
+        "правило §12.4 `DATA_STALE` (порог 5000 мс) ждёт этот же ряд",
+    ),
+    # Ряды риск-гейта, заявок, стратегий и сверки с брокером: расчётного и исполняющего контуров
+    # в репозитории нет (вехи M3–M4).
+    MetricCoverage(
+        "`tbot_risk_denied_total{code}`",
+        "tbot_risk_denied_total",
+        "counter",
+        "counter",
+        ("code",),
+        (),
+        METRIC_NO_SOURCE,
+        None,
+        "риск-гейта нет, коды R01…R35 не выставлены — `T-303`",
+        "T-303",
+        "правило §12.4 `RISK_DENIED_BURST` ждёт этот же ряд",
+    ),
+    MetricCoverage(
+        "`tbot_orders_total{state,contour}`",
+        "tbot_orders_total",
+        "counter",
+        "counter",
+        ("state", "contour"),
+        (),
+        METRIC_NO_SOURCE,
+        None,
+        "исполнителя заявок нет — `T-305`",
+        "T-305",
+    ),
+    MetricCoverage(
+        "`tbot_order_unknown_total`",
+        "tbot_order_unknown_total",
+        "counter",
+        "counter",
+        (),
+        (),
+        METRIC_NO_SOURCE,
+        None,
+        "протокола состояния `unknown` нет — `T-306`",
+        "T-306",
+        "правило §12.4 `ORDER_UNKNOWN` (§10.3: критический, дублируется) ждёт этот же ряд",
+    ),
+    MetricCoverage(
+        "`tbot_order_roundtrip_seconds{contour}`",
+        "tbot_order_roundtrip_seconds",
+        "histogram",
+        "histogram",
+        ("contour",),
+        (),
+        METRIC_NO_SOURCE,
+        None,
+        "замеров «намерение → заявка у брокера» нет — `T-305`",
+        "T-305",
+        "правило §12.4 `EXEC_LATENCY` (p95 > 2 с) ждёт этот же ряд",
+    ),
+    MetricCoverage(
+        "`tbot_strategy_state{strategy}`",
+        "tbot_strategy_state",
+        "gauge (enum)",
+        "gauge",
+        ("strategy",),
+        (),
+        METRIC_NO_SOURCE,
+        None,
+        "движка стратегий и самого состояния нет — `T-402`",
+        "T-402",
+    ),
+    MetricCoverage(
+        "`tbot_position_mismatch_total`",
+        "tbot_position_mismatch_total",
+        "counter",
+        "counter",
+        (),
+        (),
+        METRIC_NO_SOURCE,
+        None,
+        "сверки портфеля с брокером нет — `T-301`, `T-302`",
+        "T-302",
+        "правило §12.4 `POSITION_MISMATCH` ждёт этот же ряд",
+    ),
+    MetricCoverage(
+        "`tbot_killswitch_engaged`",
+        "tbot_killswitch_engaged",
+        "gauge",
+        "gauge",
+        (),
+        (),
+        METRIC_NO_SOURCE,
+        None,
+        "kill-switch трёх уровней не построен — `T-304`",
+        "T-304",
+    ),
+    MetricCoverage(
+        "`tbot_notifications_{queued,sent,failed}`",
+        "tbot_notifications_queued",
+        "counter",
+        "counter",
+        (),
+        (),
+        METRIC_NO_SOURCE,
+        None,
+        "очереди уведомлений (outbox с backoff) нет — `T-408`",
+        "T-408",
+        "соседнее семейство `tg_last_delivery_age_s` объявлено и значения до M3 не имеет "
+        "(`packages/common/metrics.py`) — оно не заменяет эти три ряда",
+    ),
+    MetricCoverage(
+        "`tbot_notifications_{queued,sent,failed}`",
+        "tbot_notifications_sent",
+        "counter",
+        "counter",
+        (),
+        (),
+        METRIC_NO_SOURCE,
+        None,
+        "доставки сообщений прикладного уровня нет — `T-408`, транспорт — `T-714`",
+        "T-408",
+    ),
+    MetricCoverage(
+        "`tbot_notifications_{queued,sent,failed}`",
+        "tbot_notifications_failed",
+        "counter",
+        "counter",
+        (),
+        (),
+        METRIC_NO_SOURCE,
+        None,
+        "счёта отказов доставки нет: очереди нет — `T-408`, транспорт — `T-714`",
+        "T-408",
+    ),
+    # Веб-контур: процесс `web` живой, счётчика обращений нет. Кардинальность метки `route` — из
+    # маршрутной таблицы, а не из строки URL: иначе перебор несуществующих адресов раздует
+    # множество рядов и сам `/metrics` превратит в источник нагрузки.
+    MetricCoverage(
+        "`tbot_http_requests_total{route,status}` / `tbot_http_latency_seconds`",
+        "tbot_http_requests_total",
+        "counter/histogram",
+        "counter",
+        ("route", "status"),
+        (),
+        METRIC_NO_SOURCE,
+        None,
+        "прослойки учёта обращений в ASGI-приложении нет",
+        "T-701",
+        "срез `R2` этого же числа: метку `route` обязан дать маршрут из реестра FastAPI, "
+        "а не путь запроса",
+    ),
+    MetricCoverage(
+        "`tbot_http_requests_total{route,status}` / `tbot_http_latency_seconds`",
+        "tbot_http_latency_seconds",
+        "counter/histogram",
+        "histogram",
+        (),
+        (),
+        METRIC_NO_SOURCE,
+        None,
+        "гистограммы времени ответа нет; границы корзин ТЗ не задаёт — их задаёт срез `R2`",
+        "T-701",
+    ),
+    # Задачи процесса `jobs` — закрыто первым срезом `T-701`: попытку пишет `run_job`, успех —
+    # дополнительно в момент последнего успеха.
+    MetricCoverage(
+        "`tbot_job_runs_total{job,state}` / `tbot_job_last_success_timestamp`",
+        "tbot_job_runs_total",
+        "counter/gauge",
+        "counter",
+        ("job", "state"),
+        (),
+        METRIC_MEASURED,
+        "JOB_RUNS",
+        "пишет `apps/jobs/main.py` (`run_job`): по одной попытке на прогон исполнителя, состояния "
+        "`ok` и `failed` разделены",
+        "T-701",
+        "провал не увеличивает `ok` — иначе падающая задача выглядела бы выполненной",
+    ),
+    MetricCoverage(
+        "`tbot_job_runs_total{job,state}` / `tbot_job_last_success_timestamp`",
+        "tbot_job_last_success_timestamp",
+        "counter/gauge",
+        "gauge",
+        (),
+        ("job",),
+        METRIC_MEASURED,
+        "JOB_LAST_SUCCESS_TS",
+        "пишет `apps/jobs/main.py` (`run_job`) только при успехе; значение — настенные секунды "
+        "эпохи (`packages/common/clock.py`)",
+        "T-701",
+        "метка `job` сверх ТЗ нужна, чтобы просрочка считалась по каждой задаче отдельно: "
+        "правило §12.4 про «просрочку > 26 ч» иначе накрывалось бы самым свежим прогоном. "
+        "До первого успеха ряда нет вовсе — правило обязано отличать «просрочка» от «ряда нет» "
+        "(`absent()`), иначе молчаливый пропуск задания выглядел бы благополучием",
+    ),
+    MetricCoverage(
+        "`tbot_db_size_bytes{table}` / `tbot_disk_free_bytes`",
+        "tbot_db_size_bytes",
+        "gauge",
+        "gauge",
+        ("table",),
+        (),
+        METRIC_NO_SOURCE,
+        None,
+        "замера объёма таблиц нет; свободное место файла есть, а объёма отношения — нет",
+        "T-701",
+        "срез `R2`: источник — `pg_total_relation_size` по таблицам-партициям (`TZ` §14.10 "
+        "ретенция), метку `table` обязан дать каталог базы, а не список из конфига",
+    ),
+    MetricCoverage(
+        "`tbot_db_size_bytes{table}` / `tbot_disk_free_bytes`",
+        "tbot_disk_free_bytes",
+        "gauge",
+        "gauge",
+        (),
+        ("app",),
+        METRIC_MEASURED,
+        "DISK_FREE_BYTES",
+        "пишет `apps/jobs/integrity.py` (`publish_disk_usage`) в ежедневной `integrity-check`",
+        "T-109",
+        "правило §12.4 выражено процентами, поэтому рядом заведена ёмкость "
+        "(`tbot_disk_total_bytes`): долю считает Prometheus из пары рядов",
+    ),
+    MetricCoverage(
+        "`tbot_build_info{version,commit,contour}`",
+        "tbot_build_info",
+        "gauge=1",
+        "gauge",
+        ("version", "commit", "contour"),
+        ("revision", "build_time"),
+        METRIC_DEVIATION,
+        "BUILD_INFO",
+        "ряд есть в выгрузке каждого процесса (`set_build_info` вызывает все четыре процесса)",
+        "T-701",
+        "расхождение названо, а не спрятано: ТЗ просит метку `commit` и `contour`, ряд даёт "
+        "`revision` (тот же git SHA) и `build_time`, а процесс различается целью сбора, а не "
+        "меткой ряда. Прежние метки оставлены намеренно: на них завязаны приёмки `T-007` и "
+        "записи прогонов; сверка меток — остаток `T-701`",
+    ),
+)
+
+# ─────────────────────────────── §12.4: 13 правил алертов ────────────────────────────────
+_ALERTS_WITHOUT_CARRIER = (
+    "носителя алертов нет: `TZ` §14 оставляет выбор — Prometheus + Alertmanager внутри "
+    "compose-сети (≈0.3 ГиБ на машине без расширения, OQ-11) либо внешний статус-монитор"
+)
+
+ALERT_COVERAGE: tuple[AlertCoverage, ...] = (
+    AlertCoverage(
+        "`tbot_stream_connected==0`",
+        "60 с",
+        "`STREAM_DISCONNECTED`",
+        CODE_SOURCE_PUSH,
+        ALERT_NO_SOURCE,
+        _ALERTS_WITHOUT_CARRIER,
+        None,
+        "T-205",
+        "ряда нет (`tbot_stream_connected` — `нет источника`), правила нет",
+    ),
+    AlertCoverage(
+        "`tbot_market_data_lag_ms > 5000`",
+        "60 с",
+        "`DATA_STALE`",
+        CODE_SOURCE_ALERT_ONLY,
+        ALERT_NO_SOURCE,
+        _ALERTS_WITHOUT_CARRIER,
+        None,
+        "T-205",
+        "ряда свежести данных нет — `T-205`",
+        "кода `DATA_STALE` в замкнутом списке оповещений `TZ` §10.3 нет: его называет только "
+        "таблица алертов §12.4, а §10.3 — закрытый перечень, который правит заказчик; порога "
+        "свежести `R05`, на который ссылается §12.2, в перечне отказов §6 тоже нет",
+    ),
+    AlertCoverage(
+        '`tbot_api_errors_total{kind="auth"} > 0`',
+        "мгновенно",
+        "`TOKEN_INVALID`",
+        CODE_SOURCE_PUSH,
+        ALERT_NO_SOURCE,
+        _ALERTS_WITHOUT_CARRIER,
+        None,
+        "T-201",
+        "счёта ошибок брокера нет — `T-201`; истечение срока токена при этом измеряется "
+        "иное: напоминания 14/7/3 дня относятся к `T-108`, и это не метрика §12.2",
+    ),
+    AlertCoverage(
+        "`tbot_api_budget_remaining < 10%`",
+        "5 мин",
+        "`API_BUDGET_LOW`",
+        CODE_SOURCE_ALERT_ONLY,
+        ALERT_NO_SOURCE,
+        _ALERTS_WITHOUT_CARRIER,
+        None,
+        "T-202",
+        "расчётного остатка бюджета нет — `T-202`",
+        "кода `API_BUDGET_LOW` в замкнутом списке оповещений `TZ` §10.3 нет: таблицей алертов "
+        "он назван, а как он доставляется — решение заказчика (список §10.3 закрыт)",
+    ),
+    AlertCoverage(
+        "`tbot_order_unknown_total` прирост > 0",
+        "мгновенно",
+        "`ORDER_UNKNOWN`",
+        CODE_SOURCE_PUSH,
+        ALERT_NO_SOURCE,
+        _ALERTS_WITHOUT_CARRIER,
+        None,
+        "T-306",
+        "протокола `unknown` нет — `T-306`; §10.3 требует критический код с дублированием",
+    ),
+    AlertCoverage(
+        "`tbot_position_mismatch_total` прирост > 0",
+        "мгновенно",
+        "`POSITION_MISMATCH`",
+        CODE_SOURCE_PUSH,
+        ALERT_NO_SOURCE,
+        _ALERTS_WITHOUT_CARRIER,
+        None,
+        "T-302",
+        "сверки портфеля с брокером нет — `T-302`",
+    ),
+    AlertCoverage(
+        "`tbot_risk_denied_total` прирост > 10/мин",
+        "1 мин",
+        "`RISK_DENIED_BURST`",
+        CODE_SOURCE_PUSH,
+        ALERT_NO_SOURCE,
+        _ALERTS_WITHOUT_CARRIER,
+        None,
+        "T-303",
+        "отказов риск-гейта считать нечем — `T-303`",
+    ),
+    AlertCoverage(
+        "p95 `tbot_order_roundtrip_seconds > 2`",
+        "10 мин",
+        "`EXEC_LATENCY`",
+        CODE_SOURCE_PUSH,
+        ALERT_NO_SOURCE,
+        _ALERTS_WITHOUT_CARRIER,
+        None,
+        "T-305",
+        "гистограммы обращения нет — `T-305`; целевое время определено `TZ` §7.7",
+    ),
+    AlertCoverage(
+        "`tbot_disk_free_bytes < 15%` / `< 8%`",
+        "15 мин",
+        "`SYSTEM` (warn/crit)",
+        CODE_SOURCE_PUSH,
+        ALERT_NO_CARRIER,
+        _ALERTS_WITHOUT_CARRIER,
+        None,
+        "T-701",
+        "оба ряда пары есть и пишутся ежедневно (`tbot_disk_free_bytes`, `tbot_disk_total_bytes`); "
+        "в боевом контуре порог дополнительно проверяют `integrity-check` и гейт готовности "
+        "(`ADR-034`), но правила Prometheus из этих рядов ещё не заведено",
+        "два порога (15 % и 8 %) — два правила с разными уровнями: `warn` и `crit`",
+    ),
+    AlertCoverage(
+        "`tbot_job_last_success` просрочка > 26 ч",
+        "—",
+        "`SYSTEM`",
+        CODE_SOURCE_PUSH,
+        ALERT_NO_CARRIER,
+        _ALERTS_WITHOUT_CARRIER,
+        None,
+        "T-701",
+        "ряд `tbot_job_last_success_timestamp` заведён первым срезом `T-701` (пишет `jobs`); "
+        "правило ждёт носитель, а до первого успеха задачи ряда нет — это отдельный случай, "
+        "его обязано различать правило",
+        "формулировка §12.4 короче имени ряда — соответствие записано в " "`ALERT_METRIC_ALIASES`",
+    ),
+    AlertCoverage(
+        "отсутствие суточного дайджеста к 20:45 МСК",
+        "—",
+        "`SYSTEM`",
+        CODE_SOURCE_PUSH,
+        ALERT_NO_SOURCE,
+        "дайджест не строится: `notifications` (правила, outbox, суточный дайджест) — `T-408`; "
+        "доставка — `T-714`",
+        None,
+        "T-408",
+        "мерить нечего: ни формирования дайджеста, ни факта доставки. `TZ` §10.3 требует, чтобы "
+        "дайджест приходил даже без торговли — это «система жива», и подмена его «процесс жив» "
+        "(heartbeat) недопустима",
+    ),
+    AlertCoverage(
+        "расхождение часов (chrony offset > 2 с)",
+        "5 мин",
+        "`R32/CLOCK_SKEW`",
+        CODE_SOURCE_RISK,
+        ALERT_NO_SOURCE,
+        "метрики расхождения часов нет: `chrony` на ВМ заведён (`T-011`), но значение offset "
+        "никуда не публикуется",
+        None,
+        "T-701",
+        "источника нет; возможны два пути — замер внутри `jobs` по образцу `ADR-034` или "
+        "экспортёр узла вместе с выбранным носителем",
+        "код назван в `TZ` §6 (п. 32 «`R32 CLOCK_SKEW`»), но списка оповещений `TZ` §10.3 он "
+        "не содержит: расхождение двух таблиц ТЗ зафиксировано позицией, а не исправлено "
+        "в одностороннем порядке (`TZ` правит только заказчик)",
+    ),
+    AlertCoverage(
+        "срок до истечения сертификата TLS-периметра < 14 суток (проверка раз в сутки)",
+        "—",
+        "`SYSTEM`",
+        CODE_SOURCE_PUSH,
+        ALERT_ELSEWHERE,
+        "ежедневный job `perimeter-tls` (рукопожатие к публикации и проба доверия) плюс "
+        "хозяйский вход гейта готовности; носителем отказа признано письмо Actions "
+        "(`ADR-036`, `ADR-037`)",
+        "perimeter-tls.yml",
+        "T-716",
+        "единственная строка §12.4, измеренная сегодня: порог и ярусы срока — "
+        "`scripts/ca_policy.py` (`MIN_LEAF_DAYS_LEFT = 14`), уровни решает "
+        "`scripts/deploy_policy.py`",
+        "живая строка `perimeter_cert` получена на площадке 2026-12-02 "
+        "(`docs/acceptance/prod-deploy-gate-rows-and-jobs-adr034.md`); доставка в `tgbot` — "
+        "остаток `T-714`",
+    ),
+)

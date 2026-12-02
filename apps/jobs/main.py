@@ -150,6 +150,13 @@ def run_job(job: JobSpec, last_run: dict[str, float], *, moment: float) -> None:
     почасовой регламент в цикл каждые `HEARTBEAT_INTERVAL_S` секунды. Провал не выдаётся за
     выполненное: `/readyz` смотрит на наличие исполнителя, а не на «последний прогон прошёл»,
     поэтому здесь остаётся только журнал процесса.
+
+    Попытка так же отмечается в метриках §12.2 (`tbot_job_runs_total{job,state}` и
+    `tbot_job_last_success_timestamp`, `ADR-039` п. 3): счётчик различает «задача падала» и
+    «задача не запускалась», а момент успеха — основание правила §12.4 «просрочка > 26 ч →
+    `SYSTEM`». Провал момента успеха не сдвигает, а для самого момента берутся настенные часы
+    (`ms_timestamp`), а не переданный monotonic: регламент считает окна внутри одного запуска
+    процесса, а просрочку читает Prometheus и сравнивает с другими процессами.
     """
     last_run[job.name] = moment
     handler = job.handler
@@ -158,6 +165,7 @@ def run_job(job: JobSpec, last_run: dict[str, float], *, moment: float) -> None:
     try:
         detail = handler()
     except Exception as exc:
+        metrics.record_job_attempt(job=job.name, ok=False, moment_s=ms_timestamp() / 1000.0)
         log.exception(
             "job_failed",
             job=job.name,
@@ -165,6 +173,7 @@ def run_job(job: JobSpec, last_run: dict[str, float], *, moment: float) -> None:
             detail=str(exc),
         )
         return
+    metrics.record_job_attempt(job=job.name, ok=True, moment_s=ms_timestamp() / 1000.0)
     log.info("job_done", job=job.name, detail=detail)
 
 

@@ -1,13 +1,24 @@
 """Базовые метрики процесса (TZ §12.2, docs/tz/10 §10.7).
 
 Здесь определяются только метрики, нужные инфраструктурной части M0 и обязательные алертам:
-отличимость «сервис жив» от «сервис готов», версия сборки, состояние канала Telegram и
-фактический адрес выхода, который видит Telegram.
+отличимость «сервис жив» от «сервис готов», версия сборки, состояние канала Telegram,
+фактический адрес выхода, который видит Telegram, и итоги периодических задач. Полное покрытие
+таблицы §12.2 и правил §12.4 перечисляет реестр `packages/common/metric_catalog.py`: в нём
+посильно записаны и эти семейства, и те, у которых источника ещё нет (`T-701`, `ADR-039`).
 """
 
 from __future__ import annotations
 
-from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, Gauge, Info, generate_latest
+from typing import Final
+
+from prometheus_client import (
+    CONTENT_TYPE_LATEST,
+    REGISTRY,
+    Counter,
+    Gauge,
+    Info,
+    generate_latest,
+)
 
 # `Info` даёт метрику `tbot_build_info{version,revision,build_time}`.
 BUILD_INFO = Info("tbot_build", "Версия, ревизия и время сборки процесса")
@@ -55,6 +66,42 @@ DISK_TOTAL_BYTES = Gauge(
     "Полный объём файловой системы процесса (байты)",
     labelnames=("app",),
 )
+
+
+# Итоги периодических задач (`TZ` §12.2: `tbot_job_runs_total{job,state}` и
+# `tbot_job_last_success_timestamp`). Пара отвечает на разные вопросы: счётчик попыток различает
+# «задача запускалась и падала» и «задача не запускалась вовсе», а момент успеха — единственное
+# основание для правила §12.4 «просрочка > 26 ч → `SYSTEM`». Провал момент успеха не сдвигает:
+# иначе падающая задача выглядела бы свежей (`ADR-039` п. 3).
+JOB_RUNS = Counter(
+    "tbot_job_runs",
+    "Попытки периодических задач процесса (суффикс `_total` добавляет `prometheus_client`)",
+    labelnames=("job", "state"),
+)
+JOB_LAST_SUCCESS_TS = Gauge(
+    "tbot_job_last_success_timestamp",
+    "Момент последнего успешного прогона задачи (секунды эпохи)",
+    labelnames=("job",),
+)
+
+#: Замкнутый словарь состояний прогона: `failed` совпадает с именем журнала `job_failed`, чтобы
+#: метка метрики и строка процесса не писали провал по-разному.
+JOB_STATE_OK: Final = "ok"
+JOB_STATE_FAILED: Final = "failed"
+
+
+def record_job_attempt(*, job: str, ok: bool, moment_s: float) -> None:
+    """Отметить попытку задачи: попытку — всегда, успех — дополнительно в моменте последнего успеха.
+
+    `moment_s` — настенные часы (`ms_timestamp() / 1000`), а не `time.monotonic()`: метку читает
+    Prometheus и сравнивает её с моментами других процессов, а monotonic имеет смысл только внутри
+    одного запуска процесса. Разделение намеренное: регламент запуска задач считает окна по
+    monotonic (`apps/jobs/main.py`, `due_jobs`), а просрочку успеха — по настенному времени.
+    """
+    state = JOB_STATE_OK if ok else JOB_STATE_FAILED
+    JOB_RUNS.labels(job=job, state=state).inc()
+    if ok:
+        JOB_LAST_SUCCESS_TS.labels(job=job).set(moment_s)
 
 
 def set_build_info(*, version: str, revision: str, build_time: str) -> None:
