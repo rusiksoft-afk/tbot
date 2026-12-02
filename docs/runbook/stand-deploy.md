@@ -131,7 +131,8 @@ sudo docker compose -f deploy/compose.yaml -f deploy/compose.prod.yaml \
 ```
 
 `config --quiet` — проверка, что overlay в этой версии compose сливается вообще; вторая команда —
-13 проверок разобранной модели (поры, digest, сети, секреты, лимиты, `read_only`). Ожидается
+17 проверок разобранной модели (поры, digest, сети, секреты, лимиты, `read_only`, три проверки архивации WAL — `ADR-029` `R2c`).
+Ожидается
 `OK` по всем строкам и код возврата `0`; при `FAIL` деплой останавливается, а вывод
 `docker compose config` без `--quiet` прикладывается к разбору.
 
@@ -166,12 +167,27 @@ exit 0, `config --format json | python3 scripts/prod_compose_check.py` → 13/13
 (`docs/runbook/secrets-on-host.md`).
 
 ```bash
-sudo docker login ghcr.io --username <логин_владельца_токена> \
-  --password-stdin < /etc/tbot/secrets/ghcr_token
+sudo sh -c 'docker login ghcr.io --username <логин_владельца_токена> \
+  --password-stdin < /etc/tbot/secrets/ghcr_token'
 sudo docker compose -f deploy/compose.yaml -f deploy/compose.prod.yaml \
   --env-file deploy/tbot.prod.env pull
 sudo docker images --digests | grep -E 'tbot|postgres|caddy'
 ```
+
+**Замер 2026-12-02: прежняя форма отказывала.** Перенаправление
+`--password-stdin < /etc/tbot/secrets/ghcr_token` осталось снаружи от `sudo`, поэтому его
+выполняет не-root оболочка, а файл — `600 root:root`:
+`bash: line 3: /etc/tbot/secrets/ghcr_token: Permission denied`.
+Опасность в том, что `pull` после такого отказа всё равно проходит — на сохранённых в
+`/root/.docker/config.json` кредсах прежнего входа, поэтому отказ выглядит как «строка
+ранбука необязательна», а через несколько недель — как загадочный `denied`. Рабочая форма —
+редирект **внутри** `sudo sh -c` (см. блок выше): на площадке она даёт `Login Succeeded`.
+Значение по-прежнему не попадает ни в `argv`, ни в историю, ни в логи (`ADR-004`).
+Тот же корень у второй ловушки: `docker compose` резолвит относительные `-f` и `--env-file`
+от текущего каталога, а в `/opt/tbot` под учёткой оператора не войти (§2, §5) — отсюда
+`open /home/rusiksoft/deploy/compose.prod.yaml: no such file or directory` и
+`couldn't find env file: /home/rusiksoft/deploy/tbot.prod.env`. Лечится тем же порядком:
+весь проект целиком внутри `sudo sh -c 'cd /opt/tbot && docker compose …'`.
 
 `<логин_владельца_токена>` — имя учётной записи, выпустившей токен (для пакетов организации токен
 участника работает с **своим** логином, а не с именем организации). Собранный набор digest обязан
@@ -209,13 +225,18 @@ sudo python3 /opt/tbot/deploy/vps/keys_setup.py --check    # зелёный ве
 `docs/runbook/kek-keys.md §3`; перезапись существующего означает потерю уже зашифрованных привязок.
 
 ```bash
-cd /opt/tbot
-COMPOSE="sudo docker compose -f deploy/compose.yaml -f deploy/compose.prod.yaml --env-file deploy/tbot.prod.env"
-$COMPOSE up -d postgres
-$COMPOSE ps postgres                      # ждать healthy, не up
-$COMPOSE run --rm migrate                 # alembic upgrade head
-$COMPOSE up -d web caddy
-$COMPOSE ps
+# в `/opt/tbot` под учёткой оператора не войти (`750 root:root`, §2), поэтому смена
+# каталога — внутри `sudo`; относительные `-f` и `--env-file` compose резолвит от cwd,
+# поэтому порядок «`cd /opt/tbot`, а потом `sudo …`» не работает (замер 2026-12-02 — см. §4).
+# `< /dev/null` обязателен: `run` и `exec -T` забирают остаток here-document'а, когда
+# сценарий передан по SSH (замер 2026-12-02: из-за этого `backup.sh --check` проглотил
+# остаток сценария, а pre-deploy-копия в первой попытке не создалась).
+COMPOSE="cd /opt/tbot && docker compose -f deploy/compose.yaml -f deploy/compose.prod.yaml --env-file deploy/tbot.prod.env"
+sudo sh -c "$COMPOSE up -d postgres" < /dev/null
+sudo sh -c "$COMPOSE ps postgres" < /dev/null          # ждать healthy, не up
+sudo sh -c "$COMPOSE run -T --rm migrate" < /dev/null  # alembic upgrade head
+sudo sh -c "$COMPOSE up -d web caddy" < /dev/null
+sudo sh -c "$COMPOSE ps" < /dev/null
 ```
 
 Порядок не косметический: `migrate` до `web` иначе первая же миграция накладывается поверх
