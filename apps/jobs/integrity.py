@@ -144,8 +144,12 @@ ARCHIVER_SQL: Final = (
 #: они посчитаны внутри родителя.
 DB_SIZE_SQL: Final = (
     "SELECT c.relname AS table_name, "
-    "(SELECT COALESCE(SUM(pg_total_relation_size(part.relid)), 0) "
-    "FROM pg_partition_tree(c.oid) AS part) AS total_bytes "
+    "COALESCE(pg_catalog.pg_total_relation_size(c.oid), 0) "
+    "+ COALESCE(("
+    "SELECT SUM(pg_catalog.pg_total_relation_size(part.relid)) "
+    "FROM pg_catalog.pg_partition_tree(c.oid) AS part "
+    "WHERE part.relid::oid <> c.oid"
+    "), 0) AS total_bytes "
     "FROM pg_catalog.pg_class AS c "
     "JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace "
     "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND c.relpartbound IS NULL "
@@ -481,17 +485,24 @@ def publish_disk_usage(app: str, disk: DiskUsage) -> None:
 def read_table_sizes(session: Session) -> TableSizes:
     """Прочитать объём отношений схемы `public` — ряд `tbot_db_size_bytes{table}`.
 
-    Три решения держатся вместе:
+    Четыре решения держатся вместе:
 
     * Замер идёт тем же соединением и в том же снимке, что и разбор цепочки: метрика обязана
       описывать базу, которую задача осмотрела, а не базу на момент отдельного запроса (§8.4).
-    * Роль — `tbot_app` (`SET ROLE`, `ADR-006` п. 4): `pg_total_relation_size` требует права на
-      отношение, и у роли приложения эти права на таблицы схемы есть. Отдельной роли
-      наблюдения ряд не заводится — `ADR-006` п. 5 не оставляет свободных имён под новую
-      модель прав без нового ADR.
+    * Роль — та, под которой процесс `jobs` держит соединение, то есть приложение
+      (`ADR-006` п. 4). Отдельной роли наблюдения ряд не заводится: `ADR-006` п. 5 не оставляет
+      свободных имён под новую модель прав без нового ADR.
+    * Размер собственного отношения и сумма потомков партиции берутся раздельно.
+      `pg_partition_tree` для непартиционированного отношения не возвращает ни строки, поэтому
+      запрос, где размер — сумма только по дереву, показывает ноль у каждой таблицы схемы:
+      первую версию этого запроса именно так и отвергла живая проба (`CI 46879010486`, шаг
+      job'а `миграции`). Обычное отношение мерится своим `pg_total_relation_size`, родитель
+      партиции — суммой потомков того же дерева, собственный размер партиционированного
+      родителя равен нулю и в сумму не входит второй раз.
     * Отказ не превращается в нуль: без прав, без схемы или при закрытом соединении
       возвращается пустой список с причиной, а метрик не появляется вовсе — зелёного ответа о
-      том, чего не видно, задача не выдаёт.
+      том, чего не видно, задача не выдаёт. Отношение, объём которого каталог вернул пустым,
+      в ряд не попадает: отсутствующий ряд и ряд со значением 0 означают разные вещи.
     """
     try:
         rows = session.execute(text(DB_SIZE_SQL)).all()
@@ -500,7 +511,10 @@ def read_table_sizes(session: Session) -> TableSizes:
         return TableSizes(reason=f"каталог объёмов не прочитан: {exc.__class__.__name__}")
     if not rows:
         return TableSizes(reason="каталог объёмов пуст: схема public не найдена или без таблиц")
-    return TableSizes(sizes=tuple((str(row[0]), int(row[1])) for row in rows))
+    measured_rows = tuple((str(row[0]), int(row[1])) for row in rows if row[1] is not None)
+    if not measured_rows:
+        return TableSizes(reason="каталог объёмов вернул только неизмеренные отношения")
+    return TableSizes(sizes=measured_rows)
 
 
 def publish_db_sizes(sizes: TableSizes) -> int:
