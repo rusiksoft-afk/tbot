@@ -622,6 +622,35 @@ def test_piny_nabora_peredayutsya_file_a_ne_peremennymi_shaga() -> None:
     )
 
 
+def test_vhod_v_registry_ispolnyaetsya_shagom_a_ne_peremennoi_shaga() -> None:
+    """Токен прогона даёт шаг входа в реестр, а не переменная окружения внутри скрипта.
+
+    Первый прогон репетиции (CI `46927995929`): шаг манифестов упал на `GITHUB_TOKEN:
+    unbound variable`, и `docker login` напечатал `password is empty`. GitHub не гарантирует
+    этот токен в окружении шага, а под `set -euo pipefail` это красный прогон. Форма входа —
+    та же, что у `image.yml` (`docker/login-action`).
+    """
+    logins = [
+        step
+        for step in _rehearsal_steps()
+        if str(step.get("uses", "")).startswith("docker/login-action")
+    ]
+    assert len(logins) == 1, "job репетиции обязан входить в реестр ровно одним шагом"
+    params = logins[0].get("with")
+    assert isinstance(params, dict), "у шага входа в реестр нет параметров"
+    assert (
+        params.get("registry") == "ghcr.io"
+    ), "вход обязан быть в тот же реестр, откуда площадка тянет образы по digest"
+    assert str(params.get("password", "")).endswith(
+        "secrets.GITHUB_TOKEN }}"
+    ), "вход токеном прогона: хозяйский `ghcr_token` площадки в job'е не появляется (`ADR-004`)"
+    joined = chr(10).join(_rehearsal_scripts())
+    assert "docker login" not in joined, (
+        "вход внутри run-шага зависит от переменной окружения шага: под `set -u` это отказ с"
+        " `password is empty`, а не отсутствующий в реестре образ (CI `46927995929`)"
+    )
+
+
 def test_job_repetsii_ne_podnimaet_proxy_i_ne_vernyayet_migracii() -> None:
     """Подъём `caddy` из CI выпускал бы сертификат боевого домена, а откат схемы — не окно."""
     text = "\n".join(_rehearsal_scripts())
