@@ -29,7 +29,12 @@ git вызывает вызывающий слой (`scripts/dev.py`, шаг CI,
    друг на друга, а job `тесты и покрытие` читает полную историю (иначе предпосылки окна в CI
    неизмеримы).
 8. порядок окна называет решение заказчика о репетиции версии: снятую границу
-   «нужны допуски» и по-прежнему неисполненные позиции `T-704`/`T-717`.
+   «нужны допуски», исполнителя репетиции в CI и по-прежнему неисполненную позицию `T-717`.
+9. репетиция учебного отката версии (`T-704`) держится job'ом CI, а не обещанием: job читает
+   полную историю пинов, берёт digest из истории, а не из текста workflow, не поднимает прокси
+   (ACME боевого домена), не имеет доступа к площадке и к чужим секретам, и сверяет переключение
+   исполнением — образом контейнера по реестровой ссылке, ревизией схемы и чтением схемы кодом
+   прежнего образа.
 """
 
 from __future__ import annotations
@@ -396,9 +401,18 @@ def test_план_окна_не_требует_фактов_и_называет_
         "pre-deploy-копия",
     ):
         assert marker in out, f"план окна не называет обязательный элемент `TZ` §12.7: {marker!r}"
-    assert "T-704" in out, "план окна не называет учебный откат на стенде как неисполненный"
+    assert "T-704" in out, "план окна не называет учебный откат версии"
     assert "T-717" in out, "план окна не называет кросс-версионный откат как неисполненный"
-    assert "не исполняются" in out, "план окна изображает откат исполненным"
+    assert WINDOW.REHEARSAL_CI_JOB in out, (
+        "план окна не называет job CI, который исполняет репетицию учебного отката версии: "
+        "ссылка вида «репетируется» без носителя неотличима от обещания"
+    )
+    assert "не исполнен" in out, "план окна изображает разворот на площадке исполненным"
+    assert "RTO площадки" in out, (
+        "план окна потерял границу репетиции: переключение двух наборов образов на CI-раннере не "
+        "измеряет RTO площадки, где образы лежат на диске, а разворот версии базы — это "
+        "восстановление из копии"
+    )
 
 
 def test_план_окна_называет_решение_заказчика_о_репетиции_версии(
@@ -410,8 +424,9 @@ def test_план_окна_называет_решение_заказчика_о
     учебного отката версии сначала исполняется в CI — job с составом из двух наборов образов,
     без доступа к площадке; разворот на ВМ — следующим отдельным допуском. Прежняя строка плана
     («нужны допуски») после этого ответа неверна: оператор, прочитавший её, отложил бы окно как
-    не готовое к репетиции. При этом обе позиции остаются неисполненными, и проверка на
-    «не исполняются» прежняя — решение меняет порядок, а не факт.
+    не готовое к репетиции. Срез `R2` не меняет этого порядка: он добавляет носителю
+    исполнения (job CI), а разворот на ВМ по-прежнему требует допуска — проверка на
+    «не исполнен» сторожит ровно эту границу.
     """
     assert int(WINDOW.main(["--plan"])) == WINDOW.CODE_OK
     out = capsys.readouterr().out
@@ -474,4 +489,179 @@ def test_job_testov_chitaet_polnuyu_istoriyu() -> None:
     assert with_block.get("fetch-depth") == 0, (
         "job тестов обязан брать полную историю: правило пары «прогон → коммит» проверяется по "
         "истории файла дайджестов, и в мелком клоне инструмент честно вернёт код 4"
+    )
+
+
+# ─────────────── репетиция учебного отката версии (`T-704`) как носитель проверки ───────────────
+def _rehearsal_job() -> dict[str, object]:
+    """Job репетиции по идентификатору из политики, а не по строке в тесте.
+
+    Имя берётся из `WINDOW.REHEARSAL_CI_JOB`: если workflow переименован, а политика нет (или
+    наоборот), ссылка плана окна ведёт в несуществующую процедуру — ровно тот дефект, который
+    `ADR-040` п. 8 закрыт для ранбуков и который здесь повторяется для носителя исполнения.
+    """
+    data = yaml.safe_load(CI_YAML.read_text(encoding="utf-8"))
+    jobs = data["jobs"]
+    payload = jobs.get(WINDOW.REHEARSAL_CI_JOB)
+    assert isinstance(payload, dict), (
+        f"в CI нет job'а {WINDOW.REHEARSAL_CI_JOB!r}: план окна и `--rollback-plan` ссылаются на "
+        "него по имени, взятому из политики"
+    )
+    return payload
+
+
+def _rehearsal_steps() -> list[dict[str, object]]:
+    steps = _rehearsal_job()["steps"]
+    assert isinstance(steps, list), "шаги job'а репетиции должны быть списком"
+    typed = [step for step in steps if isinstance(step, dict)]
+    assert len(typed) == len(steps), "среди шагов job'а репетиции есть не отображение"
+    return cast("list[dict[str, object]]", typed)
+
+
+def _rehearsal_scripts() -> list[str]:
+    scripts: list[str] = []
+    for step in _rehearsal_steps():
+        run = step.get("run")
+        if isinstance(run, str):
+            scripts.append(run)
+    assert len(scripts) >= 8, (
+        f"в job'е репетиции шагов со скриптом: {len(scripts)} — репетиция из одного шага "
+        "неотличима от команды `up`"
+    )
+    return scripts
+
+
+def test_job_repetsii_nazyvaet_predmet_i_chitaet_polnuyu_istoriyu_pinov() -> None:
+    job = _rehearsal_job()
+    name = str(job.get("name", ""))
+    for marker in (
+        "репетиция учебного отката версии",
+        "оба набора образов",
+        "без доступа к площадке",
+    ):
+        assert marker in name, f"имя job'а репетиции не называет {marker!r}: {name}"
+    permissions = job.get("permissions")
+    assert isinstance(permissions, dict), "у job'а репетиции обязан быть явный набор разрешений"
+    assert permissions.get("contents") == "read"
+    assert permissions.get("packages") == "read", (
+        "job репетиции обязан получать приватные пакеты этого же репозитория токеном прогона: "
+        "без `packages: read` прежний набор не вытаскивается, и репетиция падает там, где площадку "
+        "ждёт отказ `pull`, а не где её можно увидеть"
+    )
+    checkouts = [
+        step
+        for step in _rehearsal_steps()
+        if str(step.get("uses", "")).startswith("actions/checkout")
+    ]
+    assert len(checkouts) == 1, "в job'е репетиции ожидается ровно один checkout"
+    with_block = checkouts[0].get("with")
+    assert isinstance(with_block, dict), "у checkout-шага репетиции нет блока with"
+    assert with_block.get("fetch-depth") == 0, (
+        "job репетиции обязан брать полную историю: набором отката считается предыдущий пин "
+        "`deploy/tbot.prod.env`, и в клоне глубиной 1 репетиция была бы пустой, а не красной"
+    )
+
+
+def test_job_repetsii_ne_tropiet_ploschadi_i_chuzhih_secretov() -> None:
+    """Разрешение заказчика снято только в половину: CI — да, площадка — нет (`ADR-001`, `ADR-003`)."""
+    text = "\n".join(_rehearsal_scripts())
+    for forbidden in ("ssh ", "scp ", "rsync ", "/opt/tbot", "secrets."):
+        assert forbidden not in text, (
+            f"job репетиции обращается к площадке или к чужим секретам: найдено {forbidden!r}. "
+            "Разворот на ВМ — отдельный допуск (`T-717`), а вход в реестр держится на токене "
+            "прогона, не на хозяйском `ghcr_token`"
+        )
+
+
+def test_digesty_nabora_repetsii_chitayutsya_iz_istorii_a_ne_iz_workflow() -> None:
+    """Единственный носитель указателя образа — `deploy/tbot.prod.env` и его история."""
+    ci_text = CI_YAML.read_text(encoding="utf-8")
+    literal = re.search(r"sha256:[0-9a-f]{64}", ci_text)
+    assert literal is None, (
+        "в ci.yml появился литерал digest "
+        f"({literal.group(0) if literal else ''}): копия указателя в двух местах разъезжается "
+        "с пинами, и репетиция начинала бы утверждать про набор, которого на площадке нет"
+    )
+    text = "\n".join(_rehearsal_scripts())
+    for marker in ("git log", "git show", "git diff", "deploy/tbot.prod.env"):
+        assert (
+            marker in text
+        ), f"job репетиции не читает {marker!r}: оба набора обязаны приходить из истории пинов"
+    assert "scripts/dev.py deploy" in text, (
+        "job репетиции обязан вызывать предпосылки окна штатным входом `make deploy`, а не "
+        "пересказывать их команды: иначе окно и репетиция живут по разным правилам"
+    )
+    for service in (
+        "TBOT_WEB_DIGEST",
+        "TBOT_JOBS_DIGEST",
+        "TBOT_ENGINE_DIGEST",
+        "TBOT_TGBOT_DIGEST",
+    ):
+        assert service in text, f"job репетиции не разбирает {service}: набор отката неполный"
+
+
+def test_job_repetsii_ne_podnimaet_proxy_i_ne_vernyayet_migracii() -> None:
+    """Подъём `caddy` из CI выпускал бы сертификат боевого домена, а откат схемы — не окно."""
+    text = "\n".join(_rehearsal_scripts())
+    assert "downgrade" not in text, (
+        "у репетиции нет права откатывать схему: `migrate` в обратную сторону — это порядок "
+        "`docs/runbook/restore-db.md`, а не окно обновления (`TZ` §12.7)"
+    )
+    for match in re.finditer(r"\bup\s+--wait\b[^\n]*", text):
+        assert "caddy" not in match.group(0), (
+            "job репетиции поднимает обратный прокси: Caddy выпускает сертификат боевого домена "
+            "через ACME, и вызов Let's Encrypt из CI трогает периметр и лимит выпуска "
+            "(`ADR-003`, `docs/acceptance/tls-edge.md`)"
+        )
+    assert "CADDY_DIGEST" in text, (
+        "job репетиции обязан сверять, что образ обратного прокси между пинами не меняется: "
+        "разворот версии прокси — это выпуск сертификата боевого домена, а не окно обновления"
+    )
+    assert "TBOT_POSTGRES_DIGEST" in text, (
+        "job репетиции обязан сверять, что образ базы между пинами не меняется: разворот версии "
+        "базы — восстановление из копии (`ADR-002`), и репетиция не имеет права изображать его "
+        "окном обновления"
+    )
+
+
+def test_perekluchenie_v_repetsii_sveryaetsya_ispolneniem_a_ne_komandoi() -> None:
+    """«Команда `up` выполнена» не доказывает переключение: сверяются образ, схема и окно."""
+    text = "\n".join(_rehearsal_scripts())
+    missing = [
+        marker
+        for marker in (
+            "RepoDigests",  # образ контейнера сверяется с digest из реестра, а не с «помнимым»
+            "who_runs",
+            "current-images.txt",
+            "rollback-images.txt",  # идентификатор обязан измениться: иначе переключения не было
+            "alembic current",
+            "alembic heads",
+            "same_text",  # схема не тронута и не убежала вперёд относительно прежнего образа
+            "rev-before.txt",
+            "rev-after.txt",
+            "revisions-current.txt",
+            "ADR-002",  # число обязано быть взято из политики RTO, а не из головы шага
+            "switch",
+            "300",  # RTO отката по digest: «переключение случилось» без числа — не измерение
+        )
+        if marker not in text
+    ]
+    assert not missing, f"job репетиции потерял сверки: {missing}"
+    assert "PLANCHECK" in text, (
+        "job репетиции обязан сверять набор, напечатанный `--rollback-plan`, с набором, который "
+        "он реально запускает: вердикт политики и исполнение не имеют права жить разными наборами"
+    )
+
+
+def test_repetsiya_otpochena_v_politike_ranbuke_i_ci_odnim_imenem() -> None:
+    runbook = (ROOT / "docs" / "runbook" / "deploy.md").read_text(encoding="utf-8")
+    assert WINDOW.REHEARSAL_CI_JOB in runbook, (
+        "ранбук окна не называет job, исполняющий репетицию учебного отката версии: читатель "
+        "раздела «чего ранбук не доказывает» не найдёт, где половина доказана"
+    )
+    assert "T-717" in runbook, "ранбук окна потерял неисполненную позицию разворота на площадке"
+    tool = (SCRIPTS / "update_window.py").read_text(encoding="utf-8")
+    assert f'REHEARSAL_CI_JOB: Final = "{WINDOW.REHEARSAL_CI_JOB}"' in tool, (
+        "имя job'а репетиции обязано жить в политике одним значением: план окна, `--rollback-plan` "
+        "и этот контракт берут его оттуда"
     )

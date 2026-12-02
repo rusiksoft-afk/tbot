@@ -2605,6 +2605,577 @@ jobs:
           docker compose -f deploy/compose.yaml -f deploy/compose.prod.yaml \
             --env-file deploy/tbot.prod.env config || true
 
+  rollback-rehearsal:
+    name: 'репетиция учебного отката версии: оба набора образов по digest, без доступа к площадке'
+    # Строка приёмки `T-704` — «учебный откат версии на стенде». Порядок закрыт решением
+    # заказчика от 2026-12-02 (ask `db79b4f5-5aaa-44cb-9415-cfd2dc1e14f0`, выбор `both`,
+    # `ADR-040` поправка 1): сначала репетиция в CI — job с составом из двух наборов образов,
+    # без доступа к ВМ; разворот на площадке — следующим отдельным допуском, он же закрывает
+    # исполнимость `T-717`. Локальной docker-машины у разработчика нет, поэтому носителем
+    # репетиции выбран CI.
+    #
+    # Что проверяется поведением, а не текстом документа:
+    #   1) предпосылки окна по полной истории: `scripts/dev.py deploy` печатает план и исполняет
+    #      `--check`, `--migrations`, `--rollback-plan` (git вызывает сборщик фактов, политика
+    #      процессов не поднимает — `ADR-040` п. 2);
+    #   2) оба набора образов существуют в реестре и пуллятся по digest: прежний набор могли
+    #      вычистить из реестра или с диска, и тогда «откат по digest» — фикция (`ADR-002`);
+    #   3) набор, который напечатало окно, совпадает с набором, который реально запускается:
+    #      сверка digest из вывода `--rollback-plan` с исполняемым env-файлом пина отката;
+    #   4) переключение `web`/`jobs` на набор отката поднимает их до готовности на НЕ тронутой
+    #      схеме: `migrate` вызывается один раз до переключения, обратного хода миграций нет,
+    #      том базы не пересоздаётся;
+    #   5) прежний образ читает нынешнюю схему: `SELECT <столбцы модели> LIMIT 0` по каждому
+    #      отображению из metadata ЕЁ собственного кода, внутри контейнера прежней версии. Это
+    #      требование `TZ` §12.7 («миграции M-й версии не должны ломать чтение предыдущей версии
+    #      один релиз»), измеренное на прежнем коде, а не по классификации операций Alembic:
+    #      пропавшая таблица или переименованный столбец ловятся здесь, даже если ревизия
+    #      формально «расширяющая»;
+    #   6) ревизия базы после переключения совпадает с головой ревизий прежнего образа: схема не
+    #      убежала вперёд относительно того кода, который на неё теперь смотрит;
+    #   7) переключение укладывается в границу RTO отката по digest (`ADR-002`, 300 с; на
+    #      площадке тот же шаг мерил 18 с — `stand-deploy §7`), и «переключение случилось»
+    #      отличается от «команда ничего не поменяла»: идентификатор образа обязан измениться, а
+    #      реестровая ссылка контейнера — совпасть с digest из пина отката. Сам замер сделан на
+    #      раннере и замером площадки не является.
+    #
+    # Чего репетиция НЕ доказывает и изображать готовое не вправе:
+    #   - разворот на живой ВМ (`T-717`): остановка и подъём боевого состава, том `pgdata`,
+    #     наличие обоих наборов на диске площадки, `sudo docker`, гейт готовности и
+    #     pre-deploy-копия — всё это вне job'а;
+    #   - RTO площадки: образы здесь уже загружены на раннёр, а разворот версии базы — это
+    #     восстановление из копии (`docs/runbook/restore-db.md`), а не окно обновления;
+    #   - двухролевую модель прав (`ADR-006`, `ADR-018`): база стенда работает одной ролью, как
+    #     в job'е `compose-smoke`, а не парой `tbot` + `tbot_app`.
+    #
+    # Границы безопасности job'а: `caddy` не поднимается вовсе — он выпускает сертификат
+    # боевого домена через ACME, и вызов Let's Encrypt из CI истратил бы лимит выпуска и тронул
+    # бы состояние периметра (`ADR-003`, `docs/acceptance/tls-edge.md`). Секретов площадки job не
+    # читает: вход в реестр — токеном прогона с `packages: read` на пакеты этого же репозитория,
+    # а файловые секреты — одноразовые значения CI по боевым путям и в боевой форме прав
+    # (`ADR-005`, тот же приём, что у job'а `prod-config`). Digest образов в тексте workflow не
+    # появляется: их берут из истории `deploy/tbot.prod.env` (копия указателя в двух местах
+    # обязательно разъедется — приём job'а `prod-config`).
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Полная история, как у job'а тестов (`ADR-040` п. 5): набором отката считается
+          # предыдущий пин `deploy/tbot.prod.env`, и в клоне глубиной 1 пинов один — репетиция
+          # стала бы пустой, а не красной.
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: 'разборщики набора: env-файл пина, образ контейнера, сверка текста'
+        # Один набор функций на job: `compose` без env-файла репетировал бы не тот состав, а
+        # `who_runs` без сверки реестровой ссылки отличал бы только идентификатор образа —
+        # «запущен образ из реестра по digest» при этом осталось бы неизмеренным.
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/rehearsal"
+          rm -rf "$work"
+          mkdir -p "$work"
+          cat > "$work/helpers.sh" <<'HELPERS'
+          work="$RUNNER_TEMP/rehearsal"
+
+          compose() { # $1 = env-файл пина, далее — команда compose
+            docker compose -f deploy/compose.yaml -f deploy/compose.prod.yaml \
+              --env-file "$1" "${@:2}"
+          }
+
+          env_value() { # $1 = имя переменной, $2 = env-файл (без конвейера: `| cut` под
+                       # pipefail ловит SIGPIPE — урок `ADR-029`)
+            local line
+            if ! line=$(grep -m1 "^$1=" "$2"); then
+              echo "в $2 нет переменной $1" >&2
+              return 4
+            fi
+            printf '%s' "${line#*=}"
+          }
+
+          who_runs() { # $1 = env-файл, $2 = сервис, $3 = ожидаемый digest, $4 = подпись записи
+            local cid img refs
+            cid=$(compose "$1" ps -q "$2")
+            img=$(docker inspect --format '{{.Image}}' "$cid")
+            refs=$(docker image inspect --format '{{range .RepoDigests}}{{.}} {{end}}' "$img")
+            case " ${refs} " in
+              *"ghcr.io/rusiksoft-afk/tbot-$2@$3 "*)
+                echo "$2 ($4): исполняется на образе из реестра по digest $3" ;;
+              *)
+                echo "FAIL: $2 ($4) исполняется не на digest $3; реестровые ссылки: ${refs}" >&2
+                return 3 ;;
+            esac
+            printf '%s %s\n' "$2" "$img" >> "$work/$4-images.txt"
+          }
+
+          same_text() { # $1 и $2 = файлы, $3 = подпись сравнения
+            local left right probe
+            # Отсутствие файла и пустое содержимое — отказ, а не «совпали два пустых»: иначе
+            # сорванный замер (`docker inspect` по несуществующему контейнеру, пустой вывод
+            # `alembic current`) дал бы зелёное «совпадает», и репетиция утверждала бы то, чего
+            # не измеряла.
+            for probe in "$1" "$2"; do
+              if [ ! -s "$probe" ]; then
+                echo "FAIL: $3: файл сравнения $probe отсутствует или пуст" >&2
+                return 1
+              fi
+            done
+            left=$(tr -d '[:space:]' < "$1")
+            right=$(tr -d '[:space:]' < "$2")
+            if [ "$left" != "$right" ]; then
+              echo "FAIL: $3 расходятся: \"$left\" != \"$right\"" >&2
+              return 3
+            fi
+            echo "$3 совпадают: $left"
+          }
+          HELPERS
+
+      - name: 'оба набора читаются из истории пинов, а не из текста workflow'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/rehearsal"
+          . "$work/helpers.sh"
+          # Критерий пина тот же, что у сборщика фактов политики: коммит, менявший боевой
+          # env-файл, от нового к старому.
+          mapfile -t pins < <(git log --format=%H -- deploy/tbot.prod.env)
+          if [ "${#pins[@]}" -lt 2 ]; then
+            echo "пинов дайджестов в истории: ${#pins[@]} — предыдущего набора нет, репетировать нечем" >&2
+            exit 4
+          fi
+          pin_now=${pins[0]}
+          pin_prev=${pins[1]}
+          git show "$pin_now:deploy/tbot.prod.env" > "$work/current.env"
+          git show "$pin_prev:deploy/tbot.prod.env" > "$work/rollback.env"
+          # Контроль: env-файл в рабочем дереве обязан совпадать с нынешним пином, иначе job
+          # репетировал бы не тот набор, который описывает политика окна.
+          if ! cmp -s "$work/current.env" deploy/tbot.prod.env; then
+            echo "FAIL: deploy/tbot.prod.env в рабочем дереве != версия из пина ${pin_now:0:7}" >&2
+            exit 4
+          fi
+          for var in TBOT_WEB_DIGEST TBOT_JOBS_DIGEST TBOT_ENGINE_DIGEST TBOT_TGBOT_DIGEST; do
+            now=$(env_value "$var" "$work/current.env")
+            prev=$(env_value "$var" "$work/rollback.env")
+            if [ "$now" = "$prev" ]; then
+              echo "FAIL: ${var} совпадает в обоих наборах — точкой отката такой набор не является" >&2
+              exit 4
+            fi
+            echo "${var}: нынешний ${now} -> откат ${prev}"
+          done
+          # Образы базы и прокси при откате не меняются: разворот версии базы — восстановление
+          # из копии (`ADR-002`), а не окно обновления. Это проверяется, а не предполагается:
+          # если история покажет другой пин, job обязан сказать об этом, а не молча репетировать
+          # другое окно.
+          for var in TBOT_POSTGRES_DIGEST CADDY_DIGEST; do
+            if [ "$(env_value "$var" "$work/current.env")" != "$(env_value "$var" "$work/rollback.env")" ]; then
+              echo "FAIL: ${var} различается между пинами: откат менял бы образ базы или прокси, а" \
+              "репетиция окна обновления этого не покрывает (порядок — docs/runbook/restore-db.md)" >&2
+              exit 3
+            fi
+          done
+          echo "нынешний пин: ${pin_now:0:7}; набор отката: ${pin_prev:0:7}"
+          # Состав между пинами печатается, а не подразумевается: если между пинами менялись
+          # файлы compose или конфиг базы, репетиция исполняет нынешний состав с прежними
+          # образами — это называются границы замера, а не «полный откат как на площадке».
+          changed=$(git diff --name-only "$pin_prev" "$pin_now" -- deploy)
+          if [ -n "$changed" ]; then
+            echo "файлы deploy/, различающиеся между пинами (репетиция использует нынешние):"
+            printf '  %s\n' $changed
+          else
+            echo "между пинами в deploy/ не менялось ничего: наборы различаются только образами"
+          fi
+
+      - name: 'предпосылки окна по полной истории (политика без процессов)'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/rehearsal"
+          # Тот же вход, что у `make deploy`: план окна, пара «прогон -> коммит», совместимость
+          # миграций и набор отката. Факты истории собирает сборщик (`scripts/dev.py`), а не
+          # политика: нового `subprocess` в `scripts/` не появляется (`ADR-040` п. 2).
+          python3 scripts/dev.py deploy 2>&1 | tee "$work/window.txt"
+
+      - name: 'набор из плана окна сверяется с тем, что реально запускается'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/rehearsal"
+          . "$work/helpers.sh"
+          # Шаг обязан удержать отказ: `set -euo pipefail` в начале, нерушимый код команды и
+          # финальный OK. Предпосылки окна вызываются штатным входом `make deploy` (обёртка
+          # `scripts/dev.py`), а не пересказаны по шагам: иначе окно и репетиция жили бы
+          # разными правилами (`ADR-040`).
+          python3 scripts/dev.py deploy > "$work/window.txt" 2>&1
+          python3 - "$work" <<'PLANCHECK'
+          """Вердикт политики и исполнение обязаны называть один и тот же набор отката.
+
+          Набор читается из хвоста вывода после вызова `--rollback-plan`: в выводе `make
+          deploy` строк вида `  web: sha256:...` ровно четыре, и любая ошибка разбора
+          превращается в красный шаг, а не в молчаливое «совпало».
+          """
+
+          import re
+          import sys
+          from pathlib import Path
+
+          work = Path(sys.argv[1])
+          text = (work / "window.txt").read_text(encoding="utf-8")
+          tail = text.rsplit("--rollback-plan", 1)[-1]
+          pattern = "^ {2}(web|engine|jobs|tgbot): (sha256:[0-9a-f]{64})$"
+          printed = dict(re.findall(pattern, tail, re.M))
+          env: dict[str, str] = {}
+          for line in (work / "rollback.env").read_text(encoding="utf-8").splitlines():
+              text = line.strip()
+              if text and not text.startswith("#") and "=" in text:
+                  name, _, value = text.partition("=")
+                  env[name.strip()] = value.strip()
+          problems: list[str] = []
+          if len(printed) != 4:
+              problems.append(
+                  f"`--rollback-plan` напечатал образов: {len(printed)}, ожидалось 4"
+              )
+          for service, digest in sorted(printed.items()):
+              var = f"TBOT_{service.upper()}_DIGEST"
+              if env.get(var) != digest:
+                  problems.append(
+                      f"{service}: план окна говорит {digest}, в пине отката {env.get(var)}"
+                  )
+          if problems:
+              print("; ".join(problems), file=sys.stderr)
+              raise SystemExit(1)
+          print("сверено: план окна и исполняемый набор отката называют одни и те же digest")
+          PLANCHECK
+          echo "PLANCHECK: OK"
+
+      - name: 'Совместимость ревизий по Alembic: списки ревизий обоих пинов'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/rehearsal"
+          . "$work/helpers.sh"
+          # Совпадение наборов ревизий между пинами — частный случай совместимости по замкнутому
+          # перечню операций (`--migrations` проверяет пары). Здесь сверяется сам список: если
+          # между пинами ни одной ревизии не добавлено и не убрано, прежнему образу нечего
+          # классифицировать, и база обязана остаться на той же позиции. Пустой список — отказ:
+          # «совпали два пустых» не обязан означать совместимость (`ADR-040` п. 12).
+          ls_tree() { # $1 = пин: список файлов ревизий одной строкой
+            git ls-tree -r --name-only "$1" -- migrations/versions | grep -E '(^|/)0[0-9]{3}_[^/]*[.]py$' | sed 's#.*/##' | sort | paste -sd' ' -
+          }
+          cur_list=$(ls_tree "$CUR_PIN")
+          rb_list=$(ls_tree "$RB_PIN")
+          test -n "$cur_list" || { echo "у нынешнего пина пустой список ревизий"; exit 1; }
+          test -n "$rb_list" || { echo "у пина отката пустой список ревизий"; exit 1; }
+          # Сравнение ведётся по файлам: `same_text` читает именно файлы (пустой или
+          # отсутствующий файл для него — отказ). Сравнение строк этой же функцией молча дало бы
+          # «совпали два пустых» при сорванном замере — дефект пойман на локальной пробе и
+          # исправлен до первого прогона на раннере.
+          echo "$cur_list" > "$work/revisions-current.txt"
+          echo "$rb_list" > "$work/revisions-rollback.txt"
+          same_text "$work/revisions-current.txt" "$work/revisions-rollback.txt" "списки ревизий"
+          # Голова ревизий пина отката обязана существовать: без неё откат схемы нечем исполнять
+          # (а это уже путь восстановления из копии, а не окно обновления).
+          head_rev=$(xargs -n1 < "$work/revisions-rollback.txt" | grep -E '[.]py$' | tail -1)
+          test -n "$head_rev" || { echo "у пина отката нет головы ревизий"; exit 1; }
+          echo "голова ревизий пина отката: $head_rev"
+          echo "Совместимость по Alembic: OK"
+
+      - name: 'манифесты обоих наборов в реестре: pull по digest, локальной сборки нет'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/rehearsal"
+          . "$work/helpers.sh"
+          # Токен прогона, а не хозяйский `ghcr_token` площадки: `packages: read` даёт чтение
+          # пакетов этого же репозитория, а значение боевого токена в job'е не появляется.
+          printf '%s' "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          missing=0
+          for pkg in web engine jobs tgbot; do
+            for setname in current rollback; do
+              digest=$(env_value "TBOT_${pkg^^}_DIGEST" "$work/$setname.env")
+              ref="ghcr.io/rusiksoft-afk/tbot-${pkg}@${digest}"
+              if ! docker buildx imagetools inspect "$ref" \
+                  > "$work/manifest-${pkg}-${setname}.txt" 2> "$work/manifest-${pkg}-${setname}.err"; then
+                reason=$(head -c 300 "$work/manifest-${pkg}-${setname}.err" | tr '\n' ' ')
+                echo "манифест ${ref} не получен: ${reason}"
+                missing=$((missing + 1))
+                continue
+              fi
+              echo "манифест ${pkg} (${setname}) ${digest} — в реестре"
+            done
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "FAIL: образов без манифеста: ${missing} — набор отката недоступен для pull, откат по digest фикция" >&2
+            exit 4
+          fi
+          # Образы, которые запускаются, забираются целиком: отдельный pull отличает «манифест
+          # есть» от «слои тянутся», и отказ виден до подъёма контура, а не внутри него.
+          for setname in current rollback; do
+            for pkg in web jobs; do
+              docker pull "ghcr.io/rusiksoft-afk/tbot-${pkg}@$(env_value "TBOT_${pkg^^}_DIGEST" "$work/$setname.env")"
+            done
+          done
+
+      - name: 'контур с нынешним пином: секреты по боевым путям, база, миграции, web, jobs'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/rehearsal"
+          . "$work/helpers.sh"
+          # Файлы секретов заводит эталонный скрипт ввода, а не пара `tee`+`chmod`: каталог
+          # обязан быть боевой формы (`ADR-004`, `ADR-005`), и тот же приём стоит в job'ах
+          # `prod-config`, `compose-smoke` и `deploy-check`. Проверять переключение на каталоге,
+          # собранном вручную chmod'ами, значит мерять свой собственный chmod.
+          logs="$work/logs"
+          mkdir -p "$logs"
+          sudo install -d -m 750 /etc/tbot
+          # Строки значений генерируются на месте и склеиваются из частей: готовый
+          # «идентификатор бота:хвост» в файле workflow неотличим от настоящего токена, а журнал
+          # прогонов публичный (`ADR-019`). Первая и четвёртая строки пусты — для `db_password` и
+          # `backup_key` пустой ввод есть штатный способ сгенерировать значение (`ADR-004`
+          # режим 2), а `db_url` скрипт собирает из пароля сам. Формы обязаны совпасть с
+          # `SECRET_SHAPES` (`scripts/deploy_policy.py`), иначе контур не поднимется вовсе.
+          # Значения одноразовые: значений площадки job не читает и не печатает.
+          sudo python3 - <<'PYFIX' | sudo env TBOT_SECRETS_SETUP_DIR=/etc/tbot/secrets bash deploy/vps/secrets-setup.sh --force >"$logs/catalog" 2>&1
+          import sys
+          prefix, ident = "ghp_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+          bot_id, bot_tail = "123456789", "AAHabcdefghij_klmnopqrstuvwxy012345"
+          assert len(ident) == 36 and len(bot_tail) == 35
+          sys.stdout.write(chr(10) + prefix + ident + chr(10) + bot_id + chr(58) + bot_tail + chr(10) + chr(10))
+          PYFIX
+          grep -q "сгенерирован автоматически" "$logs/catalog" || {
+            echo "FAIL: пароль базы не сгенерирован: каталог собран не штатным путём" >&2
+            cat "$logs/catalog" >&2 || true
+            exit 1
+          }
+          grep -q "записано файлов: 5" "$logs/catalog" || {
+            echo "FAIL: штатный скрипт записал неполный набор: каталог не боевой формы" >&2
+            cat "$logs/catalog" >&2 || true
+            sudo sh -c "stat -c \"%n %a %u:%g %s\" /etc/tbot/secrets/*" >&2 || true
+            exit 1
+          }
+          # Файл туннеля заводит настройка туннеля (`T-714`), а не этот скрипт (перечень
+          # `HOST_ONLY_NAMES`), поэтому он создаётся отдельно — но по той же норме прав и одним
+          # `install`, а не парой `chown`+`chmod` после записи.
+          sudo install -o root -g 10001 -m 640 /dev/null /etc/tbot/secrets/telegram_socks_pass
+          echo 'ci-rehearsal-tunnel-placeholder' | sudo tee /etc/tbot/secrets/telegram_socks_pass >/dev/null
+          # Каталог WAL-архива — тот же путь и те же права, что на площадке (`ADR-029` п. 19):
+          # архивация активна в боевом overlay, и без каталога база стартовала бы с падающим
+          # archiver'ом, а репетиция — не про то, чтобы этого не заметить.
+          sudo install -d -m 770 -o root -g 999 /var/backups/tbot/wal
+          # Файл ключей KEK создаёт штатный инструмент и по штатному пути (`ADR-014` п. 5):
+          # формат JSON с версиями ключей принимает только парсер приложения, а «просто файл»
+          # дал бы зелёный разбор состава с красным чтением ключей.
+          sudo python3 deploy/vps/keys_setup.py
+          sudo python3 deploy/vps/keys_setup.py --check
+          stat -c '%n %a %u:%g %s' /etc/tbot/keys/kek.json
+          sudo sh -c "stat -c '%n %a %u:%g %s' /etc/tbot/secrets/* /var/backups/tbot/wal"
+          # Ревизии применяются ОДИН раз — до переключения. Обратного хода миграций этот job не
+          # вызывает ни при каком раскладе: `migrate` в обратную сторону — это путь восстановления
+          # из копии (`docs/runbook/restore-db.md`), а не окно обновления.
+          compose "$work/current.env" up -d --wait --wait-timeout 240 postgres
+          compose "$work/current.env" run --rm migrate
+          compose "$work/current.env" up -d --wait --wait-timeout 240 web jobs
+          compose "$work/current.env" ps
+
+      - name: 'нынешний набор: готовность, ревизия схемы, чтение схемы своим кодом'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/rehearsal"
+          . "$work/helpers.sh"
+          compose "$work/current.env" exec -T web python -m packages.common.health_probe \
+            --url http://127.0.0.1:8080/readyz
+          compose "$work/current.env" exec -T jobs python -m packages.common.health_probe \
+            --liveness --url http://127.0.0.1:9103/healthz
+          compose "$work/current.env" exec -T web alembic current > "$work/rev-before.raw"
+          tr -d '\r' < "$work/rev-before.raw" > "$work/rev-before.txt"
+          echo "ревизия базы до переключения: $(tr -d '[:space:]' < "$work/rev-before.txt")"
+          for svc in web jobs; do
+            who_runs "$work/current.env" "$svc" "$(env_value "TBOT_${svc^^}_DIGEST" "$work/current.env")" current
+          done
+          # Чтение схемы кодом того же образа: metadata исполняемого кода, а не рабочего дерева.
+          compose "$work/current.env" exec -T web python - <<'ORMREAD'
+          import sys
+
+          from sqlalchemy import create_engine, select, text
+          from sqlalchemy.exc import SQLAlchemyError
+
+          from packages.common.config import load_settings
+          from packages.common.db import sqlalchemy_url
+          from packages.storage import models as _models
+          from packages.storage.base import Base
+
+          settings = load_settings()
+          if settings.db_url is None:
+              print("FAIL: настройка db_url не прочитана: контейнер не видит секрет db_url",
+                    file=sys.stderr)
+              raise SystemExit(1)
+          # `db_url` — SecretStr (`packages/common/config.py`), как и в `migrations/env.py`:
+          # голый объект в URL превратился бы в нерабочую строку подключения.
+          engine = create_engine(sqlalchemy_url(settings.db_url.get_secret_value()))
+          unreadable: list[str] = []
+          with engine.connect() as connection:
+              revision = connection.execute(
+                  text("select version_num from alembic_version order by 1")
+              ).scalars().all()
+              print(f"ревизия базы: {','.join(revision) or 'строки alembic_version нет'}")
+              for table in Base.metadata.sorted_tables:
+                  try:
+                      connection.execute(select(*table.columns).limit(0))
+                  except SQLAlchemyError as exc:
+                      unreadable.append(f"{table.name}: {type(exc).__name__}: {str(exc)[:180]}")
+          # Импорт `_models` регистрирует таблицы в metadata; ссылка на `__name__` держит его
+          # осмысленным (подавлений `noqa` в репозитории не добавляют).
+          print(
+              f"модуль моделей образа: {_models.__name__}: таблиц {len(Base.metadata.sorted_tables)}, "
+              f"не читается {len(unreadable)}"
+          )
+          for note in unreadable:
+              print(note, file=sys.stderr)
+          if unreadable:
+              raise SystemExit(1)
+          ORMREAD
+
+      - name: 'переключение на набор отката (форма команды с площадки) и замер окна'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/rehearsal"
+          . "$work/helpers.sh"
+          # Форма та же, что печатают `--rollback-plan` и `docs/runbook/stand-deploy.md §7`:
+          # другой env-файл с digest прежнего набора и `up -d` со списком сервисов. Том базы и
+          # миграции не трогаются.
+          start=$(date +%s)
+          compose "$work/rollback.env" up -d --wait --wait-timeout 240 web jobs
+          switch_s=$(( $(date +%s) - start ))
+          printf 'переключение web/jobs на набор отката: %s с\n' "$switch_s" > "$work/switch.txt"
+          cat "$work/switch.txt"
+          # Граница заимствована не из воздуха: `ADR-002` обещает RTO отката по digest ≤5 минут,
+          # а на площадке тот же шаг (`down` без `-v` → `up -d` → все `healthy`) измерен в 18 с
+          # (`docs/runbook/stand-deploy.md §7`). Без числа «переключение случилось» неотличимо от
+          # зависшего `up`, поэтому порог держится здесь, в шаге, а не в тексте приёмки.
+          # Граница 300 с относится и к репетиции: если на раннере переключение уходит дальше,
+          # набор отката непригоден как цель отката независимо от площадки.
+          if [ "$switch_s" -gt 300 ]; then
+            echo "FAIL: переключение ушло за 300 с (RTO отката по digest, `ADR-002`): ${switch_s} с" >&2
+            exit 3
+          fi
+          # Это замер CI-раннера, а не площадки: RTO живой ВМ (2 vCPU / 3.8 ГиБ, образы на диске)
+          # остаётся недоказанным остатком `T-717` — раздел «чего ранбук не доказывает».
+          compose "$work/rollback.env" ps
+
+      - name: 'прежний набор: готовность, схема не тронута, чтение схемы прежним кодом'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/rehearsal"
+          . "$work/helpers.sh"
+          # Исполняется именно прежний набор, и идентификатор образа изменился: иначе
+          # «переключение» было бы пустой командой, и все проверки ниже читали бы нынешний код.
+          if [ ! -s "$work/current-images.txt" ]; then
+            echo "FAIL: нет записи об образах до переключения — сравнить переключение нечем" >&2
+            exit 4
+          fi
+          for svc in web jobs; do
+            who_runs "$work/rollback.env" "$svc" "$(env_value "TBOT_${svc^^}_DIGEST" "$work/rollback.env")" rollback
+          done
+          for svc in web jobs; do
+            before=$(awk -v s="$svc" '$1 == s { print $2 }' "$work/current-images.txt")
+            after=$(awk -v s="$svc" '$1 == s { print $2 }' "$work/rollback-images.txt")
+            if [ -z "$before" ] || [ -z "$after" ]; then
+              echo "FAIL: по сервису $svc нет записи об образе до/после переключения" >&2
+              exit 4
+            fi
+            if [ "$before" = "$after" ]; then
+              echo "FAIL: $svc после переключения исполняется на том же образе $after — переключения не было" >&2
+              exit 3
+            fi
+            echo "$svc: образ изменён ${before:0:19}... -> ${after:0:19}..."
+          done
+          # Готовность прежних процессов на нынешней базе.
+          compose "$work/rollback.env" exec -T web python -m packages.common.health_probe \
+            --url http://127.0.0.1:8080/readyz
+          compose "$work/rollback.env" exec -T jobs python -m packages.common.health_probe \
+            --liveness --url http://127.0.0.1:9103/healthz
+          # Схема не тронута и не убежала вперёд относительно прежнего кода.
+          compose "$work/rollback.env" exec -T web alembic current > "$work/rev-after.raw"
+          tr -d '\r' < "$work/rev-after.raw" > "$work/rev-after.txt"
+          compose "$work/rollback.env" exec -T web alembic heads > "$work/heads-raw.txt"
+          tr -d '\r' < "$work/heads-raw.txt" > "$work/heads-rollback.txt"
+          same_text "$work/rev-before.txt" "$work/rev-after.txt" "ревизия до переключения и после"
+          same_text "$work/rev-after.txt" "$work/heads-rollback.txt" \
+            "ревизия базы и голова ревизий прежнего образа"
+          # Главное: прежний код читает нынешнюю схему. Если нынешняя ревизия убрала или
+          # переименовала нужное прежней версии, запрос откажет — и это ровно то нарушение
+          # `TZ` §12.7, которое классификация операций обязана была поймать заранее.
+          compose "$work/rollback.env" exec -T web python - <<'ORMREAD'
+          import sys
+
+          from sqlalchemy import create_engine, select, text
+          from sqlalchemy.exc import SQLAlchemyError
+
+          from packages.common.config import load_settings
+          from packages.common.db import sqlalchemy_url
+          from packages.storage import models as _models
+          from packages.storage.base import Base
+
+          settings = load_settings()
+          if settings.db_url is None:
+              print("FAIL: настройка db_url не прочитана: контейнер не видит секрет db_url",
+                    file=sys.stderr)
+              raise SystemExit(1)
+          # `db_url` — SecretStr (`packages/common/config.py`), как и в `migrations/env.py`:
+          # голый объект в URL превратился бы в нерабочую строку подключения.
+          engine = create_engine(sqlalchemy_url(settings.db_url.get_secret_value()))
+          unreadable: list[str] = []
+          with engine.connect() as connection:
+              revision = connection.execute(
+                  text("select version_num from alembic_version order by 1")
+              ).scalars().all()
+              print(f"ревизия базы: {','.join(revision) or 'строки alembic_version нет'}")
+              for table in Base.metadata.sorted_tables:
+                  try:
+                      connection.execute(select(*table.columns).limit(0))
+                  except SQLAlchemyError as exc:
+                      unreadable.append(f"{table.name}: {type(exc).__name__}: {str(exc)[:180]}")
+          print(
+              f"модуль моделей образа: {_models.__name__}: таблиц {len(Base.metadata.sorted_tables)}, "
+              f"не читается {len(unreadable)}"
+          )
+          for note in unreadable:
+              print(note, file=sys.stderr)
+          if unreadable:
+              raise SystemExit(1)
+          ORMREAD
+
+      - name: 'вердикт репетиции'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/rehearsal"
+          {
+            echo "репетиция учебного отката версии (`T-704`, `ADR-040` поправка 1): образы обоих"
+            echo "наборов получены по digest, web и jobs переключены на набор отката, прежний код"
+            echo "прочитал нынешнюю схему, том базы и ревизия не тронуты."
+            cat "$work/switch.txt"
+            echo "образы до переключения:"
+            sed 's/^/  /' "$work/current-images.txt"
+            echo "образы после переключения:"
+            sed 's/^/  /' "$work/rollback-images.txt"
+            echo "ревизия базы до: $(tr -d '[:space:]' < "$work/rev-before.txt"), после: $(tr -d '[:space:]' < "$work/rev-after.txt")"
+            echo "репетиция НЕ закрывает разворот на живой ВМ (`T-717`) и не измеряет RTO площадки."
+          } | tee "$work/verdict.txt"
+
+      - name: 'журнал контейнеров при неудаче'
+        if: failure()
+        run: |
+          work="$RUNNER_TEMP/rehearsal"
+          for setname in current rollback; do
+            if [ -f "$work/$setname.env" ]; then
+              docker compose -f deploy/compose.yaml -f deploy/compose.prod.yaml \
+                --env-file "$work/$setname.env" ps || true
+              for svc in web jobs; do
+                docker compose -f deploy/compose.yaml -f deploy/compose.prod.yaml \
+                  --env-file "$work/$setname.env" logs --tail=200 "$svc" || true
+              done
+            fi
+          done
   deploy-check:
     name: 'проверка площадки: полный гейт и хозяйский вход (ожидания CI-раннера)'
     runs-on: ubuntu-latest
