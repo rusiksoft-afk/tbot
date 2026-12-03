@@ -215,16 +215,26 @@ def _insert(
 def _table_stream(conn: psycopg.Connection[Any]) -> bytes:
     r"""Поток `COPY … TO STDOUT (FORMAT text)` — то, что сервер отдаёт для таблицы целиком.
 
-    Собирается `read()`ом, а не построчно: нужен ровно тот поток байтов, который пошёл бы в
-    выгрузку, включая переводы строк и экранирование `bytea` как `\x…`. Построчная выдача
-    вернула бы уже разобранные значения, и проверка перестала бы иметь отношение к дампу.
+    Собирается `Copy.read()`: он отдаёт **не разобранные** строки выгрузки ровно в том виде, в
+    котором их отдаёт сервер (табы как разделитель, `\x…` для `bytea`), и завершается пустым
+    значением. Разбирающий вариант — `Copy.rows`/`read_row()` — вернул бы уже значения, и проверка
+    перестала бы иметь отношение к дампу.
+
+    Читать обязано **до пустого значения**: первая версия прочитала один `read()` и ушла, и на
+    живой базе это дало `psycopg.OperationalError: another command is already in progress` в уборке
+    таблицы — соединение осталось в состоянии `COPY` (замер CI `47096613531`, job `миграции`).
     """
+    chunks: list[bytes] = []
     with (
         conn.cursor() as cursor,
         cursor.copy(sql.SQL("COPY {} TO STDOUT (FORMAT text)").format(_table())) as result,
     ):
-        chunk = result.read()
-    return bytes(chunk) if chunk else b""
+        while True:
+            chunk = result.read()
+            if not chunk:
+                break
+            chunks.append(bytes(chunk))
+    return b"".join(chunks)
 
 
 # ─── форма колонок и round-trip ────────────────────────────────────────────────────────────────
@@ -419,13 +429,14 @@ def test_база_форму_шифртекста_не_проверяет_a_guar
 def test_значение_прежней_версии_перешивается_на_месте(probe: psycopg.Connection[Any]) -> None:
     """Перешивка строки меняет `token_cipher` и `key_version` и не трогает прочие строки.
 
-    Проба нужна, чтобы будущий обход опирался на свойство, а не на предположение: после записи нового
-    шифртекста значение читается активной связкой, версия в колонке совпадает с заголовком, а
-    соседняя строка прежней версии остаётся на месте (её перешивка — отдельный шаг обхода, а не
-    побочный эффект текущей записи).
+    Проба нужна, чтобы будущий обход опирался на свойство, а не на предположение: до перешивки
+    строка лежит под прежней версией, после записи нового шифртекста читается активной связкой,
+    версия в колонке совпадает с заголовком нового конверта, а соседняя строка сохраняет и
+    шифртекст, и версию, и остаётся читаемой (её перешивка — отдельный шаг обхода, а не побочный
+    эффект текущей записи).
     """
     old_ids, old_cipher = _insert(probe, token=_CANARY_TOKEN, active=1)
-    other_ids, other_cipher = _insert(probe, token=_CANARY_OTHER, active=2, name="соседняя строка")
+    other_ids, other_cipher = _insert(probe, token=_CANARY_OTHER, active=1, name="соседняя строка")
     credential_id, owner_id = old_ids
     rekeyed = rekey_token_cipher(
         old_cipher,
@@ -436,6 +447,12 @@ def test_значение_прежней_версии_перешивается_�
     )
     assert rekeyed.verdict == "rekeyed"
     assert rekeyed.token_cipher is not None
+    before = _fetchone(
+        probe,
+        sql.SQL("SELECT key_version FROM {} WHERE id = %s").format(_table()),
+        (credential_id,),
+    )
+    assert before[0] == 1, "до перешивки строка обязана лежать под прежней версией"
     _run(
         probe,
         sql.SQL("UPDATE {} SET token_cipher = %s, key_version = %s WHERE id = %s").format(_table()),
@@ -456,6 +473,17 @@ def test_значение_прежней_версии_перешивается_�
     assert moved[2] == 2
     assert untouched[0] == other_ids[0]
     assert untouched[1] == other_cipher
+    assert untouched[2] == 1, "версия соседней строки изменена: перешивка задела чужую запись"
+    assert (
+        open_token(
+            untouched[1],
+            credential_id=other_ids[0],
+            owner_id=other_ids[1],
+            kind=AAD_KIND_INVEST_SANDBOX,
+            ring=_ring(2),
+        )
+        == _CANARY_OTHER
+    )
     assert (
         open_token(
             moved[1],
