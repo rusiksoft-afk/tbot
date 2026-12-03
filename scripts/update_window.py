@@ -605,12 +605,16 @@ def rollback_plan(facts: Facts, target: str | None) -> int:
     print(
         "формы команд (исполняются на площадке, `docs/runbook/stand-deploy.md §7`):\n"
         "  sudo git -C /opt/tbot fetch --tags\n"
-        "  sudo git -C /opt/tbot checkout <пин отката>\n"
+        "  sudo sh -c 'git -C /opt/tbot show <пин отката>:deploy/tbot.prod.env > "
+        "/var/tmp/tbot-rollback.env'\n"
         "  sudo sh -c 'cd /opt/tbot && docker compose -f deploy/compose.yaml "
-        "-f deploy/compose.prod.yaml --env-file deploy/tbot.prod.env up -d postgres web caddy jobs'\n"
+        "-f deploy/compose.prod.yaml --env-file /var/tmp/tbot-rollback.env "
+        "up -d --wait --wait-timeout 240 web jobs'\n"
         "  предпосылка: образы целевого набора обязаны быть на диске — их не удалять "
         "(`docker system prune` запрещён `AGENTS.md`); проверка — `docker image inspect` "
-        "по digest (`docs/runbook/ghcr-pull.md §5`)"
+        "по digest (`docs/runbook/ghcr-pull.md §5`)\n"
+        "  `checkout` клона на пин отката посреди окна оставляет клон отстающим от задеплоенного "
+        "набора: значения читаются из истории (`git show`) без движения клона"
     )
     print(
         "том базы при откате не трогается; если схема несовместима — только восстановление "
@@ -619,7 +623,10 @@ def rollback_plan(facts: Facts, target: str | None) -> int:
     print(
         f"репетиция этого переключения живёт в job'е CI `{REHEARSAL_CI_JOB}`: он получает оба "
         "набора образов по digest и поднимает прежнее приложение на нынешней схеме; разворот "
-        "на площадке не исполнен и требует отдельного допуска заказчика (`T-717`)"
+        "на площадке исполнен 2026-12-03 (`T-717`: переключение — 8 с туда и обратно при "
+        f"границе из политики RTO (`ADR-002`), наружу видно ≈6.5 с и ≈5.8 с; протокол "
+        "`docs/acceptance/t-717-rollback-rto-and-deploy.md`); повторный разворот — отдельным "
+        "допуском заказчика"
     )
     return compat
 
@@ -653,8 +660,11 @@ def print_plan() -> int:
         f"     `{REHEARSAL_CI_JOB}`: он получает оба набора образов по digest, переключает `web`\n"
         "     и `jobs` на набор отката и проверяет, что прежнее приложение поднялось на нынешней\n"
         "     схеме и прочло её; том базы и ревизия при этом не трогаются. Разворот на живой ВМ\n"
-        "     (`T-717`) не исполнен и требует отдельного допуска заказчика; RTO площадки\n"
-        "     CI-репетиция не измеряет, а разворот версии базы — это восстановление из копии\n"
+        "     (`T-717`) исполнен 2026-12-03: переключение — 8 с туда и обратно при границе из\n"
+        "     политики RTO (`ADR-002`), простой, видимый наружу, — ≈6.5 с и ≈5.8 с; протокол\n"
+        "     `docs/acceptance/t-717-rollback-rto-and-deploy.md`. RTO площадки CI-репетиция не\n"
+        "     измеряла (её 7 с — замер раннёра), и повторный разворот на площадке — отдельным\n"
+        "     допуском заказчика. Разворот версии базы — это восстановление из копии\n"
         "     (`docs/runbook/restore-db.md`), а не окно обновления. Порядок закрыт решением\n"
         f"     заказчика от 2026-12-02 ({REHEARSAL_DECISION_MARK}): сначала job CI с составом из\n"
         "     двух наборов образов без доступа к ВМ, затем разворот на площадке — отдельным допуском\n"
