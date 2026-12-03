@@ -66,6 +66,7 @@ from apps.web.security.sessions import (
     MFA_ENROLL_START_PATH,
     MFA_ENROLL_VERIFY_PATH,
     MFA_RECOVERY_PATH,
+    PROFILE_PATH,
     SECURITY_PATH,
     SESSION_EXPIRED_PATH,
     SESSION_REVOKE_PATH,
@@ -216,6 +217,13 @@ ROUTE_POLICY: Final[dict[tuple[str, str], Policy]] = {
         TIER_ANY_ROLE,
         frozenset({200}),
         "список своих сеансов: §9.3 п. 4 держит раздел профиля доступным любой роли",
+    ),
+    (PROFILE_PATH, "GET"): Policy(
+        TIER_ANY_ROLE,
+        frozenset({200}),
+        "просмотр своей учётной записи (§9.3 п. 4, `T-111`): страница принадлежит владельцу "
+        "записи и доступна любой роли; чужие записи смотрит раздел п. 6 под допуском `admin`, "
+        "поэтому уровня `admin` у этого адреса нет намеренно",
     ),
     (SESSIONS_REVOKE_ALL_PATH, "GET"): Policy(
         TIER_ANY_ROLE,

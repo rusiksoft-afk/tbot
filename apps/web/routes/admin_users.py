@@ -89,14 +89,13 @@ from apps.web.security.csrf import csrf_context
 from apps.web.security.keys import request_key_ring
 from apps.web.security.sessions import Principal, StoreDep, invite_link, session_ip
 from apps.web.store import ACCOUNTS_LIST_LIMIT, Store
-from packages.common.clock import to_msk, utc_now
+from apps.web.ui_labels import human_moment, role_label, state_label
+from packages.common.clock import utc_now
 from packages.common.logging import get_logger
 from packages.identity.authorization import (
     ADMIN_TIER,
     ROLE_ADMIN,
     ROLE_LADDER,
-    ROLE_OPERATOR,
-    ROLE_VIEWER,
     RoleOutsideDomainError,
 )
 from packages.identity.invitations import (
@@ -319,17 +318,6 @@ ACTION_NOTES: Final[dict[str, str]] = {
     ),
 }
 
-#: Метки состояний учётной записи для человека (§9.1). Значения держит домен §4.1; метка вне
-#: набора печатается как есть: собственные CHECK схемы и `ensure_account_state` таких значений
-#: не пропускают, а значит это испорченные данные, и прятать их за домыслом нельзя.
-STATE_LABELS: Final[dict[str, str]] = {
-    "invited": "приглашение принято, первого входа ещё не было",
-    "awaiting_approval": "ждёт одобрения",
-    "active": "доступ открыт",
-    "suspended": "заблокирована администратором",
-    "archived": "архивирована",
-}
-
 #: Метки состояния выпуска. Открытость решает домен (`invitation_is_open`), а не сравнение дат в
 #: шаблоне: второй календарь в разметке разошёлся бы с доменным (§2.7).
 INVITATION_OPEN_LABEL: Final = "открыта"
@@ -343,16 +331,6 @@ EMPTY_ACCOUNTS_NOTE: Final = "Учётных записей ещё нет: пр�
 EMPTY_INVITATIONS_NOTE: Final = "Открытых приглашений нет."
 
 # ─── смены роли: подписи и предупреждения (§9.3 п. 6) ───────────────────────────────────────
-
-#: Подписи ролей для человека (§1.1: «администратор, оператор, наблюдатель»). Набор равен `ROLES`:
-#: равность проверяет `tests/contract/test_web_roles_contract.py` — метка вне набора означала бы
-#: «роль есть в списке выбора, но база её отвергает». Метки держит представление: домен §1.1
-#: оперирует значениями ролей, а не словами.
-ROLE_LABELS: Final[dict[str, str]] = {
-    ROLE_VIEWER: "наблюдатель",
-    ROLE_OPERATOR: "оператор",
-    ROLE_ADMIN: "администратор",
-}
 
 #: Предупреждение на окне смены роли (§9.1: подтверждение обязано называть следствие). Главное
 #: следствие здесь — не новое значение, а набор открывающихся разделов, и отдельно сказано про
@@ -477,25 +455,6 @@ class InvitationRow:
     revoke_url: str
 
 
-def _human_moment(moment: datetime | None) -> str:
-    """Мгновение для человека с подписью часового пояса (§9.1).
-
-    Параметр объявлен принимающим `None` не для красного словца: у объекта, который не проходил
-    `INSERT` (офлайн-двойник репозитория в проверках), серверного значения `created_at` нет, и в
-    память оно приходит пустым, хотя колонка объявлена непустой. Отсутствующую дату нельзя печатать
-    пустотой: строка выглядела бы как запись с нулевой датой, поэтому здесь стоит знак «нет
-    данных». Живая база всегда даёт значение (`server_default now()`).
-    """
-    if moment is None:
-        return "—"
-    return f"{to_msk(moment):%d.%m.%Y %H:%M} МСК"
-
-
-def _state_label(state: str) -> str:
-    """Метка состояния; неизвестное значение печатается как есть, а не подменяется домыслом."""
-    return STATE_LABELS.get(state) or f"вне описанного набора: {state}"
-
-
 def _is_self(account: User, principal: Principal) -> bool:
     """Принадлежит ли строка списка той же учётной записи, что смотрит на неё.
 
@@ -514,9 +473,9 @@ def _account_row(principal: Principal, account: User) -> AccountRow:
         login=account.login,
         role=account.role,
         state=account.state,
-        state_label=_state_label(account.state),
-        created=_human_moment(account.created_at),
-        approved=_human_moment(account.approved_at),
+        state_label=state_label(account.state),
+        created=human_moment(account.created_at),
+        approved=human_moment(account.approved_at),
         is_self=_is_self(account, principal),
         approve_url=f"{ADMIN_USERS_PATH}/{identifier}/approve",
         suspend_url=f"{ADMIN_USERS_PATH}/{identifier}/suspend",
@@ -533,8 +492,8 @@ def _invitation_row(record: Invitation, *, moment: datetime) -> InvitationRow:
         invitation_id=str(record.id),
         target=record.email or record.login or "—",
         role=record.role,
-        created=_human_moment(record.created_at),
-        expires=_human_moment(record.expires_at),
+        created=human_moment(record.created_at),
+        expires=human_moment(record.expires_at),
         status=(
             INVITATION_OPEN_LABEL
             if invitation_is_open(record, now=moment)
@@ -795,7 +754,7 @@ async def issue_invitation(request: Request, principal: AdminMutation, store: St
         "link": invite_link(issued.secret),
         "target": issued.record.email or issued.record.login or "—",
         "role": issued.record.role,
-        "expires": _human_moment(issued.record.expires_at),
+        "expires": human_moment(issued.record.expires_at),
         "issued_note": ISSUED_LINK_NOTE,
         "users_url": ADMIN_USERS_PATH,
     } | csrf_context(principal)
@@ -827,7 +786,7 @@ def revoke_invitation_confirm(
         warning=REVOKE_WARNING,
         object_kind="приглашение",
         object_label=record.email or record.login or "—",
-        object_state=f"роль {record.role}, срок до {_human_moment(record.expires_at)}",
+        object_state=f"роль {record.role}, срок до {human_moment(record.expires_at)}",
         action_url=f"{ADMIN_INVITATIONS_PATH}/{record.id}/revoke",
     )
 
@@ -1022,7 +981,7 @@ def suspend_confirm(
         warning=SUSPEND_WARNING,
         object_kind="учётная запись",
         object_label=target.login,
-        object_state=f"роль {target.role}, {_state_label(target.state)}",
+        object_state=f"роль {target.role}, {state_label(target.state)}",
         action_url=f"{ADMIN_USERS_PATH}/{target.id}/suspend",
         extra=_self_warning(target, principal),
     )
@@ -1097,7 +1056,7 @@ def archive_confirm(
         warning=ARCHIVE_WARNING,
         object_kind="учётная запись",
         object_label=target.login,
-        object_state=f"роль {target.role}, {_state_label(target.state)}",
+        object_state=f"роль {target.role}, {state_label(target.state)}",
         action_url=f"{ADMIN_USERS_PATH}/{target.id}/archive",
         extra=_self_warning(target, principal),
     )
@@ -1125,7 +1084,7 @@ def _role_options(current: str) -> list[tuple[str, str, bool]]:
     Текущее значение помечается, а не скрывается и не блокируется: «оставить как было» — тоже
     осмысленный ответ формы, и обработчик отвечает на него кодом `role_same`, а не молчанием.
     """
-    return [(role, ROLE_LABELS.get(role, role), role == current) for role in ROLE_LADDER]
+    return [(role, role_label(role), role == current) for role in ROLE_LADDER]
 
 
 def _render_role_confirm(
@@ -1144,9 +1103,7 @@ def _render_role_confirm(
         "hints": hints,
         "object_kind": "учётная запись",
         "object_label": target.login,
-        "object_state": (
-            f"роль {ROLE_LABELS.get(target.role, target.role)}, {_state_label(target.state)}"
-        ),
+        "object_state": (f"роль {role_label(target.role)}, {state_label(target.state)}"),
         "roles": _role_options(target.role),
         "field_role": FIELD_ROLE,
         "change_allowed": target.state != "archived",
@@ -1285,7 +1242,7 @@ async def role_submit(
 TOTP_RESET_STAGE: Final = "admin_totp_reset"
 
 
-def _totp_state_label(enrollment: TotpEnrollment | None) -> str:
+def _totpstate_label(enrollment: TotpEnrollment | None) -> str:
     """Подпись состояния привязки цели: подтверждена, начата или её нет (§9.1)."""
     if enrollment is None:
         return TOTP_NONE_LABEL
@@ -1322,8 +1279,8 @@ def _render_totp_reset(
         "page_title": "Сбросить второй фактор",
         "object_kind": "учётная запись",
         "object_label": target.login,
-        "object_state": _state_label(target.state),
-        "totp_state": _totp_state_label(enrollment),
+        "object_state": state_label(target.state),
+        "totp_state": _totpstate_label(enrollment),
         "hints": hints,
         "detail": detail,
         "field_code": FIELD_CODE,

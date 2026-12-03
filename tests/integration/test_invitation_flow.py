@@ -66,7 +66,6 @@ from apps.web.routes.admin_users import (
     EMPTY_QUEUE_NOTE,
     FIELD_ROLE,
     ISSUED_LINK_NOTE,
-    STATE_LABELS,
 )
 from apps.web.routes.invitations import (
     ACCEPTED_NOTE,
@@ -100,6 +99,7 @@ from apps.web.security.sessions import (
     TOTP_CODE_PATH,
 )
 from apps.web.store import Store
+from apps.web.ui_labels import STATE_LABELS
 from packages.common.config import Settings
 from packages.identity.invitations import (
     INVITATION_TOKEN_RE,

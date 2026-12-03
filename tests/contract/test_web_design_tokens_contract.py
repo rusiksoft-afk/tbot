@@ -1,0 +1,680 @@
+"""Контракт дизайн-слоя консоли: один файл токенов, запрет инлайн-стилей и hex-цветов в шаблонах, контраст светлой схемы (`REQ-web-01`, `AC-web-01`, `T-111` срез `R1`, `ADR-044`).
+
+Пробы офлайновые — без браузера, без базы и без сети: они держат то, что иначе расходится молча
+между правками страниц. Порядок проб повторяет пункты `ADR-044`.
+
+1. **Один файл и его адрес** (`ADR-044` п. 1). В `apps` обязан лежать ровно один CSS-файл, и он
+   обязан быть тем же файлом, который раздаёт точка монтирования `StaticFiles`: адрес собирается
+   константами `apps/web/main.py`, а в разметке — глобальная переменная шаблонов. Расхождение
+   «файл есть, но не раздаётся» и «раздаём, но не тот файл» — обе выглядят как страница без
+   оформления, и ни одну из них не видно глазами.
+2. **Палитра совпадает с нормативом §9.2 в обе стороны** (`ADR-044` п. 2): каждый цвет нормативной
+   таблицы лежит в слое, и ни одного цвета, которого в таблице нет, в слое быть не может. Иначе
+   «правка палитры» превращается в появление цвета по месту.
+3. **Переменные определены и используются**; единственное исключение из «используется» — четыре
+   токена тёмной палитры, и оно обязанно быть названным в комментарии файла (см. п. 9).
+4. **Шаблоны без инлайн-стилей, hex-цветов и внешних адресов** — та самая grep-проверка, о которой
+   говорит `REQ-web-01`. Проверка читает разметку **без** комментарием Jinja: комментарии ссылаются
+   на путь файла и на имя `ADR`, и это не разметка.
+5. **Каждый класс шаблона описан в слое**: неокрашенный хук неотличим от недоделки, и правка
+   палитры его не найдёт.
+6. **Имена классов выбирает код, а не разметка** (`ADR-044` п. 3): атрибут `class` либо статичен,
+   либо равен одному значению из закрытого отображения; классы состояний названы состояниями, а не
+   цветами; ключи отображения совпадают с ключами текстовых меток.
+7. **Форма слоя** (§9.2 «без теней, без градиентов, без скруглений >4px», «без эмодзи и
+   декоративных иконок»): запрет держится по разобранному содержимому файла, а не по поиску в
+   тексте — комментарий объясняет требование теми же словами, и поиск по тексту файла дал бы
+   красный ответ на собственное объяснение.
+8. **Контраст светлой схемы ≥4.5:1** для всех текстовых пар, которые создаёт слой, и ≥3:1 для
+   рамки фокуса (`AC-web-01`, §9.2 «Доступность»). Значения берутся из определений токенов, а не
+   из списка в тесте: правка цвета пересчитывает контраст, а не оставляет зелёную пробу.
+9. **Тёмная схема не включена, и это зафиксировано числами** (`ADR-044` п. 5). Отдельная
+   проба-предупредитель: она обязана покраснеть, если значения тёмной палитры станут проходными,
+   — тогда включение схемы требует правки `ADR-044` и решения заказчика из `docs/HANDOFF.md §4`.
+10. **Политика ответа подтверждает запрет** (`TZ` §8.3): и процесс, и `Caddyfile` отдают
+    `style-src 'self'` без `'unsafe-inline'`, поэтому инлайн-стиль в разметке не сработал бы даже
+    без grep-запрета.
+
+Границы. Живая раздача `/static/tbot.css`, содержимое страницы `/profile` и доступ ролей —
+`tests/integration/test_web_profile_page.py` и `tests/integration/test_web_role_matrix.py`.
+Автоматической проверки контраста в браузере (`axe-core`) и ручного чек-листа §9.5 этим срезом не
+заведено: тестовых браузеров в репозитории нет, это остаток `T-111` (`ADR-044` п. 7).
+"""
+
+from __future__ import annotations
+
+import ast
+import pathlib
+import re
+from typing import Final
+
+from apps.web.main import (
+    STATIC_MOUNT_PATH,
+    STATIC_SUBDIR,
+    STYLESHEET_FILE,
+    STYLESHEET_GLOBAL,
+    STYLESHEET_URL,
+)
+from apps.web.security.headers import CSP_POLICY
+from apps.web.ui_labels import (
+    ROLE_LABELS,
+    STATE_CSS_CLASSES,
+    STATE_CSS_UNKNOWN,
+    STATE_LABELS,
+)
+from packages.identity.authorization import ROLES
+
+_ROOT: Final = pathlib.Path(__file__).resolve().parents[2]
+_APPS_DIR: Final = _ROOT / "apps"
+_CSS_PATH: Final = _APPS_DIR / "web" / "static" / "tbot.css"
+_TEMPLATES_DIR: Final = _APPS_DIR / "web" / "templates"
+_MAIN_PY: Final = _APPS_DIR / "web" / "main.py"
+_PROFILE_PY: Final = _APPS_DIR / "web" / "routes" / "profile.py"
+_TZ_UI: Final = _ROOT / "docs" / "tz" / "09-web-ui-and-design.md"
+_ADR_044: Final = _ROOT / "docs" / "adr" / "ADR-044-web-design-layer-and-profile-page.md"
+_CADDYFILE: Final = _ROOT / "deploy" / "caddy" / "Caddyfile"
+
+#: Пороги §9.2 «Доступность (WCAG 2.1 AA)»: контраст ≥4.5:1 для текста и ≥3:1 для
+#: графиков/рамок. Числа взяты из ТЗ, а не выбраны тестом.
+AA_TEXT: Final = 4.5
+AA_NON_TEXT: Final = 3.0
+
+#: Верхняя граница скругления из §9.2 («без скруглений >4px») — то же число, что в токене
+#: `--tbot-radius`, и оно проверяется ниже отдельно от определений токенов.
+MAX_RADIUS_PX: Final = 4.0
+
+#: Текстовые пары светлой схемы, которые создаёт слой: (передний план, фон). Перечислены явно,
+#: потому что слой красит не «весь текст одним цветом»: подписи полей и подписи таблиц —
+#: нейтральный, ссылки — акцент, состояния — семантика, и каждый из этих случаев обязан пройти
+#: AA сам по себе. Разделители (`--tbot-line`) в списке нет намеренно: §9.2 требует «тонкие
+#: разделители», это не носитель смысла, а обрамление таблицы; порог 3:1 к ним не применяется, и
+#: проверка рамки фокуса (`--tbot-accent`) ниже покрывает то, что действительно должно видеться.
+LIGHT_TEXT_PAIRS: Final[tuple[tuple[str, str], ...]] = (
+    ("--tbot-text", "--tbot-bg"),
+    ("--tbot-text", "--tbot-surface"),
+    ("--tbot-accent", "--tbot-bg"),
+    ("--tbot-accent", "--tbot-surface"),
+    ("--tbot-neutral", "--tbot-bg"),
+    ("--tbot-neutral", "--tbot-surface"),
+    ("--tbot-profit", "--tbot-surface"),
+    ("--tbot-loss", "--tbot-surface"),
+    ("--tbot-warning", "--tbot-surface"),
+)
+
+#: Нитекстовые элементы светлой схемы: рамка фокуса и рамка действия обязаны отличаться от фона,
+#: на котором стоят (§9.2 «focus-visible обязателен», §9.5 п. 3 — обход с клавиатуры).
+LIGHT_NON_TEXT_PAIRS: Final[tuple[tuple[str, str], ...]] = (
+    ("--tbot-accent", "--tbot-bg"),
+    ("--tbot-accent", "--tbot-surface"),
+    ("--tbot-accent", "--tbot-line"),
+)
+
+#: Те же пары для тёмной темы — проба-предупредитель (`ADR-044` п. 5).
+DARK_TEXT_PAIRS: Final[tuple[tuple[str, str], ...]] = (
+    ("--tbot-text-dark", "--tbot-bg-dark"),
+    ("--tbot-text-dark", "--tbot-surface-dark"),
+    ("--tbot-accent", "--tbot-bg-dark"),
+    ("--tbot-accent", "--tbot-surface-dark"),
+    ("--tbot-neutral", "--tbot-bg-dark"),
+    ("--tbot-neutral", "--tbot-surface-dark"),
+    ("--tbot-profit", "--tbot-surface-dark"),
+    ("--tbot-loss", "--tbot-surface-dark"),
+    ("--tbot-warning", "--tbot-surface-dark"),
+)
+
+#: Токены тёмной палитры: единственные объявленные, но не применяемые сейчас. Список держится
+#: здесь, а не выводится из файла: «неиспользуемых переменных нет» было бы зелёным, если кто-то
+#: добавит пятый мёртвый токен, и красным — когда тёмную схему включат.
+DARK_TOKENS: Final[frozenset[str]] = frozenset(
+    {"--tbot-bg-dark", "--tbot-surface-dark", "--tbot-text-dark", "--tbot-line-dark"}
+)
+
+#: Слова, которые не должны попадать в имя класса состояния (`ADR-044` п. 3): имя обязано
+#: называть состояние, иначе правка цвета разъезжается по разметке страниц.
+COLOR_WORDS_IN_CLASS: Final[tuple[str, ...]] = (
+    "green",
+    "red",
+    "blue",
+    "amber",
+    "grey",
+    "gray",
+    "profit",
+    "loss",
+    "warning",
+    "neutral",
+    "danger",
+    "info",
+    "accent",
+)
+
+#: Диапазоны эмодзи и декоративных пиктограмм (§9.2 «без эмодзи и декоративных иконок»).
+#: Проверка точечная, а не «весь файл ASCII»: комментарии слоя русские по определению.
+_ICONIC_RANGES: Final[tuple[tuple[int, int], ...]] = (
+    (0x2190, 0x21FF),  # стрелки
+    (0x2300, 0x27BF),  # технические символы, дингбаты
+    (0x2B00, 0x2BFF),  # стрелки и геометрические фигуры
+    (0xFE00, 0xFE0F),  # варианты написания значков
+    (0x1F000, 0x1FAFF),  # эмодзи
+)
+
+_COMMENT_RE: Final = re.compile(r"/\*.*?\*/", re.DOTALL)
+_TZ_COMMENT_RE: Final = re.compile(r"\{#.*?#\}", re.DOTALL)
+_TOKEN_DEF_RE: Final = re.compile(r"(--[a-z][\w-]*)\s*:\s*([^;{}]+);")
+_TOKEN_USE_RE: Final = re.compile(r"var\((--[a-z][\w-]*)")
+_HEX_RE: Final = re.compile(r"#[0-9a-fA-F]{3,8}\b")
+_RULE_RE: Final = re.compile(r"([^{}]+)\{([^{}]*)\}", re.DOTALL)
+_CLASS_RE: Final = re.compile(r"\.([a-zA-Z][\w-]*)")
+_RADIUS_DECL_RE: Final = re.compile(r"border-radius\s*:\s*([^;{}]+);")
+_PX_RE: Final = re.compile(r"(\d+(?:\.\d+)?)px")
+_CLASS_ATTR_RE: Final = re.compile(r'class="([^"]*)"')
+_FULL_VARIABLE_ATTR_RE: Final = re.compile(r"^\{\{\s*[a-zA-Z_][\w.]*\s*\}\}$")
+_SVG_RE: Final = re.compile(r"<svg\b.*?</svg>", re.DOTALL)
+_CADDY_COMMENT_RE: Final = re.compile(r"^\s*#.*$", re.MULTILINE)
+_MOTION_BLOCK_RE: Final = re.compile(
+    r"@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{(?:[^{}]*\{[^{}]*\})+[^{}]*\}"
+)
+
+#: Исключение из запрета hex-цветов — закрытое и по значениям, и по числу: модули QR-кода
+#: привязки 2FA (шаблон `mfa_enroll.html`, срез `T-103`). Сканер требует тёмное по светлому,
+#: значения машинные, а не тематические: палитра §9.2 их не нормирует, и привязка к теме
+#: сломала бы сканирование. Разрешены ровно два значения, ровно внутри блока `<svg>`, ровно в
+#: атрибуте `fill` — и ровно два вхождения на все шаблоны (`ADR-044` п. 2).
+_QR_ALLOWED_FILLS: Final[frozenset[str]] = frozenset({"#fff", "#000"})
+_QR_FILL_LIMIT: Final = 2
+
+
+def _css_source() -> str:
+    return _CSS_PATH.read_text(encoding="utf-8")
+
+
+def _css_code() -> str:
+    """Слой без комментариев: проверки формы читают исполняемое содержимое.
+
+    Комментарий объясняет требование теми же словами, что и запрет («здесь нет `box-shadow`»), и
+    поиск по тексту всего файла отказывал бы на собственном объяснении — ровно та причина, по
+    которой в `tests/contract/test_web_security_contract.py` читается дерево разбора, а не текст.
+    """
+    return _COMMENT_RE.sub("", _css_source())
+
+
+def _css_comments() -> str:
+    """Только комментарии слоя: они несут обоснования, и часть проб обязана их видеть."""
+    return "\n".join(_COMMENT_RE.findall(_css_source()))
+
+
+def _token_definitions() -> dict[str, str]:
+    return {name: value.strip() for name, value in _TOKEN_DEF_RE.findall(_css_code())}
+
+
+def _selector_classes() -> set[str]:
+    """Имена классов, которые слой действительно оформляет (левая часть правил).
+
+    Правая часть (объявления) в расчёт не берётся: `content: ".foo"` или упоминание класса в
+    значении не является правилом, а проверка «класс шаблона описан» требует именно правила.
+    """
+    classes: set[str] = set()
+    for selector, _body in _RULE_RE.findall(_css_code()):
+        classes.update(_CLASS_RE.findall(selector))
+    return classes
+
+
+def _template_names() -> list[str]:
+    return sorted(path.name for path in _TEMPLATES_DIR.glob("*.html"))
+
+
+def _template_code(name: str) -> str:
+    """Разметка шаблона без комментариев Jinja.
+
+    Комментарии ссылаются на путь файла, на номера `ADR` и на разделы ТЗ — это объяснение для
+    читателя, а не атрибуты и не цвета. Проверять разметку вместе с ними означало бы краснеть на
+    документации, а после первой же правки — научиться писать комментарии в обход пробы.
+    """
+    return _TZ_COMMENT_RE.sub("", (_TEMPLATES_DIR / name).read_text(encoding="utf-8"))
+
+
+def _channel(value: float) -> float:
+    """Линейная яркость канала по формуле WCAG 2.1 (та, что стоит за порогом 4.5:1)."""
+    return value / 12.92 if value <= 0.03928 else ((value + 0.055) / 1.055) ** 2.4
+
+
+def _luminance(hex_value: str) -> float:
+    digits = hex_value.lstrip("#")
+    red, green, blue = (int(digits[index : index + 2], 16) / 255 for index in (0, 2, 4))
+    return 0.2126 * _channel(red) + 0.7152 * _channel(green) + 0.0722 * _channel(blue)
+
+
+def _contrast(foreground: str, background: str) -> float:
+    """Отношение яростей (§9.2 «контраст ≥4.5:1»): (L1 + 0.05) / (L2 + 0.05)."""
+    first, second = _luminance(foreground), _luminance(background)
+    lighter, darker = max(first, second), min(first, second)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def _pair_ratios(pairs: tuple[tuple[str, str], ...]) -> list[tuple[str, str, float]]:
+    """Отношения пар, вычисленные из **определений токенов** слоя.
+
+    Числа в тесте не хранятся: иначе правка цвета оставила бы пробу зелёной, а страница поехала бы.
+    """
+    tokens = _token_definitions()
+    result: list[tuple[str, str, float]] = []
+    for foreground, background in pairs:
+        result.append((foreground, background, _contrast(tokens[foreground], tokens[background])))
+    return result
+
+
+def _tz_palette() -> set[str]:
+    """Цвета нормативной таблицы §9.2 (строки «Палитра» и «Семантика»).
+
+    Источник — файл ТЗ, а не копия таблицы в тесте: правка ТЗ (её делает только заказчик) обязана
+    попросить пересмотреть слой, а не остаться незамеченной.
+    """
+    lines = [
+        line
+        for line in _TZ_UI.read_text(encoding="utf-8").splitlines()
+        if line.startswith("| Палитра |") or line.startswith("| Семантика |")
+    ]
+    assert len(lines) == 2, f"нормативных строк палитры в §9.2 не две: {lines}"
+    return {value.upper() for line in lines for value in re.findall(r"#[0-9a-fA-F]{6}", line)}
+
+
+def _mount_calls(source: str) -> list[ast.Call]:
+    """Вызовы `app.mount(...)` в фабрике приложения."""
+    tree = ast.parse(source)
+    return [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "mount"
+    ]
+
+
+def _template_globals(source: str) -> set[str]:
+    """Имена, которые фабрика приложения добавляет в глобальные переменные шаблонов.
+
+    Поиск по тексту дал бы зелёный ответ на опечатке в имени: искомая строка совпала бы сама с
+    собой. Разбор дерева смотрит, куда именно идёт запись и каким именем она подписана.
+    """
+    names: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Assign):
+            continue
+        for target in node.targets:
+            if (
+                isinstance(target, ast.Subscript)
+                and isinstance(target.value, ast.Attribute)
+                and target.value.attr == "globals"
+                and isinstance(target.slice, ast.Name)
+            ):
+                names.add(target.slice.id)
+    return names
+
+
+def _caddy_code() -> str:
+    """`Caddyfile` без комментариев: объяснение словами «без unsafe-inline» — не политика."""
+    return _CADDY_COMMENT_RE.sub("", _CADDYFILE.read_text(encoding="utf-8"))
+
+
+def _svg_blocks(code: str) -> list[str]:
+    """Блоки встроенной графики в разметке (сейчас это QR-код привязки 2FA)."""
+    return _SVG_RE.findall(code)
+
+
+def _motion_block(code: str) -> str:
+    """Блок `prefers-reduced-motion`: единственное место, где разрешён `!important`."""
+    return chr(10).join(_MOTION_BLOCK_RE.findall(code))
+
+
+# ─── п. 1: один файл и его адрес ─────────────────────────────────────────────────────────────
+
+
+def test_файл_слоя_ровно_один_и_он_лежит_там_где_раздаётся() -> None:
+    """Один CSS-файл на процесс `web`, и адрес к нему собран из констант раздачи.
+
+    `TZ` §9.2 называет слой `web/static/tbot.css`, а процесс `web` в раскладке репозитория живёт в
+    `apps/web` (`ADR-044` п. 1, расхождение названо и в ADR, и в комментарии файла). Поэтому
+    проверяется суффикс пути `static/tbot.css`, а не буквальный путь из ТЗ.
+    """
+    css_files = sorted(path.relative_to(_ROOT).as_posix() for path in _APPS_DIR.rglob("*.css"))
+    assert css_files == [
+        "apps/web/static/tbot.css"
+    ], f"CSS-файлов должно быть ровно один: {css_files}"
+
+    assert _CSS_PATH.is_file()
+    assert _CSS_PATH.parent == _APPS_DIR / "web" / STATIC_SUBDIR
+    assert _CSS_PATH.name == STYLESHEET_FILE
+    expected_url = f"{STATIC_MOUNT_PATH}/{STYLESHEET_FILE}"
+    assert expected_url == STYLESHEET_URL
+    assert (
+        _CSS_PATH.read_text(encoding="utf-8").count(":root {") == 1
+    ), "блок `:root` обязан быть один: два блока — две палитры в одном файле"
+
+    source = _MAIN_PY.read_text(encoding="utf-8")
+    assert "StaticFiles" in source, "раздачу статики обязан обеспечивать `StaticFiles`"
+    mounts = _mount_calls(source)
+    assert any(
+        node.args
+        and isinstance(node.args[0], ast.Name)
+        and node.args[0].id == "STATIC_MOUNT_PATH"
+        and any(
+            isinstance(arg, ast.Call) and getattr(arg.func, "id", "") == "StaticFiles"
+            for arg in node.args
+        )
+        for node in mounts
+    ), "слой обязан раздаваться вызовом `app.mount(STATIC_MOUNT_PATH, StaticFiles(...))`"
+    assigned = _template_globals(source)
+    assert assigned == {"STYLESHEET_GLOBAL"}, (
+        "адрес слоя обязан подаваться в шаблоны единственной глобальной переменной — "
+        f"константы `STYLESHEET_GLOBAL` со значением {STYLESHEET_URL!r}; найдено: {sorted(assigned)}"
+    )
+
+
+def test_шаблон_каркаса_ссылается_на_слой_без_литерала_адреса() -> None:
+    """`base.html`: ровно одна ссылка на слой, адрес — из переменной шаблонов.
+
+    Две ссылки означают два слоя и две правки палитры; литерал адреса — молча разъезжающийся путь
+    раздачи. Проверка читает разметку без комментариев: в комментарии путь файла назван
+    намеренно, как объяснение раскладки (`ADR-044` п. 1).
+    """
+    code = _template_code("base.html")
+    links = re.findall(r"<link[^>]*>", code)
+    style_links = [link for link in links if 'rel="stylesheet"' in link]
+    assert len(style_links) == 1, f"ссылка на слой обязана быть одна: {style_links}"
+    assert f"{{{{ {STYLESHEET_GLOBAL} }}}}" in style_links[0]
+    assert "tbot.css" not in code, "литерала имени файла в разметке быть не должно"
+
+    for name in _template_names():
+        code = _template_code(name)
+        assert "<style" not in code, f"{name}: элемент `<style>` запрещён (`REQ-web-01`)"
+        if name != "base.html":
+            assert code.lstrip().startswith('{% extends "base.html" %}'), (
+                f"{name}: страница обязана наследоваться каркасу — иначе ссылка на слой "
+                "до неё не доходит, и страница оформляется «сама как получится»"
+            )
+
+
+# ─── п. 2–3: палитра и переменные ────────────────────────────────────────────────────────────
+
+
+def test_палитра_из_ТЗ_лежит_в_слое_и_посторонних_цветов_в_нём_нет() -> None:
+    """Множество цветов слоя равно множеству цветов нормативной таблицы §9.2.
+
+    Обе половины нужны: «в ТЗ есть, а в слое нет» означает страницу без цвета по нормативу,
+    «в слое есть, а в ТЗ нет» — цвет, появившийся по месту и не прошедший приёмку.
+    """
+    palette = _tz_palette()
+    declared = {value for value in _token_definitions().values() if _HEX_RE.fullmatch(value)}
+    in_code = {f"#{value.upper()}" for value in re.findall(r"#([0-9a-fA-F]{6})\b", _css_code())}
+    assert in_code == declared, "цвет может стоять только в определениях токенов"
+    assert (
+        declared == palette
+    ), f"в слое нет: {sorted(palette - declared)}; посторонние цвета: {sorted(declared - palette)}"
+
+
+def test_каждый_используемый_токен_определён_а_неиспользованные_только_тёмные() -> None:
+    """Неопределённая переменная — это молча неокрашенный элемент.
+
+    Исключение из «используется» ровно одно и оно названо: четыре токена тёмной палитры, объявленные
+    по `REQ-web-01` («палитра целиком в одном файле»), но не применяемые, пока не включена тёмная
+    схема (`ADR-044` п. 5). Комментарий файла обязан объяснять причину — иначе следующий читатель
+    «починит» переменные, не читая решения.
+    """
+    code = _css_code()
+    defined = set(_token_definitions())
+    used = set(_TOKEN_USE_RE.findall(code))
+    assert used <= defined, f"используются необъявленные токены: {sorted(used - defined)}"
+    unused = defined - used
+    assert unused == set(DARK_TOKENS), (
+        f"мёртвые токены вне тёмной палитры: {sorted(unused - DARK_TOKENS)}; "
+        f"тёмные токены должны быть необъявленными: {sorted(DARK_TOKENS - unused)}"
+    )
+    assert not (used & DARK_TOKENS), "тёмная палитра не должна применяться, пока она не включена"
+    assert "color-scheme: light" in code, "светлая схема обязана быть заявлена явно"
+    assert (
+        "тёмн" in _css_comments()
+    ), "комментарий файла обязан объяснять, почему тёмные токены не применяются"
+
+
+# ─── п. 2: запрет инлайн-стилей и hex-цветов в шаблонах (grep-проверка `REQ-web-01`) ─────────
+
+
+def test_шаблоны_без_инлайн_стилей_цветов_и_внешних_адресов() -> None:
+    """Та самая grep-проверка из `REQ-web-01`: ни стиля в разметке, ни цвета, ни чужого источника.
+
+    `style=` отсекает и политика ответа (§8.3 `style-src 'self'` без `'unsafe-inline'`), но политика
+    не объясняет, *почему* разметка так написана, и не ловит hex-цвет: он был бы валиден по CSP и
+    при этом не находился бы правкой палитры. Внешний адрес запрещён и слоем, и `font-src 'self'`:
+    консоль самохостится (`ADR-019`). Исключение одно и оно закрыто: модули QR-кода
+    привязки (`fill="#fff"`/`fill="#000"`) — машинный носитель, который сканер читает
+    только тёмным по светлому; числа и атрибуты перечислены в пробе ниже.
+    """
+    offenders: list[str] = []
+    qr_fills = 0
+    for name in _template_names():
+        code = _template_code(name)
+        # Встроенная графика (QR привязки) проверяется отдельно и по своим правилам: запрет
+        # ниже относится к разметке страницы, чьи цвета обязаны быть из слоя (`ADR-044` п. 2).
+        graphics = _svg_blocks(code)
+        page = _SVG_RE.sub("", code)
+        if re.search(r"\bstyle\s*=", page):
+            offenders.append(f"{name}: атрибут `style`")
+        if re.search(r"#[0-9a-fA-F]{3,8}\b", page):
+            offenders.append(f"{name}: hex-цвет в разметке страницы")
+        if re.search(r"\b(rgb|rgba|hsl|hsla|hwb|color)\s*\(", page):
+            offenders.append(f"{name}: функция цвета в разметке")
+        if re.search(r"https?://", page):
+            offenders.append(f"{name}: внешний адрес (консоль самохостится)")
+        for block in graphics:
+            for attribute, value in re.findall(r"\b(fill|stroke)\s*=\s*\"([^\"]*)\"", block):
+                if attribute != "fill" or value not in _QR_ALLOWED_FILLS:
+                    offenders.append(f'{name}: {attribute}="{value}" в блоке графики')
+                else:
+                    qr_fills += 1
+    assert not offenders, "нарушения запретов `REQ-web-01`: " + "; ".join(offenders)
+    assert qr_fills == _QR_FILL_LIMIT, (
+        f"исключение QR покрывает ровно {_QR_FILL_LIMIT} значения `fill` "
+        f"({sorted(_QR_ALLOWED_FILLS)}); найдено {qr_fills}. Расширение исключения — правка "
+        "контракта и `ADR-044` п. 2, а не ещё один цвет по месту"
+    )
+
+
+def test_классы_шаблонов_описаны_в_слое() -> None:
+    """Неокрашенный хук неотличим от недоделки и не находится правкой палитры.
+
+    Динамические значения (`class="{{ state_class }}"`) из этого перечня исключены: их имена
+    проверяет проба про закрытое отображение классов, а не поиск по слою.
+    """
+    defined = _selector_classes()
+    dynamic: list[str] = []
+    missing: list[str] = []
+    for name in _template_names():
+        for attribute in _CLASS_ATTR_RE.findall(_template_code(name)):
+            if "{" in attribute:
+                assert _FULL_VARIABLE_ATTR_RE.fullmatch(attribute.strip()), (
+                    f"{name}: атрибут `class` обязан быть либо статичным, либо одним значением "
+                    f"из закрытого отображения, а не «{attribute}» — имя класса не складывается "
+                    "из данных страницы (`ADR-044` п. 3)"
+                )
+                dynamic.append(f"{name}:{attribute.strip()}")
+                continue
+            for css_class in attribute.split():
+                if css_class not in defined:
+                    missing.append(f"{name}: .{css_class}")
+    assert dynamic, "хотя бы один класс обязан выбираться кодом — иначе проба про отображение пуста"
+    assert not missing, "классы шаблонов без правила в слое: " + ", ".join(missing)
+
+
+def test_классы_состояний_выбирает_код_из_закрытого_отображения() -> None:
+    """Отображение «состояние → класс» закрыто, синхронно с метками и описано в слое.
+
+    Ключи обязаны совпасть с `STATE_LABELS`: правка состояний домена (§4.1) не должна дойти только
+    до половины (слова есть, цвета нет — или наоборот). Значения обязаны иметь правило в слое, а
+    имя значения — называть состояние, а не цвет: цвет назначает слой, и правка палитры не
+    разъезжается по разметке. Класс для значения вне набора тоже обязан быть описан: страница не
+    имеет права оставлять сломанные данные без оформления (§9.4).
+    """
+    assert set(STATE_CSS_CLASSES) == set(STATE_LABELS), (
+        f"метки без класса: {sorted(set(STATE_LABELS) - set(STATE_CSS_CLASSES))}; "
+        f"класс без метки: {sorted(set(STATE_CSS_CLASSES) - set(STATE_LABELS))}"
+    )
+    defined = _selector_classes()
+    absent = sorted(
+        value
+        for value in set(STATE_CSS_CLASSES.values()) | {STATE_CSS_UNKNOWN}
+        if value not in defined
+    )
+    assert not absent, f"классов состояний без правила в слое: {absent}"
+
+    colored = sorted(
+        value
+        for value in set(STATE_CSS_CLASSES.values()) | {STATE_CSS_UNKNOWN}
+        if any(word in value for word in COLOR_WORDS_IN_CLASS)
+    )
+    assert not colored, f"имена классов называют цвет, а не состояние: {colored}"
+
+    profile_source = _PROFILE_PY.read_text(encoding="utf-8")
+    assert "state_css_class(" in profile_source, "страница обязана брать класс из отображения"
+    for name in _template_names():
+        assert "state-" not in _template_code(
+            name
+        ), f"{name}: класс состояния не должен упоминаться в разметке — его выбирает код"
+
+    assert set(ROLE_LABELS) == set(ROLES), "подпись роли вне набора ролей (§1.1, `ADR-016` п. 4)"
+
+
+def test_слой_без_теней_градиентов_скруглений_больше_4px_и_без_important() -> None:
+    """Форма слоя из §9.2: тонкие разделители, скругление ≤4px, без теней и градиентов.
+
+    `!important` разрешён ровно в одном месте — в блоке `prefers-reduced-motion` (§9.2
+    «без анимаций»): без него селектор `*` не перебивает переход, который заведёт
+    следующий срез. В остальном слое он запрещён: он отключает каскад, и следующий
+    раздел не переопределит правило без удвоения специфичности.
+    не удвоив специфичность. Внешние адреса запрещены (`url(`, `@import`): консоль самохостится, и
+    `img-src`/`font-src` из CSP (§8.3) чужой источник не пустит — запрет в слое экономит попытку.
+    Эмодзи и декоративные пиктограммы запрещены тем же аспектом §9.2; иконки, если они появятся,
+    обязан принести отдельный срез (монохром, 16px, только действия).
+    """
+    code = _css_code()
+    for forbidden in ("box-shadow", "text-shadow", "gradient", "url(", "@import", "http"):
+        assert forbidden not in code, f"в слое запрещено: {forbidden}"
+
+    motion = _motion_block(code)
+    assert motion, "слой обязан держать блок `prefers-reduced-motion` (§9.2 «без анимаций»)"
+    assert "!important" in motion, "в блоке `prefers-reduced-motion` ожидание `!important`"
+    assert "!important" not in code.replace(
+        motion, "", 1
+    ), "`!important` разрешён только в блоке `prefers-reduced-motion`"
+
+    for value in _RADIUS_DECL_RE.findall(code):
+        for token in value.split():
+            if token.startswith("var("):
+                continue
+            found = _PX_RE.fullmatch(token)
+            assert found, f"скругление обязано быть токеном или px ≤ {MAX_RADIUS_PX:g}: {value!r}"
+            assert float(found.group(1)) <= MAX_RADIUS_PX, f"скругление больше норматива: {value!r}"
+
+    for name, value in _token_definitions().items():
+        if "radius" in name:
+            sizes = _PX_RE.findall(value)
+            assert sizes, f"токен скругления {name} обязан быть значением в px"
+            assert all(float(px) <= MAX_RADIUS_PX for px in sizes), f"{name} = {value}"
+
+    iconic = sorted(
+        {char for char in code if any(lo <= ord(char) <= hi for lo, hi in _ICONIC_RANGES)}
+    )
+    assert not iconic, f"эмодзи и декоративные пиктограммы в слое запрещены: {iconic}"
+
+
+# ─── п. 5, 8: контраст ───────────────────────────────────────────────────────────────────────
+
+
+def test_контраст_текстовых_пар_светлой_схемы_не_ниже_порога_ТЗ() -> None:
+    """`AC-web-01` (§9.2 «контраст ≥4.5:1 для текста»): проверяется числами, а не глазами.
+
+    Автоматической проверки в браузере (`axe-core` в e2e) в репозитории ещё нет — тестовых
+    браузеров нет, это остаток `T-111`. Пока слой один, считать отношения прямо по токенам
+    достаточно: браузер добавит к этому каскад и шрифты, и живая проверка понадобится вместе с
+    e2e-слоем.
+    """
+    for foreground, background, ratio in _pair_ratios(LIGHT_TEXT_PAIRS):
+        assert ratio >= AA_TEXT, f"{foreground} на {background}: {ratio:.2f} < {AA_TEXT}"
+    for foreground, background, ratio in _pair_ratios(LIGHT_NON_TEXT_PAIRS):
+        assert ratio >= AA_NON_TEXT, f"{foreground} на {background}: {ratio:.2f} < {AA_NON_TEXT}"
+
+
+def test_тёмная_схема_не_включена_потому_что_её_пары_не_проходят_AA() -> None:
+    """Проба-предупредитель (`ADR-044` п. 5): тёмная палитра `§9.2` на своих поверхностях не AA.
+
+    Она краснеет **двумя** способами: если тёмную схему включат, не починив значения (нарушение
+    §9.2 и `AC-web-01`), и если значения починят, не переоформив решение (тогда включение требует
+    правки `ADR-044` и ответа заказчика из `docs/HANDOFF.md §4`). Оба исхода — правка контракта, а
+    не «тихая» правка слоя.
+
+    Числа замера сверяются с текстом ADR: документ обязан оставаться источником фактических
+    отношений, а не пересказом.
+    """
+    code = _css_code()
+    assert (
+        "prefers-color-scheme" not in code
+    ), "переключение темы — решение заказчика (`ADR-044` п. 5)"
+
+    failing = [
+        (foreground, background, ratio)
+        for foreground, background, ratio in _pair_ratios(DARK_TEXT_PAIRS)
+        if ratio < AA_TEXT
+    ]
+    assert failing, (
+        "пары тёмной палитры прошли AA: значит либо включена тёмная схема, либо значения "
+        "изменены — и то и другое требует правки ADR-044 и ответа заказчика (HANDOFF §4)"
+    )
+    adr_text = _ADR_044.read_text(encoding="utf-8")
+    assert "HANDOFF.md §4" in adr_text, "позиция заказчику обязана быть названа в ADR"
+    measured = {f"{ratio:.2f}" for _f, _b, ratio in failing}
+    named = {value for value in re.findall(r"\b[01]\.\d{2}\b", adr_text) if value in measured}
+    assert (
+        len(named) >= 2
+    ), f"ADR обязан содержать числа замера тёмных пар; найдено: {sorted(named)}"
+
+
+# ─── п. 2: политика ответа подтверждает запрет ───────────────────────────────────────────────
+
+
+def test_политика_процесса_и_Caddyfile_не_позволяют_инлайн_стили() -> None:
+    """`style-src 'self'` без `'unsafe-inline'` — в обоих местах, где он наклеивается (§8.3).
+
+    Процесс отдаёт заголовки сам, Caddy — дублирующим слоем; политика обязана быть одинаковой
+    (иначе «одинаковые байты» из комментария `headers.py` расходятся, а различие виден только на
+    площадке). Ослабление политики `'unsafe-inline'` — это не «починка вёрстки», а снятие
+    единственного механизма, который мешает цвету появиться в разметке.
+    """
+    csp = CSP_POLICY
+    assert "style-src 'self'" in csp
+    assert "unsafe-inline" not in csp, "инлайн-стили обязывает запрещать `REQ-web-01`, а не CSP"
+    caddy = _caddy_code()
+    assert "style-src 'self'" in caddy
+    assert "unsafe-inline" not in caddy, "`Caddyfile` обязан совпадать с политикой процесса"
+
+
+def test_ТЗ_требует_один_файл_переменных_и_grep_тест() -> None:
+    """Требование держится цитатой из ТЗ, а не пересказом (`REQ-web-01`, `ADR-044` п. 2).
+
+    Если правка ТЗ изменит формулировку, проба покраснеет и попросит перечитать норматив, а не
+    «привыкнуть» к текущему прочтению.
+    """
+    tz_lines = _TZ_UI.read_text(encoding="utf-8").splitlines()
+    starts = [index for index, line in enumerate(tz_lines) if "REQ-web-01" in line]
+    assert len(starts) == 1, f"требование `REQ-web-01` встречается не один раз: {starts}"
+    paragraph: list[str] = []
+    for line in tz_lines[starts[0] :]:
+        if not line.strip():
+            break
+        paragraph.append(line.strip())
+    requirement = " ".join(paragraph)
+
+    assert "одним файлом CSS-переменных" in requirement
+    assert "hex-цвета" in requirement
+    assert "inline-стили" in requirement
+    assert "grep-тест" in requirement
+
+    adr_text = _ADR_044.read_text(encoding="utf-8")
+    assert "static/tbot.css" in adr_text, "ADR обязан называть фактический путь слоя"

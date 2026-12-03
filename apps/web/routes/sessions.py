@@ -68,6 +68,7 @@ from apps.web.security.sessions import (
     LOCKED_PATH,
     LOGIN_PATH,
     LOGOUT_PATH,
+    PROFILE_PATH,
     REASON_QUERY,
     SECURITY_PATH,
     SESSION_EXPIRED_PATH,
@@ -83,7 +84,8 @@ from apps.web.security.sessions import (
     require_full_session,
 )
 from apps.web.store import Store
-from packages.common.clock import to_msk, utc_now
+from apps.web.ui_labels import human_moment
+from packages.common.clock import utc_now
 from packages.identity.authorization import (
     CONSOLE_TIER,
     owner_matches,
@@ -378,16 +380,6 @@ class SessionRow:
 LAST_ACTIVITY_UNRECORDED: Final = "не сохранилась (отметка перезаписана отзывом)"
 
 
-def _human_moment(moment: datetime) -> str:
-    """Мгновение для человека: `ДД.ММ.ГГГГ ЧЧ:ММ` и подпись часового пояса (§9.1).
-
-    Подпись обязательна: `docs/HANDOFF.md` фиксирует, что часы площадки — UTC, а §9.1 требует
-    времени по Москве с явной подписью. Момент, показанный без подписи, читается как местный и
-    расходится с журналом, который ведёт площадка.
-    """
-    return f"{to_msk(moment):%d.%m.%Y %H:%M} МСК"
-
-
 def _to_row(descriptor: SessionDescriptor) -> SessionRow:
     """Описание сессии из доменного слоя → строка списка.
 
@@ -407,13 +399,13 @@ def _to_row(descriptor: SessionDescriptor) -> SessionRow:
     return SessionRow(
         device=descriptor.user_agent or UNKNOWN_DEVICE_LABEL,
         address=str(descriptor.ip) if descriptor.ip is not None else UNKNOWN_ADDRESS_LABEL,
-        started=_human_moment(descriptor.created_at),
+        started=human_moment(descriptor.created_at),
         last_seen=(
-            _human_moment(descriptor.last_activity_at)
+            human_moment(descriptor.last_activity_at)
             if descriptor.last_activity_at is not None
             else LAST_ACTIVITY_UNRECORDED
         ),
-        expires_at=_human_moment(descriptor.expires_at),
+        expires_at=human_moment(descriptor.expires_at),
         is_current=descriptor.is_current,
         revoke_url=f"{SESSIONS_PATH}/{descriptor.id}/revoke",
     )
@@ -484,6 +476,7 @@ def _render_sessions(
         "sessions_url": SESSIONS_PATH,
         "revoke_all_url": SESSIONS_REVOKE_ALL_PATH,
         "security_url": SECURITY_PATH,
+        "profile_url": PROFILE_PATH,
         "confirm_all": confirm_all,
         "warning": REVOKE_ALL_WARNING if confirm_all else "",
     } | csrf_context(principal)

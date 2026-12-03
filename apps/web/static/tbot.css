@@ -1,0 +1,479 @@
+/*
+  tbot.css — дизайн-токены и базовый CSS-слой веб-консоли (`TZ` §9.2, `REQ-web-01`, `T-111`).
+
+  Почему значения собраны одним файлом CSS-переменных, а не размазаны по шаблонам:
+  §9.2 держит норматив палитры, типографики и плотности, и он обязан переживать правку
+  любой страницы. Как только цвет появляется в разметке, он перестаёт быть элементом
+  дизайн-системы: правка палитры перестаёт находить все места, а проверка контраста
+  (§9.2 «контраст ≥4.5:1», `AC-web-01`) становится недостижимой — проверять придётся
+  каждую страницу отдельно. Поэтому в шаблонах запрещены и произвольные hex-цвета, и
+  инлайн-стили; запрет держит grep-контракт
+  `tests/contract/test_web_design_tokens_contract.py`, а не устная договорённость.
+
+  Инлайн-стили отсекает и сама политика ответа: `style-src 'self'` без `'unsafe-inline'`
+  (`apps/web/security/headers.py`, те же байты, что в `deploy/caddy/Caddyfile`, `TZ` §8.3).
+  То есть контракт опирается на фактическую политику, а не на пожелание: разметка со
+  стилевым атрибутом не просто «некрасива», браузер её всё равно не применит.
+
+  Где файл и как он попадает в браузер. Раздача — точка монтирования `/static` в
+  фабрике приложения (`apps/web/main.py`: `STATIC_MOUNT_PATH`, `STYLESHEET_FILE`,
+  `STYLESHEET_URL`); адрес подставляется в `apps/web/templates/base.html` глобальной
+  переменной шаблонизатора, поэтому литерала адреса в разметке нет и периметр не нужно
+  перенастраивать (Caddy проксирует всё, кроме `/metrics`, — `deploy/caddy/Caddyfile`).
+  `TZ` §9.2 называет слой `web/static/tbot.css`; в раскладке репозитория процесс `web`
+  живёт в `apps/web` и `deploy/Dockerfile` копирует `apps` в образ целиком, поэтому файл
+  лежит здесь, а в образе — в `/srv/tbot/apps/web/static`. Разбор — `ADR-044` п. 1.
+
+  Чего здесь сознательно нет (границы среза `R1`, `ADR-044` п. 6 — это незакрытые половинки,
+  а не «сделано и не нужно»):
+
+  * `@font-face` и файлов IBM Plex Sans / IBM Plex Mono: бинарные ассеты самохостинга и их
+    лицензия — отдельный срез. Стек объявлен токенами, и без файлов браузер берёт системный
+    эквивалент; `font-src 'self'` из CSP (§8.3) внешнего источника не пустит в любом случае.
+  * переключения на тёмную тему. Значения тёмной палитры `§9.2` объявлены теми же именами
+    (токены с суффиксом `-dark`), но применяются пока только светлые: акцент и семантические
+    цвета `§9.2` на тёмных поверхностях не проходят WCAG AA для текста (замеры — `ADR-044`
+    п. 5), а подбирать «свои» значения палитры агент не вправе. Тёмная тема включается после
+    решения заказчика — позиция в `docs/HANDOFF.md §4`.
+  * слоёв HTMX/Alpine и блоков `aria-live="polite"` (§9.1, §9.2): обновляемых блоков в
+    консоли ещё нет, вымышленного live-региона здесь тоже нет.
+  * печатных стилей отчётов (`@media print`, §9.1): страница отчётов (§9.3 п. 20) не
+    построена, печатать пока нечего.
+  * классов страниц торгового раздела (§9.3 пп. 12–22) и классов семантики P&L в таблицах:
+    их заводит тот срез, который рисует эти таблицы. Цветовые классы семантики объявлены
+    ниже, потому что семантика — часть палитры `§9.2`, а не конкретной страницы.
+
+  Плотность и форма по `§9.2`: тонкие разделители, скругление не больше 4px, без теней,
+  без градиентов, без декоративных иконок и эмодзи. Это держится и текстом этого комментария,
+  и проверкой: контракт читает файл и отказывает на `box-shadow`, градиентах и значениях
+  `border-radius` больше 4px, а также на любом внешнем адресе в CSS (без CDN, §9.1).
+*/
+
+:root {
+  /* ── палитра §9.2: светлая тема (значения нормативные, сверяются контрактом) ── */
+  --tbot-bg: #F4F6F8;
+  --tbot-surface: #FFFFFF;
+  --tbot-text: #14202B;
+  --tbot-line: #D5DAE0;
+  --tbot-accent: #26456A;
+
+  /* ── семантика §9.2. Смысл не должен зависеть от цвета: рядом с цветом всегда стоит
+     текстовый маркер («+»/«−») и слово, их ставит разметка страниц P&L, а не этот файл ── */
+  --tbot-profit: #1F6B4A;
+  --tbot-loss: #9E2B2B;
+  --tbot-warning: #8A6D1F;
+  --tbot-neutral: #5B6672;
+
+  /* ── палитра §9.2: тёмная тема. Имена те же, суффикс `-dark`; переключение не включено
+     (см. шапку файла и `ADR-044` п. 5). Объявлены, чтобы REQ-web-01 оставался правдой:
+     палитра целиком лежит в одном файле, и следующий срез меняет токены, а не разметку ── */
+  --tbot-bg-dark: #10161D;
+  --tbot-surface-dark: #18212B;
+  --tbot-text-dark: #E6EAF0;
+  --tbot-line-dark: #2A3644;
+
+  /* ── типографика §9.2: IBM Plex Sans (или Inter) для интерфейса, IBM Plex Mono для
+     чисел, кодов и идентификаторов; файлов шрифтов нет — стек держит системный эквивалент ── */
+  --tbot-font-ui: "IBM Plex Sans", "Inter", system-ui, sans-serif;
+  --tbot-font-mono: "IBM Plex Mono", ui-monospace, monospace;
+  --tbot-size-body: 14px;
+  --tbot-size-small: 12px;
+  --tbot-size-heading: 20px;
+  --tbot-line-height: 1.45;
+
+  /* ── композиция §9.2: плотные таблицы, тонкие разделители, скругление ≤4px, без теней ── */
+  --tbot-space-none: 0;
+  --tbot-space-xs: 2px;
+  --tbot-space-sm: 4px;
+  --tbot-space-md: 8px;
+  --tbot-space-lg: 12px;
+  --tbot-space-xl: 16px;
+  --tbot-space-2xl: 24px;
+  --tbot-radius: 3px;
+  --tbot-border-width: 1px;
+  --tbot-focus-width: 2px;
+  --tbot-cell-padding-x: 8px;
+  --tbot-cell-padding-y: 6px;
+
+  /* ── доступность §9.2 (WCAG 2.1 AA): фокус виден, цель касания ≥40×40 на мобильных,
+     содержимое шире измеренного на 1280+ не растягивается ── */
+  --tbot-target: 40px;
+  --tbot-content-max: 76rem;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  /* Тёмная тема не включена (шапка файла), поэтому схемой остаётся светлая: иначе
+     штатные элементы формы получат тёмную отрисовку поверх светлой палитры токенов. */
+  color-scheme: light;
+}
+
+body {
+  margin: var(--tbot-space-none);
+  background: var(--tbot-bg);
+  color: var(--tbot-text);
+  font-family: var(--tbot-font-ui);
+  font-size: var(--tbot-size-body);
+  line-height: var(--tbot-line-height);
+}
+
+/* Skip-link (§9.2 «skip-link»): ссылка обязана быть в порядке обхода с клавиатуры и стать
+   видимой при фокусе, иначе человек с клавиатуры не перепрыснет через шапку. */
+.skip-link {
+  display: inline-block;
+  padding: var(--tbot-space-sm) var(--tbot-space-md);
+  background: var(--tbot-surface);
+  border: var(--tbot-border-width) solid var(--tbot-accent);
+  border-radius: var(--tbot-radius);
+  position: absolute;
+  left: var(--tbot-space-md);
+  top: calc(var(--tbot-space-2xl) * -1);
+}
+
+.skip-link:focus-visible {
+  top: var(--tbot-space-md);
+}
+
+/* `focus-visible` (§9.2 «focus-visible обязательен»): без него обход с клавиатуры (§9.5 п. 3)
+   невидим, а мышь не должна рисовать рамку вокруг каждого нажатия. */
+:focus-visible {
+  outline: var(--tbot-focus-width) solid var(--tbot-accent);
+  outline-offset: var(--tbot-space-xs);
+}
+
+.page-header,
+.page-main {
+  max-width: var(--tbot-content-max);
+  margin-inline: auto;
+  padding-inline: var(--tbot-space-xl);
+}
+
+.page-header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--tbot-space-lg);
+  align-items: baseline;
+  padding-block: var(--tbot-space-lg);
+  border-bottom: var(--tbot-border-width) solid var(--tbot-line);
+}
+
+.page-main {
+  padding-block: var(--tbot-space-xl);
+}
+
+.product-name {
+  font-family: var(--tbot-font-mono);
+  font-size: var(--tbot-size-small);
+  color: var(--tbot-neutral);
+}
+
+h1 {
+  margin-block: 0 var(--tbot-space-lg);
+  font-size: var(--tbot-size-heading);
+  line-height: 1.2;
+}
+
+h2 {
+  margin-block: var(--tbot-space-xl) var(--tbot-space-md);
+  font-size: var(--tbot-size-body);
+}
+
+p {
+  margin-block: 0 var(--tbot-space-md);
+}
+
+/* Ссылки §9.2: тот же акцент, без подчёркивания до наведения/фокуса. Подчёркивание при
+   фокусе нужно и клавиатуре: цвет один и тот же, различие даёт оформление. */
+a {
+  color: var(--tbot-accent);
+  text-decoration: none;
+}
+
+a:hover,
+a:focus-visible {
+  text-decoration: underline;
+}
+
+/* Таблицы §9.2: плотные, с тонкими разделителями, без «карточек с тенями».
+   `tabular-nums` здесь, а не в отдельном классе: числовые колонки — содержимое таблиц
+   консоли, и разряды обязаны выравниваться по запятой во всех колонках сразу (§9.5 п. 7). */
+table {
+  width: 100%;
+  margin-block-end: var(--tbot-space-lg);
+  border-collapse: collapse;
+  background: var(--tbot-surface);
+  font-variant-numeric: tabular-nums;
+}
+
+caption {
+  caption-side: top;
+  padding-block: var(--tbot-space-sm);
+  text-align: start;
+  font-size: var(--tbot-size-small);
+  color: var(--tbot-neutral);
+}
+
+th,
+td {
+  padding: var(--tbot-cell-padding-y) var(--tbot-cell-padding-x);
+  border-block-end: var(--tbot-border-width) solid var(--tbot-line);
+  text-align: start;
+  vertical-align: top;
+}
+
+thead th {
+  font-weight: 600;
+}
+
+th[scope="row"] {
+  font-weight: 600;
+}
+
+/* Формы. Подпись поля обязана быть видимой всегда (§9.2: «подписи форм всегда видимы,
+   а не placeholder вместо label»): поле без подписи недоступно после ввода значения. */
+label {
+  display: block;
+  margin-block-end: var(--tbot-space-xs);
+  font-size: var(--tbot-size-small);
+  color: var(--tbot-neutral);
+}
+
+input,
+select,
+textarea,
+button {
+  font: inherit;
+  color: inherit;
+}
+
+input,
+select,
+textarea {
+  display: block;
+  max-width: 26rem;
+  padding: var(--tbot-space-sm) var(--tbot-space-md);
+  background: var(--tbot-surface);
+  border: var(--tbot-border-width) solid var(--tbot-line);
+  border-radius: var(--tbot-radius);
+}
+
+button {
+  padding: var(--tbot-space-sm) var(--tbot-space-lg);
+  background: var(--tbot-surface);
+  border: var(--tbot-border-width) solid var(--tbot-line);
+  border-radius: var(--tbot-radius);
+  cursor: pointer;
+}
+
+button:hover {
+  border-color: var(--tbot-accent);
+}
+
+/* Отказное состояние: левая граница семантическим цветом плюс текст `role=alert`, который
+   ставит разметка. Цвет один ничего не сообщает (§9.2 «смысл не зависит от цвета»), а
+   `role=alert` нужен ещё и скринридеру. */
+[role="alert"] {
+  margin-block-end: var(--tbot-space-lg);
+  padding: var(--tbot-space-sm) var(--tbot-space-md);
+  background: var(--tbot-surface);
+  border-inline-start: var(--tbot-focus-width) solid var(--tbot-loss);
+}
+
+.note,
+.empty-state {
+  color: var(--tbot-neutral);
+}
+
+.links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--tbot-space-md);
+}
+
+/* Цветовые классы семантики §9.2. Классы не несут смысл в одиночку: разметка страниц P&L
+   обязана добавить знак «+»/«−» и слово, иначе §9.5 п. 8 (скриншот в оттенках серого)
+   проваливается. */
+.profit {
+  color: var(--tbot-profit);
+}
+
+.loss {
+  color: var(--tbot-loss);
+}
+
+.warning {
+  color: var(--tbot-warning);
+}
+
+.neutral {
+  color: var(--tbot-neutral);
+}
+
+code {
+  font-family: var(--tbot-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Числовые колонки вне таблиц (идентификаторы, коды, суммы в подписях). */
+.num {
+  font-family: var(--tbot-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Адаптивность §9.2: desktop-first, корректно на 768 и на 390; таблицы сжимаются, а не
+   уходят в горизонтальный скролл всего экрана. Цель касания ≥40×40 — только на узких
+   экранах: на 1280+ плотная композиция важнее, и §9.2 требует её именно там. */
+@media (max-width: 768px) {
+  a.button,
+  a,
+  button,
+  input,
+  select {
+    min-block-size: var(--tbot-target);
+    min-inline-size: var(--tbot-target);
+  }
+
+  a {
+    display: inline-block;
+  }
+
+  input,
+  select {
+    max-width: 100%;
+  }
+}
+
+@media (max-width: 390px) {
+  table,
+  th,
+  td {
+    font-size: var(--tbot-size-small);
+  }
+
+  th[scope="row"] {
+    width: 40%;
+  }
+}
+
+/* `prefers-reduced-motion` §9.2: без анимаций. `!important` здесь обязателен: селектор `*`
+   не перебивает класс страницы, который заведёт переход, — а требование «без анимаций»
+   относится к любой анимации, кто бы её ни объявил. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0s !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0s !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ─── подписи состояний и статусов: сигнатурная пара (§9.2) ──────────────────────────────────
+   §9.2 требует «статусы — цветовая пара», а §9.5 п. 8 проверяет, что смысл читается в оттенках
+   серого. Поэтому метка состояния получает не только цвет, но и форму (рамку), а разметка
+   обязана добавить слово: цвет сам по себе ничего не сообщает.
+
+   Имя класса называет **состояние**, а не цвет: цвет состоянию назначает этот файл, и правка
+   палитры не трогает страницы. Класс выбирает код по закрытому отображению
+   `apps/web/ui_labels.STATE_CSS_CLASSES` — из значения, пришедшего из базы, имя класса не
+   складывается (иначе содержимое колонки попало бы в разметку стилей). Неизвестное значение
+   получает класс `state-unknown`: его цвет нейтральный, а метка слова печатается как есть —
+   сломанные данные должны быть видны, а не закрашены домыслом. Совпадение ключей отображения
+   и текстовых меток `STATE_LABELS` и наличие правила для каждого класса проверяет контракт
+   `tests/contract/test_web_design_tokens_contract.py`. */
+.state-active,
+.state-invited,
+.state-awaiting-approval,
+.state-suspended,
+.state-archived,
+.state-unknown {
+  border: var(--tbot-border-width) solid currentColor;
+  border-radius: var(--tbot-radius);
+  padding: 0 var(--tbot-space-sm);
+  white-space: nowrap;
+}
+
+.state-active {
+  color: var(--tbot-profit);
+}
+
+.state-awaiting-approval,
+.state-suspended {
+  color: var(--tbot-warning);
+}
+
+.state-invited,
+.state-archived,
+.state-unknown {
+  color: var(--tbot-neutral);
+}
+
+/* ─── хуки разметки страниц (§9.1: подписи и группы, не «шаблонизатор») ──────────────────────
+   Каждый класс ниже — хук, а не способ покрасить конкретный элемент: правила берут значения из
+   переменных и не содержат ни литералов цвета, ни `!important`, ни размеров вне токенов. Класс,
+   который шаблон использует, а здесь не описан, — красная проба того же контракта:
+   неокрашенный хук выглядит как недоделка, и правка палитры его не найдёт. */
+
+/* Действие, оформленное ссылкой (`<a class="button">`): ссылка и элемент `button` обязаны
+   выглядеть одинаково, иначе «кнопка» зависит от тега, а не от намерения. Переход разделов
+   (§9.3 п. 4–5) — именно ссылки: они не портят состояние формы. */
+.button {
+  display: inline-block;
+  padding: var(--tbot-space-sm) var(--tbot-space-lg);
+  background: var(--tbot-surface);
+  border: var(--tbot-border-width) solid var(--tbot-line);
+  border-radius: var(--tbot-radius);
+}
+
+/* Подчёркивание ссылки-кнопки превращает действие в текст: общий стиль ссылок §9.2
+   («подчёркивание при наведении») переопределяется точечно, а не отменой правила ссылок —
+   у обычных ссылок подчёркивание остаётся. Рамка фокуса при этом общая (`:focus-visible`). */
+a.button:hover,
+a.button:focus-visible {
+  text-decoration: none;
+}
+
+/* Вариант кнопки, не перетягивающий внимание (§9.2 «приоритетное действие — одно»): акцентная
+   заливка остаётся за основным действием, второстепенное — рамка и акцентный цвет текста. */
+.button-secondary {
+  background: var(--tbot-surface);
+  color: var(--tbot-accent);
+  border: var(--tbot-border-width) solid var(--tbot-accent);
+}
+
+/* Список переходов раздела: строки с подписью, а не плотный ряд ссылок (§9.1). */
+.page-links {
+  display: grid;
+  gap: var(--tbot-space-sm);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* Заголовок раздела страницы: отступ сверху держит плотность из токенов, а не «красивое число». */
+.section-title {
+  margin-block-start: var(--tbot-space-xl);
+}
+
+/* Абзац, объясняющий состояние страницы (§9.4 «состояние объясняется, а не показывается»), и
+   подпись под переходом, которая не дублирует подсказку (§9.1 «подсказки короткие»): меньше
+   кегль, приглушённый цвет — оба из переменных. Имя хука — `page-note`, а не `state-*`: префикс
+   `state-` в слое держат только классы сигнатурных пар, имя которых выбирает код. */
+.page-note,
+.field-hint {
+  color: var(--tbot-neutral);
+  font-size: var(--tbot-size-small);
+  margin-block-start: var(--tbot-space-sm);
+}
+
+/* Таблица данных страницы состояния: занимает всю ширину контейнера, чтобы числовая колонка не
+   «плясала» от длины подписи (§9.1 «один макет для таблиц»). */
+.data-table {
+  inline-size: 100%;
+}

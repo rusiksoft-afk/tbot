@@ -11,6 +11,13 @@
 * вывод в HTML — Jinja2 с явным `autoescape=True` и `StrictUndefined` (TZ §8.3: «autoescape=true
   везде»). Значение ставится явно, а не «как получится у шаблонизатора по умолчанию», потому что
   у Jinja2 по умолчанию экранирование **выключено**;
+* оформление консоли — один CSS-слой дизайн-токенов (`TZ` §9.2, `REQ-web-01`, `T-111` срез `R1`,
+  `ADR-044`): файл лежит в `apps/web/static/`, раздаётся точкой монтирования `/static`, а адрес
+  попадает в `base.html` глобальной переменной шаблонизатора. Раздача статики — первое, что
+  появилось из слоя `web/static/`, о котором пишет `docs/tz/09-web-ui-and-design.md` §9.2: до этого
+  среза в репозитории не было ни одного CSS-файла и ни одной точки раздачи, поэтому шаблоны были
+  без оформления, а grep-проверка «в шаблонах нет произвольных цветов и инлайн-стилей» (§9.2)
+  не могла существовать;
 * политика отказов слоя входа собрана в обработчиках исключений, а не размазана по маршрутам:
   `SessionRedirect` → `302` на страницу состояния, отказ CSRF → `403` без подробностей, отказ
   допуска по роли (§1.1, срез `R6`) → `403` тем же фиксированным текстом без имён и счётчиков,
@@ -29,12 +36,13 @@ middleware самого приложения (срез `R3c`): значения 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import psycopg
 from fastapi import FastAPI, Request, Response, status
 from fastapi.responses import JSONResponse, RedirectResponse
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
+from starlette.staticfiles import StaticFiles
 from starlette.templating import Jinja2Templates
 
 from apps.web.forms import FormBodyTooLarge
@@ -87,6 +95,29 @@ _BUILD = read_build_stamp()
 #: `/srv/tbot` целиком, поэтому путь относительно `__file__` работает и в образе, и в тестах.
 TEMPLATES_SUBDIR: str = "templates"
 
+#: Каталог статики процесса — тот же принцип, что у шаблонов: рядом с кодом, а не в `configs/`, и
+#: тот же аргумент (`deploy/Dockerfile` копирует `apps` целиком). `TZ` §9.2 называет слой
+#: `web/static/tbot.css`; процесс `web` в раскладке репозитория живёт в `apps/web`, поэтому слой
+#: лежит здесь (`ADR-044` п. 1).
+STATIC_SUBDIR: Final[str] = "static"
+
+#: Точка монтирования. Литерал один: и монтирование, и адрес листа стилей строятся отсюда, иначе
+#: адрес в `base.html` разошёлся бы с реальным адресом раздачи, и страница осталась бы без
+#: оформления молча (ответ `404` на лист стилей страница не показывает).
+STATIC_MOUNT_PATH: Final[str] = "/static"
+
+#: Имя файла дизайн-токенов. Имя держит константу, потому что его проверяют контракт
+#: (`tests/contract/test_web_design_tokens_contract.py`) и шапка `docs/tz/09-web-ui-and-design.md`
+#: §9.2 — переименование должно быть решением, а не опечаткой.
+STYLESHEET_FILE: Final[str] = "tbot.css"
+
+#: Адрес листа стилей для разметки. Значение уходит в шаблоны глобальной переменной
+#: (`STYLESHEET_GLOBAL`), поэтому в разметке нет литерала адреса.
+STYLESHEET_URL: Final[str] = f"{STATIC_MOUNT_PATH}/{STYLESHEET_FILE}"
+
+#: Имя глобальной переменной шаблонизатора, которой разметка получает адрес листа стилей.
+STYLESHEET_GLOBAL: Final[str] = "stylesheet_url"
+
 
 def check_database(settings: Settings) -> CheckResult:
     """Проверка доступности PostgreSQL (только для `/readyz`)."""
@@ -122,14 +153,21 @@ def _render_templates(templates_dir: Path) -> Jinja2Templates:
     `StrictUndefined` — чтобы опечатка в имени переменной была ошибкой рендеринга, а не пустым
     местом в тексте, который читает пользователь. Требование осознанное: все контексты обязаны
     передаваться полностью, и проверка `test_web_security_contract.py` держит оба значения.
+
+    Глобальная переменная с адресом листа стилей заводится здесь, а не в контексте каждого
+    обработчика: страниц консоли много, и «не передать адрес» в таком случае выглядело бы как
+    свёрстанная без оформления страница. Значение одно на приложение, и оно обязано совпадать с
+    точкой монтирования (`STYLESHEET_URL`), поэтому и живёт рядом с ней.
     """
-    return Jinja2Templates(
+    templates = Jinja2Templates(
         env=Environment(
             loader=FileSystemLoader(templates_dir),
             autoescape=True,
             undefined=StrictUndefined,
         )
     )
+    templates.env.globals[STYLESHEET_GLOBAL] = STYLESHEET_URL
+    return templates
 
 
 def create_app(settings: Settings) -> FastAPI:
@@ -143,7 +181,13 @@ def create_app(settings: Settings) -> FastAPI:
         openapi_url=None,
     )
 
-    app.state.templates = _render_templates(Path(__file__).resolve().parent / TEMPLATES_SUBDIR)
+    app_dir = Path(__file__).resolve().parent
+    app.state.templates = _render_templates(app_dir / TEMPLATES_SUBDIR)
+    # Слой статики (`TZ` §9.2, `ADR-044`). `StaticFiles`, а не свой обработчик: у него уже есть
+    # `ETag`/`Last-Modified` и разбор `If-None-Match`, а `max_age` не ставится намеренно — лист
+    # стилей не имеет версии в имени и меняется вместе с образом, поэтому браузер обязан
+    # перепроверять его у каждого обращения, а не держать из кэша прошлую сборку.
+    app.mount(STATIC_MOUNT_PATH, StaticFiles(directory=app_dir / STATIC_SUBDIR), name="static")
     app.state.engine, app.state.session_factory = build_session_factory(settings)
     #: Стоимость Argon2id для ветки «логина нет»: держится приложением, а не глобалом, чтобы два
     #: приложения в одном процессе (например, в тестах) не делили состояние молча.

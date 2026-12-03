@@ -51,7 +51,6 @@ from apps.web.routes.sessions import (
     REVOKE_OTHER_WARNING,
     UNKNOWN_ADDRESS_LABEL,
     UNKNOWN_DEVICE_LABEL,
-    _human_moment,
 )
 from apps.web.security.csrf import CSRF_FORM_FIELD, expected_token
 from apps.web.security.sessions import (
@@ -65,6 +64,7 @@ from apps.web.security.sessions import (
     TOTP_CODE_PATH,
     Principal,
 )
+from apps.web.ui_labels import human_moment
 from packages.common.config import Settings
 from packages.identity.sessions import (
     IDLE_TIMEOUT,
@@ -396,7 +396,7 @@ def test_адрес_устройство_и_время_подписаны(client
 
     html = client.get(SESSIONS_PATH).text
     assert "198.51.100.7" in html
-    assert _human_moment(FROZEN) in html
+    assert human_moment(FROZEN) in html
     assert "МСК" in html
     assert FROZEN.isoformat() not in html, "в списке не должно быть сырых ISO-меток без подписи"
 
@@ -480,7 +480,7 @@ def test_подтверждение_называет_объект_и_после�
     assert page.status_code == 200, page.text
     assert DEVICE_OTHER in page.text
     assert "203.0.113.9" in page.text
-    assert _human_moment(FROZEN) in page.text
+    assert human_moment(FROZEN) in page.text
     assert REVOKE_OTHER_WARNING in page.text
     assert REVOKE_CURRENT_WARNING not in page.text
     assert f'action="{_revoke_url(other.id)}"' in page.text, "отзыв делает форма `POST`"

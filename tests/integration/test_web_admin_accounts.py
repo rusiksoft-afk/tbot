@@ -50,11 +50,9 @@ from apps.web.routes.admin_users import (
     NOTE_QUERY,
     REVOKE_WARNING,
     ROLE_ARCHIVED_HINT,
-    ROLE_LABELS,
     ROLE_LAST_ADMIN_HINT,
     ROLE_SELF_WARNING,
     ROLE_WARNING,
-    STATE_LABELS,
     SUSPEND_WARNING,
 )
 from apps.web.routes.invitations import (
@@ -78,6 +76,7 @@ from apps.web.security.sessions import (
     SESSIONS_PATH,
     display_reason_codes,
 )
+from apps.web.ui_labels import ROLE_LABELS, STATE_LABELS
 from packages.common.config import Settings
 from packages.identity.invitations import new_invitation
 from packages.identity.sessions import IssuedSession, create_session
