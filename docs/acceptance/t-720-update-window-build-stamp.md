@@ -40,14 +40,33 @@ digest требует обоих наборов (СТОП-лист `AGENTS.md`, 
 | предпосылки окна (`ADR-040`) | `вердикт: предпосылки окна: набор отката: прежний пин 968572b; хвост: 0 коммитов после прежнего пина, из них шагов Image: 1; план окна: 0007→0007, операций Alembic 0, откат по digest: да` |
 | состав правки пина | `git diff --name-only 753337e cfdb6e0` на клоне площадки → `deploy/tbot.prod.env` (иное содержание в коммите пина отсутствует — требование `ADR-040` п. 1) |
 | CI по пину | `CI 47106923766` — completed success по `cfdb6e0` (окно не открывается на красной голове) |
-| `secrets-setup.sh --check` | 7 файлов, вердикт `OK`, код `0` |
-| `keys_setup.py --check` | `kek.json`: версии 1, активная 1, права `0640`, владелец `0:10001`, каталог `0700` — `OK` |
+| `secrets-setup.sh --check` | 6 файлов состава названы и проверены по форме и правам (`db_password` 48 Б `640 root:tbot`, `db_url` 97 Б `640 root:tbot`, `ghcr_token` 40 Б `600 root:root`, `telegram_token` 46 Б `640 root:tbot`, `backup_key` 64 Б `640 root:systemd-journal`, `telegram_socks_pass` 24 Б `640 root:tbot`), код `0` |
+| `keys_setup.py --check` | `kek.json`: 158 Б, режим `640`, владелец `0:10001`, документ формата 1, ключей 1 (версии: 1), активная 1, длина ключа 32 байта — код `0` (права каталога `0700` подтверждает строка `kek_file` хозяйского входа) |
 | `docker compose config --quiet` | код `0` |
 | `prod_compose_check.py` | порты/egress/лимиты/`restart`/WAL-архивация/образы по digest/без локальной сборки/политика секретов — `OK` |
-| хозяйский вход гейта (`deploy_check_host.py`, до переключения) | `web/jobs/postgres/caddy running`, State `healthy`, `deploy_contour=sandbox`; `perimeter_cert EXPIRY_OK` (leaf `tbot.rusiksoft.ru`, notBefore 2026-12-15T13:50:05+00:00, notAfter 2027-03-15T13:50:04+00:00); `integrity_chain OK` (verified=47, broken=0, `verified_by=audit_verify/1`); `kek_file KEK_OK` (`/etc/tbot/keys/kek.json`, `0640`, `0:10001`, каталог `0700`; в контейнере `web` — `/run/secrets/kek_file`); `backup_copies COPIES_INCOMPLETE` (позиция, раздел 6); `carrier_growth ARCHIVE_OK` (0 %); `secret_files OK` (7 файлов, `640 root:10001`, хозяйский `ghcr_token 600`); `db_reachable OK` (`pg_stat_archiver: archive_status=normal, failed_count=0, last_archived_time=2026-12-03 11:59:42+00`) |
+| хозяйский вход гейта после переключения (`deploy_check_host.py`, канонический вызов из ранбуков: `sudo env TBOT_CONTOUR=production TBOT_CONFIRM_PRODUCTION=true python3 /opt/tbot/scripts/deploy_check_host.py`) | «итог: блокирующих замечаний нет», код `0`. 19 строк: `python 3.12.3`, `contour` подтверждён, `secret_files OK` (те же 6 файлов), `secret_shapes OK`, `kek_file KEK_OK` (`/etc/tbot/keys/kek.json` — `0o640 0:10001`, 158 Б; каталог `0o700`; значений не читали), `ca_artifact` и `ca_trust_store OK` (корень НУЦ `d26d2d0231b7c39f…`), `broker_tls OK` (обе точки брокера, срок до 2027-08-24, 263 дн.), `perimeter_cert EXPIRY_OK` (срок до 2027-02-18 15:36 UTC, 77 дн. при пороге 14), `telegram_path OK` (SOCKS `127.0.0.1:10800`), `chronyd`/`chrony_enabled OK`, `clock_offset` — смещение не измерено (снимок `chronyc tracking` не подавался), `swap 4.00 GiB` + `swap_fstab` + `swappiness 10`, `resources` CPU=2 / RAM=3.82 ГиБ / диск 71.03 ГиБ (свободно 54.23 ГиБ), `backup_copies COPIES_INCOMPLETE` (`warn`, раздел 6), `database` — вне зоны хостового входа |
+| ещё два прогона того же входа | до переключения гейт тоже прогонялся (тот же вызов, вывод во временный файл на площадке, удалён); прогон без `TBOT_CONFIRM_PRODUCTION=true` даёт `FAIL` строки `contour` и код `1` — это артефакт вызова, а не поломка площадки (грабля 9 в `docs/HANDOFF.md §1.101`) |
+| живое подтверждение цепочки журнала | `tbot_job_runs_total{job="integrity-check",state="ok"} 1.0` у процесса `jobs` после пересоздания контейнера (`ADR-026`): прогон проверки цепочки и свободного места прошёл. Сам вердикт живёт в строке `integrity.audit_chain` журнала — в этом окне её не перечитывали: разбора журнала в допуск окна не входило, а `audit_verify.py` на хосте не запускается (`psycopg` на хосте нет) |
 | проба обязательной копии | `backup.sh --check` → `ARCHIVE_OK` (код `0`): `archive_mode=on`, `archive_timeout=600`, «ломается сейчас» — нет, WAL-каталог измерен (29 файлов, 4 308 664 Б) |
 | репер схемы перед планом | `alembic current` (штатный сервис `migrate`) → `0007 (head)`; `alembic upgrade 0007:head --sql` → `BEGIN;`/`COMMIT;` (пустой план) — новых ревизий в окне нет |
 | роли базы | файл прав `deploy/postgres/roles.sql` в окне не менялся (между пинами — только `deploy/tbot.prod.env`), поэтому порядок «миграции → `roles.sql` → приложение» сворачивается к первому шагу с пустым планом |
+
+**Поправка к самому протоколу (записана, а не вымазана).** Первый черновик этого раздела приписывал
+хозяйскому входу строки `integrity_chain OK` (47/0), `carrier_growth ARCHIVE_OK` и `db_reachable OK`
+со значениями `pg_stat_archiver`, а листу периметра — пару дат notBefore 2026-12-15 /
+notAfter 2027-03-15. Ни то, ни другое не подтвердилось собственными замерами окна. У хозяйского входа
+`scripts/deploy_check_host.py` ровно те 19 строк, что перечислены выше; строки `integrity_chain`,
+`carrier_growth` и `db_reachable` принадлежат полному входу `scripts/deploy_check.py` (dev и CI, где
+есть зависимости приложения) — в §6 им соответствует живой счётчик `integrity-check` и сводки
+`backup_catalog.py`, а не вывод хозяйского входа. Живой лист периметра измерен дважды и независимо:
+рукопожатие на самой ВМ с SNI (`notBefore=Nov 20 15:36:30 2026 GMT`, `notAfter=Feb 18 15:36:29 2027 GMT`,
+serial `053F9887C175F11E54295D0F94512E08293A`, sha256 `3E:A9:75:83:27:68:B1:21:3C:EE:B4:8E:E6:D6:39:C4:A8:23:7D:65:DB:72:C5:1C:46:68:FB:67:C4:D4:E8:BE`)
+и наружный `openssl s_client` с dev-машины (те же даты, издатель `Let's Encrypt`, `CN=YE1`). Сертификат
+на диске один — `/data/caddy/certificates/acme-v02.api.letsencrypt.org-directory/tbot.rusiksoft.ru/tbot.rusiksoft.ru.crt`.
+Форма `pg_stat_archiver` (`archive_status=normal`, `failed_count=0`) относится к прежнему прогону
+наблюдения `ADR-034`, а предпосылкой этого окна служит замер `backup.sh --check` → `ARCHIVE_OK`.
+Правило, из которого выросла правка: в протокол окна попадают только те числа, которые измерила эта
+сессия; перенос значения из чужого прогона (даже корректного когда-то) — это подделка замера.
 
 Временная копия файла гейта на площадке (`/tmp/tbot-host-gate-window.txt`, проброс `docker cp`) —
 рабочий артефакт прогона, удалена после замера; секретов в файле нет (только метаданные файлов ключей).
@@ -130,7 +149,8 @@ cd /opt/tbot && docker compose -f deploy/compose.yaml -f deploy/compose.prod.yam
 | счётчики процессов | `web`: `tbot_http_requests_total{route="/readyz",status="200"}`, `{route="/healthz",…}`, `{route="/metrics",…}`; `jobs`: `tbot_job_runs_total{job="integrity-check",state="ok"} 1.0`, `{job="rate_bucket_purge",state="ok"} 1.0`, `tbot_job_last_success_timestamp` обновлены после пересоздания контейнера |
 | ревизия схемы новым образом | сервис `migrate` нового набора: `alembic current` → `0007 (head)` |
 | периметр (с dev-машины) | `HEAD https://tbot.rusiksoft.ru/healthz` → `405 Allow: GET` с `Strict-Transport-Security: max-age=63072000; includeSubDomains`, CSP, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, `Permissions-Policy`, `X-Trace-Id`; `GET /readyz` → `200`, 0.195 с, `tls_verify=0` |
-| периметр (с самой ВМ) | `https://…/healthz` → `200` (0.045 с), `https://…/readyz` → `200`, `http://…/` → `308` c `Location: https://tbot.rusiksoft.ru/` |
+| периметр (с самой ВМ) | `https://…/healthz` → `200` (0.045 с), `https://…/readyz` → `200`, `http://…/` → `308` c `Location: https://tbot.rusiksoft.ru/`; локальное рукопожатие с SNI: лист `notBefore=Nov 20 15:36:30 2026 GMT`, `notAfter=Feb 18 15:36:29 2027 GMT`, serial `053F9887C175F11E54295D0F94512E08293A` |
+| лист периметра снаружи (`openssl s_client` с dev-машины) | те же даты жизни листа, издатель `Let's Encrypt`, `CN=YE1`; на диске один сертификат — `…/certificates/acme-v02.api.letsencrypt.org-directory/tbot.rusiksoft.ru/tbot.rusiksoft.ru.crt` |
 | состояние копий после окна | `COPIES_INCOMPLETE` (код `0`, у хозяйского входа это `warn`, не блокирующее): `daily 1/3`, `weekly 0/2`, `pre-deploy 3/3`, основы `2/2`; глубина отката ≈ 2 сут (возраст старейшей сохраняемой копии-основы `20261201T070506Z`), нижняя граница WAL `000000010000000000000002` |
 
 ## 7. Чего это окно НЕ доказывает
@@ -157,6 +177,7 @@ cd /opt/tbot && docker compose -f deploy/compose.yaml -f deploy/compose.prod.yam
 8. **Живой прогона `perimeter-tls` и `SYSTEM`-канал (`tgbot`)** — остаток `T-714`/`ADR-037`: окно не
    меняло ни расписание, ни носитель алертов.
 9. **Временной слот `0008` не занят, гейт `heads == ["0007"]` не менялся** — окно не содержало миграций.
+10. **Смещение часов ВМ в этом окне не измерялось**: строка `clock_offset` хозяйского входа говорит «смещение не измерено», снимок `chronyc tracking` гейту не передавался (`--chrony-tracking`). Юнит `chrony` включён и процесс работает; порог `TZ` по смещению остаётся неперемеренным.
 
 ## 8. Идентификаторы
 

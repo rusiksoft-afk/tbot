@@ -7872,11 +7872,21 @@ Alembic `0008` — вместе с `T-108` (выбор `with_t108`), `make rotat
 пина — ровно один файл (`git diff --name-only 753337e cfdb6e0` на клоне площадки →
 `deploy/tbot.prod.env`). Репер схемы — `0007 (head)`, сухой прогон `alembic upgrade 0007:head --sql`
 дал пустой план (`BEGIN;`/`COMMIT;`), `roles.sql` между пинами не менялся. Хозяйский вход гейта
-перед окном: `perimeter_cert EXPIRY_OK` (лист `tbot.rusiksoft.ru`, notAfter 2027-03-15T13:50:04+00:00),
-`integrity_chain OK` (verified=47, broken=0), `kek_file KEK_OK` (`0640`, `0:10001`, каталог `0700`),
-`carrier_growth ARCHIVE_OK` (0 %), `secret_files OK` (7 файлов), `db_reachable OK`
-(`archive_status=normal`, `failed_count=0`), `backup_copies COPIES_INCOMPLETE` (позиция, не блокирующая).
-`secrets-setup.sh --check` и `keys_setup.py --check` — OK; `prod_compose_check.py` и
+(`deploy_check_host.py`, канонический вызов `sudo env TBOT_CONTOUR=production
+TBOT_CONFIRM_PRODUCTION=true python3 /opt/tbot/scripts/deploy_check_host.py`) после переключения:
+«итог: блокирующих замечаний нет», код `0`; 19 строк, из них `kek_file KEK_OK` (`0o640 0:10001`, каталог
+`0o700`), `secret_files OK` и `secret_shapes OK` (6 файлов: `db_password`, `db_url`, `telegram_token`,
+`telegram_socks_pass`, `ghcr_token`, `backup_key`), `perimeter_cert EXPIRY_OK` (лист
+`tbot.rusiksoft.ru`: notBefore 2026-11-20 15:36:30, notAfter 2027-02-18 15:36:29 UTC, 77 дн. при пороге
+14 — те же даты наружный `openssl s_client` с dev-машины), `broker_tls OK` (обе точки брокера, срок до
+2027-08-24), `ca_artifact`/`ca_trust_store OK`, `telegram_path OK`, `chronyd`/`chrony_enabled OK`,
+`clock_offset` — смещение не измерено, `swap 4.00 GiB`, `resources` (диск 71.03 ГиБ, свободно 54.23),
+`backup_copies COPIES_INCOMPLETE` (`warn`), `database` вне зоны входа. Строки `integrity_chain`,
+`carrier_growth` и `db_reachable` этому входу не принадлежат — они у полного входа `deploy_check.py`
+(dev/CI); цепочку журнала в окне подтверждает живой счётчик `jobs`:
+`tbot_job_runs_total{job="integrity-check",state="ok"}`. `secrets-setup.sh --check` — 6 файлов OK;
+`keys_setup.py --check` — `kek.json` 158 Б, `640`, `0:10001`, ключей 1 (версии 1), активная 1, длина 32
+байта; `pg_isready` внутри сети состава — `accepting connections`; `prod_compose_check.py` и
 `compose config --quiet` — OK; `backup.sh --check` → `ARCHIVE_OK`.
 
 **Копия, которую требует окно.** `tbot-20261203T123624Z-pre-deploy.dump.{gpg,sha256,meta}`: открытый
@@ -7924,6 +7934,9 @@ Alembic `0008` — вместе с `T-108` (выбор `with_t108`), `make rotat
 `neither`). (6) `credentials`/`0008`/`make rotate-keys` — не тронуты по тем же ответам пакета.
 (7) Строка `tbot_build_info` по-прежнему нигде не контролируется автоматически: ни `integrity-check`,
 ни хозяйский вход её не докладывают, сверка остаётся протоколом среза.
+(8) Смещение часов ВМ в этом окне не измерялось (строка `clock_offset` говорит «не измерено», снимок
+`chronyc tracking` гейту не передавался), и разбор цепочки журнала заново не исполнялся: `audit_verify.py`
+на хосте не работает без `psycopg`.
 
 **Грабли этого среза (стоили прогонов и времени).**
 1. Фон в bash теряет присваивание: `LOG=… && <наблюдатель> &` уходит в фоновую подоболочку целиком,
@@ -7951,6 +7964,24 @@ Alembic `0008` — вместе с `T-108` (выбор `with_t108`), `make rotat
    позиция — в §4.
 7. Разница `/tmp` у git-bash и у нативного python подтвердилась повторно: разбор журнала Caddy
    падал с `FileNotFoundError`, пока файл не положен в `AppData\Local\Temp` явным окном путём.
+8. `cd /opt/tbot` без `sudo` — `Permission denied` (каталог принадлежит root, режим `0750`): путь к
+   скриптам гейта обязан быть абсолютным, это записано и в `docs/runbook/secrets-on-host.md`. Первая
+   попытка прогнать `deploy_check_host.py` «как обычно, из каталога клона» дала «can't open file», а не
+   отказ проверки.
+9. Хозяйский вход без `TBOT_CONFIRM_PRODUCTION=true` красит строку `contour` («боевой контур без
+   подтверждения») и возвращает код `1` — это артефакт вызова, а не состояние площадки. Канонический
+   вызов стоит в ранбуках (`docs/runbook/compromised-token.md`, `docs/runbook/backup-carrier-capacity.md`).
+10. У хозяйского входа 19 фиксированных строк, и `integrity_chain` / `carrier_growth` / `db_reachable`
+    среди них нет: они принадлежат полному входу `scripts/deploy_check.py` (dev и CI, где есть
+    зависимости приложения). Приписать их хозяйскому входу — значит нарисовать замер, которого не было;
+    первая версия протокола окна этим и грешила, правка записана отдельным абзацем протокола.
+11. Даты листа периметра обязаны браться из собственного рукопожатия, а не из перенесённой строки:
+    live-лист — notBefore 2026-11-20 / notAfter 2027-02-18 (77 дн.), а в черновике оказались даты
+    2026-12-15 / 2027-03-15 из чужой записи. Проверка дешёвая: `openssl s_client` снаружи и локально с
+    SNI; на площадке лист один (`/data/caddy/certificates/.../tbot.rusiksoft.ru.crt`).
+12. `audit_verify.py` на хосте не запускается (`psycopg` на хосте нет — это же говорит и строка
+    `database` хозяйского входа): живой перенос скрипта в контейнер — отдельная процедура, в окно она не
+    входила, поэтому цепочка в окне подтверждается счётчиком `integrity-check`, а не вердиктом разбора.
 
 **Числа носителя после окна.** Оффлайн-гейты по голове документов (ниже по тексту, после коммита),
 контракты — 495 проб / 1 пропуск, `mypy` — 195 файлов, `ruff format --check` — 189 файлов,
@@ -9066,8 +9097,12 @@ AES-256-GCM + AAD, `key_version`, `make rotate-keys`).** Основание вы
 Что закрыто фактами, а не обещанием (протокол
 `docs/acceptance/t-720-update-window-build-stamp.md`): преддеплойные предпосылки окна (план
 `ADR-040`: откатный пин `968572b`, `0007→0007`, 0 операций Alembic, откат по digest — да; пустой
-сухой план миграций; `roles.sql` не менялся; хозяйский вход гейта: `EXPIRY_OK`, `integrity_chain OK`
-47/0, `KEK_OK`, `ARCHIVE_OK` 0 %, `secret_files OK`, `db_reachable OK`); обязательная преддеплойная
+сухой план миграций; `roles.sql` не менялся; преддеплойные замеры: `secrets-setup.sh --check`
+(6 файлов OK), `keys_setup.py --check` (`kek.json` 158 Б, `640`, `0:10001`, версия 1 активная),
+`prod_compose_check.py` и `compose config --quiet` — OK, `backup.sh --check` → `ARCHIVE_OK`,
+`pg_isready` внутри сети состава — `accepting connections`; после переключения хозяйский вход
+`deploy_check_host.py` — «итог: блокирующих замечаний нет», код `0`, `perimeter_cert EXPIRY_OK`
+(77 дн.), `KEK_OK`, `secret_files OK`, `backup_copies COPIES_INCOMPLETE` (`warn`)); обязательная преддеплойная
 копия `tbot-20261203T123624Z-pre-deploy` (шифртекст 25 750 Б, открытый дамп 55 380 Б, триада полна,
 `pre-deploy 3/3`); переключение `up -d --wait --wait-timeout 240 web jobs` — код `0`, **8.364 с**,
 `postgres` и `caddy` не пересоздавались, оба набора образов на диске, старые не удалялись; живая
