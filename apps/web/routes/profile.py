@@ -43,6 +43,13 @@
 (`T-106`): раздел «Профиль и безопасность» карта §9.3 держит доступным любой роли, поэтому
 уровень — `CONSOLE_TIER`, а не `admin` (`docs/adr/ADR-017` п. 5).
 
+Срез `R4` задачи `T-111` трогает этот модуль только ради общих слоёв: правило «самый
+свежий сеанс среди живых» переехало в `routes/sessions.newest_login_moment` (ту же колонку печатает
+раздел администрирования §9.3 п. 6, и два прочтения одного состояния разошлись бы при первой
+правке), мост «строки привязки нет → состояние `none`» — в `ui_labels.mfa_state_of`, а объяснение
+границы привязки Telegram — в `ui_labels.TELEGRAM_NO_DATA_NOTE`. Маршруты, состав разделов и
+значения этой страницы не менялись; оформления проверяются контрактом `ADR-047`.
+
 С этого же среза здесь нет отдельной ветки «учётной записи сеанса больше нет» (`404
 `account_not_found`): тот же случай отклоняет охрана роли — одним ответом, как и нехватка
 прав (`ADR-017` п. 4). Дву точек отказа на одно состояние быть не может, а учётную запись
@@ -63,6 +70,7 @@ from apps.web.routes.sessions import (
     ConsoleMutation,
     ConsoleSession,
     live_session_rows,
+    newest_login_moment,
     sessions_list_context,
 )
 from apps.web.security.authorization import load_account
@@ -84,6 +92,7 @@ from apps.web.security.sessions import (
 from apps.web.store import Store
 from apps.web.ui_labels import (
     NO_DATA_LABEL,
+    TELEGRAM_NO_DATA_NOTE,
     backup_code_state,
     code_state_css_class,
     code_state_hint,
@@ -92,6 +101,7 @@ from apps.web.ui_labels import (
     mfa_state_css_class,
     mfa_state_hint,
     mfa_state_label,
+    mfa_state_of,
     role_label,
     state_css_class,
     state_label,
@@ -100,7 +110,6 @@ from packages.common.clock import utc_now
 from packages.identity.backup_codes import recovery_state
 from packages.identity.passwords import PasswordPolicyError, verify_password
 from packages.identity.sessions import SessionDescriptor, SessionInvalidError, change_password
-from packages.identity.totp_enrollment import enrollment_state
 from packages.identity.users import (
     LoginLockedError,
     ensure_login_allowed,
@@ -165,16 +174,6 @@ CODES_SHOW_NOTE: Final = (
     "не расходовались, срока нет."
 )
 
-#: Привязка Telegram (§9.3 п. 5, §10.2). Значение не выдумывается: в схеме нет ни колонки
-#: `users.telegram_user_id`, ни отношения `telegram_bindings` (ревизии под них не заводились, слот
-#: `0008` занят `T-108`), поэтому показать «привязан/не привязан» нечем. Пустота называется общим
-#: знаком «данных нет» и объясняется словами, а действие «привязать» не предлагается: его нет
-#: (задача `T-409` не закрыта).
-TELEGRAM_NOTE: Final = (
-    "Привязка Telegram ещё не заведена: приложение не хранит таких сведений, поэтому их состояние "
-    "здесь не показывается. Действие «привязать» не предлагается, чтобы не обещать того, чего нет."
-)
-
 #: Уведомления (§9.3 п. 5 «включение/выключение уведомлений»). `T-116` даёт журнал решений порога
 #: (§8.7) и административный раздел для его чтения, но не личных настроек: переключателя нет. Ссылки
 #: на административный раздел отсюда тоже нет: тот раздел охранён ролью `admin`, а этот открыт любой
@@ -227,7 +226,7 @@ def _security_status_context(store: Store, account: User, moment: datetime) -> d
     нечем (`REQ-web-02`, `ADR-017` п. 2).
     """
     enrollment = store.active_enrollment(account.id)
-    state = enrollment_state(enrollment, now=moment) if enrollment is not None else "none"
+    state = mfa_state_of(enrollment, now=moment)
     grace = recovery_state(store.backup_code_rows(account.id), now=moment)
     codes = backup_code_state(grace)
     return {
@@ -247,7 +246,7 @@ def _security_status_context(store: Store, account: User, moment: datetime) -> d
         "notify_status": NO_DATA_LABEL,
         "ceremony_note": CEREMONY_NOTE,
         "codes_note": CODES_SHOW_NOTE,
-        "telegram_note": TELEGRAM_NOTE,
+        "telegram_note": TELEGRAM_NO_DATA_NOTE,
         "notify_note": NOTIFY_NOTE,
     }
 
@@ -486,6 +485,11 @@ LAST_LOGIN_NOTE: Final = (
 def _last_login_row(rows: Sequence[SessionDescriptor]) -> str:
     """Значение строки «Последний вход»: самый свежий `created_at` среди показанных ниже сеансов.
 
+    Само правило выбора момента — общее (`routes/sessions.newest_login_moment`, срез `R4` задачи
+    `T-111`): та же колонка печатается в разделе администрирования §9.3 п. 6, и два прочтения
+    одного правила разошлись бы при первой правке. Здесь остаётся подача: тот же формат
+    `human_moment` и тот же знак пустоты.
+
     Набор передаётся готовым — это ровно те же строки, что печатает таблица под этой строкой
     (`live_session_rows`, §8.3, `ADR-010`). В срезе `R1` значение считалось по кандидатам запроса
     (`store.user_sessions`), и пока списка на странице не было различие было невидимым. Со списком
@@ -508,9 +512,7 @@ def _last_login_row(rows: Sequence[SessionDescriptor]) -> str:
     (`human_moment(None)`), а не подставленным «сейчас»: нарисовать вход, которого не было, страница
     не имеет права (§9.4).
     """
-    if not rows:
-        return human_moment(None)
-    return human_moment(max(row.created_at for row in rows))
+    return human_moment(newest_login_moment(rows))
 
 
 @router.get(PROFILE_PATH, response_class=HTMLResponse)

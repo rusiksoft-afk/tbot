@@ -57,6 +57,19 @@
 «по выбору администратора» без адресата: §1.2 требует e-mail или логин, и это держит домен
 (`InvitationTargetError`), а не форма.
 
+Срез `R4` задачи `T-111` добавляет к списку учётных записей три колонки §9.3 п. 6 —
+«Последний вход», «2FA» и «Telegram» — и не меняет ни одного действия раздела. Две колонки берут
+значения из общих слоёв, третья обозначает отсутствие носителя значения: время входа считается по
+тому же набору живых сеансов, что печатает `/profile` (`routes/sessions.last_login_column_values`,
+`ADR-045`), состояние привязки называется тем же закрытым отображением, что и страница
+`GET /profile/security` (`ui_labels.MFA_STATE_*`, `ADR-046`), а привязка Telegram обозначена общим
+знаком «данных нет», потому что ни колонки `users.telegram_user_id`, ни отношения
+`telegram_bindings` в схеме нет (`T-409`). Своих подписей состояний, своего выбора строк и своей
+таблицы состояний у раздела нет — запрет держит контракт `ADR-047`. Стоимость: два массовых
+чтения на весь перечень (`Store.sessions_of_users`, `Store.active_enrollments`), а не по обращению
+на строку; основание и числа — `ADR-047` п. 4. Очередь одобрения новых колонок не получает:
+основание — `ADR-047` п. 3.
+
 Срез `R2b` задачи `T-109` добавляет в раздел записи `audit_log` о состоявшихся действиях
 (§8.7, `ADR-025` п. 6): `invitation.issued`, `invitation.revoked`, `account.approved` и
 `account.state_changed`. Точка вызова — сам обработчик: он знает, чьё решение привело к переходу
@@ -69,6 +82,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Final
@@ -78,7 +92,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from apps.web.forms import FIELD_LOGIN, form_fields
-from apps.web.routes.sessions import FullMutation
+from apps.web.routes.sessions import FullMutation, last_login_column_values
 from apps.web.routes.totp import FIELD_CODE, confirm_second_factor
 from apps.web.security.authorization import (
     enforce_role,
@@ -89,7 +103,16 @@ from apps.web.security.csrf import csrf_context
 from apps.web.security.keys import request_key_ring
 from apps.web.security.sessions import Principal, StoreDep, invite_link, session_ip
 from apps.web.store import ACCOUNTS_LIST_LIMIT, Store
-from apps.web.ui_labels import human_moment, role_label, state_label
+from apps.web.ui_labels import (
+    NO_DATA_LABEL,
+    TELEGRAM_NO_DATA_NOTE,
+    human_moment,
+    mfa_state_css_class,
+    mfa_state_label,
+    mfa_state_of,
+    role_label,
+    state_label,
+)
 from packages.common.clock import utc_now
 from packages.common.logging import get_logger
 from packages.identity.authorization import (
@@ -330,6 +353,29 @@ EMPTY_QUEUE_NOTE: Final = "Учётных записей, которые жду�
 EMPTY_ACCOUNTS_NOTE: Final = "Учётных записей ещё нет: пригласите первую ссылку ниже."
 EMPTY_INVITATIONS_NOTE: Final = "Открытых приглашений нет."
 
+#: Граница колонки «Последний вход», названная под списком (срез `R4` задачи `T-111`). Отдельной
+#: колонки времени входа в `users` нет (§4.1), и заводить её — ревизия схемы без задачи (слот
+#: `0008` зарезервирован за `T-108`). Значение берётся из того же набора живых сеансов, что
+#: печатает `/profile` (`ADR-045`), и пустая клетка у заблокированной и архивированной записи —
+#: честный ответ: переход состояния отзывает её сеансы (`ADR-020` п. 6, `ADR-027`).
+LAST_LOGIN_COLUMN_NOTE: Final = (
+    "Время в колонке «Последний вход» — момент начала самого свежего живого сеанса записи, те же"
+    " часы, что и на странице профиля. Отдельного поля времени входа у учётной записи нет, а"
+    " историю входов ведёт журнал аудита (§8.7). У заблокированной и архивированной записи живых"
+    " сеансов нет: их отзывает переход состояния, поэтому в клетке общий знак «данных нет»."
+)
+
+#: Граница колонки «2FA»: слово выбирает общее отображение, а раздел только печатает его. Сказано
+#: и где привязка заводится, и кто её снимает: иначе отсутствие действия «привязать» в разделе
+#: читалось бы как недоделка (§9.4), а снятие фактора — как действие, доступное самому владельцу
+#: (`ADR-027`: снимает только администратор, и для этого есть «Сбросить 2FA»).
+MFA_COLUMN_NOTE: Final = (
+    "Состояние привязки называется теми же словами, что и страница «Профиль и безопасность»:"
+    " привязать генератор кодов можно только во время входа (§8.2), а снять действующий второй"
+    " фактор может администратор действием «Сбросить 2FA» — с кодом своего второго фактора и"
+    " предупреждением (§8.1)."
+)
+
 # ─── смены роли: подписи и предупреждения (§9.3 п. 6) ───────────────────────────────────────
 
 #: Предупреждение на окне смены роли (§9.1: подтверждение обязано называть следствие). Главное
@@ -367,13 +413,16 @@ ROLE_ARCHIVED_HINT: Final = (
 
 # ─── сброс второго фактора: подписи и предупреждения (§9.3 п. 6, §8.1) ─────────────────────
 
-#: Подписи состояния привязки цели (§9.1: страница объясняет состояние). Различать «подтверждён» и
-#: «начата, но не подтверждена» нужно потому, что у этих состояний разные носители: у
-#: неподтверждённой привязки нет ни второго фактора входа, ни пачки резервных кодов, и сброс такой
-#: привязки — не «удаление действующего фактора» (§8.7), а снятие незавершённой попытки.
-TOTP_BOUND_LABEL: Final = "второй фактор подтверждён"
-TOTP_PENDING_LABEL: Final = "привязка начата, но не подтверждена"
-TOTP_NONE_LABEL: Final = "привязки нет"
+#: Состояние привязки цели называется общим закрытым отображением `MFA_STATE_*`
+#: (`apps/web/ui_labels.py`, срез `R3` задачи `T-111`, `ADR-046`): колонка «2FA» списка (§9.3 п. 6)
+#: и страница сброса обязаны называть одно и то же состояние одним словом, иначе две формулировки
+#: разошлись бы при первой правке домена. У раздела нет своей таблицы состояний — запрет держит
+#: контракт `ADR-047` (литералы подписей и имён классов в модуле маршрута запрещены).
+#:
+#: Различать «привязан» и «начата и не подтверждена» нужно потому, что у этих состояний разные
+#: носители: у неподтверждённой привязки нет ни второго фактора входа, ни пачки резервных кодов, и
+#: сброс такой привязки — не «удаление действующего фактора» (§8.7), а снятие незавершённой
+#: попытки.
 
 #: Последствие сброса, названное до подтверждения (§9.3 п. 6 «с предупреждением», §9.1). Сеансы и
 #: резервные коды закрываются вместе с привязкой намеренно: и то, и другое выдано тем же вторым
@@ -418,12 +467,37 @@ TOTP_ARCHIVED_HINT: Final = (
 
 
 @dataclass(frozen=True)
+class AccountExtras:
+    """Сопутствующие колонки одной записи: «Последний вход» и «2FA» (§9.3 п. 6, срез `R4`).
+
+    Значения собираются **одним массовым чтением на весь перечень**, а не на строку: раздел
+    печатает до `ACCOUNTS_LIST_LIMIT` записей, и по одному обращению к сеансам и привязкам на
+    строку дали бы сотни `SELECT` на один `GET` (`ADR-047` п. 4). Тип отдельный, потому что
+    значений три разных источника и у строки они приезжают одним куском: собирает их
+    `_account_extras`, а `_account_row` только раскладывает по полям.
+
+    Колонки «Telegram» здесь нет намеренно: носителя значения нет (`T-409`), и клетка печатается
+    общим знаком `NO_DATA_LABEL` из контекста страницы, а не из строки. Значение, которого нет в
+    базе, нельзя хранить как поле строки — оно выглядело бы данными записи.
+    """
+
+    last_login: str
+    mfa_label: str
+    mfa_class: str
+
+
+@dataclass(frozen=True)
 class AccountRow:
     """Строка списка учётных записей: значения подготовлены в коде, шаблон их только печатает.
 
     Дата форматируется здесь, а не в Jinja2: часы площадки — UTC, §9.1 требует московского
     времени с явной подписью, и разметка, которая сама считает пояс, неминуемо забудет подпись на
     одном из мест.
+
+    Тип один на обе таблицы раздела — очередь одобрения и список учётных записей (§9.3 п. 6).
+    Очередь печатает из этого же набора строк меньше колонок: `ADR-047` п. 3 объясняет, почему
+    новые колонки относятся к списку, а не к очереди, и второй коллекции строк под те же состояния
+    заводить нельзя.
     """
 
     user_id: str
@@ -433,6 +507,9 @@ class AccountRow:
     state_label: str
     created: str
     approved: str
+    last_login: str
+    mfa_label: str
+    mfa_class: str
     is_self: bool
     approve_url: str
     suspend_url: str
@@ -465,8 +542,8 @@ def _is_self(account: User, principal: Principal) -> bool:
     return account.id == principal.session.user_id
 
 
-def _account_row(principal: Principal, account: User) -> AccountRow:
-    """Собрать строку списка из объекта учётной записи."""
+def _account_row(principal: Principal, account: User, extras: AccountExtras) -> AccountRow:
+    """Собрать строку списка из объекта учётной записи и значений массового чтения."""
     identifier = str(account.id)
     return AccountRow(
         user_id=identifier,
@@ -476,6 +553,9 @@ def _account_row(principal: Principal, account: User) -> AccountRow:
         state_label=state_label(account.state),
         created=human_moment(account.created_at),
         approved=human_moment(account.approved_at),
+        last_login=extras.last_login,
+        mfa_label=extras.mfa_label,
+        mfa_class=extras.mfa_class,
         is_self=_is_self(account, principal),
         approve_url=f"{ADMIN_USERS_PATH}/{identifier}/approve",
         suspend_url=f"{ADMIN_USERS_PATH}/{identifier}/suspend",
@@ -484,6 +564,53 @@ def _account_row(principal: Principal, account: User) -> AccountRow:
         role_url=f"{ADMIN_USERS_PATH}/{identifier}/role",
         totp_reset_url=f"{ADMIN_USERS_PATH}/{identifier}/totp-reset",
     )
+
+
+def _shown_accounts(*groups: Iterable[User]) -> tuple[User, ...]:
+    """Один перечень строк для массового чтения: очередь и список пересекаются.
+
+    Запись, которая ждёт одобрения, попадает и в очередь, и в общий список (§4.1: `state` один, а
+    фильтров два). Чтение делается по объединению идентификаторов, иначе одна и та же строка
+    попала бы в два разных запроса и колонки двух таблиц могли бы быть посчитаны по разным
+    моментам времени.
+    """
+    seen: dict[UUID, User] = {}
+    for group in groups:
+        for account in group:
+            seen.setdefault(account.id, account)
+    return tuple(seen.values())
+
+
+def _account_extras(
+    store: Store, accounts: Iterable[User], moment: datetime
+) -> dict[UUID, AccountExtras]:
+    """Значения колонок «Последний вход» и «2FA» для всего перечня — два запроса, не по строке.
+
+    Число обращений к базе не зависит от числа строк: `sessions_of_users` (через общий слой
+    `last_login_column_values`, `ADR-045`) и `active_enrollments` (`ADR-047` п. 4). Живость
+    сеансов решает тот же доменный слой, что и страницу `/profile`, — своей копии отбора строк в
+    разделе нет, иначе «последний вход» в списке и на профиле описывали бы разные наборы (§9.3
+    п. 4 и п. 6 называют одно и то же поле).
+
+    Состояние привязки считается доменом через общий мост `mfa_state_of` и подписывается общим
+    отображением `mfa_state_label`/`mfa_state_css_class`: у раздела нет права завести свой
+    перечень состояний (`ADR-044` п. 3, `ADR-046`, проба `ADR-047`). Различимости «привязки нет»
+    и «привязку отозвали» раздел не прячет: `active_enrollments` отдаёт только неотозванные
+    строки — тот же предикат, что у входа (`ix_totp_enrollments_user_active`), а строки без
+    привязки остаются без ключа и получают состояние `none`.
+    """
+    identifiers = [account.id for account in accounts]
+    logins = last_login_column_values(store, identifiers, moment)
+    enrollments = store.active_enrollments(identifiers)
+    extras: dict[UUID, AccountExtras] = {}
+    for identifier in identifiers:
+        state = mfa_state_of(enrollments.get(identifier), now=moment)
+        extras[identifier] = AccountExtras(
+            last_login=logins[identifier],
+            mfa_label=mfa_state_label(state),
+            mfa_class=mfa_state_css_class(state),
+        )
+    return extras
 
 
 def _invitation_row(record: Invitation, *, moment: datetime) -> InvitationRow:
@@ -528,23 +655,24 @@ def _render_section(
     показать те же списки с той же формой, иначе «не приняли значение» выглядело бы как потеря
     раздела.
     """
+    queue_accounts = tuple(store.accounts(states=("awaiting_approval",)))
+    listed_accounts = tuple(store.accounts(limit=ACCOUNTS_LIST_LIMIT))
+    issued_invitations = tuple(store.pending_invitations(limit=ACCOUNTS_LIST_LIMIT))
+    # Одно массовое чтение на обе таблицы (§9.3 п. 6, срез `R4`): раздел платит двумя запросами
+    # независимо от числа строк — основание и границы числа в `ADR-047` п. 4.
+    extras = _account_extras(store, _shown_accounts(queue_accounts, listed_accounts), moment)
     context = {
         "page_title": "Пользователи и приглашения",
         "note": _note_text(request),
         "section_note": ADMIN_USERS_NOTE,
         "detail": detail,
         "queue": [
-            _account_row(principal, account)
-            for account in store.accounts(states=("awaiting_approval",))
+            _account_row(principal, account, extras[account.id]) for account in queue_accounts
         ],
         "accounts": [
-            _account_row(principal, account)
-            for account in store.accounts(limit=ACCOUNTS_LIST_LIMIT)
+            _account_row(principal, account, extras[account.id]) for account in listed_accounts
         ],
-        "invitations": [
-            _invitation_row(record, moment=moment)
-            for record in store.pending_invitations(limit=ACCOUNTS_LIST_LIMIT)
-        ],
+        "invitations": [_invitation_row(record, moment=moment) for record in issued_invitations],
         "empty_queue_note": EMPTY_QUEUE_NOTE,
         "empty_accounts_note": EMPTY_ACCOUNTS_NOTE,
         "empty_invitations_note": EMPTY_INVITATIONS_NOTE,
@@ -557,6 +685,10 @@ def _render_section(
         "field_email": FIELD_EMAIL,
         "field_role": FIELD_ROLE,
         "self_label": "это ваша учётная запись",
+        "last_login_note": LAST_LOGIN_COLUMN_NOTE,
+        "mfa_note": MFA_COLUMN_NOTE,
+        "telegram_note": TELEGRAM_NO_DATA_NOTE,
+        "no_data_label": NO_DATA_LABEL,
     } | csrf_context(principal)
     response: HTMLResponse = request.app.state.templates.TemplateResponse(
         request, "admin_users.html", context, status_code=status_code
@@ -1242,13 +1374,16 @@ async def role_submit(
 TOTP_RESET_STAGE: Final = "admin_totp_reset"
 
 
-def _totpstate_label(enrollment: TotpEnrollment | None) -> str:
-    """Подпись состояния привязки цели: подтверждена, начата или её нет (§9.1)."""
-    if enrollment is None:
-        return TOTP_NONE_LABEL
-    if enrollment.confirmed_at is None:
-        return TOTP_PENDING_LABEL
-    return TOTP_BOUND_LABEL
+def _totpstate_label(enrollment: TotpEnrollment | None, *, now: datetime) -> str:
+    """Подпись состояния привязки цели — общим закрытым отображением `MFA_STATE_LABELS` (§9.1).
+
+    Состояние считает домен (`enrollment_state` через общий мост `mfa_state_of`), а не этот
+    раздел: у раздела нет своей таблицы состояний, и колонка «2FA» списка с той же записью обязана
+    назвать то же состояние тем же словом (`ADR-046`, проба `ADR-047`). Отличие от прежней местной
+    формулировки: просроченная незавершённая привязка называется её состоянием, а не «начата» —
+    тот же ответ, что дают страница кода и раздел безопасности.
+    """
+    return mfa_state_label(mfa_state_of(enrollment, now=now))
 
 
 def _render_totp_reset(
@@ -1256,6 +1391,7 @@ def _render_totp_reset(
     principal: Principal,
     target: User,
     enrollment: TotpEnrollment | None,
+    moment: datetime,
     *,
     detail: str = "",
     status_code: int = 200,
@@ -1280,7 +1416,7 @@ def _render_totp_reset(
         "object_kind": "учётная запись",
         "object_label": target.login,
         "object_state": state_label(target.state),
-        "totp_state": _totpstate_label(enrollment),
+        "totp_state": _totpstate_label(enrollment, now=moment),
         "hints": hints,
         "detail": detail,
         "field_code": FIELD_CODE,
@@ -1302,7 +1438,13 @@ def totp_reset_confirm(
     target = _account_or_none(store, user_id)
     if target is None:
         return object_gone_response()
-    return _render_totp_reset(request, principal, target, store.active_enrollment(target.id))
+    return _render_totp_reset(
+        request,
+        principal,
+        target,
+        store.active_enrollment(target.id),
+        utc_now(),
+    )
 
 
 @router.post(ADMIN_ACCOUNT_TOTP_RESET_PATH, response_class=Response)
@@ -1365,10 +1507,10 @@ async def totp_reset_submit(
         moment=moment,
         audit_stage=TOTP_RESET_STAGE,
         render=lambda detail, code: _render_totp_reset(
-            request, principal, target, enrollment, detail=detail, status_code=code
+            request, principal, target, enrollment, moment, detail=detail, status_code=code
         ),
         denied=lambda detail, _until, _reason: _render_totp_reset(
-            request, principal, target, enrollment, detail=detail, status_code=403
+            request, principal, target, enrollment, moment, detail=detail, status_code=403
         ),
     )
     if denial is not None:

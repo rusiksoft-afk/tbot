@@ -68,6 +68,7 @@ from apps.web.security.sessions import (
     SESSION_EXPIRED_PATH,
     TOTP_CODE_PATH,
 )
+from apps.web.ui_labels import MFA_STATE_LABELS
 from packages.common.config import Settings
 from packages.common.crypto import KeyRing, load_key_ring
 from packages.identity.backup_codes import BACKUP_CODE_COUNT, hash_backup_code, new_backup_codes
@@ -385,6 +386,20 @@ def администратор(client: TestClient, store: MemoryStore, clock: Cl
     return secret
 
 
+#: Клетка состояния привязки на странице сброса. Сверять «такое слово есть на странице» нельзя:
+#: тот же корень «привяз» стоит в объяснениях последствий и в подсказке «сбрасывать нечего», и
+#: проверка зеленела бы на собственном тексте страницы. Поэтому читается ровно та клетка, значение
+#: для которой подобрал обработчик — так же, как срез `R2` задачи `T-111` научил читать клетку
+#: «Последний вход».
+ФАКТОР_CELL: Final = re.compile(r'<th scope="row">Второй фактор</th>\s*<td>([^<]*)</td>')
+
+
+def _клетка_фактора(страница: str) -> str:
+    клетка = ФАКТОР_CELL.search(страница)
+    assert клетка, "строка «Второй фактор» не найдена в таблице страницы сброса"
+    return клетка.group(1)
+
+
 def _адрес_сброса(user_id: UUID | str) -> str:
     return admin_routes.ADMIN_ACCOUNT_TOTP_RESET_PATH.replace("{user_id}", str(user_id))
 
@@ -443,7 +458,13 @@ def test_страница_называет_объект_следствие_и_т
     assert _статус(ответ) == 200, ответ.text[:300]
     страница = ответ.text
     assert TARGET_LOGIN in страница, "страница не назвала объект (§9.1)"
-    assert admin_routes.TOTP_BOUND_LABEL in страница, "состояние привязки цели не объяснено"
+    # Слово состояния берётся из общего закрытого отображения (`ui_labels.MFA_STATE_*`,
+    # `ADR-046`), а не из собственной подписи раздела: колонка «2FA» списка (§9.3 п. 6) и эта
+    # страница обязаны назвать одно и то же состояние одинаково; вторую копию подписей держит
+    # в красном состоянии контракт `ADR-047`.
+    assert (
+        _клетка_фактора(страница) == MFA_STATE_LABELS["confirmed"]
+    ), "состояние привязки цели не объяснено общим словом"
     assert admin_routes.TOTP_RESET_WARNING in страница, "нет предупреждения о сеансах и кодах"
     assert admin_routes.TOTP_RESET_CODE_NOTE in страница, "нет предупреждения о требуемом коде"
     assert f'name="{FIELD_CODE}"' in страница, "поле кода администратора пропало"
@@ -467,7 +488,7 @@ def test_страница_не_предлагает_действие_если_п
 
     страница = client.get(_адрес_сброса(target.id), headers=_заголовки(address=ADMIN_ADDRESS)).text
 
-    assert admin_routes.TOTP_NONE_LABEL in страница
+    assert _клетка_фактора(страница) == MFA_STATE_LABELS["none"]
     assert admin_routes.TOTP_NOT_BOUND_HINT in страница
     assert "<button" not in страница, "страница предлагает действие, которое сервер отвергнет"
 

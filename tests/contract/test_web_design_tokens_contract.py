@@ -81,11 +81,16 @@ _CSS_PATH: Final = _APPS_DIR / "web" / "static" / "tbot.css"
 _TEMPLATES_DIR: Final = _APPS_DIR / "web" / "templates"
 _MAIN_PY: Final = _APPS_DIR / "web" / "main.py"
 _PROFILE_PY: Final = _APPS_DIR / "web" / "routes" / "profile.py"
+_ADMIN_USERS_PY: Final = _APPS_DIR / "web" / "routes" / "admin_users.py"
+_ADMIN_USERS_HTML: Final = "admin_users.html"
 _TZ_UI: Final = _ROOT / "docs" / "tz" / "09-web-ui-and-design.md"
 _ADR_044: Final = _ROOT / "docs" / "adr" / "ADR-044-web-design-layer-and-profile-page.md"
 _ADR_045: Final = _ROOT / "docs" / "adr" / "ADR-045-sessions-list-on-profile-page.md"
 _ADR_046: Final = (
     _ROOT / "docs" / "adr" / "ADR-046-profile-security-status-layer-and-honest-boundaries.md"
+)
+_ADR_047: Final = (
+    _ROOT / "docs" / "adr" / "ADR-047-admin-users-list-columns-last-login-2fa-telegram.md"
 )
 _FRAGMENT_SUFFIX: Final = "fragments"
 
@@ -841,6 +846,159 @@ def test_раздел_не_заводит_своего_названия_сост
         assert (
             accessor in profile_source
         ), f"маршрут обязан выбирать класс состояния через {accessor[:-1]} общего модуля"
+
+
+#: Функции раздела `GET /admin/users`, которые собирают значения колонок §9.3 п. 6 (срез `R4`
+#: задачи `T-111`). Модуль целиком проверять нельзя: в нём живут мутации раздела, которым чтение
+#: сеансов и привязок цели нужно по другому основанию — `ADR-027` отзывает сеансы цели и снимает
+#: привязку, и это другой вызов с другим предикатом.
+_ADMIN_R4_FUNCTIONS: Final = frozenset(
+    {
+        "admin_users_page",
+        "_shown_accounts",
+        "_account_extras",
+        "_account_row",
+        "_totpstate_label",
+    }
+)
+
+
+def test_раздел_администратора_берёт_время_и_состояние_из_общих_слоёв() -> None:
+    """Колонки §9.3 п. 6 собираются общими слоями, а не вторым чтением (`ADR-045`, `ADR-047` пп. 2, 4).
+
+    Проба читает дерево разбора `apps/web/routes/admin_users.py` и только тела функций сборки
+    колонок. Требование держит два расхождения. Первое — стоимость: раздел печатает до
+    `ACCOUNTS_LIST_LIMIT` записей, и `user_sessions`/`active_enrollment` построчно вернули бы
+    страницу к сотням `SELECT` на один `GET` (офлайновая проба со счётчиком вызовов и живая проба
+    по числу запросов к таблице закрывают это с двух сторон; здесь закрывается сам источник — откуда
+    значения приходят). Второе — семантика: «Последний вход» в списке и на странице профиля обязан
+    называть один момент, иначе возвращается дефект `ADR-045` п. 3 («строка называет сеанс, которого
+    в таблице нет").
+
+    Дерево, а не текст: упоминание имени в комментарии или в docstring не должно изображать
+    переиспользование.
+    """
+    tree = ast.parse(_ADMIN_USERS_PY.read_text(encoding="utf-8"))
+    bodies = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name in _ADMIN_R4_FUNCTIONS
+    ]
+    assert len(bodies) == len(_ADMIN_R4_FUNCTIONS), (
+        "в модуле раздела не найдены функции сборки колонок: "
+        f"искали {sorted(_ADMIN_R4_FUNCTIONS)}, нашли "
+        f"{sorted(node.name for node in tree.body if isinstance(node, ast.FunctionDef))}"
+    )
+    calls: set[str] = set()
+    for body in bodies:
+        for node in ast.walk(body):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Name):
+                calls.add(node.func.id)
+            elif isinstance(node.func, ast.Attribute):
+                calls.add(node.func.attr)
+
+    assert {
+        "last_login_column_values",
+        "active_enrollments",
+        "mfa_state_of",
+        "mfa_state_label",
+        "mfa_state_css_class",
+    } <= calls, f"раздел не использует общие слои колонок: найдено {sorted(calls)}"
+    for per_row in ("user_sessions", "session_of_user", "active_enrollment"):
+        assert per_row not in calls, (
+            f"раздел читает колонки построчно через {per_row}: набор сеансов и набор привязок "
+            "готовит общий слой, иначе список и `/profile` расходятся, а страница раздела "
+            "превращается в построчное чтение"
+        )
+
+
+def test_раздел_администратора_не_заводит_своего_названия_состояний() -> None:
+    """У раздела §9.3 п. 6 нет своей таблицы состояний привязки и своих подписей в разметке.
+
+    Та же проба, что держит `GET /profile/security` (`ADR-046` п. 3), применена к разделу
+    администратора. До этого среза у раздела жил собственный набор из трёх подписей
+    (`TOTP_BOUND_LABEL`/`TOTP_PENDING_LABEL`/`TOTP_NONE_LABEL`), и он уже разошёлся с доменом:
+    просроченную незавершённую привязку раздел называл «привязка начата», а страница кода и раздел
+    безопасности звали её состоянием `expired` (`ADR-047` п. 5). Запрещены одновременно и словарь
+    имён состояний в модуле маршрута, и литералы имён классов, и подписи в разметке: разметка
+    обязана печатать то, что выбрал код (§9.2 «статусы — цветовая пара», `ADR-044` п. 3).
+    """
+    state_names = set(get_args(EnrollmentState)) | {"none"}
+    source = _ADMIN_USERS_PY.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        for target in node.targets:
+            if not isinstance(target, ast.Name) or not isinstance(node.value, ast.Dict):
+                continue
+            keys = [
+                element.value
+                for element in node.value.keys
+                if isinstance(element, ast.Constant) and isinstance(element.value, str)
+            ]
+            overlap = state_names & set(keys)
+            assert len(overlap) < 2, (
+                f"{target.id}: вторая копия подписей состояний ({sorted(overlap)}) — "
+                "единственный носитель подписей закрыт в apps/web/ui_labels.py"
+            )
+
+    source_literals = {
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    invented = sorted(source_literals & set(MFA_STATE_CSS_CLASSES.values()))
+    assert (
+        not invented
+    ), f"класс состояния назван литералом в маршруте, а не отображением: {invented}"
+    for accessor in ("mfa_state_label(", "mfa_state_css_class(", "mfa_state_of("):
+        assert (
+            accessor in source
+        ), f"раздел обязан выбирать состояние через {accessor[:-1]} общего модуля"
+
+    разметка = _template_code(_ADMIN_USERS_HTML)
+    for label in MFA_STATE_LABELS.values():
+        assert (
+            label not in разметка
+        ), f"подпись состояния привязки «{label}» напечатана разметкой, а не общим слоем"
+    assert 'class="{{ row.mfa_class }}"' in разметка, (
+        "класс состояния в клетке списка обязан приходить из отображения `MFA_STATE_CSS_CLASSES`: "
+        "цвет состоянию назначает слой, а не разметка"
+    )
+
+
+def test_границы_списка_администратора_зафиксированы_документом() -> None:
+    """Документ `ADR-047` обязан существовать и называть те же границы, что держат пробы.
+
+    Проба не «проверяет текст ADR»: она связывает решение с кодом. У колонок §9.3 п. 6 три границы
+    держатся пробами, а не кодом маршрута, — и ровно поэтому они обязаны быть названы в документе:
+
+    * массовые чтения (`sessions_of_users`, `active_enrollments`) и лимит `ACCOUNTS_LIST_LIMIT` —
+      иначе следующая сессия «оптимизирует» два запроса в один `JOIN` или вернёт построчное чтение;
+    * клетка Telegram обозначена `NO_DATA_LABEL` и общим `TELEGRAM_NO_DATA_NOTE`, потому что
+      носителя значения нет (`T-409`), — иначе пустая клетка выглядит недоделкой;
+    * колонки принадлежат списку записей, а не очереди одобрения, и слот Alembic `0008` ради вывода
+      не занимался.
+
+    Пропажа документа или переименование этих имён красят CI: решение перестаёт быть тем же самым
+    решением, которое проверяют пробы.
+    """
+    assert _ADR_047.is_file(), f"документ решения не найден: {_ADR_047}"
+    adr = _ADR_047.read_text(encoding="utf-8")
+    for name in (
+        "sessions_of_users",
+        "active_enrollments",
+        "ACCOUNTS_LIST_LIMIT",
+        "NO_DATA_LABEL",
+        "TELEGRAM_NO_DATA_NOTE",
+        "очереди одобрения",
+        "T-409",
+        "0008",
+    ):
+        assert name in adr, f"`ADR-047` не называет {name} — проба и документ разошлись"
 
 
 def test_границы_раздела_безопасности_зафиксированы_документом() -> None:

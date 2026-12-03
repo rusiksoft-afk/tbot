@@ -69,7 +69,7 @@ from typing import Any, Final, Protocol, cast
 from uuid import UUID
 
 from fastapi import Request
-from sqlalchemy import create_engine, func, insert, or_, select, update
+from sqlalchemy import Select, create_engine, func, insert, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.engine import CursorResult, Engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -212,6 +212,28 @@ class Store(Protocol):
         Отобранные строки — только **кандидаты**: окончательное решение о живости принимает
         доменный слой (`packages/identity.sessions.session_is_active`), который знает про шаг
         входа, отзыв и сессии «из будущего».
+        """
+
+    def sessions_of_users(
+        self, user_ids: Sequence[UUID], *, not_expired_before: datetime
+    ) -> tuple[UserSession, ...]:
+        """Кандидаты живых сессий сразу для перечня учётных записей (`T-111`, срез `R4`).
+
+        Предикат ровно тот же, что у `user_sessions` (`revoked_at IS NULL` и `expires_at >`
+        границы), и написан он не повторно: обе выборки собирает один внутренний метод `SqlStore`.
+        Повод у массового чтения один — стоимость страницы: раздел администрирования (§9.3 п. 6)
+        печатает до `ACCOUNTS_LIST_LIMIT` записей, и по одному обращению на строку превратили бы
+        список в сотни `SELECT` на один `GET`. Один запрос `WHERE user_id IN (…)` читает
+        кандидатов для всего перечня, и число запросов страницы перестаёт зависеть от числа строк.
+
+        Пустой перечень в базу не ходит: пустой ответ отдаётся без обращения. Иначе «запросов ровно
+        столько-то» было бы утверждением только для непустого списка, а пустой `IN` на базе —
+        отдельная история, которую слой доступа проверять не обязан.
+
+        Строки — те же **кандидаты**, что у `user_sessions`: живость решает доменный слой, и
+        переносить это решение в SQL нельзя. Правила §8.3 (отзыв, простой, абсолютный срок, отметка
+        времени из будущего) в запросе означали бы второй календарь и расхождение со страницей
+        `/profile`, где те же строки показывает `live_session_rows` (`ADR-045`).
         """
 
     def session_of_user(
@@ -379,6 +401,27 @@ class Store(Protocol):
         Подтверждена привязка или нет — решает домен (`enrollment_state`): здесь только строка.
         Отзывать и подтверждать этот метод не может, и не должен: право менять `confirmed_at` и
         `revoked_at` у `packages/identity/totp_enrollment.py`.
+        """
+
+    def active_enrollments(self, user_ids: Sequence[UUID]) -> dict[UUID, TotpEnrollment]:
+        """Неотозванные привязки перечня учётных записей одной выборкой (`T-111`, срез `R4`).
+
+        Зачем: колонка «2FA» раздела §9.3 п. 6 обязана называть состояние тем же закрытым
+        отображением, что и страница `GET /profile/security` (`ADR-046`), а состояние берётся из
+        строки `totp_enrollments`. По одному `active_enrollment` на строку списка — то же N+1, что
+        и с сеансами. Предикат (`revoked_at IS NULL`) у обоих чтений один и написан один раз: иначе
+        «список видит одну привязку, а вход — другую» стало бы расхождением двух выборок, а не
+        данных.
+
+        Ключ результата — `user_id`. У учётной записи без неотозванной строки ключа нет, и
+        вызывающий обязан отличить «привязки нет» от «строку потеряли при отборе». На учётную
+        запись приходится одна строка: вторую неотозванную не даёт частичный уникальный индекс
+        `ix_totp_enrollments_user_active`, и появление второй — нарушение инварианта, которое
+        обязано быть слышно (`ADR-015`).
+
+        Значение секрета здесь не открывается: `secret_enc` остаётся шифртекстом, состояние читают
+        по колонкам `confirmed_at`/`revoked_at`/`enrolled_at` (`enrollment_state`), а не этим
+        методом (`ADR-014` п. 6).
         """
 
     def totp_failures(self, user_id: UUID, *, not_before: datetime) -> tuple[TotpFailure, ...]:
@@ -664,28 +707,52 @@ class SqlStore:
             select(UserSession).where(UserSession.token_hash == token_hash)
         ).scalar_one_or_none()
 
+    @staticmethod
+    def _session_candidates(*, not_expired_before: datetime) -> Select[tuple[UserSession]]:
+        """Одна запись предиката кандидатов живых сессий (срез `R4` задачи `T-111`).
+
+        Отзыв и срок в запросе пишутся один раз: `user_sessions`, `session_of_user` и
+        `sessions_of_users` обязаны описывать один и тот же набор строк, иначе страница отзыва
+        вела бы на строку, которую список не видит, а список профиля и колонка администратора
+        разошлись бы при первой правке предиката. Порядок строк здесь не задаётся: он у каждой
+        выборки свой, а живость всё равно решает доменный слой.
+        """
+        return select(UserSession).where(
+            UserSession.revoked_at.is_(None),
+            UserSession.expires_at > not_expired_before,
+        )
+
     def user_sessions(
         self, user_id: UUID, *, not_expired_before: datetime
     ) -> tuple[UserSession, ...]:
         statement = (
-            select(UserSession)
-            .where(
-                UserSession.user_id == user_id,
-                UserSession.revoked_at.is_(None),
-                UserSession.expires_at > not_expired_before,
-            )
+            self._session_candidates(not_expired_before=not_expired_before)
+            .where(UserSession.user_id == user_id)
             .order_by(UserSession.last_seen_at.desc())
+        )
+        return tuple(self._session.execute(statement).scalars())
+
+    def sessions_of_users(
+        self, user_ids: Sequence[UUID], *, not_expired_before: datetime
+    ) -> tuple[UserSession, ...]:
+        ids = tuple(dict.fromkeys(user_ids))
+        if not ids:
+            return ()
+        statement = (
+            self._session_candidates(not_expired_before=not_expired_before)
+            .where(UserSession.user_id.in_(ids))
+            # Порядок по ключу, а не по `last_seen_at`: строки всё равно группируются по
+            # учётной записи вызывающим, а детерминированный порядок держит живой прогон
+            # (`tests/integration/test_web_sessions_db.py`) на одном и том же наборе.
+            .order_by(UserSession.user_id, UserSession.id)
         )
         return tuple(self._session.execute(statement).scalars())
 
     def session_of_user(
         self, *, session_id: UUID, user_id: UUID, not_expired_before: datetime
     ) -> UserSession | None:
-        statement = select(UserSession).where(
-            UserSession.id == session_id,
-            UserSession.user_id == user_id,
-            UserSession.revoked_at.is_(None),
-            UserSession.expires_at > not_expired_before,
+        statement = self._session_candidates(not_expired_before=not_expired_before).where(
+            UserSession.id == session_id, UserSession.user_id == user_id
         )
         return self._session.execute(statement).scalar_one_or_none()
 
@@ -779,16 +846,42 @@ class SqlStore:
     def add(self, obj: User | UserSession | TotpEnrollment | TotpFailure | Invitation) -> None:
         self._session.add(obj)
 
+    @staticmethod
+    def _enrollment_candidates() -> Select[tuple[TotpEnrollment]]:
+        """Одна запись предиката неотозванной привязки (срез `R4` задачи `T-111`).
+
+        Предикат ровно тот, для которого заведён частичный уникальный индекс
+        `ix_totp_enrollments_user_active` (`user_id` + `revoked_at IS NULL`): и вход, и список
+        администратора обязаны видеть одну и ту же строку, иначе «привязка есть, но страница её не
+        видит» стало бы расхождением двух выборок.
+        """
+        return select(TotpEnrollment).where(TotpEnrollment.revoked_at.is_(None))
+
     def active_enrollment(self, user_id: UUID) -> TotpEnrollment | None:
-        statement = select(TotpEnrollment).where(
-            TotpEnrollment.user_id == user_id,
-            TotpEnrollment.revoked_at.is_(None),
-        )
+        statement = self._enrollment_candidates().where(TotpEnrollment.user_id == user_id)
         # `scalar_one_or_none`, а не `first()`: двух неотозванных строк быть не может
         # (`ix_totp_enrollments_user_active`), и появление второй — нарушение инварианта, которое
         # обязано быть слышно, а не «молча выбрали первую попавшую»: выбор без порядка менялся бы от
         # плана запроса, а вместе с ним и то, какой секрет реально действует.
         return self._session.execute(statement).scalar_one_or_none()
+
+    def active_enrollments(self, user_ids: Sequence[UUID]) -> dict[UUID, TotpEnrollment]:
+        ids = tuple(dict.fromkeys(user_ids))
+        if not ids:
+            return {}
+        statement = self._enrollment_candidates().where(TotpEnrollment.user_id.in_(ids))
+        rows: dict[UUID, TotpEnrollment] = {}
+        for row in self._session.execute(statement).scalars():
+            if row.user_id in rows:
+                # Инвариант, а не ветка поведения: частичный уникальный индекс не даёт второй
+                # неотозванной строки, и её появление означает, что индекс сломан или правку
+                # схемы сделали в обход ревизии. Молча выбрать одну из двух — значит решить,
+                # какой секрет действует, планом запроса (`ADR-015`).
+                raise RuntimeError(
+                    f"две неотозванные привязки у одной учётной записи: {row.user_id}"
+                )
+            rows[row.user_id] = row
+        return rows
 
     def totp_failures(self, user_id: UUID, *, not_before: datetime) -> tuple[TotpFailure, ...]:
         statement = (

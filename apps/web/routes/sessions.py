@@ -432,12 +432,97 @@ def live_session_rows(
     только доменную половину, страница читала бы все строки пользователя когда-либо; если оставить
     только запрос — страница показывала бы сеансы, которые отозваны, но ещё не успели устареть.
     """
-    return describe_sessions(
+    return _live_descriptors(
         store.user_sessions(principal.session.user_id, not_expired_before=moment),
         current_id=principal.session.id,
         now=moment,
-        only_active=True,
     )
+
+
+def _live_descriptors(
+    candidates: Sequence[UserSession], *, current_id: UUID | None, now: datetime
+) -> tuple[SessionDescriptor, ...]:
+    """Одно место, где кандидаты становятся живыми сеансами (§8.3, `ADR-010`).
+
+    `only_active=True` стоит здесь, а не в каждом вызывающем месте: страница `/profile`, страница
+    `/profile/sessions` и колонка «Последний вход» раздела §9.3 п. 6 (срез `R4` задачи `T-111`)
+    обязаны описывать один и тот же набор. Иначе «показанный список» и «набор, из которого
+    посчитан вход» разъехались бы молча — ровно тот дефект, который закрыл срез `R2` (`ADR-045`
+    п. 3). Страница подтверждения отзыва пользуется `_revocation_rows` шире, чем список:
+    показанное обязано быть подмножеством отзываемого (§9.1), поэтому она зовет домен без этого
+    флага.
+    """
+    return describe_sessions(candidates, current_id=current_id, now=now, only_active=True)
+
+
+def live_session_rows_by_user(
+    store: Store, user_ids: Sequence[UUID], moment: datetime
+) -> dict[UUID, tuple[SessionDescriptor, ...]]:
+    """Живые сеансы перечня учётных записей: один запрос и одна доменная фильтрация на всех.
+
+    Массовое чтение нужно из-за стоимости, а не из-за удобства: раздел §9.3 п. 6 печатает до
+    `ACCOUNTS_LIST_LIMIT` записей, и по одному `user_sessions` на строку дали бы сотни `SELECT`
+    на один `GET`. Здесь ровно один `sessions_of_users` и ровно один проход доменного правила
+    для каждой запрошенной записи.
+
+    Ключи результата — все запрошенные идентификаторы, включая те, у кого живых сеансов нет:
+    вызывающий обязан отличать «живых сеансов нет» от «значение колонки не собрали». Живость
+    решает тот же `_live_descriptors`, что и страницу `/profile`, поэтому набор, из которого
+    считается вход, и набор, который печатается таблицей, — один и тот же (`ADR-045`).
+
+    Пометки «текущий сеанс» здесь нет намеренно: `current_id=None`. Администратор смотрит на чужие
+    записи, и помечать чужой вход как «текущий» — значит соврать про окно обзора (§8.3).
+    """
+    identifiers = list(dict.fromkeys(user_ids))
+    if not identifiers:
+        return {}
+    grouped: dict[UUID, list[UserSession]] = {}
+    for record in store.sessions_of_users(identifiers, not_expired_before=moment):
+        grouped.setdefault(record.user_id, []).append(record)
+    return {
+        identifier: _live_descriptors(
+            tuple(grouped.get(identifier, ())), current_id=None, now=moment
+        )
+        for identifier in identifiers
+    }
+
+
+def newest_login_moment(rows: Sequence[SessionDescriptor]) -> datetime | None:
+    """Самый свежий `created_at` среди живых сеансов; `None`, если живых сеансов нет.
+
+    Правило выбора одно на консоль: строка «Последний вход» на `/profile` и колонка с тем же
+    именем в разделе §9.3 п. 6 обязаны назвать один момент для одной записи. Формулировка —
+    «самый свежий из живых сеансов», а не «последний вход вообще»: отдельной колонки времени
+    входа в `users` нет (§4.1), заводить её ради вывода — ревизия схемы без задачи (слот `0008`
+    зарезервирован за `T-108`), а историю входов ведёт `audit_log` (§8.7, `T-109`).
+
+    Выбор делает код, а не разметка: шаблон не сравнивает даты и не разбирает колонку времени
+    (§8.3 — вывод это экранирование готовых строк).
+    """
+    if not rows:
+        return None
+    return max(row.created_at for row in rows)
+
+
+def last_login_column_values(
+    store: Store, user_ids: Sequence[UUID], moment: datetime
+) -> dict[UUID, str]:
+    """Значения колонки «Последний вход» для перечня записей (§9.3 п. 6, срез `R4`).
+
+    Один запрос кандидатов, одна доменная фильтрация, общее правило `newest_login_moment` и общий
+    формат `human_moment` — тех же часов, что и на `/profile` (§9.1 требует времени по Москве с
+    подписью пояса). Пустой набор печатается общим знаком «данных нет»: `human_moment(None)`
+    возвращает `NO_DATA_LABEL`, а не пустую клетку и не «сейчас» — нарисовать вход, которого не
+    было, страница не имеет права (§9.4).
+
+    У заблокированной и архивированной записи живых сеансов нет по построению: переход состояния
+    отзывает их (`ADR-020` п. 6, `ADR-027`). Прочерк в такой клетке — честный ответ, а не
+    потерянное значение, и объяснение этого соседствует с подписью колонки в разметке.
+    """
+    return {
+        identifier: human_moment(newest_login_moment(rows))
+        for identifier, rows in live_session_rows_by_user(store, user_ids, moment).items()
+    }
 
 
 def _revocation_rows(

@@ -15,6 +15,13 @@
 * Хранилище офлайновое (`MemoryStore`). Оно не доказывает `SELECT … FOR UPDATE`, частичный
   уникальный индекс и `CHECK` — живая половина держится файлом `test_invitations_db.py`
   (job «миграции»). Здесь проверяется порядок вызовов и форма ответа.
+* Колонки §9.3 п. 6 («последний вход, 2FA, Telegram», срез `R4` задачи `T-111`) проверяются
+  клетками, а не поиском по странице: раздел печатает три таблицы, и «такое слово на странице
+  есть» не различает очередь одобрения, список записей и таблицу выпусков. Значения колонок
+  приходят из общих слоёв — набора живых сеансов (`ADR-045`) и закрытого отображения состояний
+  привязки (`ADR-046`), а стоимость страницы держится счётчиком вызовов репозитория: список
+  печатает до `ACCOUNTS_LIST_LIMIT` записей, и построчное чтение выглядело бы зелёным на любой
+  фикстуре (`ADR-047`).
 * Отметки `approved_by`/`approved_at` в фикстуре задаются вручную там, где состояние ставится
   вручную же: тест не делает вид, что прошёл одобрение маршрутом, там, где это не проверяется.
 """
@@ -22,7 +29,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Final
 from uuid import UUID, uuid4
@@ -47,6 +54,8 @@ from apps.web.routes.admin_users import (
     EMPTY_QUEUE_NOTE,
     FIELD_EMAIL,
     FIELD_ROLE,
+    LAST_LOGIN_COLUMN_NOTE,
+    MFA_COLUMN_NOTE,
     NOTE_QUERY,
     REVOKE_WARNING,
     ROLE_ARCHIVED_HINT,
@@ -70,21 +79,46 @@ from apps.web.security.sessions import (
     INVITE_LINK_KEY,
     INVITE_PATH,
     LOGIN_PATH,
+    PROFILE_PATH,
     REASON_QUERY,
     SESSION_COOKIE_NAME,
     SESSION_EXPIRED_PATH,
     SESSIONS_PATH,
     display_reason_codes,
 )
-from apps.web.ui_labels import ROLE_LABELS, STATE_LABELS
+from apps.web.store import ACCOUNTS_LIST_LIMIT
+from apps.web.ui_labels import (
+    MFA_STATE_CSS_CLASSES,
+    MFA_STATE_LABELS,
+    NO_DATA_LABEL,
+    ROLE_LABELS,
+    STATE_LABELS,
+    TELEGRAM_NO_DATA_NOTE,
+    human_moment,
+)
 from packages.common.config import Settings
+from packages.common.crypto import KeyMaterial, KeyRing, seal_envelope
 from packages.identity.invitations import new_invitation
 from packages.identity.sessions import IssuedSession, create_session
-from packages.storage.models import Invitation, User
+from packages.identity.totp_enrollment import TOTP_ISSUER
+from packages.storage.models import (
+    TOTP_WINDOW_DEFAULT,
+    Invitation,
+    TotpEnrollment,
+    User,
+    UserSession,
+)
 from tests.integration.web_support import (
+    ADMIN_COLUMN_LAST_LOGIN,
+    ADMIN_COLUMN_MFA,
+    ADMIN_COLUMN_TELEGRAM,
     TEST_PASSWORD,
     MemoryStore,
+    admin_accounts_row,
     build_client,
+    cell_class,
+    cell_text,
+    profile_last_login_cell,
 )
 
 #: Отсчёт сеансов. Замораживать часы маршрутам не нужно: отзыв проверяется по `revoked_at`,
@@ -974,3 +1008,358 @@ def test_понижая_себя_администратор_теряет_дос�
         "понижение до `operator` обязано оставить доступ к консоли: роль снимается по лестнице "
         "§1.1, а не целиком"
     )
+
+
+# ─── колонки §9.3 п. 6: «Последний вход», «2FA», «Telegram» (срез `R4` задачи `T-111`) ──────────
+
+#: Имена колонок и разбор клетки — общие для офлайновой и живой половинок (`web_support`): две
+#: копии разбора клетки означают однажды сверить не ту колонку и остаться зелёным.
+COL_LAST_LOGIN: Final = ADMIN_COLUMN_LAST_LOGIN
+COL_MFA: Final = ADMIN_COLUMN_MFA
+COL_TELEGRAM: Final = ADMIN_COLUMN_TELEGRAM
+
+#: Шифртекст привязки — настоящий конверт `ADR-014`, выпущенный чужим ключом и с чужими
+#: привязанными данными: модель ORM отклоняет в колонку `secret_enc` всё, что не похоже на `TBE1`
+#: (урок среза `R3`: открытое значение или случайные байты присвоить нельзя), а расшифровать
+#: строку нечем — раздел обязан прочитать колонки состояния и не обязан открывать секрет.
+PROBE_KEK: Final = KeyMaterial(version=1, key=bytes(range(1, 33)))
+PROBE_RING: Final = KeyRing(active=PROBE_KEK, keys={1: PROBE_KEK})
+OPAQUE_SECRET_ENC: Final = seal_envelope(
+    b"secret-of-the-admin-list", aad=b"t111-r4-kolonka-spiska", ring=PROBE_RING
+)
+
+_HREF_ACTION_RE: Final = re.compile(r'(?:href|action)="([^"]*)"')
+
+
+def _таблица_записи(ответ: Response, логин: str) -> tuple[list[str], dict[str, str]]:
+    """Заголовки таблицы списка записей и клетки строки этой записи по заголовкам колонок.
+
+    Разбор общий с живой половинкой (`tests/integration/test_web_sessions_db.py`) и живёт в
+    `web_support`: раздел печатает три таблицы, и «такое слово на странице есть» не различает
+    очередь одобрения, список записей и таблицу выпусков.
+    """
+    return admin_accounts_row(ответ.text, логин)
+
+
+def _клетка(ответ: Response, логин: str, заголовок: str) -> str:
+    """Текст клетки колонки `заголовок` строки `логин` (общий разбор — `web_support.cell_text`)."""
+    return cell_text(_таблица_записи(ответ, логин)[1], заголовок)
+
+
+def _класс_клетки(ответ: Response, логин: str, заголовок: str) -> str:
+    """Класс клетки колонки: состояние окрашено классом слоя, который выбрал код."""
+    return cell_class(_таблица_записи(ответ, логин)[1], заголовок)
+
+
+def _привязка(
+    store: MemoryStore,
+    user_id: UUID,
+    *,
+    confirmed: bool = False,
+    revoked: bool = False,
+) -> TotpEnrollment:
+    """Строка привязки в нужном состоянии — та же конструкция, что в `test_web_security_status.py`.
+
+    Строка кладётся напрямую, а не церемонией `T-103`: проверке нужно состояние чтения колонки, а
+    не повтор привязки. `enrolled_at` выбран таким, чтобы незавершённая привязка ещё не успела
+    просрочиться: иначе вместо «начата и не подтверждена» страница назвала бы «срок истёк», и
+    проверка читала бы не то состояние.
+    """
+    enrolled = FROZEN - timedelta(minutes=5)
+    row = TotpEnrollment(
+        id=uuid4(),
+        user_id=user_id,
+        secret_enc=OPAQUE_SECRET_ENC,
+        issuer=TOTP_ISSUER,
+        enrolled_at=enrolled,
+        confirmed_at=enrolled + timedelta(minutes=2) if confirmed else None,
+        revoked_at=FROZEN - timedelta(minutes=1) if revoked else None,
+        verify_window=TOTP_WINDOW_DEFAULT,
+    )
+    store.add(row)
+    return row
+
+
+def _сеансы_записи(store: MemoryStore, user_id: UUID) -> list[UserSession]:
+    """Все строки сеансов записи, включая отозванные: доказательство «строить было на чём»."""
+    return [row for row in store.sessions() if row.user_id == user_id]
+
+
+def test_колонки_пункта_6_стоят_у_списка_записей_а_не_у_очереди(
+    admin_client: TestClient,
+) -> None:
+    """Три колонки §9.3 п. 6 напечатаны один раз — у списка учётных записей (§9.1, `ADR-047` п. 3).
+
+    §9.3 п. 6 называет один список с колонками «роль, состояние, последний вход, 2FA, Telegram».
+    Раздел рисует две таблицы про учётные записи: полный список и очередь одобрения, и каждая
+    строка очереди напечатана и в списке. Поэтому колонки стоят у списка: у второй таблицы они
+    означали бы вторую копию тех же значений, собранных отдельным чтением, — ровно тот дефект
+    второй копии, который `ADR-045` запрещает для таблицы сеансов.
+
+    Проверка считает вхождение заголовка на всей странице, а не только в таблице: `1` означает и
+    «колонка есть», и «у очереди одобрения её нет». Порядок читается из заголовков таблицы:
+    §9.3 п. 6 перечисляет колонки в определённой последовательности, и «колонки есть где попало»
+    было бы половиной пункта.
+
+    Объяснения границ под таблицей — часть требования §9.4 («пустое состояние — строка с
+    объяснением»): прочерк в клетке без объяснения неотличим от недоделки, а «нет значения» и «нет
+    колонки» обязаны различаться текстом, а не догадкой читателя.
+    """
+    ответ = admin_client.get(ADMIN_USERS_PATH, headers=_заголовки(ADMIN_ADDRESS))
+    assert ответ.status_code == 200, ответ.text[:300]
+    for заголовок in (COL_LAST_LOGIN, COL_MFA, COL_TELEGRAM):
+        assert (
+            ответ.text.count(f'<th scope="col">{заголовок}</th>') == 1
+        ), f"колонка «{заголовок}» напечатана не один раз — очередь получила свою копию"
+
+    заголовки, _ = _таблица_записи(ответ, TARGET_LOGIN)
+    после_состояния = заголовки.index("Состояние") + 1
+    assert заголовки[после_состояния : после_состояния + 3] == [
+        COL_LAST_LOGIN,
+        COL_MFA,
+        COL_TELEGRAM,
+    ], f"колонки стоят не там, где их перечисляет §9.3 п. 6: {заголовки}"
+
+    assert LAST_LOGIN_COLUMN_NOTE in ответ.text, "граница колонки времени входа не названа"
+    assert MFA_COLUMN_NOTE in ответ.text, "граница колонки второго фактора не названа"
+    assert TELEGRAM_NO_DATA_NOTE in ответ.text, "граница колонки Telegram не названа"
+
+
+def test_время_входа_в_колонке_и_на_профиле_названы_одинаково(
+    admin_client: TestClient, store: MemoryStore, accounts: dict[str, User]
+) -> None:
+    """Колонка и страница профиля называют один момент: у набора сеансов один слой (`ADR-045`).
+
+    Разница между «список показывает последний вход» и «список показывает время начала самого
+    свежего живого сеанса» — ровно расхождение среза `R1`, описанное в `ADR-045` п. 3: строка
+    называла сеанс, которого в таблице нет. Поэтому сравнение идёт не с локальной датой сеанса, а
+    со страницей `/profile` той же записи: два адреса обязаны назвать одну строку одними теми же
+    часами (`human_moment`, §9.1 — время по Москве с подписью пояса).
+
+    Локальная сверка с `created_at` тоже есть: она отличает «нашлся самый свежий сеанс» от
+    «взяли первый попавшийся», и у администраторской строки она проверяется сама — сеанс фикстуры
+    единственный, поэтому выбор одного значения здесь не прячет ошибку выбора.
+    """
+    админ = accounts["admin"]
+    цель = accounts["target"]
+    сеанс = _сеанс(store, цель.id, device="but-target")
+    строки_админа = _сеансы_записи(store, админ.id)
+    assert len(строки_админа) == 1, "сеансов администратора в фикстуре не один — сверка не о том"
+
+    ответ = admin_client.get(ADMIN_USERS_PATH, headers=_заголовки(ADMIN_ADDRESS))
+    assert ответ.status_code == 200, ответ.text[:300]
+    assert _клетка(ответ, TARGET_LOGIN, COL_LAST_LOGIN) == human_moment(сеанс.record.created_at)
+    assert _клетка(ответ, ADMIN_LOGIN, COL_LAST_LOGIN) == human_moment(строки_админа[0].created_at)
+
+    гость = _сосед(admin_client)
+    гость.cookies.set(SESSION_COOKIE_NAME, сеанс.secret)
+    профиль = гость.get(PROFILE_PATH, headers=_заголовки(TARGET_ADDRESS))
+    assert профиль.status_code == 200, профиль.text[:300]
+    assert profile_last_login_cell(профиль.text) == _клетка(ответ, TARGET_LOGIN, COL_LAST_LOGIN), (
+        "колонка «Последний вход» раздела и строка той же колонки на `/profile` назвали разные "
+        "моменты — у наборов сеансов снова два разных чтения"
+    )
+
+
+def test_у_заблокированной_записи_в_колонке_знак_пустоты_а_не_время_отзыва(
+    admin_client: TestClient, store: MemoryStore, accounts: dict[str, User]
+) -> None:
+    """Живых сеансов у заблокированной записи нет — клетка обозначена знаком «данных нет» (§8.3).
+
+    Блокировка отзывает живые сеансы цели (`ADR-020` п. 6, `ADR-027`): после неё в репозитории
+    остаются строки `sessions` с `revoked_at`, но ни одна из них не живая. Значит колонка обязана
+    показать общий знак пустоты, а не время отзыва и не прежний вход: нарисовать вход, которого
+    больше нет, страница не имеет права (§9.4).
+
+    Это и контроль красноты: строки сеансов в репозитории остаются, поэтому «клетка пуста» без
+    предиката живости выглядела бы зелёной на той же самой фикстуре. Отдельно сверяется, что строк
+    стало не меньше — иначе проверка различала бы пустоту списка, а не отфильтрованный отзыв.
+    """
+    цель = accounts["target"]
+    _сеанс(store, цель.id, device="but-target")
+    до = len(_сеансы_записи(store, цель.id))
+    assert до >= 1, "сеанса цели в фикстуре нет — проба проверяла бы пустоту"
+
+    ответ = _мутация(
+        admin_client, ADMIN_ACCOUNT_SUSPEND_PATH.format(user_id=цель.id), _токен(admin_client)
+    )
+    assert ответ.status_code in (302, 303), ответ.text[:300]
+
+    страница = admin_client.get(ADMIN_USERS_PATH, headers=_заголовки(ADMIN_ADDRESS))
+    assert страница.status_code == 200, страница.text[:300]
+    assert _клетка(страница, TARGET_LOGIN, COL_LAST_LOGIN) == NO_DATA_LABEL
+    after = len(_сеансы_записи(store, цель.id))
+    assert after == до, (
+        f"строк сеанса цели стало {after} вместо {до}: отзыв должен помечать `revoked_at`, а "
+        "проверка различила бы удаление строк вместо фильтра живости"
+    )
+    assert all(row.revoked_at is not None for row in _сеансы_записи(store, цель.id))
+
+
+def test_2fa_называется_общим_словом_и_классом_слоя(
+    admin_client: TestClient, store: MemoryStore, accounts: dict[str, User]
+) -> None:
+    """Состояние привязки называют общие `MFA_STATE_LABELS`/`MFA_STATE_CSS_CLASSES` (§9.2, `ADR-046`).
+
+    Три состояния на одной странице различимы одним словом и одним классом: подтверждённая
+    привязка — «привязан», строки нет — «не привязан», незавершённая — «начата и не подтверждена».
+    Отдельная половина держит предикат чтения: у записи с **отозванной** строкой привязки колонка
+    обязана назвать «не привязан», а не «привязку отозвали» и не прежний «привязан» — чтение идёт
+    по `revoked_at IS NULL`, тому же, что у входа и у страницы кода (`ADR-046`). Без этой половины
+    «состояние из общего отображения» было бы зелёным и на чтении всех строк подряд.
+
+    Класс выбирает код, а не разметка (`ADR-044` п. 3): клетка несёт класс из закрытого
+    отображения, поэтому правка палитры находит состояние, а не ищет слово в разметке.
+    """
+    _привязка(store, accounts["target"].id, confirmed=True)
+    _привязка(store, accounts["second"].id, confirmed=True, revoked=True)
+    _привязка(store, accounts["outsider"].id, confirmed=False)
+
+    ответ = admin_client.get(ADMIN_USERS_PATH, headers=_заголовки(ADMIN_ADDRESS))
+    assert ответ.status_code == 200, ответ.text[:300]
+
+    пары = (
+        (TARGET_LOGIN, "confirmed"),
+        (SECOND_ADMIN_LOGIN, "none"),
+        (OUTSIDER_LOGIN, "pending"),
+        (ADMIN_LOGIN, "none"),
+    )
+    for логин, состояние in пары:
+        assert (
+            _клетка(ответ, логин, COL_MFA) == MFA_STATE_LABELS[состояние]
+        ), f"строка «{логин}»: состояние привязки названо не общим словом"
+        assert (
+            _класс_клетки(ответ, логин, COL_MFA) == MFA_STATE_CSS_CLASSES[состояние]
+        ), f"строка «{логин}»: класс состояния выбран разметкой, а не отображением"
+
+    # Различимость: «отозванная строка» и «живая строка» — разные состояния домена, но одна и та же
+    # подпись колонки, потому что отозванной строки чтение не видит. Совпадение слов обязано быть
+    # следствием предиката, а не тем, что страница не различает строки вовсе: поэтому у живой
+    # записи слово другое.
+    assert MFA_STATE_LABELS["confirmed"] != MFA_STATE_LABELS["none"]
+
+
+def test_клетка_telegram_обозначена_знаком_пустоты_а_не_выдуманным_состоянием(
+    admin_client: TestClient,
+) -> None:
+    """Носителя значения нет — состояние не выдумывается (§4.1, `T-409`, `ADR-047` п. 5).
+
+    В схеме нет ни колонки `users.telegram_user_id`, ни отношения `telegram_bindings`: «привязан»
+    и «не привязан» показать нечем, и то и другое было бы выдумкой. Пустая клетка читается как
+    потерянное при сборке значение, поэтому стоит общий знак `NO_DATA_LABEL`, а под таблицей —
+    то же объяснение, что на странице `GET /profile/security` (одна формулировка на два раздела:
+    две разошлись бы при первой правке).
+
+    Проба запрещает здесь и переход, и поле: ссылка «привязать» или форма привязки Telegram
+    изображали бы действие, у которого нет ни носителя в схеме, ни маршрута (§9.1 «одно действие —
+    один явный путь», §9.4).
+    """
+    ответ = admin_client.get(ADMIN_USERS_PATH, headers=_заголовки(ADMIN_ADDRESS))
+    assert ответ.status_code == 200, ответ.text[:300]
+    for логин in (ADMIN_LOGIN, SECOND_ADMIN_LOGIN, TARGET_LOGIN, OUTSIDER_LOGIN):
+        assert (
+            _клетка(ответ, логин, COL_TELEGRAM) == NO_DATA_LABEL
+        ), f"строка «{логин}»: у колонки Telegram появилось значение, которого в схеме нет"
+    assert TELEGRAM_NO_DATA_NOTE in ответ.text
+    for адрес in _HREF_ACTION_RE.findall(ответ.text):
+        assert "telegram" not in адрес.lower(), f"на странице появился переход «{адрес}»"
+    assert 'name="telegram' not in ответ.text
+    assert "привязать Telegram" not in ответ.text
+
+
+class _СчётчикЧтений(MemoryStore):
+    """Репозиторий, который считает обращения к чтениям колонок (`ADR-047` п. 4).
+
+    Ограничение «одна страница — фиксированное число запросов» иначе не проверить: список печатает
+    до `ACCOUNTS_LIST_LIMIT` записей, и по одному обращению на строку выглядело бы зелёным на любой
+    фикстуре. Счёт ведётся по дельте вокруг одного `GET`, чтобы проверки токена и предшествующие
+    обращения не считались вместо страницы.
+    """
+
+    #: Читаемые методы: два массовых (ими и надо обходиться) и три построчных (ими обходиться
+    #: нельзя: каждый вызов — отдельный `SELECT` на строку списка).
+    WATCHED: Final = (
+        "sessions_of_users",
+        "active_enrollments",
+        "user_sessions",
+        "session_of_user",
+        "active_enrollment",
+    )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.counts: dict[str, int] = dict.fromkeys(self.WATCHED, 0)
+
+    def user_sessions(
+        self, user_id: UUID, *, not_expired_before: datetime
+    ) -> tuple[UserSession, ...]:
+        self.counts["user_sessions"] += 1
+        return super().user_sessions(user_id, not_expired_before=not_expired_before)
+
+    def sessions_of_users(
+        self, user_ids: Sequence[UUID], *, not_expired_before: datetime
+    ) -> tuple[UserSession, ...]:
+        self.counts["sessions_of_users"] += 1
+        return super().sessions_of_users(user_ids, not_expired_before=not_expired_before)
+
+    def session_of_user(
+        self, *, session_id: UUID, user_id: UUID, not_expired_before: datetime
+    ) -> UserSession | None:
+        self.counts["session_of_user"] += 1
+        return super().session_of_user(
+            session_id=session_id, user_id=user_id, not_expired_before=not_expired_before
+        )
+
+    def active_enrollment(self, user_id: UUID) -> TotpEnrollment | None:
+        self.counts["active_enrollment"] += 1
+        return super().active_enrollment(user_id)
+
+    def active_enrollments(self, user_ids: Sequence[UUID]) -> dict[UUID, TotpEnrollment]:
+        self.counts["active_enrollments"] += 1
+        return super().active_enrollments(user_ids)
+
+
+def test_колонки_не_стоят_за_каждой_строкой_списка(settings: Settings) -> None:
+    """Стоимость страницы не растёт с числом записей: два массовых чтения, ни одного построчного.
+
+    Раздел печатает до `ACCOUNTS_LIST_LIMIT` записей (`ADR-020` п. 5). По одному обращению к сеансам и
+    к привязкам на строку — это сотни `SELECT` на один `GET` на машине площадки 2 vCPU / 3.8 ГиБ,
+    и дефект не виден ни на одной фикстуре: он виден только в счётчике вызовов. Поэтому проверка
+    сравнивает дельту счётчика вокруг одного `GET` с фиксированным числом.
+
+    Ограничение ровно такое, а не «один запрос на всё»: колонка времени входа читает сеансы,
+    колонка состояния читает `totp_enrollments`, и это разные отношения с разными предикатами —
+    склеить их в один запрос означало бы потерять записи, у которых нет строк в одном из
+    отношений (`LEFT JOIN` через два отношения с разными степенями дал бы декартово произведение
+    строк сеансов). Обращений ровно два, и они не зависят от числа записей: это и есть то, что
+    разрешает держать колонки на странице списка (`ADR-047` п. 4).
+    """
+    store = _СчётчикЧтений()
+    админ = _учётка(store, ADMIN_LOGIN, role="admin")
+    записи = [
+        _учётка(store, f"op.r4-{номер}", role=OPERATOR_ROLE, approved_by=админ.id)
+        for номер in range(4)
+    ]
+    for запись in записи:
+        _сеанс(store, запись.id, device=f"but-r4-{запись.id}")
+        _привязка(store, запись.id, confirmed=True)
+
+    with build_client(store, settings) as client:
+        _сеанс(store, админ.id, device="but-r4-admin", client=client)
+        снимок = dict(store.counts)
+        ответ = client.get(ADMIN_USERS_PATH, headers=_заголовки(ADMIN_ADDRESS))
+        assert ответ.status_code == 200, ответ.text[:300]
+        дельта = {имя: store.counts[имя] - снимок[имя] for имя in store.counts}
+
+    assert len(store.accounts(states=None, limit=ACCOUNTS_LIST_LIMIT)) == 5
+    assert дельта["sessions_of_users"] == 1, f"сеансы читаются не одним обращением: {дельта}"
+    assert дельта["active_enrollments"] == 1, f"привязки читаются не одним обращением: {дельта}"
+    построчные = (
+        "user_sessions",
+        "session_of_user",
+        "active_enrollment",
+    )
+    найдено = {имя: дельта[имя] for имя in построчные}
+    assert найдено == dict.fromkeys(
+        построчные, 0
+    ), f"страница читает колонки построчно — это N+1 на списке: {дельта}"

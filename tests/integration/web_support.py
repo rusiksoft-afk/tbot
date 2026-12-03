@@ -18,6 +18,7 @@ CSRF-токена и объясняющих страниц должны запу
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
@@ -165,6 +166,27 @@ class MemoryStore:
             record
             for record in self._sessions.values()
             if record.user_id == user_id
+            and record.revoked_at is None
+            and record.expires_at > not_expired_before
+        )
+
+    def sessions_of_users(
+        self, user_ids: Sequence[UUID], *, not_expired_before: datetime
+    ) -> tuple[UserSession, ...]:
+        """Зеркало `SqlStore.sessions_of_users`: перечень учётных записей за один вызов.
+
+        Предикат скопирован побайтово (`revoked_at IS NULL`, `expires_at >` границы, совпадение по
+        `user_id`), как у `user_sessions`: иначе офлайновая половина колонки «Последний вход»
+        раздела §9.3 п. 6 и живая половина проверяли бы разные наборы. Чего память не доказывает:
+        что ограничение по перечню уходит в SQL (`WHERE user_id IN (…)`), а не фильтруется после
+        вычитывания таблицы, и что число запросов страницы не зависит от числа строк. Это держит
+        живой файл `tests/integration/test_web_sessions_db.py` (job `миграции`).
+        """
+        wanted = set(user_ids)
+        return tuple(
+            record
+            for record in self._sessions.values()
+            if record.user_id in wanted
             and record.revoked_at is None
             and record.expires_at > not_expired_before
         )
@@ -327,6 +349,22 @@ class MemoryStore:
             ),
             None,
         )
+
+    def active_enrollments(self, user_ids: Sequence[UUID]) -> dict[UUID, TotpEnrollment]:
+        """Зеркало `SqlStore.active_enrollments`: привязки перечня за один вызов.
+
+        Предикат тот же, что у `active_enrollment` (`user_id` из перечня, `revoked_at IS NULL`), и
+        ключ результата — `user_id`. Чего память не доказывает: что второй неотозванной строки не
+        даёт частичный уникальный индекс `ix_totp_enrollments_user_active` и что предикат попадает
+        в индекс. Это держит живой файл `tests/integration/test_totp_enrollment_db.py`
+        (job `миграции`).
+        """
+        wanted = set(user_ids)
+        return {
+            row.user_id: row
+            for row in self._enrollments.values()
+            if row.user_id in wanted and row.revoked_at is None
+        }
 
     def totp_failures(self, user_id: UUID, *, not_before: datetime) -> tuple[TotpFailure, ...]:
         """Зеркало `SqlStore.totp_failures`: лента неудач не раньше границы окна (§8.2).
@@ -833,3 +871,89 @@ def sessions_table(html: str) -> str:
     """
     start = html.index(SESSIONS_TABLE_CAPTION)
     return html[start : html.index("</table>", start)]
+
+
+# ─── клетки таблицы учётных записей раздела администрирования ───────────────────────────────
+
+#: Колонки §9.3 п. 6 («последний вход, 2FA, Telegram»). Разбор клетки живёт здесь, потому что
+#: проверку одних и тех же колонок ведут два файла: офлайновый
+#: (`tests/integration/test_web_admin_accounts.py`) и живой (`tests/integration/test_web_sessions_db.py`).
+#: Две копии разбора — это однажды сверить разные колонки и остаться зелёным.
+ADMIN_COLUMN_LAST_LOGIN: Final = "Последний вход"
+ADMIN_COLUMN_MFA: Final = "2FA"
+ADMIN_COLUMN_TELEGRAM: Final = "Telegram"
+ADMIN_COLUMNS_P6: Final = (ADMIN_COLUMN_LAST_LOGIN, ADMIN_COLUMN_MFA, ADMIN_COLUMN_TELEGRAM)
+
+_HEADER_RE: Final = re.compile(r'<th scope="col">([^<]*)</th>')
+_CELL_RE: Final = re.compile(r"<td[^>]*>(.*?)</td>", re.DOTALL)
+_TAG_RE: Final = re.compile(r"<[^>]+>")
+_CLASS_RE: Final = re.compile(r'class="([^"]*)"')
+
+
+def admin_accounts_row(html: str, login_value: str) -> tuple[list[str], dict[str, str]]:
+    """Заголовки таблицы списка записей и клетки строки этой записи по заголовкам колонок.
+
+    Раздел печатает три таблицы, и подписи таблиц — текст страницы, нигде не закреплённый
+    константами: искать таблицу по подписи означало бы краснеть на правке формулировки, а не на
+    правке набора колонок. Таблица выбирается признаком колонок пункта 6, а внутри неё ищется
+    строка с логином: очередь одобрения печатает те же логины, и одного логина для выбора клетки
+    недостаточно.
+
+    Клетки берутся от найденного заголовка строки до `</tr>`: внутри самой клетки заголовка стоит
+    пометка «это вы», и резать по длине заголовка нельзя. Первая колонка таблицы — сам заголовок
+    строки (`th scope="row"`), поэтому клеток на одну меньше, чем заголовков: это сверяется, а не
+    подразумевается — строка с лишней или пропущенной клеткой есть тот же дефект, что съехавшая
+    колонка, и виден он только при сверке длины.
+    """
+    finder = re.compile(rf'<th scope="row">\s*{re.escape(login_value)}(?![\w.-])', re.DOTALL)
+    blocks = [
+        block
+        for block in re.split(r"<table\b", html)[1:]
+        if finder.search(block) and set(ADMIN_COLUMNS_P6) <= set(_HEADER_RE.findall(block))
+    ]
+    assert (
+        len(blocks) == 1
+    ), f"строка «{login_value}» найдена в {len(blocks)} таблицах — проверка не знает, чью клетку читать"
+    table = blocks[0]
+    headers = _HEADER_RE.findall(table)
+    start = finder.search(table)
+    assert start is not None, f"строка «{login_value}» не разобрана"
+    tail = table[start.end() :]
+    end = tail.find("</tr>")
+    assert end != -1, f"строка «{login_value}» не дошла до конца строки таблицы"
+    cells = _CELL_RE.findall(tail[:end])
+    assert len(cells) + 1 == len(headers), (
+        f"строка «{login_value}» содержит {len(cells)} клеток при {len(headers)} заголовках — "
+        "колонки списка съехали (первая колонка — сама строка заголовка)"
+    )
+    return headers, dict(zip(headers[1:], cells, strict=True))
+
+
+def cell_text(cells: Mapping[str, str], header: str) -> str:
+    """Текст клетки колонки `header`; разметка внутри клетки снимается."""
+    assert header in cells, f"колонки «{header}» в списке нет: {sorted(cells)}"
+    return _TAG_RE.sub("", cells[header]).strip()
+
+
+def cell_class(cells: Mapping[str, str], header: str) -> str:
+    """Класс клетки колонки: состояние обязано быть окрашено классом слоя, который выбрал код."""
+    assert header in cells, f"колонки «{header}» в списке нет: {sorted(cells)}"
+    match = _CLASS_RE.search(cells[header])
+    assert match is not None, f"в клетке «{header}» нет класса слоя"
+    return match.group(1)
+
+
+_PROFILE_LAST_LOGIN_ROW = re.compile(r'<th scope="row">Последний вход</th>\s*<td>([^<]*)</td>')
+
+
+def profile_last_login_cell(html: str) -> str:
+    """Клетка строки «Последний вход» на странице профиля.
+
+    Та же колонка, что и в списке записей раздела администрирования, только на `/profile` это строка
+    таблицы, а не колонка: сверять «такое слово есть на странице» нельзя — объяснения страниц
+    разные, и проверка зеленела бы на собственном тексте. Поэтому читается ровно та клетка,
+    значение для которой подобрал обработчик (`ADR-045` п. 3, `ADR-047` п. 2).
+    """
+    match = _PROFILE_LAST_LOGIN_ROW.search(html)
+    assert match is not None, "строки «Последний вход» на странице профиля нет"
+    return match.group(1)

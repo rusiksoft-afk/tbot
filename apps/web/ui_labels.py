@@ -26,6 +26,8 @@ from typing import Final, Literal
 from packages.common.clock import to_msk
 from packages.identity.authorization import ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER
 from packages.identity.backup_codes import RecoveryState
+from packages.identity.totp_enrollment import enrollment_state
+from packages.storage.models import TotpEnrollment
 
 #: Метки состояний учётной записи для человека (§9.1). Значения держит домен §4.1; метка вне
 #: набора печатается как есть: собственные CHECK схемы и `ensure_account_state` таких значений
@@ -162,6 +164,38 @@ def mfa_state_hint(state: str) -> str:
 def mfa_state_css_class(state: str) -> str:
     """Класс сигнатурной пары привязки; значение вне набора получает нейтральный класс."""
     return MFA_STATE_CSS_CLASSES.get(state) or MFA_STATE_CSS_UNKNOWN
+
+
+def mfa_state_of(enrollment: TotpEnrollment | None, *, now: datetime) -> str:
+    """Имя состояния привязки по строке `totp_enrollments`; строки нет — `none`.
+
+    Правило «нет строки — нет состояния» одно на консоль (срез `R4` задачи `T-111`): его же
+    применяет страница `GET /profile/security` (`ADR-046`), а раздел §9.3 п. 6 читает привязки
+    перечня массовым чтением. Разошлись бы два прочтения `None` — и колонка «2FA», и строка
+    раздела безопасности начали бы описывать одно и то же состояние разными словами.
+
+    `enrollment_state` остаётся доменной: здесь только выбор имени для человека и обработка
+    случая «строки нет вовсе», который домен не возвращает (`Store.active_enrollment` при пустом
+    результате отдаёт `None`). Шифртекст `secret_enc` при этом не читается и не расшифровывается:
+    состояние выводятся из `confirmed_at`/`revoked_at`/`enrolled_at` (`ADR-014` п. 6).
+    """
+    if enrollment is None:
+        return "none"
+    return enrollment_state(enrollment, now=now)
+
+
+#: Граница, названная словами, а не выдуманным состоянием: привязки Telegram в приложении нет.
+#: Носителя значения нет ни в моделях, ни в ревизиях схемы — нет ни колонки
+#: `users.telegram_user_id`, ни отношения `telegram_bindings` (их заведёт `T-409`), поэтому
+#: показать «привязан/не привязан» нечем, а клетка печатается общим знаком «данных нет».
+#: Текст один на страницу `GET /profile/security` (срез `R3` задачи `T-111`) и на раздел
+#: §9.3 п. 6 (срез `R4`): две формулировки одной границы разошлись бы при первой правке, а
+#: отсутствие действия «привязать» объясняется в обоих местах одними словами — обещать того,
+#: чего нет, нельзя (§9.1 «одно действие — один явный путь», §9.4).
+TELEGRAM_NO_DATA_NOTE: Final = (
+    "Привязка Telegram ещё не заведена: приложение не хранит таких сведений, поэтому их состояние "
+    "здесь не показывается. Действие «привязать» не предлагается, чтобы не обещать того, чего нет."
+)
 
 
 #: Состояния резервных кодов (§8.2). Ключ замкнут типом `CodeState`: его возвращает одна функция
