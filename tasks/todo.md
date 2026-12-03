@@ -862,6 +862,73 @@
     `tests/contract/test_web_design_tokens_contract.py`,
     `tests/integration/{web_support,test_web_admin_accounts,test_web_security_status,test_web_totp_reset,test_web_sessions_db,test_totp_enrollment_db}.py`,
     `docs/adr/ADR-047-admin-users-list-columns-last-login-2fa-telegram.md`, `AGENTS.md`
+  - Статус 2026-12-04, срез `R5` (**задача не закрыта**, чекбокс не снят): у `TZ` §9.3 п. 7
+    закрыта **читающая** половина — заведён раздел `GET /admin/security` (ярус `TIER_ADMIN`,
+    `GET`, мутирующих методов нет: `POST`/`PUT`/`PATCH`/`DELETE` дают `405`) с перечнем строк
+    `audit_log` и выгрузкой того же набора `GET /admin/security/journal.csv`. Чтение собирает
+    **один** общий слой `packages/storage/audit_store.py`: `read_audit_journal_page` +
+    `JournalRow` (набор колонок §4.1 плюс `actor_login`, без `hash`/`hash_prev`), в веб-слое —
+    метод протокола `Store.audit_journal_page` и тонкий `SqlStore`; второй выборки к журналу
+    контракт не даёт завести (запрещены `select(`, `execute(`, `AuditLogEntry`,
+    `build_audit_entry`, `make_record`, `audit_row_values`, `append_audit` в дереве разбора
+    маршрута), и тот же маршрут не имеет ни одной точки журнала ни в одном реестре
+    (`ROUTE_AUDIT_CALLS`, `NOTICE_*_CALLS` — ноль). Порядок задаёт `id` убывающий (тот же номер
+    строки, что у разбора и `make audit-verify`, а не `at`), потолок `JOURNAL_PAGE_ROWS = 200`
+    один на страницу и выгрузку, запрос идёт на `TRUNCATION_PROBE_ROWS = 1` строку больше, чтобы
+    усечение было названо словом. Фильтры: действие — только закрытый реестр `AUDIT_ACTIONS`
+    (список `<select>` строится сортировкой реестра, контракт сверяет `ACTION_CHOICES` с
+    `AUDIT_ACTIONS` — раздел не может ни завести своё имя, ни пропустить существующее), актор —
+    только существующая учётная запись (`Store.user_by_login`, `citext`), период — календарные
+    дни по часам раздела (`MSK_TZ`, §9.1) полуоткрытым интервалом `[since, until)`; повторный
+    параметр отклоняется (`parse_qsl` по `request.url.query`), отказ фильтра происходит **до**
+    обращения к базе и эхом печатает отклонённое значение, иначе отказ нечем проверить.
+    Выгрузка: колонки `CSV_COLUMNS` (машинные имена, без материала цепочки), экранирование по
+    RFC 4180, защита от формульных ячеек, `CRLF`; при отказе фильтра — `400` текстом с
+    `CSV_REFUSAL_NOTE`, а не CSV (файл с половинчатым набором неотличим от полной выгрузки).
+    Секретного материала наружу нет: `hash`/`hash_prev` не выбираются и не печатаются (живая проба
+    читает значения **по колонкам** и сверяет ответы), значения под запрещёнными ключами `details`
+    заменяются знаком `DETAILS_WITHHELD`, а ключ остаётся названным (молчаливое исчезновение пары
+    неотлично от «этого не было»); разрешающий предикат — `is_denied_detail_key` из
+    `packages/identity/audit.py`: читающий слой обязан использовать ту же нормализацию и тот же
+    denylist, что и политика записи. Оффлайновая проба на подставном шифртексте под ключом
+    `token_cipher` **поймала дыру** — в реестр добавлены `dedupkey`, `secretenc`, `tokencipher`
+    (материал стража повтора `ADR-028` п. 2, шифртекст секрета привязки `ADR-014` п. 5,
+    шифртокена брокера `ADR-043`). Позиции п. 7 без носителя (IP-allowlist, общий выключатель с
+    причиной, состояние политики исхода) и **запуск** проверки целостности раздел не реализует и
+    печатает объяснением, а не пустой клеткой: носителя нет, а имена событий `allowlist.changed` и
+    `risk.kill_switch_changed` в реестре §8.7 производителя не имеют (`T-110`); проверка
+    целостности показана уже записанной строкой `integrity.audit_chain` (потолок
+    `JOURNAL_INTEGRITY_ROWS = 1`), пересчёта со страницы нет — это мутация, свой допуск и свой
+    лимит `ADR-008`. Ревизий нет: голова `0007`, слот `0008` не занимался, `roles.sql` и права
+    `tbot_app` не менялись, реестры `ADR-038`/`ADR-039` и `docs/incidents/` не тронуты. У фильтра
+    по `action` индекса нет (период опирается на `ix_audit_log_at`) — названо слоем и живой пробой:
+    фильтр сужает ответ, а не диапазон скана, поэтому потолок обязателен. Проверки:
+    `tests/integration/test_web_journal_page.py` (19 проб, боевое приложение поверх `MemoryStore`
+    и счётчик обращений к журналу), **новый** `tests/integration/test_web_journal_page_db.py`
+    (9 проб) с **новым исполняемым шагом** job`а `миграции` «перечень журнала и выгрузка на живой
+    базе» (реестр `tests/contract/test_ci_workflows.py` обновлён; шаг последний среди живых
+    проверок журнала, чтобы разбор цепочки не зависел от строк среза), две строки матрицы допусков
+    на константах маршрута (`TIER_ADMIN`, только `200`: без параметров матрица не может получить
+    `400`, отказ фильтра держат пробы раздела), две новые пробы контракта (нет второй выборки и
+    точек журнала; границы закреплены документом — проба сверяет с кодом имена слоя, потолков,
+    `CSV_COLUMNS`, `DETAILS_WITHHELD`, `is_denied_detail_key`, `integrity.audit_chain`, `0008`).
+    Первый прогон CI (`47210880996`) упал на **собственных** ошибках живых проб (`str(Row)` вместо
+    чтения по колонкам, полночь дня по UTC вместо часов раздела, адрес `INET` с маской `/32`,
+    который отвергает политика записи журнала), а не на поведении раздела: починка проб — `7f5c91d`
+    (CI `47214379798`, Image `47214379794` — зелёные), кодовая голова — `7740123`. Подавлений не
+    добавлено (счётчик — 14), тёмная схема не включена, новых классов CSS и токенов цвета нет,
+    новых адресов, кроме двух адресов раздела, не заводилось. Оформление — `ADR-048`
+    (`docs/adr/ADR-048-audit-journal-page-and-export.md`), реестр `AGENTS.md`
+    (следующий свободный номер — `ADR-049`).
+  - Файлы среза `R5`: `apps/web/routes/admin_security.py`,
+    `apps/web/templates/admin_security.html`, `apps/web/main.py`, `apps/web/store.py`,
+    `packages/storage/audit_store.py`, `packages/identity/audit.py`,
+    `tests/integration/test_web_journal_page.py`,
+    `tests/integration/test_web_journal_page_db.py`, `tests/integration/web_support.py`,
+    `tests/integration/test_web_role_matrix.py`,
+    `tests/contract/{test_web_security_contract,test_audit_notify_contract}.py`,
+    `.github/workflows/ci.yml` (новый шаг job`а `миграции`),
+    `docs/adr/ADR-048-audit-journal-page-and-export.md`, `AGENTS.md`
   - Файлы среза `R3`: `apps/web/ui_labels.py`, `apps/web/routes/profile.py`,
     `apps/web/templates/security.html`, `apps/web/static/tbot.css`,
     `tests/contract/test_web_design_tokens_contract.py`,
