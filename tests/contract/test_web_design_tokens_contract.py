@@ -72,6 +72,34 @@ _MAIN_PY: Final = _APPS_DIR / "web" / "main.py"
 _PROFILE_PY: Final = _APPS_DIR / "web" / "routes" / "profile.py"
 _TZ_UI: Final = _ROOT / "docs" / "tz" / "09-web-ui-and-design.md"
 _ADR_044: Final = _ROOT / "docs" / "adr" / "ADR-044-web-design-layer-and-profile-page.md"
+_ADR_045: Final = _ROOT / "docs" / "adr" / "ADR-045-sessions-list-on-profile-page.md"
+_FRAGMENT_SUFFIX: Final = "fragments"
+
+#: Закрытый перечень фрагментов разметки (`ADR-045` п. 2). Фрагмент — не страница: он не наследуется
+#: каркасу и включается страницами, поэтому попадает в проверки стиля и классов, но не в проверку
+#: «каждая страница наследуется каркасу». Новый файл в подкаталоге без строки здесь красит CI:
+#: вторая копия таблицы сеансов или «свой» фрагмент одной из страниц обнаруживаются на пробе ниже.
+FRAGMENT_TEMPLATES: Final = frozenset({"fragments/sessions_list.html"})
+
+#: Признаки таблицы сеансов: подпись таблицы, ячейка действия, пометка текущего входа и имена
+#: ключей контекста фрагмента. Каждый обязан встретиться ровно в одном шаблоне — в фрагменте.
+#: Колонки («Устройство», «Адрес входа») маркерами не являются: страница подтверждения отзыва
+#: одной сессии (`session_revoke.html`) называет те же поля, и это правильное совпадение — там
+#: показывается ровно та строка, которую человек собирается отозвать. Колонка «Кому адресовано»
+#: и ссылка `row.revoke_url` в разделе администратора тоже не маркеры: там отзывы выпуски
+#: приглашений (`ADR-020`), другой объект и другой раздел (§9.3 п. 6).
+_SESSIONS_TABLE_MARKERS: Final = (
+    "<caption>Живые сеансы этой учётной записи</caption>",
+    '<td class="row-actions">',
+    '<span class="current-session">{{ current_label }}</span>',
+    "{{ list_note }}",
+    "{% if list_warning %}",
+)
+
+
+#: Обе страницы, которые обязаны включать фрагмент: `/profile` (срез `R2` задачи `T-111`) и
+#: `/profile/sessions` (срез `R3e` задачи `T-102`).
+_FRAGMENT_HOSTS: Final = ("profile.html", "sessions.html")
 _CADDYFILE: Final = _ROOT / "deploy" / "caddy" / "Caddyfile"
 
 #: Пороги §9.2 «Доступность (WCAG 2.1 AA)»: контраст ≥4.5:1 для текста и ≥3:1 для
@@ -219,7 +247,20 @@ def _selector_classes() -> set[str]:
 
 
 def _template_names() -> list[str]:
-    return sorted(path.name for path in _TEMPLATES_DIR.glob("*.html"))
+    """Все шаблоны консоли, включая фрагменты вложенных каталогов.
+
+    Срез `R2` задачи `T-111` завёл `templates/fragments/`, и перечисление верхнего уровня
+    спрятало бы из контракта разметку, которую печатают две страницы: проверки запретов и классов
+    перестали бы её видеть, а «неокрашенный хук» и инлайн-стиль в фрагменте неотличимы от тех же
+    дефектов на странице. Относительный путь используется и как имя, и как адрес файла.
+    """
+    return sorted(
+        path.relative_to(_TEMPLATES_DIR).as_posix() for path in _TEMPLATES_DIR.rglob("*.html")
+    )
+
+
+def _fragment_names() -> set[str]:
+    return {name for name in _template_names() if "/" in name}
 
 
 def _template_code(name: str) -> str:
@@ -386,11 +427,105 @@ def test_шаблон_каркаса_ссылается_на_слой_без_л�
     for name in _template_names():
         code = _template_code(name)
         assert "<style" not in code, f"{name}: элемент `<style>` запрещён (`REQ-web-01`)"
-        if name != "base.html":
-            assert code.lstrip().startswith('{% extends "base.html" %}'), (
-                f"{name}: страница обязана наследоваться каркасу — иначе ссылка на слой "
-                "до неё не доходит, и страница оформляется «сама как получится»"
-            )
+        if name == "base.html" or name in FRAGMENT_TEMPLATES:
+            continue
+        assert code.lstrip().startswith('{% extends "base.html" %}'), (
+            f"{name}: страница обязана наследоваться каркасу — иначе ссылка на слой "
+            "до неё не доходит, и страница оформляется «сама как получится»"
+        )
+
+
+def test_фрагменты_закрыты_и_каждый_включён_страницей() -> None:
+    """Подкаталог фрагментов закрыт перечнем, и фрагмент не бывает мёртвой разметкой.
+
+    Фрагмент не наследуется каркасу: он не страница, а часть содержимого, и ссылка на слой доходит
+    до него через страницу-хозяина. Исключение обязано быть перечислимым: иначе следующий срез
+    заведёт «свой» фрагмент в том же подкаталоге, и проверки запретов перестанут его видеть.
+
+    Вторая половина проверки держит обратное: файл, который никто не включает, — это не общий код,
+    а копия, лежащая рядом. Именно так выглядит расхождение «на `/profile` одна таблица, на
+    `/profile/sessions` другая», заведенное двумя правками в двух файлах (`ADR-045` п. 2).
+    """
+    found = _fragment_names()
+    assert found == set(FRAGMENT_TEMPLATES), (
+        f"список фрагментов разошёлся с перечнем контракта: найдено {sorted(found)}, "
+        f"перечень {sorted(FRAGMENT_TEMPLATES)}"
+    )
+    for fragment in FRAGMENT_TEMPLATES:
+        inclusion = f'{{% include "{fragment}" %}}'
+        hosts = [name for name in _FRAGMENT_HOSTS if inclusion in _template_code(name)]
+        assert hosts, f"фрагмент {fragment} не включается ни одной страницей"
+
+    adr = _ADR_045.read_text(encoding="utf-8")
+    for fragment in FRAGMENT_TEMPLATES:
+        assert fragment in adr, f"`ADR-045` не называет фрагмент {fragment}"
+
+
+def test_таблица_сеансов_лежит_в_одном_фрагменте() -> None:
+    """Признаки таблицы сеансов встречаются ровно по одному разу на все шаблоны.
+
+    Это и есть запрет второй копии: пока таблица описана один раз, правка колонок доходит до обеих
+    страниц одной строкой, а два набора колонок (§9.3 п. 4 называет их одними и теми же полями)
+    расходятся молча — ни одна проверка страницы этого не заметит, потому что каждая страница будет
+    самосогласованна.
+    """
+    for marker in _SESSIONS_TABLE_MARKERS:
+        owners = [name for name in _template_names() if marker in _template_code(name)]
+        assert owners == ["fragments/sessions_list.html"], (
+            f"признак таблицы {marker!r} найден в шаблонах {owners}: список сеансов обязан жить "
+            "в одном фрагменте (`ADR-045` п. 2)"
+        )
+    for host in _FRAGMENT_HOSTS:
+        assert '{% include "fragments/sessions_list.html" %}' in _template_code(
+            host
+        ), f"{host} не включает общий фрагмент: страница печатает «свой» список сеансов"
+
+
+def test_профиль_собирает_список_теми_же_слоями_что_и_страница_сеансов() -> None:
+    """Оба адреса собирают набор одним кодом: второй запрос к таблице — второй набор строк.
+
+    Проверка читает дерево разбора и только тела двух функций — обработчика страницы и сборки
+    строки «Последний вход». Модуль целиком проверять нельзя: там же живёт смена пароля, а ей
+    набор кандидатов нужен по основанию `ADR-008` (отозвать остальные сеансы), и это другой вызов
+    с другим основанием.
+
+    Дерево, а не текст: упоминание имени в комментарии или в docstring не должно изображать
+    переиспользование. Если страница профиля пойдёт своим путём (`store.user_sessions` плюс своя
+    сборка строк), вернётся расхождение «строка „Последний вход“ называет сеанс, которого в
+    таблице нет» — дефект, найденный при разборе среза `R1` и описанный в `ADR-045` п. 3.
+    """
+    tree = ast.parse(_PROFILE_PY.read_text(encoding="utf-8"))
+    bodies = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name in {"profile_page", "_last_login_row"}
+    ]
+    assert len(bodies) == 2, (
+        "в модуле профиля не найдены обработчик страницы и сборка строки «Последний вход»: "
+        f"найдены функции {[node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]}"
+    )
+    calls: set[str] = set()
+    for body in bodies:
+        for node in ast.walk(body):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Name):
+                calls.add(node.func.id)
+            elif isinstance(node.func, ast.Attribute):
+                calls.add(node.func.attr)
+
+    assert {
+        "live_session_rows",
+        "sessions_list_context",
+    } <= calls, f"страница профиля не использует общий слой списка сеансов: найдено {sorted(calls)}"
+    assert "user_sessions" not in calls, (
+        "страница профиля читает список сеансов в обход общего слоя: второй запрос даёт другой "
+        "набор, и строка «Последний вход» начинает называть сеанс, которого в таблице нет"
+    )
+    assert "session_row" not in calls, (
+        "страница профиля не собирает строки списка сама: колонки готовит общий слой, иначе "
+        "две таблицы разъедутся при первой правке набора полей (§9.3 п. 4)"
+    )
 
 
 # ─── п. 2–3: палитра и переменные ────────────────────────────────────────────────────────────

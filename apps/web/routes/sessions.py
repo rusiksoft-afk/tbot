@@ -33,6 +33,15 @@
 
 
 
+Срез `R2` задачи `T-111` (2026-12-03) переносит **содержимое** списка на страницу `/profile` — так
+§9.3 п. 4 требует список активных сеансов с отзывом именно на профиле. Разметка списка и его
+контекст стали общими: фрагмент `templates/fragments/sessions_list.html` и функция
+`sessions_list_context`. Адрес `/profile/sessions` и адреса отзыва (`/profile/sessions/{id}/revoke`,
+`/profile/sessions/revoke-all`) при этом не менялись: они заведены `ADR-010`, на них ссылается
+матрица допусков, живые проверки и протоколы приёмки, и их судьба — отдельное решение (позиция в
+`docs/HANDOFF.md §4`). Направление редиректа после отзыва тоже не менялось: оно ведёт на
+`/profile/sessions`, где список по-прежнему отдаётся, и менялось бы вместе с тем же решением.
+
 Срез `R6` (`T-106`) добавляет в цепочку профиля проверку роли: раздел «Профиль и безопасность»
 карта §9.3 держит как доступный **любой роли**, поэтому уровень допуска — `CONSOLE_TIER`, а не
 `admin`. Меняется не направление отказа (редиректы §8.2 остаются), а его источник: роль решает
@@ -48,6 +57,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Final
@@ -380,7 +390,7 @@ class SessionRow:
 LAST_ACTIVITY_UNRECORDED: Final = "не сохранилась (отметка перезаписана отзывом)"
 
 
-def _to_row(descriptor: SessionDescriptor) -> SessionRow:
+def session_row(descriptor: SessionDescriptor) -> SessionRow:
     """Описание сессии из доменного слоя → строка списка.
 
     `user_agent` печатается как обычная строка: значение контролирует клиент (и оно обрезано до
@@ -411,7 +421,7 @@ def _to_row(descriptor: SessionDescriptor) -> SessionRow:
     )
 
 
-def _live_rows(
+def live_session_rows(
     store: Store, principal: Principal, moment: datetime
 ) -> tuple[SessionDescriptor, ...]:
     """Живые сессии пользователя: кандидатов берёт запрос, живость решает домен.
@@ -453,13 +463,50 @@ def _revocation_rows(
     )
 
 
-def _render_sessions(
-    request: Request,
-    principal: Principal,
-    rows: tuple[SessionDescriptor, ...],
+def sessions_list_context(
+    rows: Sequence[SessionDescriptor],
     *,
     confirm_all: bool,
-    note: str,
+) -> dict[str, object]:
+    """Контекст фрагмента списка сеансов: одна сборка на страницу профиля и на страницу списка.
+
+    Причина, по которой сборка вынесена (срез `R2` задачи `T-111`, `ADR-045`): §9.3 п. 4 требует
+    список активных сеансов **на самой странице профиля**, а страница `/profile/sessions` заведена
+    раньше (`ADR-010`) и осталась живой. Разметка при этом одна — фрагмент
+    `templates/fragments/sessions_list.html`, и контекст для него обязан собираться в том же одном
+    месте: два набора ключей разошлись бы при первой правке колонок, а `StrictUndefined` поймал бы
+    это только на том шаблоне, где ключ забыли.
+
+    Набор передаётся готовым, а не считается здесь: страница профиля берёт те же строки для строки
+    «Последний вход», и второй вызов `live_session_rows` на один запрос означал бы второй `SELECT`
+    и теоретически иной набор (между двумя обращениями сеанс мог быть отозван другим входом).
+    Различие «живые сеансы» / «кандидаты отзыва» решает вызывающий: страница показывает
+    `live_session_rows`, подтверждение «отозвать все» перечисляет `_revocation_rows` шире —
+    показанное обязано совпадать с отзываемым (§9.1, `ADR-010`).
+
+    Пометка «текущий сеанс» приезжает вместе со строкой: исход `SessionDescriptor.is_current`
+    ставит доменный слой (§8.3 требует, чтобы человек видел, с какого входа он смотрит), поэтому
+    сборщику контекста не нужен `id` предъявителя и в контексте не появляется колонка, которую
+    шаблоны не запрашивают. Ключ `warning` пуст на обычной
+    странице: объяснение разрушающего действия появляется только там, где действие подтверждается.
+    """
+    return {
+        "rows": [session_row(row) for row in rows],
+        "current_label": CURRENT_SESSION_LABEL,
+        "sessions_url": SESSIONS_PATH,
+        "revoke_all_url": SESSIONS_REVOKE_ALL_PATH,
+        # Имена с префиксом `list_`: `note` и `warning` заняты объяснениями самой страницы.
+        # Страница профиля и страница списка соединяют контексты в один словарь, и общие имена
+        # дали бы страницу, где объяснение профиля заменено объяснением списка (тот же дефект
+        # ловит `test_страница_объясняет_состояние_и_границу_последнего_входа`).
+        "list_note": REVOKE_ALL_NOTE if confirm_all else SESSIONS_NOTE,
+        "list_warning": REVOKE_ALL_WARNING if confirm_all else "",
+        "confirm_all": confirm_all,
+    }
+
+
+def _render_sessions(
+    request: Request, principal: Principal, store: Store, *, confirm_all: bool
 ) -> HTMLResponse:
     """Одна разметка на список и на подтверждение «отозвать все».
 
@@ -468,18 +515,21 @@ def _render_sessions(
     строк, что и список: иначе страница подтверждения рисовала бы «свой» набор, и показанное
     перестало бы совпадать с отзываемым (§9.1).
     """
-    context = {
-        "page_title": "Отзыв всех сеансов" if confirm_all else "Сеансы",
-        "note": note,
-        "rows": [_to_row(row) for row in rows],
-        "current_label": CURRENT_SESSION_LABEL,
-        "sessions_url": SESSIONS_PATH,
-        "revoke_all_url": SESSIONS_REVOKE_ALL_PATH,
-        "security_url": SECURITY_PATH,
-        "profile_url": PROFILE_PATH,
-        "confirm_all": confirm_all,
-        "warning": REVOKE_ALL_WARNING if confirm_all else "",
-    } | csrf_context(principal)
+    moment = utc_now()
+    rows = (
+        _revocation_rows(store, principal, moment)
+        if confirm_all
+        else live_session_rows(store, principal, moment)
+    )
+    context = (
+        {
+            "page_title": "Отзыв всех сеансов" if confirm_all else "Сеансы",
+            "security_url": SECURITY_PATH,
+            "profile_url": PROFILE_PATH,
+        }
+        | sessions_list_context(rows, confirm_all=confirm_all)
+        | csrf_context(principal)
+    )
     response: HTMLResponse = request.app.state.templates.TemplateResponse(
         request, "sessions.html", context
     )
@@ -498,14 +548,7 @@ def sessions_page(request: Request, principal: ConsoleSession, store: StoreDep) 
     входит в перечень. Просить шаблон «объяснить пустоту» значило бы держать ветку, в которую нет
     пути.
     """
-    moment = utc_now()
-    return _render_sessions(
-        request,
-        principal,
-        _live_rows(store, principal, moment),
-        confirm_all=False,
-        note=SESSIONS_NOTE,
-    )
+    return _render_sessions(request, principal, store, confirm_all=False)
 
 
 @router.get(SESSIONS_REVOKE_ALL_PATH, response_class=HTMLResponse)
@@ -522,14 +565,7 @@ def revoke_all_confirm(
     совпадать с отзываемым, включая строки, которые страница «Сеансы» скрывает как завершившиеся
     (`ADR-010`).
     """
-    moment = utc_now()
-    return _render_sessions(
-        request,
-        principal,
-        _revocation_rows(store, principal, moment),
-        confirm_all=True,
-        note=REVOKE_ALL_NOTE,
-    )
+    return _render_sessions(request, principal, store, confirm_all=True)
 
 
 def _owned_live_session(store: Store, principal: Principal, raw_id: str) -> UserSession | None:
@@ -608,7 +644,7 @@ def revoke_confirm(
     context = {
         "page_title": "Отзыв сеанса",
         "warning": REVOKE_CURRENT_WARNING if descriptor.is_current else REVOKE_OTHER_WARNING,
-        "row": _to_row(descriptor),
+        "row": session_row(descriptor),
         "current_label": CURRENT_SESSION_LABEL,
         "sessions_url": SESSIONS_PATH,
         "revoke_url": f"{SESSIONS_PATH}/{descriptor.id}/revoke",

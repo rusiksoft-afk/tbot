@@ -1,10 +1,13 @@
-"""Страница «Профиль» на HTTP-уровне (`TZ` §9.3 п. 4, `ADR-044` п. 4; задача `T-111`, срез `R1`).
+"""Страница «Профиль» на HTTP-уровне (`TZ` §9.3 п. 4, `ADR-044` п. 4 и `ADR-045`; задача `T-111`,
+срезы `R1` и `R2`).
 
 Половинка в памяти, как у остальных проверок консоли: приложение боевое (`create_app`),
 репозиторий — `MemoryStore`. Живая база здесь не нужна: страница ничего не пишет и не читает
 того, чего память не воспроизводит (ни `INET`, ни `citext`, ни `CHECK`), а набор сеансов даёт тот
-же предикат живости, что и список сеансов. Поэтому файла `*_db.py` в этом срезе нет и шага в job
-`миграции` не появляется (`tests/contract/test_ci_workflows.py`).
+же предикат живости, что и список сеансов. Поэтому файла `*_db.py` в этом срезе не заводился и
+шага в job `миграции` не появилось (`tests/contract/test_ci_workflows.py`); живая половина того же
+набора строк — `tests/integration/test_web_sessions_db.py`, где срезом `R2` добавлены пробы о том,
+что страница профиля и страница сеансов показывают один и тот же набор.
 
 Что проверяется и почему именно это:
 
@@ -15,15 +18,27 @@
   (`operator`, `active` как текст) на странице не печатаются; класс сигнатурной пары выбирает код
   (`ADR-044` п. 3);
 * **пустое необязательное поле названо словом**, а не прочерком и не пустотой (§9.4);
-* **«последний вход» — самый свежий из живых сеансов этой записи**, и отозванный/просроченный
+* **«последний вход» — самый свежий из показанных ниже сеансов**, и отозванный/просроченный
   сеанс строку не двигают; момент напечатан по поясу консоли с явной подписью (§9.1, §8.3), и
-  граница набора напечатана на самой странице, а не спрятана в коде;
-* **страница только просматривает**: форм на ней нет, переходы — на сеансы и на смену пароля,
-  и обратно эти страницы ведут;
+  граница набора напечатана на самой странице, а не спрятана в коде. Среза `R2` касается форма
+  проверки: значение сверяется по ячейке, а не по «есть ли такая метка времени на странице», —
+  таблица сеансов под ней печатает отметки времени всех живых входов, и проверка «строки нет
+  нигде» обессмыслилась бы;
+* **список активных сеансов с отзывом — на самой странице** (§9.3 п. 4, срез `R2`, `ADR-045`):
+  колонки «устройство, адрес, время», пометка текущего входа, переход к подтверждению отзыва у
+  каждой строки, и набор строк совпадает с набором страницы `/profile/sessions` до последней
+  ячейки;
+* **страница не отзывает сама**: `POST`-формы на ней нет, отзыв — только страница подтверждения
+  (`§9.1`, `ADR-010`); подтверждённый отзыв снимает строку из списка профиля, а неподтверждённый
+  (`токена нет`) оставляет и сеанс, и строку;
+* **в списке нет строки, которую нельзя отозвать** (§8.3): сеанс с отметкой времени из будущего
+  на списке не показан, а на подтверждении «отзыва всех» перечислен — показанное обязано быть
+  на списке не показан, а на подтверждении «отзыва всех» перечислен: показанное обязано быть
+  подмножеством отзываемого, а обратное отношение было бы разрушающим сюрпризом;
+* **материала доступа на странице нет** (§8.4): ни значения куки, ни его хэша;
 * **каркас подключает дизайн-слой по адресу из приложения**, а файл статики действительно
   раздаётся, отдаёт `text/css`, несёт заголовки §8.3 и не объявляет долгого кэша (у файла нет
-  версионного хэша в имени — `ADR-044` п. 1);
-* **материала доступа на странице нет** (§8.4): ни значения куки, ни его хэша.
+  версионного хэша в имени — `ADR-044` п. 1).
 
 Момент времени заморожен (`FROZEN`) — тот же канон, что у проверок сеансов и лимитов: границы
 обязан задавать тест, а не секунда запуска прогона.
@@ -35,6 +50,7 @@ import re
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -53,6 +69,13 @@ from apps.web.routes.profile import (
     NO_EMAIL_LABEL,
     PROFILE_NOTE,
 )
+from apps.web.routes.sessions import (
+    CURRENT_SESSION_LABEL,
+    REVOKE_ALL_NOTE,
+    REVOKE_ALL_WARNING,
+    SESSIONS_NOTE,
+    UNKNOWN_DEVICE_LABEL,
+)
 from apps.web.security.csrf import expected_token
 from apps.web.security.sessions import (
     CONSOLE_PATH,
@@ -61,6 +84,7 @@ from apps.web.security.sessions import (
     SECURITY_PATH,
     SESSION_COOKIE_NAME,
     SESSIONS_PATH,
+    SESSIONS_REVOKE_ALL_PATH,
     TOTP_CODE_PATH,
     Principal,
 )
@@ -81,6 +105,7 @@ from tests.integration.web_support import (
     MemoryStore,
     build_client,
     session_cookie,
+    sessions_table,
 )
 
 #: Замороженный «сейчас». Основой служит реальное время: доменные функции, которые тест вызывает
@@ -96,6 +121,12 @@ CONSOLE_TZ = ZoneInfo("Europe/Moscow")
 
 DEVICE_OWN = "laptop-dev"
 DEVICE_LATER = "phone-dev"
+
+#: Адрес входа как маркер: страница обязана показать канонический текст колонки, а не выдуманное
+#: «адрес не определён» (`ADR-009`: наружу уходит текст значения, а не объект). Значение
+#: выставляется правкой записи: TestClient приходит без `X-Forwarded-For`, и боевой разбор оставил
+#: бы адрес неопределённым — это другой случай, он проверяется отдельно.
+TEST_IP = "198.51.100.7"
 
 #: Значения необязательных полей второй учётной записи: проверка различает «значение показано» и
 #: «значение названо словом при пустоте».
@@ -162,6 +193,31 @@ def _moment(moment: datetime) -> str:
     """Ожидаемое написание мгновения: local-время консоли с явной подписью пояса (§9.1)."""
     local = moment.astimezone(CONSOLE_TZ)
     return f"{local:%d.%m.%Y %H:%M} МСК"
+
+
+# Ячейка «Последний вход» в таблице учётной записи. С среза `R2` сверять метку времени «где-то на
+# странице» нельзя: таблица сеансов под ней печатает отметки времени всех живых входов, и проверка
+# «такой строки на странице нет» обессмыслилась бы — она краснела бы на правильном поведении.
+# Поэтому читается именно ячейка, значение для которой подобрал обработчик.
+LAST_LOGIN_CELL = re.compile(r'<th scope="row">Последний вход</th>\s*<td>([^<]*)</td>')
+
+
+def _last_login_cell(html: str) -> str:
+    cell = LAST_LOGIN_CELL.search(html)
+    assert cell, "строка «Последний вход» не найдена в таблице учётной записи"
+    return cell.group(1)
+
+
+def _revoke_url(session_id: uuid.UUID) -> str:
+    """Адрес подтверждения отзыва одной сессии: `GET` показывает, `POST` отзывает (`ADR-010`)."""
+    return f"{SESSIONS_PATH}/{session_id}/revoke"
+
+
+def _token_of(client: TestClient, record: UserSession) -> str:
+    """CSRF-токен предъявителя (§8.3, `ADR-008`): выводится из пары «значение куки, сеанс»."""
+    secret = session_cookie(client)
+    assert secret, "после входа куки нет"
+    return expected_token(Principal(session=record, secret=secret))
 
 
 def _account(
@@ -349,23 +405,41 @@ def test_роль_и_состояние_подписаны_а_машинные_�
 # ─── «последний вход» и его граница (§9.3 п. 4, §8.3) ───────────────────────────────────────
 
 
-def test_последний_вход_это_самый_свежий_из_живых_сеансов(
-    client: TestClient, store: MemoryStore
+def test_последний_вход_это_самый_свежий_из_показанных_сеансов(
+    client: TestClient, store: MemoryStore, clock: Clock
 ) -> None:
     """Строка выводится по сеансам, а не по текущему входу: свежее — значит с другого устройства.
 
     Граница набора напечатана на странице: «последний вход» без объяснения, что именно показано,
     читается как история входов, которой у записи нет (§9.4).
+
+    Сверяется ячейка, а не страница целиком: с среза `R2` под этой строкой лежит таблица сеансов,
+    и более старый вход в ней есть по построению. Строка обязана называть самый свежий из
+    показанных ниже входов, иначе страница противоречила бы сама себе (`ADR-045` п. 3).
+
+    Более свежий вход берётся из прошлого относительно замороженного «сейчас», а не из будущего:
+    сеанс с отметкой времени из будущего страница не показывает (§8.3, `ADR-010`), и сверять по
+    нему строку значило бы требовать от страницы значения, которого в таблице нет.
     """
     record = _enter(client, store)
-    later = _issue(store, record.user_id, device=DEVICE_LATER, created=REVOKE_LATER)
+    later_start = FROZEN + timedelta(minutes=10)
+    later = _issue(
+        store,
+        record.user_id,
+        device=DEVICE_LATER,
+        created=later_start,
+        expires=later_start + IDLE_TIMEOUT,
+    )
     assert later.created_at is not None
     assert later.created_at > record.created_at
+    clock.move_to(later_start)
 
     page = client.get(PROFILE_PATH)
     assert page.status_code == 200, page.text
-    assert _moment(REVOKE_LATER) in page.text
-    assert _moment(record.created_at) not in page.text
+    table = sessions_table(page.text)
+    assert _last_login_cell(page.text) == _moment(later_start)
+    assert _moment(later_start) in table
+    assert _moment(record.created_at) in table
     assert LAST_LOGIN_NOTE in page.text
 
 
@@ -390,27 +464,219 @@ def test_отозванный_и_просроченный_сеанс_строк�
 
     page = client.get(PROFILE_PATH)
     assert page.status_code == 200, page.text
-    assert _moment(record.created_at) in page.text
-    assert _moment(REVOKE_LATER) not in page.text
+    assert _last_login_cell(page.text) == _moment(record.created_at)
+    table = sessions_table(page.text)
+    assert "kiosk-dev" not in table
+    assert "tablet-dev" not in table
     assert revoked.revoked_at is not None
     assert expired.expires_at <= FROZEN
 
 
-def test_просроченных_строк_на_странице_нет_и_список_сеансов_не_выводится(
+def test_живые_сеансы_показаны_на_странице_с_колонками_устройство_адрес_время(
     client: TestClient, store: MemoryStore
 ) -> None:
-    """§9.3 п. 4: список активных сеансов — со ссылками на раздел, а не дубль таблицы сеансов.
+    """§9.3 п. 4, срез `R2`: список активных сеансов с отзывом лежит на самой странице профиля.
 
-    Профиль обязан остаться просмотром записи: вторая копия таблицы сеансов разошлась бы с
-    разделом, который умеет их отзывать (§8.3).
+    Колонки перечислены пунктом: устройство — значение `user_agent`, адрес — канонический текст
+    колонки `INET`, время — три колонки (§8.3: момент входа, момент последней активности и срок
+    жизни, потому что «время» в единственном числе не отвечает, когда сеанс перестанет действовать).
+    Профиль — первое место в консоли, где человек видит свои входы; пока списка здесь не было,
+    §9.3 п. 4 считался закрытым только наполовину.
+    """
+    record = _enter(client, store)
+    record.ip = TEST_IP
+    _issue(store, record.user_id, device=DEVICE_LATER)
+    _issue(store, record.user_id, device="")
+    page = client.get(PROFILE_PATH)
+    assert page.status_code == 200, page.text
+
+    table = sessions_table(page.text)
+    for column in ("Устройство", "Адрес входа", "Начало сеанса", "Последняя активность"):
+        assert (
+            f'<th scope="col">{column}</th>' in table
+        ), f"колонка {column} не подписана (§9.5 п. 2)"
+    assert f"<td>{DEVICE_LATER}</td>" in table
+    assert f"<td>{DEVICE_OWN}</td>" in table
+    assert f"<code>{TEST_IP}</code>" in table
+    assert _moment(record.created_at) in table
+    assert CURRENT_SESSION_LABEL in table
+    assert table.count(f'href="{SESSIONS_PATH}/') == 3, (
+        "переход к подтверждению отзыва обязан быть у каждой строки списка: §9.3 п. 4 называет "
+        "список сеансов списком с отзывом, а страница подтверждения — единственная точка, где "
+        "разрушающее действие совершается (§9.1)"
+    )
+    assert f"{SESSIONS_PATH}/{record.id}/revoke" in table, (
+        "собственный сеанс тоже ведёт на подтверждение: там он назван и предупреждает, что вход "
+        "будет потерян и на этом устройстве (`REVOKE_CURRENT_WARNING`), а не молча отозван"
+    )
+    assert UNKNOWN_DEVICE_LABEL in table, (
+        "сеанс без `user_agent` обязан называть пустоту словом (§9.4): `curl` и ссылка включения "
+        "из `T-117` приходят без него"
+    )
+
+
+def test_просроченный_сеанс_в_таблицу_не_попадает_а_переход_к_отзыву_всех_есть(
+    client: TestClient, store: MemoryStore
+) -> None:
+    """Список — живые сеансы: у строки со сроком в прошлом нет ни места в таблице, ни кнопки.
+
+    Вторая половина проверки держит переход к «отзыву всех»: он обязан быть на странице профиля,
+    иначе остаток пункта 4 («список активных сеансов с отзывом») закрыт только для отдельных
+    строк. Сам `GET` профиля ничего не меняет (§8.2), форма на странице — только переход.
     """
     record = _enter(client, store)
     _issue(store, record.user_id, device=DEVICE_LATER)
+    _issue(
+        store,
+        record.user_id,
+        device="tablet-dev",
+        created=FROZEN - timedelta(days=1),
+        expires=FROZEN - timedelta(minutes=1),
+    )
     page = client.get(PROFILE_PATH)
     assert page.status_code == 200, page.text
-    assert DEVICE_LATER not in page.text
-    assert DEVICE_OWN not in page.text
-    assert SESSIONS_PATH in page.text  # переход, а не таблица
+
+    table = sessions_table(page.text)
+    assert "tablet-dev" not in table
+    assert DEVICE_LATER in table
+    assert f'href="{SESSIONS_REVOKE_ALL_PATH}"' in page.text
+    assert SESSIONS_NOTE in page.text
+    assert not re.search(r"<form\b[^>]*method=[\"']?post", page.text, re.IGNORECASE), (
+        "страница профиля не имеет права содержать форму разрушающего действия: отзыв "
+        "подтверждается отдельной страницей (§9.1, `ADR-010`)"
+    )
+
+
+def test_в_списке_нет_строки_которую_нельзя_отозвать(
+    client: TestClient, store: MemoryStore
+) -> None:
+    """Показанное обязано быть подмножеством отзываемого (§8.3, §9.1; `ADR-010` п. 2, `ADR-045` п. 5).
+
+    Сеанс с отметкой времени из будущего ещё не начал действовать: страница показывать его не
+    должна. Но «отзыв всех» снимает и его — иначе набор, который человек видит на списке, не
+    совпал бы с действием, и он узнал бы об этом после.
+
+    Память воспроизводит это честно: предикат `user_sessions` скопирован с боевого запроса и
+    такой строки не отсекает, поэтому исход решает разбор состояния (§8.3), а не запрос.
+    """
+    record = _enter(client, store)
+    _issue(store, record.user_id, device="not-yet-dev", created=FROZEN + timedelta(seconds=30))
+
+    page = client.get(PROFILE_PATH)
+    assert page.status_code == 200, page.text
+    assert "not-yet-dev" not in sessions_table(page.text)
+
+    confirm = client.get(SESSIONS_REVOKE_ALL_PATH)
+    assert confirm.status_code == 200, confirm.text
+    assert "not-yet-dev" in confirm.text
+    assert REVOKE_ALL_WARNING in confirm.text
+    assert REVOKE_ALL_NOTE in confirm.text
+
+
+def test_подтверждённый_отзыв_снимает_строку_из_списка_профиля(
+    client: TestClient, store: MemoryStore
+) -> None:
+    """Остаток §9.3 п. 4: профиль отдаёт не список «на чтение», а список с отзывом.
+
+    Путь тот же, что у раздела сеансов (`ADR-010`): `GET` профиля ничего не меняет, `GET`
+    подтверждения называет объект, `POST` с одноразовым токеном отзывает, а следующий `GET`
+    профиля строки уже не показывает. Проверка держит связность: набор на странице и состояние в
+    репозитории не расходятся, и «отозвал — строка осталась» не переживает правку.
+    """
+    record = _enter(client, store)
+    victim = _issue(store, record.user_id, device=DEVICE_LATER)
+    before = client.get(PROFILE_PATH)
+    assert before.status_code == 200, before.text
+    assert DEVICE_LATER in sessions_table(before.text)
+    # Состояние читается один раз и в локальную переменную: проверка вида
+    # `assert victim.revoked_at is None` сужает тип поля до `None` на весь остаток функции, и
+    # последующая проверка «отзыв наступил» становится для проверщика типов недостижимым кодом
+    # (`--warn-unreachable`), а не красным сигналом о правде.
+    before_revoked = victim.revoked_at
+    assert before_revoked is None
+
+    confirm = client.get(_revoke_url(victim.id))
+    assert confirm.status_code == 200, confirm.text
+    assert DEVICE_LATER in confirm.text
+
+    answer = client.post(
+        _revoke_url(victim.id),
+        data={"csrf_token": _token_of(client, record)},
+        headers={"Origin": "https://testserver"},
+        follow_redirects=False,
+    )
+    assert answer.status_code == 302, answer.text
+    assert victim.revoked_at is not None, "отзыв не отразился на состоянии сеанса"
+
+    after = client.get(PROFILE_PATH)
+    assert after.status_code == 200, after.text
+    assert DEVICE_LATER not in sessions_table(after.text)
+    assert DEVICE_OWN in sessions_table(
+        after.text
+    ), "отзыв одной строки не имеет права превращать список в пустой: текущий вход на месте"
+
+
+def test_отзыв_без_токена_строку_из_списка_не_снимает(
+    client: TestClient, store: MemoryStore
+) -> None:
+    """`POST` без одноразового токена (§8.3, `ADR-008`) ничего не меняет.
+
+    Отдельная проба нужна именно с среза `R2`: вместе со списком на страницу профиля попал переход
+    к разрушающему действию, и «отзыв по ссылке» (без токена и без подтверждения) обязан быть
+    закрыт на том же уровне, что и в разделе сеансов (§8.8: проверка на уровне сервиса, а не
+    «кнопки не показали»).
+    """
+    _enter(client, store)
+    victim = _issue(store, _owner_id(store), device=DEVICE_LATER)
+
+    answer = client.post(
+        _revoke_url(victim.id),
+        data={},
+        headers={"Origin": "https://testserver"},
+        follow_redirects=False,
+    )
+    assert answer.status_code in (400, 403), f"ожидан отказ без токена: {answer.status_code}"
+    assert victim.revoked_at is None
+
+    page = client.get(PROFILE_PATH)
+    assert DEVICE_LATER in sessions_table(page.text)
+
+
+def test_профиль_и_страница_сеансов_показывают_одинаковые_строки(
+    client: TestClient, store: MemoryStore
+) -> None:
+    """Одна таблица на два адреса (§9.3 п. 4, `ADR-045` п. 2).
+
+    Сверяется выдержка таблицы, а не страница целиком: объяснения у страниц разные (у профиля —
+    про учётную запись, у раздела — про отзыв), а строки обязаны совпадать до последней ячейки.
+    Второй набор колонок разошёлся бы при первой же правке, и человек увидел бы на двух адресах
+    разные списки своей же учётной записи; поэтому сравнение целого, а не список «проверенных
+    колонок».
+    """
+    record = _enter(client, store)
+    record.ip = TEST_IP
+    _issue(store, record.user_id, device=DEVICE_LATER)
+
+    profile = client.get(PROFILE_PATH)
+    section = client.get(SESSIONS_PATH)
+    assert profile.status_code == 200, profile.text
+    assert section.status_code == 200, section.text
+    assert sessions_table(profile.text) == sessions_table(section.text)
+    assert profile.text.count(f'href="{SESSIONS_PATH}/') == section.text.count(
+        f'href="{SESSIONS_PATH}/'
+    ), "переходов к подтверждению отзыва на двух страницах обязано быть одинаковое число"
+
+
+def _owner_id(store: MemoryStore) -> UUID:
+    """Идентичность записи, под которой выполнен вход из фикстуры.
+
+    Нужна там, где сеанс выпускается мимо HTTP и `record` не нужен дальше: `user_id` берётся из
+    репозитория, а не из догадки, иначе проверка выпускала бы сеанс чужой записи.
+    """
+    owner = store.user_by_login(TEST_LOGIN)
+    assert owner is not None
+    assert owner.id is not None
+    return owner.id
 
 
 # ─── страница только просматривает, переходы двусторонние (§9.3 пп. 4–5) ─────────────────────
@@ -430,7 +696,11 @@ def test_на_странице_нет_формы_и_обещания_прави�
     assert "<form" not in page.text
     assert "С этой страницы поля не меняются" in page.text
     assert "Смена пароля" in page.text
-    assert SESSIONS_PATH in page.text
+    assert f'href="{SESSIONS_PATH}"' not in page.text, (
+        "второй ссылки на страницу-копию списка на странице профиля нет: сам список лежит "
+        "здесь же, и вторая точка входа к одному содержимому — это два пути к одному действию "
+        "(§9.1, `ADR-045` п. 2)"
+    )
 
 
 def test_из_раздела_есть_переход_в_профиль(client: TestClient, store: MemoryStore) -> None:

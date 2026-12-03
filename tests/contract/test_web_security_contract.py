@@ -138,6 +138,22 @@ def _dependency_names(route: APIRoute) -> set[str]:
     return {name for name in walk(route.dependant) if name}
 
 
+def _template_paths() -> list[str]:
+    """Все шаблоны консоли относительными путями, включая вложенные фрагменты.
+
+    Срез `R2` задачи `T-111` завёл `apps/web/templates/fragments/` (общая разметка списка сеансов,
+    `ADR-045`), и перечисление верхнего уровня исключало бы из этих проверок файл, который печатает
+    две страницы: запрет `|safe`, запрет материала доступа и запрет материала привязки перестали бы
+    его видеть, а фрагмент — не «вёрстка», а разметка, в которую попадают значения из базы.
+    """
+    return sorted(path.relative_to(_TEMPLATES).as_posix() for path in _TEMPLATES.rglob("*.html"))
+
+
+def _is_fragment(name: str) -> bool:
+    """Фрагмент — вложенный шаблон: он не страница и каркасу не наследуется (`ADR-045` п. 2)."""
+    return "/" in name
+
+
 def _read(path: pathlib.Path) -> str:
     return path.read_text(encoding="utf-8")
 
@@ -304,7 +320,7 @@ def test_шаблоны_рендеряруются_с_autoescape_и_strict_undef
 
 
 def test_в_шаблонах_нет_отключения_экранирования_и_материала_сессии() -> None:
-    names = [path.name for path in _TEMPLATES.glob("*.html")]
+    names = _template_paths()
     assert names, "каталог шаблонов пуст"
     for name in names:
         text = _read(_TEMPLATES / name)
@@ -360,16 +376,16 @@ def test_секрет_привязки_выводится_один_раз_и_т�
         "пустой блок как настоящий секрет"
     )
 
-    for path in _TEMPLATES.glob("*.html"):
-        if path.name == "mfa_enroll.html":
+    for name in _template_paths():
+        if name == "mfa_enroll.html":
             continue
-        разметка = _read(path)
+        разметка = _read(_TEMPLATES / name)
         assert (
             "{{ secret" not in разметка
-        ), f"{path.name}: материал привязки на чужой странице (§8.2: «в UI больше не показывается»)"
+        ), f"{name}: материал привязки на чужой странице (§8.2: «в UI больше не показывается»)"
         assert (
             "otpauth://" not in разметка
-        ), f"{path.name}: URI генератора собран в разметке — значит секрет расшифрован повторно"
+        ), f"{name}: URI генератора собран в разметке — значит секрет расшифрован повторно"
 
     обработчик = _read(_ROOT / "apps" / "web" / "routes" / "totp.py")
     assert обработчик.count('"secret":') == 1, (
@@ -387,12 +403,27 @@ def test_каждый_шаблон_наследуется_от_базы_и_не�
     assert (
         "{{ csrf_token }}" in base
     ), "значение обязано подставляться из контекста, а не печататься"
-    for path in _TEMPLATES.glob("*.html"):
-        if path.name == "base.html":
+    for name in _template_paths():
+        if name == "base.html":
             continue
-        text = _read(path)
-        assert "{% extends" in text, f"{path.name}: разметка без наследования от базы"
-        assert "{% block" in text, f"{path.name}: страница без блоков базы"
+        text = _read(_TEMPLATES / name)
+        if _is_fragment(name):
+            # Фрагмент — не страница: он включается внутрь блока страницы, которая уже наследуется
+            # каркасу, и мета токена доходит до него через страницу-хозяина. Обратное требование
+            # держит ту же границу: фрагмент, который сам наследуется каркасу или заводит свои
+            # блоки, печатал бы страницу дважды (`ADR-045` п. 2).
+            assert "{% extends" not in text, f"{name}: фрагмент не наследуется каркасу"
+            assert "{% block" not in text, f"{name}: фрагмент не заводит блоков базы"
+            hosts = [
+                host
+                for host in _template_paths()
+                if not _is_fragment(host)
+                and f'{{% include "{name}" %}}' in _read(_TEMPLATES / host)
+            ]
+            assert hosts, f"{name}: фрагмент не включается ни одной страницей — мёртвая разметка"
+            continue
+        assert "{% extends" in text, f"{name}: разметка без наследования от базы"
+        assert "{% block" in text, f"{name}: страница без блоков базы"
 
 
 # ─── разбор формы без новой зависимости (ADR-009, TZ §15) ──────────────────────────────────────
@@ -938,12 +969,10 @@ def test_qr_привязки_выводится_один_раз_и_рядом_с
         "квадрат как настоящий QR"
     )
 
-    for path in sorted(_TEMPLATES.glob("*.html")):
-        текст = _read(path)
+    for name in _template_paths():
+        текст = _read(_TEMPLATES / name)
         for marker in ("otpauth://", "data:", "<img", "xlink:href"):
-            assert (
-                marker not in текст
-            ), f"{path.name}: появился {marker} — второй путь вывода секрета"
+            assert marker not in текст, f"{name}: появился {marker} — второй путь вывода секрета"
 
     обработчик = _read(_ROOT / "apps" / "web" / "routes" / "totp.py")
     assert обработчик.count('"qr_path":') == 1, (

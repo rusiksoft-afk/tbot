@@ -19,7 +19,12 @@
   объектом `ipaddress`, и страница обязана напечатать ровно ту форму, которая является значением
   колонки и ключом счётчика лимитов;
 * **сессия, выпущенная вне HTTP** (так её выпустит `T-117` при включении Telegram), видна в списке и
-  отзывается наравне с остальными.
+  отзывается наравне с остальными;
+* **страница профиля показывает тот же набор, что и страница сеансов** (срез `R2` задачи `T-111`,
+  `ADR-045`): выдержка таблицы совпадает до последней ячейки, адрес на обеих страницах —
+  канонический текст `INET`, строка с отметкой времени из будущего не показана на списке, но
+  перечислена на подтверждении «отзыва всех», а сеанс, отозванный другим соединением, со списка
+  профиля исчезает.
 
 Запуск: `TBOT_DB_URL` на базу, развёрнутую до `upgrade head` (так и стоит в job'е `migrations`). Без
 переменной группа пропускается целиком (на dev-машине базы нет), при заданной, но недоступной базе —
@@ -49,6 +54,7 @@ from apps.web.routes.profile import (
 )
 from apps.web.security.csrf import CSRF_FORM_FIELD, expected_token
 from apps.web.security.sessions import (
+    PROFILE_PATH,
     SECURITY_PATH,
     SESSION_COOKIE_NAME,
     SESSION_EXPIRED_PATH,
@@ -63,7 +69,12 @@ from packages.identity.passwords import verify_password
 from packages.identity.sessions import IDLE_TIMEOUT, create_session, token_hash_of
 from packages.identity.users import new_user
 from packages.storage.models import User, UserSession
-from tests.integration.web_support import TEST_PASSWORD, probe_router, session_cookie
+from tests.integration.web_support import (
+    TEST_PASSWORD,
+    probe_router,
+    session_cookie,
+    sessions_table,
+)
 
 # Читается до аутофикстуры `clean_tbot_env` (она убирает TBOT_* внутри теста): на уровне модуля
 # решается, идти ли в группу целиком или пропустить её.
@@ -378,6 +389,102 @@ def test_адрес_на_странице_каноническим_тексто�
     assert "2001:0db8" not in html.lower()
     row = next(row for row in _сессии(db, seeded.id) if row.revoked_at is None)
     assert str(row.ip) == "2001:db8::2"
+
+
+def test_профиль_показывает_адрес_из_INET_и_тот_же_набор_что_и_список(
+    client: TestClient, seeded: User, login_name: str, db: Session
+) -> None:
+    """Живая половина «одной таблицы на два адреса» (срез `R2` задачи `T-111`, `ADR-045` п. 2).
+
+    Офлайновая половинка сверяет разметку на `MemoryStore`. Здесь важно другое: обе страницы читают
+    один и тот же набор из базы и печатают канонический текст колонки `INET` (`ADR-009`). Вторая
+    страница с собственным запросом разошлась бы с первой ровно тогда, когда строк больше одной и
+    порядок начинает зависеть от запроса, — на `MemoryStore` этого не увидеть.
+    """
+    _войти(client, login_name, xff="2001:db8:0:0:0:0:0:1, 2001:db8::2")
+    _полная_сессия(db, seeded.id)
+    _выпустить(db, seeded.id, device=DEVICE_OTHER, ip="2001:db8::3")
+
+    profile = client.get(PROFILE_PATH)
+    section = client.get(SESSIONS_PATH)
+    assert profile.status_code == 200, profile.text
+    assert section.status_code == 200, section.text
+
+    assert sessions_table(profile.text) == sessions_table(section.text), (
+        "страница профиля и страница сеансов показали разные строки: в приложении один фрагмент "
+        "списка, и расхождение означает второй набор колонок или второй запрос"
+    )
+    assert "2001:db8::2" in sessions_table(profile.text)
+    assert "2001:db8::3" in sessions_table(profile.text)
+    assert (
+        "2001:0db8" not in profile.text.lower()
+    ), "адрес напечатан не каноническим текстом колонки"
+
+
+def test_на_списке_профиля_нет_сеанса_с_отметкой_из_будущего_а_подтверждение_его_перечисляет(
+    client: TestClient, seeded: User, login_name: str, db: Session
+) -> None:
+    """Граница живости живёт в разборе состояния, а не в запросе (`ADR-010` п. 2, `ADR-045` п. 5).
+
+    Строка с `created_at` из будущего проходит предикат запроса (`revoked_at IS NULL` и
+    `expires_at >` NOW) и поэтому остаётся кандидатом на отзыв, но страница не показывает то, что
+    отзывать нельзя. На живой базе это видно именно потому, что запрос такой строки не отсекает:
+    если бы отсекал, подтверждение «отзыва всех» потеряло бы сеанс, который человек отзывает.
+    """
+    _войти(client, login_name)
+    _полная_сессия(db, seeded.id)
+    _выпустить(
+        db,
+        seeded.id,
+        device="not-yet-live",
+        created_ago=timedelta(minutes=-5),
+        expires_in=timedelta(hours=1),
+    )
+
+    profile = client.get(PROFILE_PATH)
+    assert profile.status_code == 200, profile.text
+    assert "not-yet-live" not in sessions_table(
+        profile.text
+    ), "страница показала сеанс, который ещё не начал действовать (§8.3), и обещает его отозвать"
+
+    confirm = client.get(SESSIONS_REVOKE_ALL_PATH)
+    assert confirm.status_code == 200, confirm.text
+    assert "not-yet-live" in confirm.text, (
+        "подтверждение «отзыва всех» обязано перечислять шире списка: показанное является "
+        "подмножеством отзываемого, а не наоборот"
+    )
+
+
+def test_отозванный_другим_соединением_сеанс_исчезает_со_страницы_профиля(
+    client: TestClient, seeded: User, login_name: str, db: Session
+) -> None:
+    """Список профиля читается по состоянию таблицы, а не помяти входа (§8.3, §8.8).
+
+    Отзыв другим соединением имитирует и параллельный вход с другого устройства, и отзыв администратором
+    из раздела `T-109`: страница, построяющая список из того, что она «уже видела», показала бы сеанс,
+    которого больше нет, и предложила бы отозвать то, что уже отозвано.
+    """
+    _войти(client, login_name)
+    _полная_сессия(db, seeded.id)
+    other = _выпустить(db, seeded.id, device=DEVICE_OTHER)
+
+    before = client.get(PROFILE_PATH)
+    assert DEVICE_OTHER in sessions_table(before.text)
+
+    db.execute(update(UserSession).where(UserSession.id == other.id).values(revoked_at=utc_now()))
+    db.commit()
+    db.expire_all()
+
+    after = client.get(PROFILE_PATH)
+    assert after.status_code == 200, after.text
+    assert DEVICE_OTHER not in sessions_table(
+        after.text
+    ), "страница профиля показала сеанс, отозванный другим соединением"
+    assert DEVICE_OWN in sessions_table(
+        after.text
+    ), "исчезнуть должен только отозванный сеанс: собственный вход на месте"
+    row = next(row for row in _сессии(db, seeded.id) if row.id == other.id)
+    assert row.revoked_at is not None, "отзыв другого соединения не зафиксирован в таблице"
 
 
 def test_сессия_выпущенная_вне_http_видна_и_подтверждается(

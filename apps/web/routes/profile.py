@@ -27,7 +27,15 @@
 страницы не правятся (`ADR-044` п. 3). Форма смены пароля не менялась — серверная валидация у
 неё была и до среза, срез добавил к разделу только ссылку на страницу профиля.
 
-Зависимости охраны берутся из `routes/sessions.py` (`ConsoleSession`, `ConsoleMutation`), а не
+Срез `R2` задачи `T-111` добавляет к этой странице вторую половину п. 4 — список живых сеансов
+**с отзывом** на самом `/profile` (`ADR-045`). Разметка и контекст списка общие со страницей
+`/profile/sessions`: фрагмент `templates/fragments/sessions_list.html` и
+`apps/web/routes/sessions.sessions_list_context` — второй копии таблицы в репозитории не
+появилось. Сама страница по-прежнему не правит полей учётной записи, но она больше не «только
+просмотр»: отзыв сеанса — действие этого раздела, и охраняется он той же цепочкой, что и смена
+пароля (`ConsoleMutation`), с подтверждением отдельной страницей (§9.1, `ADR-010`).
+
+Значения зависимости берутся из `routes/sessions.py` (`ConsoleSession`, `ConsoleMutation`), а не
 переписываются: цепочка «CSRF-токен → счётчик частоты → шаг `'full'` → роль»
 обязана быть одной и той же для всех мутаций консоли, иначе порядок проверок
 начнёт расходиться между маршрутами, а контрактный тест сверяет именно имена
@@ -43,6 +51,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Final
 
@@ -50,7 +59,12 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from apps.web.forms import form_fields
-from apps.web.routes.sessions import ConsoleMutation, ConsoleSession
+from apps.web.routes.sessions import (
+    ConsoleMutation,
+    ConsoleSession,
+    live_session_rows,
+    sessions_list_context,
+)
 from apps.web.security.authorization import load_account
 from apps.web.security.csrf import csrf_context
 from apps.web.security.rate_limit import retry_after_seconds
@@ -70,7 +84,7 @@ from apps.web.security.sessions import (
 from apps.web.ui_labels import human_moment, role_label, state_css_class, state_label
 from packages.common.clock import utc_now
 from packages.identity.passwords import PasswordPolicyError, verify_password
-from packages.identity.sessions import SessionInvalidError, change_password
+from packages.identity.sessions import SessionDescriptor, SessionInvalidError, change_password
 from packages.identity.users import LoginLockedError, ensure_login_allowed, register_login_failure
 
 router = APIRouter()
@@ -291,15 +305,16 @@ async def change_password_submit(
     return redirect
 
 
-# ─── страница профиля: просмотр учётной записи (§9.3 п. 4; `T-111`, срез `R1`) ────────────────
+# ─── страница профиля: запись + живые сеансы с отзывом (§9.3 п. 4; `T-111`, срезы `R1`/`R2`) ──
 
 #: Что страница объясняет до содержимого (§9.4: состояние обязано быть объяснено, а не показано
-#: пустотой). Отдельно сказано, что страница ничего не правит: обещать редактирование, которого
-#: нет, нельзя (§9.1 «подсказки короткие и технические»).
+#: пустотой). Отдельно сказано, что страница не правит полей учётной записи: обещать редактирование,
+#: которого нет, нельзя (§9.1 «подсказки короткие и технические»). Про отзыв сказано явно: список
+#: сеансов лежит на этой же странице, поэтому «здесь просмотр» было бы неправдой (`ADR-045`).
 PROFILE_NOTE: Final = (
     "Здесь показано, что система знает об этой учётной записи: имя, логин, роль, адрес почты, "
-    "состояние доступа и последний вход. С этой страницы поля не меняются — здесь просмотр и "
-    "переход к сеансам и к смене пароля."
+    "состояние доступа и последний вход, а ниже — живые сеансы этой же записи и их отзыв. "
+    "С этой страницы поля не меняются: здесь просмотр, отзыв сеансов и переход к смене пароля."
 )
 
 #: Необязательные поля. Пустую ячейку человек читает как «значение потерялось при сборке
@@ -314,45 +329,44 @@ NO_EMAIL_LABEL: Final = "адрес почты не указан"
 #: Граница строки «Последний вход», названная на самой странице. Отдельной колонки
 #: «последний вход» в `users` нет (§4.1), и заводить её ради этой строки означало бы занять
 #: ревизию схемы без задачи (слот `0008` зарезервирован за `T-108`). Значение поэтому
-#: выводится из живых сеансов учётной записи, и страница обязана сказать, что именно она
-#: показывает: завершённые по сроку и отозванные входы в набор не входят, а историю входов
-#: считает журнал аудита (§8.7), которому эта страница не принадлежит.
+#: выводится из перечня сеансов под таблицей, и страница обязана сказать, что именно она
+#: показывает: завершённые по сроку и уже отозванные входы в набор не входят, а историю входов
+#: ведёт журнал аудита (§8.7), которому эта страница не принадлежит.
 LAST_LOGIN_NOTE: Final = (
-    "Показан вход самого свежего живого сеанса этой учётной записи. Завершённые по сроку и уже "
+    "Показан вход самого свежего сеанса из перечисленных ниже. Завершённые по сроку и уже "
     "отозванные входы здесь не перечисляются: отдельного поля «последний вход» у учётной записи "
     "нет, а историю входов ведёт журнал аудита."
 )
 
 
-def _last_login_row(
-    store: StoreDep, principal: Principal, session_created_at: datetime, moment: datetime
-) -> str:
-    """Значение строки «Последний вход»: самый свежий `created_at` среди живых сеансов.
+def _last_login_row(rows: Sequence[SessionDescriptor]) -> str:
+    """Значение строки «Последний вход»: самый свежий `created_at` среди показанных ниже сеансов.
 
-    Набор даёт `store.user_sessions` — тот же запрос и та же граница, что у списка сеансов
-    (§8.3): строки своей учётной записи, не отозванные и ещё не закончившиеся. Выбирать
-    максимум нужно здесь, а не в разметке, по той же причине, по которой даты форматирует код:
-    шаблон не должен ни сравнивать даты, ни разбирать колонку времени (§8.3 — вывод это
+    Набор передаётся готовым — это ровно те же строки, что печатает таблица под этой строкой
+    (`live_session_rows`, §8.3, `ADR-010`). В срезе `R1` значение считалось по кандидатам запроса
+    (`store.user_sessions`), и пока списка на странице не было различие было невидимым. Со списком
+    рядом оно становится видимым человеку: страница назвала бы «последним входом» сеанс, который
+    сама же в перечень не поставила, — сеанс с отметкой времени из будущего — §8.3 не считает его живым; его нельзя и отозвать, и назвать входом).
+
+    Один источник для обеих половинок п. 4 — единственная форма, при которой строка не противоречит
+    таблице под ней (`ADR-045` п. 3). Второй вызов того же запроса на один `GET` означал бы вторую
+    выборку и теоретически иной набор: между двумя обращениями сеанс мог быть отозван другим
+    входом. Поэтому набор считается один раз в обработчике и оттуда уходит и в строку, и в таблицу.
+
+    Выбирать максимум обязан код, а не разметка: по той же причине, по которой даты форматирует код
+    — шаблон не должен ни сравнивать даты, ни разбирать колонку времени (§8.3: вывод это
     экранирование готовых строк, а не логика).
 
-    Текущий сеанс входит в набор по построению: охрана маршрута только что продлила его
-    (`require_full_session` → `touch_session`), поэтому пустого набора не бывает. Формула
-    «живые сеансы» честнее формулы «сеанс, с которого смотрят»: с другого устройства вход мог
-    состояться позже, и страница обязана показать более поздний.
-
-    `session_created_at` — подстраховка только для офлайн-двойников репозитория: у объекта,
-    который не проходил `INSERT`, серверного `created_at` нет (`server_default now()` срабатывает
-    на флаше). Живая база значение даёт всегда, а пустоту `human_moment` печатает знаком «нет
-    данных»: молча подставить текущее время означало бы нарисовать вход, которого не было.
+    Пустой набор для живой сессии невозможен: охрана маршрута только что продлила текущий сеанс
+    (`require_full_session` → `touch_session`), и он входит в набор по построению. Формула «живые
+    сеансы» честнее формулы «сеанс, с которого смотрят»: с другого устройства вход мог состояться
+    позже, и страница обязана показать более поздний. Пустота печатается знаком `NO_DATA_LABEL`
+    (`human_moment(None)`), а не подставленным «сейчас»: нарисовать вход, которого не было, страница
+    не имеет права (§9.4).
     """
-    starts = [
-        row.created_at
-        for row in store.user_sessions(principal.session.user_id, not_expired_before=moment)
-        if row.created_at is not None
-    ]
-    if not starts:
-        return human_moment(session_created_at)
-    return human_moment(max(starts))
+    if not rows:
+        return human_moment(None)
+    return human_moment(max(row.created_at for row in rows))
 
 
 @router.get(PROFILE_PATH, response_class=HTMLResponse)
@@ -378,27 +392,38 @@ def profile_page(request: Request, principal: ConsoleSession, store: StoreDep) -
     допуска — `ADR-017` п. 4). Пустыми могут быть только необязательные поля, и они названы
     словами, а не прочерком (§9.4).
 
-    Значения приходят из обработчика готовыми строками: разметка не форматует даты, не
-    переводит значения ролей и состояний и не печатает материал сеанса (§8.4). Подписи полей
-    живут в шаблоне — это текст интерфейса (§9.1 требует русского языка), а значения и их смысл
-    решает код.
+    Значения приходят из обработчика готовыми строками: разметка не форматует даты, не переводит
+    значения ролей и состояний и не печатает материал сеанса (§8.4). Подписи полей живут в шаблоне —
+    это текст интерфейса (§9.1 требует русского языка), а значения и их смысл решает код.
+
+    Живые сеансы (`ADR-045`, вторая половина п. 4) берутся одним вызовом `live_session_rows` и уходят
+    и в строку «Последний вход», и в общий фрагмент списка: второй копии таблицы в репозитории нет,
+    как нет и второго `SELECT` на один запрос. Форм отзыва на этом `GET` тоже нет: отзыв —
+    разрушающее действие, и оно подтверждается отдельной страницей с `POST` под цепочкой
+    `ConsoleMutation` (§9.1, `ADR-010`). Проверка `test_web_profile_page` держит ровно это различие:
+    на странице есть переходы к подтверждению отзыва, но нет формы, которая отзывает сама.
     """
     moment = utc_now()
     account = load_account(store, principal)
-    context = {
-        "page_title": "Профиль",
-        "note": PROFILE_NOTE,
-        "display_name": account.display_name or NO_DISPLAY_NAME_LABEL,
-        "login": account.login,
-        "role": role_label(account.role),
-        "email": account.email or NO_EMAIL_LABEL,
-        "state": state_label(account.state),
-        "state_class": state_css_class(account.state),
-        "last_login": _last_login_row(store, principal, principal.session.created_at, moment),
-        "last_login_note": LAST_LOGIN_NOTE,
-        "sessions_url": SESSIONS_PATH,
-        "security_url": SECURITY_PATH,
-    } | csrf_context(principal)
+    live_rows = live_session_rows(store, principal, moment)
+    context = (
+        {
+            "page_title": "Профиль",
+            "note": PROFILE_NOTE,
+            "display_name": account.display_name or NO_DISPLAY_NAME_LABEL,
+            "login": account.login,
+            "role": role_label(account.role),
+            "email": account.email or NO_EMAIL_LABEL,
+            "state": state_label(account.state),
+            "state_class": state_css_class(account.state),
+            "last_login": _last_login_row(live_rows),
+            "last_login_note": LAST_LOGIN_NOTE,
+            "security_url": SECURITY_PATH,
+            "sessions_url": SESSIONS_PATH,
+        }
+        | sessions_list_context(live_rows, confirm_all=False)
+        | csrf_context(principal)
+    )
     response: HTMLResponse = request.app.state.templates.TemplateResponse(
         request, "profile.html", context
     )
