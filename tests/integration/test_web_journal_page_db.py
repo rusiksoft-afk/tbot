@@ -102,7 +102,8 @@ _DAY_TO: str = "2077-05-04"
 _TAMPER_KEY: str = "token_cipher"
 _TAMPER_VALUE: str = "TBE1.9.шифртекст-который-не-показывают"
 
-#: Адрес для пробы `INET`: `/32` в явном виде, чтобы форма ответа совпала со значением колонки.
+#: Адрес пробы `INET`: политика записи журнала принимает адрес (`make_record` сверяет его с
+#: `ipaddress`), а не сеть, и именно текстом адреса значение обязано вернуться в ответ.
 _LIVE_IP: str = "203.0.113.77"
 
 
@@ -133,8 +134,10 @@ def db(engine: Engine) -> Iterator[Session]:
     if ids:
         session.execute(delete(UserSession).where(UserSession.user_id.in_(ids)))
         session.execute(
-            text("UPDATE users SET state = 'archived' WHERE id = ANY(CAST(:ids AS uuid[]))"),
-            {"ids": [str(user_id) for user_id in ids]},
+            update(User)
+            .where(User.id.in_(ids))
+            .values(state="archived")
+            .execution_options(synchronize_session=False)
         )
     session.commit()
     session.close()
@@ -366,14 +369,21 @@ def test_материал_цепочки_не_уходит_ни_в_запрос_
     """
     marker = f"{_MARKER_PREFIX}{uuid.uuid4().hex[:10]}"
     ids = _branch(db, marker=marker, actions=("session.login",))
-    hashes = [
-        str(value)
-        for value in db.execute(
-            select(AuditLogEntry.hash, AuditLogEntry.hash_prev).where(AuditLogEntry.id.in_(ids))
-        ).all()
+    stored = db.execute(
+        select(AuditLogEntry.hash, AuditLogEntry.hash_prev).where(AuditLogEntry.id.in_(ids))
+    ).all()
+    # Материал берётся **по колонкам**: `str(Row)` даёт текст кортежа, и поиск подстроки такого
+    # текста краснел бы на букве `o`, а не на выводе хэша (так и вышло в CI `47210880996`).
+    materials = [
+        str(part) for row in stored for part in (row.hash, row.hash_prev) if part is not None
     ]
-    materials = [part for pair in hashes for part in pair if part]
-    assert materials, "у строк ветки нет материала цепочки: проверять нечего"
+    assert len(materials) == 2 * len(ids), (
+        f"материала цепочки ожидалось {2 * len(ids)} значений, получено {len(materials)}: "
+        "сверять нечего"
+    )
+    assert all(
+        len(value) == 64 for value in materials
+    ), f"материал цепочки не похож на значение хэша: {[len(value) for value in materials]}"
 
     captured_sql.clear()
     page = client.get(ADMIN_SECURITY_PATH, params=_period(), headers=_headers(admin_session))
@@ -402,7 +412,10 @@ def test_граница_интервала_полуоткрыта_на_коло�
     живой базе выглядела бы как «строка пропала» или «строка duplication в двух окнах».
     """
     marker = f"{_MARKER_PREFIX}{uuid.uuid4().hex[:10]}"
-    midnight = datetime(2077, 5, 4, 0, 0, 0, tzinfo=UTC) + timedelta(hours=3)
+    # Полночь **отображаемого** дня: окно строится календарными днями по часам раздела (§9.1),
+    # поэтому `2077-05-04 00:00` МСК — это `2077-05-03 21:00` UTC. Первый прогон CI споткнулся
+    # об арифметику пробы (полночь бралась по UTC), а не о границы интервала.
+    midnight = datetime(2077, 5, 3, 21, 0, 0, tzinfo=UTC)
     inside = _branch(db, marker=f"{marker}a", actions=("session.login",), at=midnight)
     outside = _branch(
         db, marker=f"{marker}b", actions=("session.login",), at=midnight + timedelta(days=1)
@@ -500,13 +513,16 @@ def test_адрес_из_колонки_INET_печатается_канонич
     маску сети, а адрес журнала — тот же ключ, что у счётчика лимитов (`ADR-009`).
     """
     marker = f"{_MARKER_PREFIX}{uuid.uuid4().hex[:10]}"
-    ids = _branch(db, marker=marker, actions=("session.login",), ip="203.0.113.77/32")
+    ids = _branch(db, marker=marker, actions=("session.login",), ip=_LIVE_IP)
     page = client.get(ADMIN_SECURITY_PATH, params=_period(), headers=_headers(admin_session))
     assert page.status_code == 200, page.text
     assert _LIVE_IP in page.text, f"адрес строки не напечатан каноническим текстом: {ids}"
     assert (
-        "/32" not in page.text.split(str(ids[0]), 1)[-1][:400]
-    ), "в клетке адреса оказалась маска сети"
+        "ipaddress" not in page.text
+    ), "наружу ушла форма объекта `ipaddress`, а не текстовое значение колонки `INET`"
+    assert (
+        "IPv4Address" not in page.text
+    ), "наружу ушла форма объекта-адреса из колонки `INET`, а не канонический текст значения"
 
 
 def test_просмотр_не_производит_строк_и_не_имеет_мутирующих_методов(
