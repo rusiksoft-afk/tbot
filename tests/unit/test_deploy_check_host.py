@@ -117,7 +117,11 @@ def test_список_вне_зоны_покрывает_известные_ра
     """Ни один из этих разрывов не закрыт хозяйским прогоном — и вывод обязан это говорить.
 
     `secret_readability_in_container` закрывает проба job'а `compose-smoke` (`ADR-032`),
-    `kek_file` не сверяет ни один гейт, `copy_schedule` — не закрыто по решению контракта:
+    `kek_document_shape` — формат документа ключей, его разбирают `keys_setup --check` и
+    приложение, а права файла ключей с `ADR-041` (`T-719`) закрыты строкой `kek_file` и вне зоны
+    больше не значатся: прежний пункт `kek_file` был честным ровно до этого среза («ни один гейт
+    его права не сверяет»), и оставлять его в списке было бы враньём в противоположную сторону.
+    `copy_schedule` — не закрыто по решению контракта:
     планировщик копий-основ заводит только заказчик (`ADR-003`), порога «копия устарела» не
     задавано (`ADR-034`), поэтому строка `backup_copies` называет возраст числом, но на возраст не
     жалуется (`ADR-035`). `perimeter_external_path` — вторая половина того же разговора после
@@ -128,14 +132,26 @@ def test_список_вне_зоны_покрывает_известные_ра
     assert names == {
         "database",
         "secret_readability_in_container",
-        "kek_file",
+        "kek_document_shape",
         "ca_root_expiry",
         "perimeter_external_path",
         "container_states",
         "copy_schedule",
-    }
+    }, (
+        "список вне зоны закрыт: `kek_file` из него убран вместе с правом сверять права файла "
+        "ключей (ADR-041), а вместо него назван разрыв, который остался, — формат документа"
+    )
     for _name, reason in deploy_check_host.OUT_OF_SCOPE:
         assert reason.strip(), "список вне зоны не вправе быть пустыми ярлыками"
+
+    # Замена обязана объяснять читателю, что про файл ключей спросили: иначе пункт со словом
+    # `kek` в списке вне зоны читают как «про ключ ничего не смотрели».
+    kek_reason = dict(deploy_check_host.OUT_OF_SCOPE)["kek_document_shape"]
+    for marker in ("kek_file", "ADR-041", "keys_setup"):
+        assert marker in kek_reason, (
+            f"в причине вне зоны нет {marker!r}: читатель списка не поймёт, что права файла "
+            "ключей меряются строкой `kek_file`, а не разбирается только формат"
+        )
 
     reason = dict(deploy_check_host.OUT_OF_SCOPE)["perimeter_external_path"]
     assert "perimeter_cert" in reason, (
@@ -306,6 +322,7 @@ def test_вывод_json_содержит_имя_гейта_контур_и_сп
     assert {
         "secret_files",
         "secret_shapes",
+        "kek_file",
         "ca_artifact",
         "ca_trust_store",
         "telegram_path",

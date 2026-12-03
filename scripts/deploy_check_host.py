@@ -28,16 +28,16 @@ ModuleNotFoundError: No module named 'packages'
    `scripts/prod_bootstrap_check.py` (тот же приём, тот же отказ от новых подавлений bandit —
    базовый уровень подавлений проекта не повышается без решения заказчика).
 2. Политики не дублируются: имена слотов секретов, режимы и gid групп-читателей, форма
-   значений, границы машины и адреса брокера приходят из `scripts/deploy_policy.py`, корень НУЦ
-   и порог срока конца цепочки — из `scripts/ca_policy.py`, часовые и ресурсные проверки — из
-   `scripts/prod_bootstrap_check.py`, счёт копий и нижняя граница архива WAL — из
-   `scripts/backup_catalog.py` (тоже только
+   значений, права файла ключей KEK, границы машины и адреса брокера приходят из
+   `scripts/deploy_policy.py`, корень НУЦ и порог срока конца цепочки — из
+   `scripts/ca_policy.py`, часовые и ресурсные проверки — из `scripts/prod_bootstrap_check.py`,
+   счёт копий и нижняя граница архива WAL — из `scripts/backup_catalog.py` (тоже только
    стандартная библиотека; тот же модуль спрашивают ретенция и уборка архива), а рукопожатие
    периметра и ярусы его срока — из `scripts/tls_trust_probe.py` и `scripts/deploy_policy.py`
    (`ADR-036`). Причина измерена в `ADR-031`: копия политики расходится с оригиналом молча.
-3. Вывод не содержит значений секретов: читаются наличие, размер, права и владелец, а форма
-   значений описывается подсказкой формата, а не прочитанным (`REQ-sec-04`, публичный репозиторий
-   `ADR-019`).
+3. Вывод не содержит значений секретов и ключей: читаются наличие, размер, права и владелец,
+   а форма значений описывается подсказкой формата, а не прочитанным; файл ключей KEK меряется
+   теми же метаданными и не читается вовсе (`REQ-sec-04`, публичный репозиторий `ADR-019`).
 4. Контур по умолчанию — боевой. Это не «строже, чем в приложении», а защита от зелёной фальши:
    `Settings.contour` по умолчанию `sandbox`, и хозяйский гейт, унаследуй он это значение, на
    боевой машине молча перестал бы требовать точные режимы прав и обязательные секреты. Вне
@@ -86,9 +86,12 @@ OUT_OF_SCOPE: tuple[tuple[str, str], ...] = (
         "проба job'а `compose-smoke` (`ADR-032`, `T-715`), а не хост",
     ),
     (
-        "kek_file",
-        "файл ключей `/etc/tbot/keys/kek.json` (TZ §8.4, ADR-014 п. 5): вне каталога секретов, "
-        "его заводит `deploy/vps/keys_setup.py`; ни один гейт его права пока не сверяет",
+        "kek_document_shape",
+        "формат документа ключей (версии, активная версия, длина ключа): его разбирает "
+        "`deploy/vps/keys_setup.py --check` и приложение "
+        "(`packages.common.crypto.parse_key_ring_document`). Строка `kek_file` этого входа меряет "
+        "права файла ключей и состав каталога (`ADR-041`), а содержимое файла не читает вовсе: "
+        "KEK в выводе публичного прогона — компрометация всех привязок TOTP (`TZ` §8.4, `ADR-019`)",
     ),
     (
         "ca_root_expiry",
@@ -318,6 +321,25 @@ def check_perimeter_certificate(
     return CheckResult("perimeter_cert", False, verdict.detail, verdict.failure_severity)
 
 
+def check_kek_file(context: deploy_policy.GateContext) -> CheckResult:
+    """Права файла ключей и состава каталога ключей (`T-719`, `ADR-041`, `TZ` §8.4).
+
+    Разбор живёт в `deploy_policy.evaluate_kek_file` — тот же код у полного входа и у этого,
+    поэтому «полный гейт говорит одно, а хозяйский — другое» здесь построиться не может: ровно
+    тот урок, из-за которого появился `ADR-031`. Здесь решается только вывод `CheckResult`.
+
+    Почему строка появилась именно здесь: `kek.json` лежит вне каталога секретов, его заводит
+    отдельный инструмент, и до этого среза его права не сверял ни один вход (пункт `kek_file` в
+    списке вне зоны). Между тем отсутствие права чтения на этом файле — не «замечание о файле», а
+    нерабочие привязки TOTP у всех учётных записей: их секреты зашифрованы этим ключом, а второго
+    экземпляра нет (`T-107` с ротацией и журналом не сделан).
+    """
+    verdict = deploy_policy.evaluate_kek_file(context)
+    if verdict.ok:
+        return CheckResult("kek_file", True, verdict.detail, verdict.note_severity or FATAL)
+    return CheckResult("kek_file", False, verdict.detail, verdict.failure_severity)
+
+
 def check_backup_copies(context: deploy_policy.GateContext) -> CheckResult:
     """Состав копий на носителе — строка того входа, который носитель видит (`ADR-035`).
 
@@ -346,6 +368,7 @@ def collect_checks(arguments: argparse.Namespace) -> tuple[list[CheckResult], st
         contour=contour,
         secrets_dir=Path(arguments.secrets_dir),
         backup_carrier_dir=Path(arguments.carrier_dir),
+        kek_file=Path(arguments.kek_file),
     )
 
     results: list[CheckResult] = [
@@ -354,6 +377,10 @@ def collect_checks(arguments: argparse.Namespace) -> tuple[list[CheckResult], st
     ]
     secret_files, secret_shapes = check_secret_verdicts(context)
     results.extend([secret_files, secret_shapes])
+    # Права файла ключей — сразу за каталогом секретов: у файла тот же смысл (его читает процесс
+    # состава), только другой каталог и другой инструмент. Разрывать это соседство — значит
+    # получить зелёный список, в котором «секреты проверили», а про KEK никто не сказал.
+    results.append(check_kek_file(context))
     results.append(check_ca_artifact())
     results.append(check_ca_trust_store())
     if arguments.skip_broker:
@@ -432,6 +459,14 @@ def main(argv: list[str] | None = None) -> int:
         default=deploy_policy.PRODUCTION_BACKUP_CARRIER_DIR,
         help="корень носителя копий (тот же путь, что у `TBOT_BACKUP_DIR` в deploy/backup/*.sh): "
         "строка `backup_copies` докладывает состав копий (ADR-035)",
+    )
+    parser.add_argument(
+        "--kek-file",
+        type=Path,
+        default=deploy_policy.KEK_FILE_PATH,
+        help="файл ключей KEK (тот же путь, что у `Settings.kek_file` и у "
+        "deploy/vps/keys_setup.py; каталог ключей берётся из него, а строка `kek_file` сверяет "
+        "права файла, режим каталога и лишние имена — ADR-041)",
     )
     parser.add_argument(
         "--socks-host",

@@ -395,7 +395,12 @@ def gate_context(settings: Settings) -> deploy_policy.GateContext:
     контракт сверяет). Контур — строка перечисления: общий разбор не знает про pydantic.
     """
     return deploy_policy.GateContext(
-        contour=settings.contour.value, secrets_dir=settings.secrets_dir
+        contour=settings.contour.value,
+        secrets_dir=settings.secrets_dir,
+        # Путь файла ключей приходит из настроек того же контура, что и каталог секретов: у
+        # dev-стенда это `deploy/secrets/kek.json`, у площадки — `KEK_FILE_PATH`. Каталог
+        # ключей выводится из него (`ADR-041`), второго пути в гейте нет.
+        kek_file=settings.kek_file,
     )
 
 
@@ -423,6 +428,20 @@ def check_secret_shapes(settings: Settings | None) -> CheckResult:
     if verdict.ok:
         return CheckResult("secret_shapes", True, verdict.detail, verdict.note_severity or FATAL)
     return CheckResult("secret_shapes", False, verdict.detail, verdict.failure_severity)
+
+
+def check_kek_file(settings: Settings | None) -> CheckResult:
+    """Права файла ключей KEK и состава каталога ключей (`T-719`, `ADR-041`).
+
+    Разбор общий с хозяйским входом (`deploy_policy.evaluate_kek_file`): два входа с двумя
+    правилами о правах одного файла — это ровно та копия политики, которую запретил `ADR-031`.
+    """
+    if settings is None:
+        return CheckResult("kek_file", False, "конфигурация не загружена")
+    verdict = deploy_policy.evaluate_kek_file(gate_context(settings))
+    if verdict.ok:
+        return CheckResult("kek_file", True, verdict.detail, verdict.note_severity or FATAL)
+    return CheckResult("kek_file", False, verdict.detail, verdict.failure_severity)
 
 
 def check_db(settings: Settings | None) -> CheckResult:
@@ -473,6 +492,7 @@ def main(argv: list[str] | None = None) -> int:
         check_resources(),
         check_secret_files(settings),
         check_secret_shapes(settings),
+        check_kek_file(settings),
         check_db(settings),
         check_telegram_path(settings),
     ]

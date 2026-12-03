@@ -39,12 +39,20 @@
    `scripts/ca_policy.py` (это то же число, что в таблице алертов `TZ` §12.4), а здесь решается
    ровно одно — какой уровень получает доклад: «лист истёк» блокирует вывод «готово», «перевыпуск
    сломался, но лист ещё жив» остаётся замечанием.
+7. Политика файла ключей KEK (`evaluate_kek_file`, `T-719`, `ADR-041`) — та же схема: норму прав
+   объявляет тот инструмент, который эти права ставит (`deploy/vps/keys_setup.py`), здесь она
+   повторена ровно один раз и читается обоими входами гейта. Третьего набора чисел у самого
+   входа нет: контракт сверяет реестр с константами инструмента, с настройками приложения и с
+   пределом, который отвергает приложение (`packages.common.crypto.KEK_FILE_MODE_MAX`). Расхождение
+   дало бы ровно тот дефект, что описан в `ADR-014` п. 5: «файл создан инструментом, а его не
+   принимает ни приложение, ни гейт».
 """
 
 from __future__ import annotations
 
 import os
 import re
+import stat
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -99,6 +107,48 @@ CONTOUR_PAPER = "paper"
 CONTOUR_PRODUCTION = "production"
 CONTOUR_NAMES: tuple[str, ...] = (CONTOUR_SANDBOX, CONTOUR_PAPER, CONTOUR_PRODUCTION)
 
+# ─── Файл ключей KEK (`TZ` §8.4, `ADR-014` п. 5, задача `T-719`) ───────────────────────
+#
+# Файл живёт вне каталога секретов намеренно: его заводит не `secrets-setup.sh` (тот умеет только
+# строку секрета, а здесь JSON с версиями ключей), а отдельный инструмент
+# `deploy/vps/keys_setup.py`; попытка «унифицировать» каталоги молча сменила бы этому файлу права
+# (тот же разбор, что у `scripts/prod_compose_check.py` в комментарии к `ALLOWED_SECRET_PATHS`).
+# Числа ниже — норма этого инструмента (решение заказчика от 2026-11-21, ask `05f7f262…`: файл
+# монтируется в контейнер, поэтому вариант `ADR-005`, а не буква `TZ` §8.4 про `0400`).
+KEK_KEYS_DIR = Path("/etc/tbot/keys")
+KEK_FILE_NAME = "kek.json"
+KEK_FILE_PATH = KEK_KEYS_DIR / KEK_FILE_NAME
+# Ровно этот режим и ровно эта пара владельца ставятся инструментом. Гейт требует того же, а не
+# «предела, который примет приложение»: `0600 root:root` у монтируемого файла означает нечитаемый
+# ключ внутри контейнера (`ADR-005`), приложение же снисходительнее и принимает в том числе `0400`
+# — эта разница уровней зафиксирована в `ADR-014` п. 5 и свёркой констант не сглаживается.
+KEK_FILE_MODE = 0o640
+KEK_DIR_MODE = 0o700
+KEK_OWNER_UID = 0
+# Тот же gid процесса состава, что `SECRET_GID_APP` ниже; контракт сверяет пару, чтобы числа не
+# разъехались внутри одного модуля.
+KEK_OWNER_GID = 10001
+# Замкнутый набор токено вердикта: «в норме», «нечего проверять», «не тот режим», «не тот
+# владелец», «не тот каталог», «лишние имена», «прав не видно». Новый токен — только вместе с
+# объяснением в `ADR-041`: без имени в замкнутом наборе доклад становится свободным текстом, и
+# сверить его контрактом уже нельзя.
+KEK_OK = "KEK_OK"
+KEK_MISSING = "KEK_MISSING"
+KEK_MODE = "KEK_MODE"
+KEK_OWNER = "KEK_OWNER"
+KEK_DIR = "KEK_DIR"
+KEK_EXTRA = "KEK_EXTRA"
+KEK_UNMEASURED = "KEK_UNMEASURED"
+KEK_VERDICTS: tuple[str, ...] = (
+    KEK_OK,
+    KEK_MISSING,
+    KEK_MODE,
+    KEK_OWNER,
+    KEK_DIR,
+    KEK_EXTRA,
+    KEK_UNMEASURED,
+)
+
 
 @dataclass(frozen=True)
 class GateContext:
@@ -112,6 +162,10 @@ class GateContext:
     contour: str
     secrets_dir: Path = PRODUCTION_SECRETS_DIR
     backup_carrier_dir: Path = PRODUCTION_BACKUP_CARRIER_DIR
+    # Файл ключей KEK (`TZ` §8.4) — отдельный от `secrets_dir`: у него своя норма прав и свой
+    # инструмент. Каталог ключей выводится из пути файла (`kek_file.parent`), поэтому второго
+    # пути, который мог бы разойтись с настройками приложения, здесь нет.
+    kek_file: Path = KEK_FILE_PATH
 
     @property
     def production(self) -> bool:
@@ -447,6 +501,204 @@ def evaluate_secret_shapes(context: GateContext) -> GateVerdict:
     return GateVerdict(
         ok=True,
         detail="форма значений соответствует: " + ", ".join(ok_items),
+        failure_severity=severity,
+    )
+
+
+def _kek_owner_hint() -> str:
+    """Одна фраза про владельца для всех текстов отказа: `0:10001`, а не два разных объяснения."""
+    return f"{KEK_OWNER_UID}:{KEK_OWNER_GID}"
+
+
+def kek_ownership_ok(stat_result: os.stat_result) -> bool:
+    """Пара владельца файла ключей и каталога: `root:gid 10001` (`ADR-005`, `ADR-014` п. 5).
+
+    Отдельная функция — по той же причине, что и `secret_ownership_ok`: прогоны тестов идут не от
+    root, и половинку «чужой владелец обязан отказывать в бою» без точки подмены проверялась бы
+    только на живой площадке.
+    """
+    return stat_result.st_uid == KEK_OWNER_UID and stat_result.st_gid == KEK_OWNER_GID
+
+
+def evaluate_kek_file(context: GateContext) -> GateVerdict:
+    """Права файла ключей и каталога ключей: закрытый набор токенов `KEK_*` (`T-719`, `ADR-041`).
+
+    До этого среза права `kek.json` не сверял ни один вход гейта: файл лежит вне каталога
+    секретов, и список вне зоны хозяйского входа называл его пунктом `kek_file` (`ADR-033`,
+    замер 2026-12-01, `docs/acceptance/t-718-host-gate-live-run.md` §7). При этом это единственный
+    ключ, без которого не читаются *все* привязки TOTP: каталог секретов ротируется, копируется и
+    проверяется, а файл ключей проверял только собственный `--check` инструмента, который его и
+    создал.
+
+    Что меряется и чем не является:
+
+    * наличие файла и каталога, режим, владелец, длина — только метаданные. Значение файла ни в
+      какой ветке не читается и не печатается: наружу выходят имя, режим, пара `uid:gid` и число
+      байт. Напечатать содержимое файла ключей — значит выложить KEK в журнал публичного прогона
+      (`ADR-019`, «красное» правило `TZ` §8.4 про `repr`, логи и исключения);
+    * ровно тот режим и ровно та пара владельца, которые ставит `deploy/vps/keys_setup.py`, а не
+      «предел, который примет приложение». Приложение снисходительнее (`KEK_FILE_MODE_MAX`
+      разрешает и `0400`), и это зафиксированная разница уровней `ADR-014` п. 5. Для гейта норма —
+      инструмент: смонтированный файл с `0600 root:root` читает только root, а процесс состава
+      работает под gid 10001 (`ADR-005`), то есть «чище, чем надо» здесь означает «привязки не
+      читаются»;
+    * лишние имена в каталоге ключей. Каталог замкнут так же, как каталог секретов: лишнее имя —
+      либо остаток незавершённой записи (инструмент пишет через `.kek.json.tmp.<pid>` и делает
+      `os.replace`), либо второй ключ, которого в политике нет. Молча принять его — значит позже
+      восстанавливать из копии то, что никто не считал ключом.
+
+    Уровни: на боевом контуре любой токен, кроме `KEK_OK`, блокирующий (`failure_severity`), вне
+    боя — замечание. Разница с инструментом намеренная: `--check` называет режим каталога
+    предупреждением, а гейт — находкой, потому что `docs/runbook/kek-keys.md §4` зафиксировал норму
+    каталога (`0700 root:gid 10001`) как контракт площадки, а не как пожелание.
+
+    Точное совпадение режима и пары владельца требуется только в бою — по той же причине, что и у
+    файлов секретов: на dev-стенде файл заводится без root (`--expect-owner any`), и требовать там
+    владельца означало бы красный гейт на машине, где владелец другой по устройству.
+    """
+    kek = context.kek_file
+    keys_dir = kek.parent
+    severity = context.failure_severity
+    if os.name != "posix":
+        # Та же граница, что у `evaluate_secret_files`: на платформе без POSIX-бит докладывать о
+        # правах нечего. Отдельный токен нужен затем, чтобы «мы не смотрели» отличалось от
+        # «файла нет».
+        return GateVerdict(
+            ok=True,
+            detail=f"{KEK_UNMEASURED}: POSIX-прав на этой платформе нет — режим файла {kek} "
+            "не измерялся",
+            failure_severity=severity,
+            note_severity=WARN,
+        )
+
+    try:
+        dir_info = keys_dir.stat()
+    except FileNotFoundError:
+        return GateVerdict(
+            ok=False,
+            detail=f"{KEK_MISSING}: каталог {keys_dir} не найден — его заводит "
+            "deploy/vps/keys_setup.py (TZ §8.4: KEK лежит файлом, не в базе и не в образе)",
+            failure_severity=severity,
+        )
+    except PermissionError:
+        return GateVerdict(
+            ok=False,
+            detail=f"{KEK_UNMEASURED}: нет доступа к каталогу {keys_dir} — прогон нужен под root "
+            "(sudo python3 deploy/vps/keys_setup.py --check)",
+            failure_severity=severity,
+        )
+    if not stat.S_ISDIR(dir_info.st_mode):
+        return GateVerdict(
+            ok=False,
+            detail=f"{KEK_MISSING}: {keys_dir} — не каталог: файл ключей обязан лежать в "
+            "каталоге, который заводит deploy/vps/keys_setup.py",
+            failure_severity=severity,
+        )
+
+    findings: list[str] = []
+    tokens: list[str] = []
+
+    dir_mode = stat.S_IMODE(dir_info.st_mode)
+    if dir_mode != KEK_DIR_MODE:
+        tokens.append(KEK_DIR)
+        findings.append(
+            f"каталог {keys_dir}: режим {oct(dir_mode)}, нужно {oct(KEK_DIR_MODE)} "
+            "(docs/runbook/kek-keys.md §4: так ставит deploy/vps/keys_setup.py)"
+        )
+    if context.production and not kek_ownership_ok(dir_info):
+        tokens.append(KEK_DIR)
+        findings.append(
+            f"каталог {keys_dir}: владелец {dir_info.st_uid}:{dir_info.st_gid}, нужно "
+            f"{_kek_owner_hint()} — каталог и файл ченуются одной парой (ADR-005)"
+        )
+
+    try:
+        info = kek.stat()
+    except FileNotFoundError:
+        return GateVerdict(
+            ok=False,
+            detail=f"{KEK_MISSING}: файла {kek} нет — без него привязки TOTP не читаются, а "
+            "создаёт его только deploy/vps/keys_setup.py (значение генерирует скрипт)",
+            failure_severity=severity,
+        )
+    except PermissionError:
+        return GateVerdict(
+            ok=False,
+            detail=f"{KEK_UNMEASURED}: нет доступа к {kek} — прогон нужен под root",
+            failure_severity=severity,
+        )
+    if stat.S_ISDIR(info.st_mode):
+        return GateVerdict(
+            ok=False,
+            detail=f"{KEK_MISSING}: {kek} — каталог вместо файла ключей",
+            failure_severity=severity,
+        )
+    if info.st_size == 0:
+        return GateVerdict(
+            ok=False,
+            detail=f"{KEK_MISSING}: {kek} пуст (0 байт) — связку ключей из пустого файла не "
+            "прочитать",
+            failure_severity=severity,
+        )
+
+    mode = stat.S_IMODE(info.st_mode)
+    if mode & 0o7000:
+        tokens.append(KEK_MODE)
+        findings.append(
+            f"{kek}: на файле ключей есть setuid/setgid/sticky бит ({oct(mode)}) — TZ §8.4 не "
+            "допускает ничего, кроме обычных битов чтения"
+        )
+    elif mode & 0o007:
+        tokens.append(KEK_MODE)
+        findings.append(
+            f"{kek}: права {oct(mode)}, мировые биты запрещены: ключ читает процесс состава "
+            f"(gid {KEK_OWNER_GID}), а не любая учётная запись машины"
+        )
+    elif context.production and mode != KEK_FILE_MODE:
+        tokens.append(KEK_MODE)
+        findings.append(
+            f"{kek}: права {oct(mode)}, нужно {oct(KEK_FILE_MODE)} ({_kek_owner_hint()}) — файл "
+            "монтируется в контейнер и читается группой процесса; режим ставит "
+            "deploy/vps/keys_setup.py (--remed меняет только права, значение не трогает)"
+        )
+
+    if context.production and not kek_ownership_ok(info):
+        tokens.append(KEK_OWNER)
+        findings.append(
+            f"{kek}: владелец {info.st_uid}:{info.st_gid}, нужно {_kek_owner_hint()} "
+            "(ADR-005: смонтированный составу файл читает группа процесса)"
+        )
+
+    if context.production:
+        try:
+            extra = sorted(item.name for item in keys_dir.iterdir() if item.name != kek.name)
+        except PermissionError:
+            tokens.append(KEK_UNMEASURED)
+            findings.append(
+                f"состав каталога {keys_dir} не прочитан — лишние имена не проверялись "
+                "(прогон нужен под root)"
+            )
+        else:
+            if extra:
+                tokens.append(KEK_EXTRA)
+                findings.append(
+                    f"в {keys_dir} лишние имена: {', '.join(extra)} — каталог заводит только "
+                    "deploy/vps/keys_setup.py, а имя вида «.kek.json.tmp.<pid>» означает "
+                    "незавершённую запись ключа"
+                )
+
+    if tokens:
+        order = [token for token in KEK_VERDICTS if token in set(tokens)]
+        return GateVerdict(
+            ok=False,
+            detail="; ".join(order) + ": " + "; ".join(findings),
+            failure_severity=severity,
+        )
+    return GateVerdict(
+        ok=True,
+        detail=f"{KEK_OK}: {kek} — {oct(mode)} {info.st_uid}:{info.st_gid}, {info.st_size} "
+        f"байт; каталог {keys_dir} {oct(dir_mode)} {dir_info.st_uid}:{dir_info.st_gid}; значений "
+        "не читали, лишних имён нет",
         failure_severity=severity,
     )
 

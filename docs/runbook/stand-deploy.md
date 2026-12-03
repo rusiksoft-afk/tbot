@@ -14,7 +14,7 @@
 | 1 | Площадка подготовлена (пакеты, время, диск, swap, сертификаты НУЦ) | `python3 scripts/prod_bootstrap_check.py` — `docs/acceptance/prod-bootstrap.md` |
 | 2 | `ufw` = deny incoming + `22/tcp`, `80/tcp`, `443/tcp`, `443/udp` | `sudo ufw status verbose` — `docs/acceptance/prod-firewall.md` |
 | 3 | Секреты лежат, права правильные | `sudo bash deploy/vps/secrets-setup.sh --check` — `docs/runbook/secrets-on-host.md §3` |
-| 3.1 | Файл ключей TOTP лежит, права и владелец правильные (нужен для `R4c`, запуск не блокирует) | `sudo python3 deploy/vps/keys_setup.py --check` — `docs/runbook/kek-keys.md §3` |
+| 3.1 | Файл ключей TOTP лежит, права и владелец правильные (нужен для `R4c`; поднимать состав он не мешает, но преддеплойный гейт в боевом контюре отказывает строкой `kek_file` — `ADR-041`) | `sudo python3 deploy/vps/keys_setup.py --check` — `docs/runbook/kek-keys.md §3`; та же норма — строка `kek_file` у `scripts/deploy_check_host.py` (§8) |
 | 4 | Digest'ы в `deploy/tbot.prod.env` соответствуют последнему зелёному `Image` | `docs/runbook/ghcr-pull.md §2` |
 | 5 | Разбор состава зелёный на **этой** машине (compose тут `2.40.3`, в CI `v5.1.3`) | шаги 3 и 4 ниже |
 | 6 | Репозиторий разобран CI: `prod-config`, `compose-smoke`, `tests`, `quality` | `gh run list --repo rusiksoft-afk/tbot --branch main` |
@@ -438,7 +438,11 @@ Windows пропускаются (прогон `44746558946`, разбор — `
 
   Он меряет: каталог секретов и его содержимое (набор имён, `640 root:gid 10001` у монтируемых
   составом, `600 root:root` у `ghcr_token`, `640 root:gid 999` у `backup_key`, претензия на лишний
-  `kek_key` — `ADR-005` и `ADR-029` п. 19), форму значений без вывода значений, связку доверия
+  `kek_key` — `ADR-005` и `ADR-029` п. 19), права файла ключей `kek.json`, режим каталога
+  `/etc/tbot/keys`, пару владельца и лишние имена в нём — строка `kek_file` (`ADR-041`: норма та
+  же, что ставит `deploy/vps/keys_setup.py`, то есть `0640`/`0700` и `0:10001`, а не предел
+  приложения; значение ключа наружу не печатается — только метаданные (`stat` и имена каталога)),
+  форму значений без вывода значений, связку доверия
   хоста и закреплённый корень НУЦ в ней, живой TLS до точек брокера и доверие к нему, вход
   SOCKS-туннеля, синхронизацию часов (`chronyd`, unit `active`) и смещение против порога TZ 2 с,
   границы машины (`/proc/cpuinfo`, `/proc/meminfo`, `swap`, `disk_usage("/")`, `vm.swappiness`),

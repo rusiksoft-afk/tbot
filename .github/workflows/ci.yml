@@ -3460,6 +3460,22 @@ jobs:
               if detail and checks[name].get("ok") is not True:
                   problems.append(f"{name}: эталонный каталог не принят — {detail[:200]}")
 
+          # Строка файла ключей на этом этапе обязана сказать, что каталога нет: проба прав
+          # файла ключей исполняется ниже по job'у, а зелёный вердикт о правах несуществующего
+          # каталога — ровно та зелёная фальшь, из-за которой `ADR-033` держит список вне зоны
+          # (`ADR-041`: права `kek.json` меряются строкой `kek_file`, поэтому молчание здесь
+          # неотличимо от «права ключа в порядке»). Если порядок шагов поменяют, это утверждение
+          # покраснеет и заставит менять ожидание сознательно.
+          kek_row = checks.get("kek_file", {})
+          kek_detail = str(kek_row.get("detail", ""))
+          if "KEK_MISSING" not in kek_detail:
+              problems.append(
+                  "kek_file: каталог /etc/tbot/keys на этом шаге не заведён, а строка не говорит "
+                  "KEK_MISSING: " + (kek_detail[:200] or "строки нет вовсе")
+              )
+          if kek_row.get("ok") is True:
+              problems.append("kek_file: зелёный вердикт о правах каталога, которого нет")
+
           # Отрицательная половина того же прогона: на CI-раннере нет SOCKS-туннеля и нет
           # связанного корня НУЦ в связке дистрибутива. Если эти строки зелёные — проверка ничего
           # не измеряет, а изображает готовность (тот же смысл, что у ассерта про broker_tls выше).
@@ -3703,6 +3719,178 @@ jobs:
           )
           PY
           rm -rf "$work"
+
+      # Права файла ключей KEK (`TZ` §8.4, `ADR-014` п. 5, задача `T-719`, `ADR-041`). До этого
+      # среза их не сверял ни один вход гейта: `kek.json` лежит вне каталога секретов, его заводит
+      # отдельный инструмент, а список вне зоны хозяйского входа держал по нему отдельный пункт
+      # («ни один гейт прав ключа не мерял», замер 2026-12-01). Между тем без чтения этого файла
+      # невосстановимы привязки TOTP всех учётных записей: каталог секретов ротируется, копируется
+      # и проверяется (`T-702`), а ключ проверял только тот инструмент, который его создал.
+      #
+      # Форма пробы — та же, что у эталонного каталога секретов выше и у пробы читаемости `T-715`:
+      # объект строит штатный инструмент, порча объекта печатается через stat, возврат идёт штатным
+      # режимом починки. Каждый дефект проверяется отдельно: после предыдущего состояния он должен
+      # быть единственный, иначе отказ нельзя отнести на конкретное правило (тот же смысл, что у
+      # независимости `secret_shapes` в контроле 600 root:root).
+      #
+      # Значение генерирует сам инструмент, наружу оно не печатается ни в одной ветке: из файла
+      # ключей докладывает только метаданные — путь, режим, пару `uid:gid` и число байт («красное"
+      # правило `TZ` §8.4 про вывод значений, публичный журнал `ADR-019`).
+      - name: 'KEK: права файла ключей — эталонный набор проходит, 644, 0:0, 755 каталога — отказ (TZ §8.4, T-719)'
+        run: |
+          set -euo pipefail
+          keys_dir=/etc/tbot/keys
+          logs=$(mktemp -d /tmp/tbot-kek-XXXXXX)
+          gate() {
+              # Как на площадке: системный python3 и sudo (каталог `700 root:root`, и пара
+              # владельца `0:10001` достижима только под root). stderr — отдельным файлом:
+              # предупреждение интерпретатора, смешанное с машинным выводом, сломало бы разбор.
+              sudo env TBOT_CONFIRM_PRODUCTION=true python3 "$PWD/scripts/deploy_check_host.py" --json \
+                  --contour production --skip-broker >"$1" 2>"$1.err" || true
+          }
+          kek_row() {
+              # Разбор машинного вывода, а не текста: «строки нет» и «строка зелёная» обязаны
+              # различаться (тот же приём, что у backup_copies в соседнем контроле, `ADR-035`).
+              python3 - "$1" <<'KEKROW'
+          import json
+          import pathlib
+          import sys
+
+          path = pathlib.Path(sys.argv[1])
+          try:
+              report = json.load(open(path, encoding="utf-8"))
+          except json.JSONDecodeError as exc:
+              errors = path.with_suffix(path.suffix + ".err").read_text(
+                  encoding="utf-8", errors="replace"
+              )
+              print("BAD_JSON: " + str(exc)[:120] + " | stderr: " + errors[-400:])
+              raise SystemExit(1)
+          row = {item["name"]: item for item in report["checks"]}.get("kek_file")
+          if row is None:
+              print("NO_LINE: в машинном выводе нет строки kek_file")
+              raise SystemExit(1)
+          print(("OK " if row.get("ok") is True else "FAIL ") + str(row.get("detail", "")))
+          KEKROW
+          }
+          kek_fail() {
+              printf 'FAIL: %s\n' "$1" >&2
+              printf '%s\n' '--- метаданные каталога ключей: значений в этом выводе нет ---' >&2
+              sudo sh -c "stat -c '%n %a %u:%g %s' /etc/tbot/keys /etc/tbot/keys/*" >&2 || true
+              exit 1
+          }
+          if [ -e "$keys_dir/kek.json" ]; then
+              kek_fail "на раннере уже есть файл ключей: проба обязана строить его сама" 
+          fi
+
+          # Положительная половина: файл и каталог заводит эталонный инструмент, а не chmod'ы
+          # подгонки — проверять нужно политику инструмента, которым пользуются на площадке.
+          sudo python3 deploy/vps/keys_setup.py >"$logs/create" 2>&1 ||
+              kek_fail "эталонный инструмент не создал файл ключей: $(cat "$logs/create")"
+          cat "$logs/create"
+          gate "$logs/good.json"
+          row=$(kek_row "$logs/good.json")
+          printf '%s\n' "$row"
+          case "$row" in
+            "OK KEK_OK"*) ;;
+            *) kek_fail "эталонный набор инструмента не принят боевым контюром: $row" ;;
+          esac
+
+          # Дефект 1: мировые биты. Ровно то, что запрещает `ADR-014` п. 5: ключ читают все
+          # учётные записи хоста, а не группа процесса состава.
+          sudo chmod 644 "$keys_dir/kek.json"
+          printf '%s\n' '--- после порчи: мировые биты на файле ключей ---'
+          sudo stat -c '%n %a %u:%g %s' "$keys_dir/kek.json"
+          gate "$logs/mode.json"
+          row=$(kek_row "$logs/mode.json")
+          printf '%s\n' "$row"
+          case "$row" in
+            "FAIL KEK_MODE"*) ;;
+            *) kek_fail "файл ключей 644 принят боевым контюром: $row" ;;
+          esac
+          case "$row" in
+            *"мировые биты запрещены"*) ;;
+            *) kek_fail "отказ есть, но он не про доступ чужим учётным записям: $row" ;;
+          esac
+
+          # Дефект 2: каталог `755` вместо `0700`. Отдельный токен и отдельная находка: имена
+          # файлов ключей читает любая учётная запись хоста, а норму `0700` зафиксировал
+          # `docs/runbook/kek-keys.md §4` (замер на площадке 2026-11-22).
+          sudo chmod 640 "$keys_dir/kek.json"
+          sudo chmod 755 "$keys_dir"
+          printf '%s\n' '--- после порчи: каталог ключей 755 ---'
+          sudo stat -c '%n %a %u:%g %s' "$keys_dir"
+          gate "$logs/dir.json"
+          row=$(kek_row "$logs/dir.json")
+          printf '%s\n' "$row"
+          case "$row" in
+            "FAIL KEK_DIR"*) ;;
+            *) kek_fail "каталог ключей 755 принят боевым контюром: $row" ;;
+          esac
+
+          # Дефект 3: ровно форма площадки из `ADR-005` — «чище, чем надо».
+          # `0600 root:root` приложение принимает (предел `KEK_FILE_MODE_MAX` разрешает и `0400`),
+          # а процесс состава работает под gid 10001 и ключ не читает: на площадке это уже было
+          # как `PermissionError: /run/secrets/db_url` при зелёной диагностике.
+          sudo chmod 700 "$keys_dir"
+          sudo chmod 600 "$keys_dir/kek.json"
+          sudo chown 0:0 "$keys_dir/kek.json"
+          printf '%s\n' '--- после порчи: 0600 root:root ---'
+          sudo stat -c '%n %a %u:%g %s' "$keys_dir/kek.json"
+          gate "$logs/owner.json"
+          row=$(kek_row "$logs/owner.json")
+          printf '%s\n' "$row"
+          case "$row" in
+            "FAIL KEK_MODE; KEK_OWNER"*) ;;
+            *) kek_fail "файл ключей 0600 root:root принят боевым контюром: $row" ;;
+          esac
+
+          # Починка: `--remed` меняет владельца, режим файла и режим каталога, но не байты.
+          # Проверка байт обязательна: на этом файле «починить права» ценой перезаписи значения
+          # означает потерять уже зашифрованные привязки, а второго экземпляра ключа нет (`T-107`
+          # с ротацией, бэкапом и журналом не сделан).
+          digest_before=$(sudo sha256sum "$keys_dir/kek.json" | awk '{ print $1 }')
+          sudo python3 deploy/vps/keys_setup.py --remed >"$logs/remed" 2>&1 ||
+              kek_fail "режим починки отказал: $(cat "$logs/remed")"
+          cat "$logs/remed"
+          digest_after=$(sudo sha256sum "$keys_dir/kek.json" | awk '{ print $1 }')
+          [ "$digest_before" = "$digest_after" ] ||
+              kek_fail "починка прав изменила байты файла ключей: привязки TOTP были бы потеряны"
+          printf '%s\n' 'OK: починка прав не тронула содержимое файла ключей'
+          gate "$logs/remed.json"
+          row=$(kek_row "$logs/remed.json")
+          printf '%s\n' "$row"
+          case "$row" in
+            "OK KEK_OK"*) ;;
+            *) kek_fail "после починки гейт не принял набор прав: $row" ;;
+          esac
+
+          # Вне зоны видимости этого входа остаётся форма документа ключей: гейт меряет права,
+          # а разбирает документ и называет версии ключей собственный `--check` и приложение.
+          gate "$logs/final.json"
+          python3 - "$logs/final.json" <<'KEKSCOPE'
+          import json
+          import sys
+
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          names = {item["name"] for item in report.get("out_of_scope", [])}
+          problems: list[str] = []
+          if "kek_document_shape" not in names:
+              problems.append(
+                  "в списке вне зоны нет пункта kek_document_shape: форма документа ключей "
+                  "не названа тем, кто её разбирает"
+              )
+          if "kek_file" in names:
+              problems.append(
+                  "пункт kek_file вернулся в список вне зоны: права файла ключей меряет строка "
+                  "гейта kek_file, а не признание, что их никто не смотрел (ADR-041)"
+              )
+          if problems:
+              print("; ".join(problems), file=sys.stderr)
+              raise SystemExit(1)
+          print("OK: права ключей закрыты строкой гейта, вне зоны осталась только форма документа")
+          KEKSCOPE
+          printf '%s\n' '--- итоговый набор прав (метаданные, значений нет) ---'
+          sudo stat -c '%n %a %u:%g %s' "$keys_dir" "$keys_dir/kek.json"
 
   broker-tls:
     name: 'доверие TLS брокера: без корня — отказ, с корнем — успех (AC-broker-gateway-02)'

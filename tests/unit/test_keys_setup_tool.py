@@ -362,6 +362,38 @@ def test_remed_приводит_режим_не_касаясь_байтов(tmp_
 
 
 @posix_only
+def test_remed_приводит_и_каталог_ключей(tmp_path: Path) -> None:
+    """`--remed` снимает и находку по каталогу: у отказа гейта обязан быть штатный путь исправления.
+
+    До `ADR-041` (`T-719`) асимметрия была безобидной: `--check` называл режим каталога
+    предупреждением, а `--remed` его не трогал. Гейт же боевого контюра ведёт себя строже —
+    норма `0700` зафиксирована `docs/runbook/kek-keys.md §4` как контракт площадки, и каталог с
+    `0755` там блокирует деплой. Значит у блокирующего отказа должен быть штатный способ его
+    снять, иначе оператор будет делать `chmod` руками рядом с файлом ключей — а именно
+    ручные правки прав на этом каталоге и привели к находке.
+
+    Байты файла сверяются хэшем: каталог чenuется, значение ключа не переписывается.
+    """
+    path = tmp_path / "keys" / "kek.json"
+    _create(path)
+    path.parent.chmod(0o755)
+    assert path.stat().st_mode & 0o777 == 0o640
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    result = _run("--path", str(path), "--remed", *ANY_OWNER)
+    assert result.returncode == 0, result.stdout + result.stderr
+    dir_mode = path.parent.stat().st_mode & 0o777
+    assert dir_mode == 0o700, f"каталог остался {oct(dir_mode)[2:]}: отказ гейта не снят"
+    assert path.stat().st_mode & 0o777 == 0o640, "режим файла после починки каталога съехал"
+    assert (
+        "каталог" in result.stdout
+    ), f"вывод FIX не называет каталог — починка не видна: {result.stdout}"
+    assert (
+        hashlib.sha256(path.read_bytes()).hexdigest() == before
+    ), "--remed изменил байты файла ключей: привязки TOTP были бы потеряны"
+
+
+@posix_only
 def test_владелец_сверятся_с_нормой_и_несовпадение_красное(tmp_path: Path) -> None:
     """Несовпадение владельца — отказ, а не предупреждение.
 
