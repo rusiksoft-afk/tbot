@@ -422,3 +422,138 @@ def read_audit_journal(
         )
         for row in session.execute(stmt).all()
     ]
+
+
+# ─── чтение журнала для перечня: отдельная функция того же слоя (`ADR-048`) ──────────────────
+
+
+@dataclass(frozen=True)
+class JournalRow:
+    """Строка перечня журнала для раздела администрирования: колонки §4.1 плюс имя актора.
+
+    Тип отдельный (не `StoredRecord`) по одной причине: `StoredRecord` — запись разбора, и у неё
+    есть поле `hash`/`hash_prev`, без которых разбор не отвечает. Перечень эти значения не
+    показывает, и отдавать их наружу означало бы вынести материал цепочки в HTML и в выгрузку
+    (`ADR-048` п. 5): строка, на которую смотрит администратор, — `id`, а хэши читает
+    `make audit-verify`.
+
+    `actor_login` даёт `outerjoin` по `users`: у строки без субъекта его нет, и клетка остаётся
+        пустой — различие «никого» и «неизвестно» (`ADR-025` п. 2) не стирается несуществующим
+    значением. `login` — единственное значение учётной записи, которое читает человек; `uuid`
+    ему не говорит ни о чём.
+
+    `ip` — текст: колонка `INET` psycopg3 отдаёт объектом `ipaddress`, а оффлайновый двойник
+    хранит каноническую строку (`make_record` нормализует адрес до записи). Приведение к тексту
+    здесь, а не в слое страницы, — единственное место, где эти две формы встречаются, иначе
+    оффлайновая и живая половинки проверяли бы разные строки.
+    """
+
+    id: int
+    at: datetime
+    action: str
+    actor: UUID | None
+    actor_login: str | None
+    entity: str | None
+    entity_id: str | None
+    details: dict[str, Any] | None
+    ip: str | None
+    request_id: UUID | None
+
+
+def read_audit_journal_page(
+    session: Session,
+    *,
+    since: datetime,
+    until: datetime,
+    limit: int,
+    action: str | None = None,
+    actor: UUID | None = None,
+) -> tuple[JournalRow, ...]:
+    """Последние `limit` строк журнала в полуоткрытом интервале `at` — свежие сверху.
+
+    **Почему это вторая функция, а не новые параметры у `read_audit_journal`.** Тот разбор
+    обязан видеть *все* строки интервала: цепочка проверяется последовательностью, и любой
+    `LIMIT` или фильтр по действию внутри той же функции превратил бы «цепочка цела» в
+    утверждение о частично прочитанном журнале (`ADR-025` п. 7 — худший из исходов, потому что
+    выглядит как «нарушений нет»). У страницы нет права делать разбор хуже, чем он есть, поэтому
+    перечню дана своя выборка, а у разбора — ноль новых рычагов. Риск двух путей чтения закрыт
+    тем, что перечислены здесь ровно колонки §4.1 без материала хэша, и ни одна из них не
+    выдумана: расхождение по составу колонок заметил бы живой шаг job'а `миграции`, сверяющий
+    набор колонок перечня с описанием таблицы.
+
+    **Границы обязательны.** `since`/`until` — полуоткрытый интервал по колонке `at`
+    (`since <= at < until`), и он задан всегда: индекс `ix_audit_log_at` и пары
+    `ix_audit_log_actor_at` — то, чем этот запрос ограничен по стоимости. Фильтр по `action`
+    индекса не имеет (`ix_audit_log_entity` про `entity`/`entity_id`, не про `action`), поэтому
+    он сужает ответ, а не диапазон скана; потолок `limit` обязателен и обязан быть положительным.
+    Отдельный индекс по `action` — это ревизия Alembic, а слот `0008` свободен (`ADR-048` п. 4).
+
+    **Порядок — `id` убывающий.** Перечень показывает самое свежее, и порядок задаёт `id`, а не
+    `at` (тот же довод, что у разбора: моменты двух процессов приходят вразнобой). Разбор читает
+    возрастанием, потому что идёт по цепочке; перечень идёт против порядка `id` и по своей
+    функциональности к цепочке не обращается.
+
+    **Почему правая граница полуоткрытая.** Закрытая граница (`at <= until`) показала бы строку,
+    стоящую ровно в полуночи, в двух соседних окнах: «сдвинул период на день» перестало бы
+    означать «сдвинул набор». У разбора границы закрытые намеренно — там интервал задают
+    идентификаторами строк (`from_id`/`to_id`) при разборе копии дампа.
+
+    Вызывающий обязан открыть **своё** соединение вне любой писавшей транзакции — то же правило,
+    что у `read_audit_journal` (замер `CI 45163930282`): ORM-сессия, правившая строку, отдаёт
+    прежние атрибуты из identity map, и перечень показал бы устаревшее содержимое.
+    """
+    if since.tzinfo is None or until.tzinfo is None:
+        msg = "границы периода журнала обязаны быть осознанными (`packages/common/clock.py`)"
+        raise ValueError(msg)
+    if since >= until:
+        msg = "интервал журнала пуст или перевёрнут: `since` обязан быть раньше `until`"
+        raise ValueError(msg)
+    if limit < 1:
+        msg = f"`limit` перечня журнала обязан быть положительным, получено {limit}"
+        raise ValueError(msg)
+
+    stmt = (
+        select(
+            AuditLogEntry.id,
+            AuditLogEntry.at,
+            AuditLogEntry.action,
+            AuditLogEntry.actor,
+            User.login,
+            AuditLogEntry.entity,
+            AuditLogEntry.entity_id,
+            AuditLogEntry.details,
+            AuditLogEntry.ip,
+            AuditLogEntry.request_id,
+        )
+        # `outerjoin`, а не `join`: у строк отказа до аутентификации, неудачного входа по
+        # несуществующему логину и ежедневной задачи субъекта нет вовсе (`ADR-025` п. 2), и
+        # внутреннее соединение выкинуло бы их из перечня — журнал начал бы врать «таких
+        # событий не было».
+        .outerjoin(User, User.id == AuditLogEntry.actor)
+        .where(AuditLogEntry.at >= since, AuditLogEntry.at < until)
+        .order_by(AuditLogEntry.id.desc())
+        .limit(limit)
+    )
+    if action is not None:
+        stmt = stmt.where(AuditLogEntry.action == action)
+    if actor is not None:
+        stmt = stmt.where(AuditLogEntry.actor == actor)
+
+    rows: list[JournalRow] = []
+    for row in session.execute(stmt).all():
+        address = row.ip
+        rows.append(
+            JournalRow(
+                id=int(row.id),
+                at=row.at,
+                action=row.action,
+                actor=row.actor,
+                actor_login=row.login,
+                entity=row.entity,
+                entity_id=row.entity_id,
+                details=row.details,
+                ip=None if address is None else str(address),
+                request_id=row.request_id,
+            )
+        )
+    return tuple(rows)

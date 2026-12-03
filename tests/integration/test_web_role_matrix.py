@@ -42,6 +42,10 @@ import pytest
 from fastapi.testclient import TestClient
 from httpx import Response
 
+from apps.web.routes.admin_security import (
+    ADMIN_JOURNAL_EXPORT_PATH,
+    ADMIN_SECURITY_PATH,
+)
 from apps.web.routes.admin_users import (
     ADMIN_ACCOUNT_APPROVE_PATH,
     ADMIN_ACCOUNT_ARCHIVE_PATH,
@@ -270,6 +274,23 @@ ROUTE_POLICY: Final[dict[tuple[str, str], Policy]] = {
         "журнал решений порога уведомлений (§8.7, `T-116`, `ADR-028`): страница только "
         "читает `web_audit_outbox`, мутаций нет, поэтому CSRF-цепочка не участвует "
         "(`ADR-008`); канал доставки не заведён (`T-714`), и раздел не обещает отправку",
+    ),
+    (ADMIN_SECURITY_PATH, "GET"): Policy(
+        TIER_ADMIN,
+        frozenset({200}),
+        "журнал аудита (§9.3 п. 7, `T-111` `R5`, `ADR-048`): раздел только читает `audit_log`, "
+        "мутаций нет, поэтому CSRF-цепочка не участвует (`ADR-008`); без строки запроса адрес "
+        "отвечает периодом по умолчанию, а `400` при отказе фильтра держат отдельные проверки "
+        "`tests/integration/test_web_journal_page.py` — здесь проверка обращается к адресу без "
+        "параметров",
+    ),
+    (ADMIN_JOURNAL_EXPORT_PATH, "GET"): Policy(
+        TIER_ADMIN,
+        frozenset({200}),
+        "CSV-выгрузка того же набора строк, что таблица (`ADR-048` п. 6): отдельный адрес меняет "
+        "только представление, потолок один на оба ответа; муттирующие методы на обоих адресах "
+        "отвергаются (`405` — живая и оффлайновая пробы ниже и в файле раздела), поэтому "
+        "выгрузка не может ни произвести строку журнала, ни стать носителем решения порога",
     ),
     (ADMIN_INVITATIONS_PATH, "POST"): Policy(
         TIER_ADMIN,

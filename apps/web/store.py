@@ -89,9 +89,11 @@ from packages.identity.notify import (
 from packages.identity.passwords import hash_password, verify_password
 from packages.identity.users import CONSOLE_STATE
 from packages.storage.audit_store import (
+    JournalRow,
     NotifyDecisionRow,
     append_audit_record,
     append_notify_decision,
+    read_audit_journal_page,
     read_login_notice_state,
     read_notify_decisions,
 )
@@ -653,6 +655,29 @@ class Store(Protocol):
         промолчал (`ADR-028` п. 4).
         """
 
+    def audit_journal_page(
+        self,
+        *,
+        since: datetime,
+        until: datetime,
+        limit: int,
+        action: str | None = None,
+        actor: UUID | None = None,
+    ) -> tuple[JournalRow, ...]:
+        """Перечень строк `audit_log` для раздела `GET /admin/security` (§9.3 п. 7, `ADR-048`).
+
+        Реализация обязана делегировать общему слою
+        (`packages.storage.audit_store:read_audit_journal_page`), а не строить `SELECT` здесь:
+        второй путь чтения журнала появился бы в веб-слое, и набор колонок перечня разошёлся бы
+        с набором колонок разбора — «страница показала одно, а `make audit-verify` нашёл другое»
+        (`ADR-025` п. 7).
+
+        Интервал обязателен: `since`/`until` ограничивают стоимость (индекс `ix_audit_log_at`,
+        пара `ix_audit_log_actor_at`), `limit` — размер ответа. Фильтр по `action` индекса не
+        имеет и сужает только ответ. Пустой интервал или `limit < 1` — исключение слоя, а не
+        пустой ответ: страница не имеет права показать «журнал пуст» там, где фильтр собран неверно.
+        """
+
     def flush(self) -> None:
         """Отправить накопленное в базу, не фиксируя транзакцию.
 
@@ -1023,6 +1048,24 @@ class SqlStore:
 
     def notify_decisions(self, *, limit: int) -> tuple[NotifyDecisionRow, ...]:
         return read_notify_decisions(self._session, limit=limit)
+
+    def audit_journal_page(
+        self,
+        *,
+        since: datetime,
+        until: datetime,
+        limit: int,
+        action: str | None = None,
+        actor: UUID | None = None,
+    ) -> tuple[JournalRow, ...]:
+        return read_audit_journal_page(
+            self._session,
+            since=since,
+            until=until,
+            limit=limit,
+            action=action,
+            actor=actor,
+        )
 
     def flush(self) -> None:
         self._session.flush()

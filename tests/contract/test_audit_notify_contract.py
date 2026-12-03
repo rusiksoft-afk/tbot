@@ -105,6 +105,9 @@ _OUTBOX_COLUMNS: Final[frozenset[str]] = frozenset(
 #: две строки `session.login` (шаг `'password'` и шаг `'full'`), и порога спрашивается только
 #: вторая. `notifications.py` — ноль: раздел только читает (`ADR-028` п. 8).
 NOTICE_LOGIN_CALLS: Final[dict[str, int]] = {
+    # `admin_security.py` — ноль: раздел журнала только читает носитель и не порождает решений
+    # порога уведомлений (`ADR-048` п. 7).
+    "admin_security.py": 0,
     "admin_users.py": 0,
     "invitations.py": 0,
     "login.py": 1,
@@ -116,6 +119,7 @@ NOTICE_LOGIN_CALLS: Final[dict[str, int]] = {
 
 #: Точка повода «расход резервного кода»: один вход расходом кода (§8.2, `ADR-016` п. 9).
 NOTICE_BACKUP_CALLS: Final[dict[str, int]] = {
+    "admin_security.py": 0,
     "admin_users.py": 0,
     "invitations.py": 0,
     "login.py": 0,
@@ -129,6 +133,7 @@ NOTICE_BACKUP_CALLS: Final[dict[str, int]] = {
 #: означала бы два пути чтения («раздел сказал „пусто“, а разбор нашёл строки» — тот же порядок,
 #: что у `ADR-025` п. 7 для журнала).
 NOTICE_READ_CALLS: Final[dict[str, int]] = {
+    "admin_security.py": 0,
     "admin_users.py": 0,
     "invitations.py": 0,
     "login.py": 0,

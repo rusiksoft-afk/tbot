@@ -55,7 +55,7 @@ from packages.identity.notify import (
 )
 from packages.identity.sessions import IssuedSession, token_hash_of
 from packages.identity.users import CONSOLE_STATE, new_user
-from packages.storage.audit_store import NotifyDecisionRow
+from packages.storage.audit_store import JournalRow, NotifyDecisionRow
 from packages.storage.models import (
     AuditLogEntry,
     BackupCode,
@@ -496,6 +496,72 @@ class MemoryStore:
 
     def notify_decisions(self, *, limit: int) -> tuple[NotifyDecisionRow, ...]:
         return tuple(sorted(self.notify_rows, key=lambda row: row.id, reverse=True))[:limit]
+
+    def audit_journal_page(
+        self,
+        *,
+        since: datetime,
+        until: datetime,
+        limit: int,
+        action: str | None = None,
+        actor: UUID | None = None,
+    ) -> tuple[JournalRow, ...]:
+        """Зеркало `SqlStore.audit_journal_page`: те же предикаты и тот же порядок.
+
+        Что память **не** доказывает, и переносить это сюда нельзя: что предикат попал в `WHERE`,
+        а не отфильтрован над полным ответом (живой шаг job`а `миграции` читает текст запроса),
+        что `LIMIT` применён запросом, а не срезом списка, что порядок задаёт `id` (в памяти
+        порядка базы нет — здесь это порядок добавления), и что интервал опирается на индексы
+        `ix_audit_log_at` / `ix_audit_log_actor_at`. Разница стоимости фильтра по `action`
+        (индекса по нему нет) измеряется только на базе.
+
+        Отказы предпосылок (`since >= until`, пустой интервал, `limit < 1`) здесь повторяются:
+        иначе оффлайновая половина не видела бы того отказа, который страница показывает человеку,
+        и «журнал пуст» можно было бы получить из неверно собранного окна.
+
+        `id` — порядковый номер строки в порядке добавления: тот же псевдо-идентификатор, что
+        возвращает `MemoryStore.append_audit`. Порядок перечня — против него, то есть свежие
+        строки первыми, как в бою по убыванию `id`.
+        """
+        if since.tzinfo is None or until.tzinfo is None:
+            msg = "границы периода журнала обязаны быть осознанными (`packages/common/clock.py`)"
+            raise ValueError(msg)
+        if since >= until:
+            msg = "интервал журнала пуст или перевёрнут: `since` обязан быть раньше `until`"
+            raise ValueError(msg)
+        if limit < 1:
+            msg = f"`limit` перечня журнала обязан быть положительным, получено {limit}"
+            raise ValueError(msg)
+
+        logins = {account.id: str(account.login) for account in self._users.values()}
+        rows: list[JournalRow] = []
+        for position in range(len(self.audit_rows), 0, -1):
+            entry = self.audit_rows[position - 1]
+            at = entry.at
+            if at is None or not (since <= at < until):
+                continue
+            if action is not None and entry.action != action:
+                continue
+            if actor is not None and entry.actor != actor:
+                continue
+            address = entry.ip
+            rows.append(
+                JournalRow(
+                    id=position,
+                    at=at,
+                    action=entry.action,
+                    actor=entry.actor,
+                    actor_login=None if entry.actor is None else logins.get(entry.actor),
+                    entity=entry.entity,
+                    entity_id=entry.entity_id,
+                    details=entry.details,
+                    ip=None if address is None else str(address),
+                    request_id=entry.request_id,
+                )
+            )
+            if len(rows) >= limit:
+                break
+        return tuple(rows)
 
     def _dedup_key_seen(self, key: str) -> bool:
         return any(seen == key for seen in self.notify_keys)
@@ -957,3 +1023,62 @@ def profile_last_login_cell(html: str) -> str:
     match = _PROFILE_LAST_LOGIN_ROW.search(html)
     assert match is not None, "строки «Последний вход» на странице профиля нет"
     return match.group(1)
+
+
+# ─── клетки таблиц журнала аудита раздела безопасности (`TZ` §9.3 п. 7, срез `R5`) ───────────
+
+#: Разбор живёт здесь, потому что одну и ту же таблицу читают два файла: офлайновый
+#: (`tests/integration/test_web_journal_page.py`) и живой
+#: (`tests/integration/test_web_journal_page_db.py`). Две копии разбора — это однажды сверить
+#: разные колонки и остаться зелёным: страница с клеткой «Событие» у одной таблицы и
+#: «Действие» у другой выглядела бы зелёной в обоих файлах.
+
+_ROW_HEADER_RE: Final = re.compile(r'<th scope="row"[^>]*>(.*?)</th>', re.DOTALL)
+
+
+def journal_table(
+    html: str, caption: str
+) -> tuple[list[str], list[str], dict[str, dict[str, str]]]:
+    """Таблица журнала, подписанная `caption`: заголовки, порядок строк и клетки по подписям.
+
+    Таблица выбирается **подписью**, а не порядком: в разделе две таблицы с одинаковым набором
+    колонок (перечень и строка ежедневной проверки), и «первая — журнал» перестало бы быть
+    правдой после правки разметки. Подпись передаётся константой модуля маршрута, поэтому правка
+    формулировки не красит проверку, а пропажа подписи — красит: таблица, у которой подпись
+    поменялась, это другая таблица.
+
+    Возвращает три значения: заголовки колонок, номера строк в порядке таблицы и отображение
+    «номер строки → подпись колонки → текст клетки». Номер строки — первая клетка (`th
+    scope="row"`): именно его передают тому, кто запускает `make audit-verify`, и сверять набор
+    нужно им, а не поиском подстроки — номер `12` находится в тексте `112`, поэтому «строки нет
+    на странице» проверяется клеткой, а не текстом страницы.
+
+    Длина строки сверяется с числом заголовков: клетка, потерянная или лишняя, — это съехавшие
+    колонки, и виден этот дефект только при сверке длины.
+    """
+    marker = f"<caption>{caption}</caption>"
+    blocks = [block for block in re.split(r"<table\b", html)[1:] if marker in block]
+    assert len(blocks) == 1, (
+        f"таблица с подписью {caption!r} найдена в {len(blocks)} экземплярах — проверка не знает, "
+        "чью клетку читать (подпись таблицы обязана быть одна на раздел)"
+    )
+    table = blocks[0]
+    headers = _HEADER_RE.findall(table)
+    assert headers, f"у таблицы с подписью {caption!r} нет строки заголовков"
+    order: list[str] = []
+    matrix: dict[str, dict[str, str]] = {}
+    for row_html in re.findall(r"<tr\b[^>]*>(.*?)</tr>", table, re.DOTALL):
+        keys = _ROW_HEADER_RE.findall(row_html)
+        cells = [_TAG_RE.sub("", cell).strip() for cell in _CELL_RE.findall(row_html)]
+        if not keys and not cells:
+            continue
+        assert len(keys) == 1, f"в строке таблицы {len(keys)} заголовка строки, ожидался один"
+        row_key = _TAG_RE.sub("", keys[0]).strip()
+        assert len(cells) + 1 == len(headers), (
+            f"строка {row_key!r} содержит {len(cells)} клеток при {len(headers)} заголовках — "
+            "колонки таблицы съехали (первая колонка — сама строка заголовка)"
+        )
+        assert row_key not in matrix, f"номер строки {row_key!r} показан дважды"
+        order.append(row_key)
+        matrix[row_key] = dict(zip(headers[1:], cells, strict=True))
+    return headers, order, matrix

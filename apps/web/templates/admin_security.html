@@ -1,0 +1,125 @@
+{% extends "base.html" %}
+{# Раздел администрирования: журнал аудита (§9.3 п. 7, `T-111` срез `R5`, `ADR-048`).
+
+   Разметка ничего не считает: момент подписан часами площадки обработчиком (§9.1), клетки
+   «нет значения» обозначены общим знаком пустоты, а набор колонок задан кодом (`JOURNAL_ID_HEADER`
+   и `JOURNAL_CELL_HEADERS`) — таблица, у которой подписи колонок написаны здесь, разошлась бы с
+   выгрузкой, и «выгрузка того же набора» перестала бы означать «те же поля».
+
+   Materiaл цепочки хэшей здесь не печатается намеренно: первой колонкой стоит номер строки
+   (`id`), то есть то, что передают тому, кто запускает `make audit-verify`. Тот же приём у
+   колонки «Строка журнала» в `/admin/notifications` (`ADR-028` п. 2).
+
+   Раздел ничего не меняет: форм на мутации нет, поэтому и скрытого поля токена в разметке нет
+   (`ADR-008`: токен нужен мутирующим методам). Позиции пункта 7, у которых нет носителя значения,
+   перечислены словами «нет» с основанием, а не пропущены молча: по разделу администратор судит о
+   том, что уже защищено. #}
+{% block content %}
+<h1>{{ page_title }}</h1>
+<p>{{ section_note }}</p>
+
+{% if detail %}
+<p role="alert">{{ detail }}</p>
+{% endif %}
+
+<h2>Период, действие и актор</h2>
+<form method="get" action="{{ filter_form_url }}">
+  <p>
+    <label for="journal-action">Событие</label>
+    <select id="journal-action" name="{{ field_action }}">
+      <option value="">любое</option>
+      {% for choice in action_options %}
+      <option value="{{ choice }}"{% if choice == action_value %} selected{% endif %}>{{ choice }}</option>
+      {% endfor %}
+    </select>
+  </p>
+  <p>
+    <label for="journal-actor">Актор (имя учётной записи)</label>
+    <input id="journal-actor" name="{{ field_actor }}" type="text" autocomplete="off"
+           maxlength="254" value="{{ actor_value }}">
+  </p>
+  <p>
+    <label for="journal-from">Начало периода</label>
+    <input id="journal-from" name="{{ field_from }}" type="date" value="{{ from_value }}">
+  </p>
+  <p>
+    <label for="journal-to">Конец периода</label>
+    <input id="journal-to" name="{{ field_to }}" type="date" value="{{ to_value }}">
+  </p>
+  <p><button type="submit">Применить фильтр</button></p>
+  <p class="field-hint">{{ filter_hint }}</p>
+</form>
+
+{% if filters_shown %}
+<p>{{ filters_shown }}</p>
+{% endif %}
+{% if truncated_note %}
+<p role="status">{{ truncated_note }}</p>
+{% endif %}
+
+{% if rows %}
+<table>
+  <caption>{{ table_caption }}</caption>
+  <thead>
+    <tr>
+      <th scope="col">{{ id_header }}</th>
+      {% for header in cell_headers %}
+      <th scope="col">{{ header }}</th>
+      {% endfor %}
+    </tr>
+  </thead>
+  <tbody>
+    {% for row in rows %}
+    <tr>
+      <th scope="row">{{ row.row_id }}</th>
+      {% for cell in row.cells %}
+      <td>{{ cell }}</td>
+      {% endfor %}
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+<p>{{ subject_note }}</p>
+<p>{{ details_note }}</p>
+<p>{{ chain_note }}</p>
+{% else %}
+<p>{{ empty_note }}</p>
+{% endif %}
+
+<h2>{{ integrity_title }}</h2>
+<p>{{ integrity_note }}</p>
+{% if integrity_row %}
+<table>
+  <caption>{{ integrity_caption }}</caption>
+  <thead>
+    <tr>
+      <th scope="col">{{ id_header }}</th>
+      {% for header in cell_headers %}
+      <th scope="col">{{ header }}</th>
+      {% endfor %}
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th scope="row">{{ integrity_row.row_id }}</th>
+      {% for cell in integrity_row.cells %}
+      <td>{{ cell }}</td>
+      {% endfor %}
+    </tr>
+  </tbody>
+</table>
+{% else %}
+<p>{{ integrity_missing_note }}</p>
+{% endif %}
+
+<h2>Выгрузка этого же набора</h2>
+<p><a class="button button-secondary" href="{{ export_url }}">Выгрузить CSV</a></p>
+<p>{{ limits_note }}</p>
+
+<h2>Чего в разделе нет</h2>
+<ul>
+  {% for position in not_implemented %}
+  <li><strong>{{ position[0] }}</strong> — {{ position[1] }}</li>
+  {% endfor %}
+</ul>
+{% endblock %}
