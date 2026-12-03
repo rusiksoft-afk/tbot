@@ -81,11 +81,32 @@ from apps.web.security.sessions import (
     StoreDep,
     issue_session_cookie,
 )
-from apps.web.ui_labels import human_moment, role_label, state_css_class, state_label
+from apps.web.store import Store
+from apps.web.ui_labels import (
+    NO_DATA_LABEL,
+    backup_code_state,
+    code_state_css_class,
+    code_state_hint,
+    code_state_label,
+    human_moment,
+    mfa_state_css_class,
+    mfa_state_hint,
+    mfa_state_label,
+    role_label,
+    state_css_class,
+    state_label,
+)
 from packages.common.clock import utc_now
+from packages.identity.backup_codes import recovery_state
 from packages.identity.passwords import PasswordPolicyError, verify_password
 from packages.identity.sessions import SessionDescriptor, SessionInvalidError, change_password
-from packages.identity.users import LoginLockedError, ensure_login_allowed, register_login_failure
+from packages.identity.totp_enrollment import enrollment_state
+from packages.identity.users import (
+    LoginLockedError,
+    ensure_login_allowed,
+    register_login_failure,
+)
+from packages.storage.models import User
 
 router = APIRouter()
 
@@ -119,6 +140,51 @@ REPEAT_MISMATCH_DETAIL: Final = "Новый пароль и его повтор 
 WRONG_CURRENT_DETAIL: Final = "Текущий пароль не подошёл. Пароль не изменён."
 POLICY_DETAIL_PREFIX: Final = "Новый пароль не проходит правила: "
 
+# ─── границы раздела, названные словами, а не отсутствующими кнопками (§9.4) ─────────────────
+
+#: Где привязка выполняется на самом деле и почему с этой страницы нет перехода к церемониалу
+#: (`T-111`, срез `R3`). `TZ` §9.3 п. 5 называет «привязка/перепривязка» на этом адресе, но
+#: `GET /mfa-enroll` и `GET /mfa-recovery` охраняются шагом `'password'`/`'totp'` (`ADR-015` п. 3):
+#: сессия полного входа уходит оттуда на домашнюю страницу консоли. Ссылка, которая ведёт не туда,
+#: была бы обещанием действия, которого страница не даёт (§9.1 «одно действие — один явный путь»).
+#: Граница поэтому названа словами, а переход заведётся вместе с маршрутом перепривязки
+#: действующего фактора (остаток `T-103`, §9.3 п. 5–6).
+CEREMONY_NOTE: Final = (
+    "Привязка к генератору кодов выполняется на странице привязки во время входа — сразу после "
+    "пароля. С этой страницы перехода к ней нет: она открыта только незавершённому входу, а "
+    "действующую привязку нельзя заменить с этой же страницы: перепривязка действующего фактора "
+    "ещё не имеет маршрута."
+)
+
+#: Почему состояние кодов показано числом и словами, но не самими кодами (§8.2, `ADR-016`). В базе
+#: лежат хэши SHA-256, поэтому страница физически не может показать значения; выдача пачки — момент
+#: подтверждения привязки, а повторного вывода §8.2 не разрешает.
+CODES_SHOW_NOTE: Final = (
+    "Значения резервных кодов здесь не показываются: в базе хранятся хэши, а сами значения выдают "
+    "один раз при выпуске пачки. Срок перевыпуска появляется после первого расхода кода; пока коды "
+    "не расходовались, срока нет."
+)
+
+#: Привязка Telegram (§9.3 п. 5, §10.2). Значение не выдумывается: в схеме нет ни колонки
+#: `users.telegram_user_id`, ни отношения `telegram_bindings` (ревизии под них не заводились, слот
+#: `0008` занят `T-108`), поэтому показать «привязан/не привязан» нечем. Пустота называется общим
+#: знаком «данных нет» и объясняется словами, а действие «привязать» не предлагается: его нет
+#: (задача `T-409` не закрыта).
+TELEGRAM_NOTE: Final = (
+    "Привязка Telegram ещё не заведена: приложение не хранит таких сведений, поэтому их состояние "
+    "здесь не показывается. Действие «привязать» не предлагается, чтобы не обещать того, чего нет."
+)
+
+#: Уведомления (§9.3 п. 5 «включение/выключение уведомлений»). `T-116` даёт журнал решений порога
+#: (§8.7) и административный раздел для его чтения, но не личных настроек: переключателя нет. Ссылки
+#: на административный раздел отсюда тоже нет: тот раздел охранён ролью `admin`, а этот открыт любой
+#: роли (§9.3 п. 5), поэтому ссылка была бы обещанием доступа.
+NOTIFY_NOTE: Final = (
+    "Личных настроек уведомлений здесь нет: включение и выключение ещё не заведены, и обещать "
+    "переключатель нельзя. Порог уведомлений решает приложение, а его решения перечисляет раздел "
+    "администрирования для администратора."
+)
+
 
 def _lock_detail(until: datetime) -> str:
     """Отказ «учётка заблокирована»: причина и срок, но не число оставшихся попыток (§9).
@@ -133,9 +199,63 @@ def _lock_detail(until: datetime) -> str:
     )
 
 
+def _security_status_context(store: Store, account: User, moment: datetime) -> dict[str, object]:
+    """Состояние безопасности собственной учётной записи (§9.3 п. 5, `T-111`, срез `R3`).
+
+    Что читается: одна неотозванная строка `totp_enrollments` этого владельца
+    (`Store.active_enrollment`, тот же предикат `revoked_at IS NULL`, что у входа и у страницы кода)
+    и все строки `backup_codes` этого владельца. Итого два чтения на запрос; ни одной записи
+    страница не делает — она показывает то, что уже есть в таблице.
+
+    Чего здесь нет намеренно:
+
+    * **значения секрета привязки.** Строка читается только как состояние (`enrollment_state`
+      смотрит на `confirmed_at`/`revoked_at`/`enrolled_at`), шифртекст `secret_enc` не
+      расшифровывается и набора ключей для этого не открывается — второй точки вывода материала
+      привязки не появляется (`ADR-014` п. 6, `ADR-015` п. 6);
+    * **значений резервных кодов.** В базе лежат хэши SHA-256 (`ADR-016` п. 2), наружу выходят
+      счётчики и срок (§8.2);
+    * **своих формулировок состояний.** Подписи, объяснения и классы берутся из общего
+      `apps/web/ui_labels.py` — второй копии таблицы состояний в разделе не заводится (тот же
+      порядок, что с подписями состояний учётной записи и с адресами консоли);
+    * **своего порога «мало кодов».** §8.2 не называет числа, при котором коды плохие: обязательство
+      перевыпуска привязано к расходу, а остаток показан отдельным числом (см.
+      `ui_labels.backup_code_state`).
+
+    Состояние привязки и набор кодов читаются по `account.id` предъявителя, а не по параметру
+    запроса: страница не принимает имени учётной записи, поэтому посмотреть чужое состояние тут
+    нечем (`REQ-web-02`, `ADR-017` п. 2).
+    """
+    enrollment = store.active_enrollment(account.id)
+    state = enrollment_state(enrollment, now=moment) if enrollment is not None else "none"
+    grace = recovery_state(store.backup_code_rows(account.id), now=moment)
+    codes = backup_code_state(grace)
+    return {
+        "mfa_status": mfa_state_label(state),
+        "mfa_class": mfa_state_css_class(state),
+        "mfa_hint": mfa_state_hint(state),
+        "codes_status": code_state_label(codes),
+        "codes_class": code_state_css_class(codes),
+        "codes_hint": code_state_hint(codes),
+        "codes_unused": grace.unused,
+        "codes_used": grace.used,
+        "codes_deadline": human_moment(grace.regeneration_deadline),
+        # Обе строки пустые по одному основанию: значений в схеме нет (§8.4 и §4.1). Пустая клетка
+        # читается как «значение потерялось при сборке страницы», поэтому пустота названа общим
+        # знаком, а причина названа соседним абзацем (§9.4).
+        "telegram_status": NO_DATA_LABEL,
+        "notify_status": NO_DATA_LABEL,
+        "ceremony_note": CEREMONY_NOTE,
+        "codes_note": CODES_SHOW_NOTE,
+        "telegram_note": TELEGRAM_NOTE,
+        "notify_note": NOTIFY_NOTE,
+    }
+
+
 def _render(
     request: Request,
     principal: Principal,
+    store: Store,
     *,
     detail: str,
     status_code: int,
@@ -145,17 +265,27 @@ def _render(
 
     Отказ не «страница ошибки»: человеку нужно показать, что именно не прошло (поля не совпали,
     пароль не подошёл, политика не приняла), и при этом не заставлять вводить всё заново вслепую.
+    Срез `R3` задачи `T-111` добавляет в этот же словарь состояние второго фактора и резервных
+    кодов: отказные ветки обязаны показывать то же содержимое раздела, что и удачный `GET`, — иначе
+    страница после неудачи становилась бы страницей только формы, а человек терял бы ответ на вопрос
+    «что у меня с вторым фактором» ровно в тот момент, когда он его проверяет.
+
     `csrf_token` выводит `ADR-008`; материал сеанса в контекст не попадает.
     """
-    context = {
-        "page_title": "Профиль и безопасность",
-        "note": PAGE_NOTE,
-        "detail": detail,
-        "locked_url": locked_url,
-        "security_url": SECURITY_PATH,
-        "sessions_url": SESSIONS_PATH,
-        "profile_url": PROFILE_PATH,
-    } | csrf_context(principal)
+    account = load_account(store, principal)
+    context = (
+        {
+            "page_title": "Профиль и безопасность",
+            "note": PAGE_NOTE,
+            "detail": detail,
+            "locked_url": locked_url,
+            "security_url": SECURITY_PATH,
+            "sessions_url": SESSIONS_PATH,
+            "profile_url": PROFILE_PATH,
+        }
+        | _security_status_context(store, account, utc_now())
+        | csrf_context(principal)
+    )
     response: HTMLResponse = request.app.state.templates.TemplateResponse(
         request, "security.html", context, status_code=status_code
     )
@@ -163,7 +293,12 @@ def _render(
 
 
 def _denied_locked(
-    request: Request, principal: Principal, detail: str, until: datetime, moment: datetime
+    request: Request,
+    principal: Principal,
+    store: Store,
+    detail: str,
+    until: datetime,
+    moment: datetime,
 ) -> HTMLResponse:
     """Отказ по блокировке учётной записи: `429` + `Retry-After` + ссылка на `/locked` (`ADR-007`).
 
@@ -173,6 +308,7 @@ def _denied_locked(
     response = _render(
         request,
         principal,
+        store,
         detail=detail,
         status_code=429,
         locked_url=f"{LOCKED_PATH}?{REASON_QUERY}={LOCK_REASON_ATTEMPTS}",
@@ -182,7 +318,7 @@ def _denied_locked(
 
 
 @router.get(SECURITY_PATH, response_class=HTMLResponse)
-def security_page(request: Request, principal: ConsoleSession) -> HTMLResponse:
+def security_page(request: Request, principal: ConsoleSession, store: StoreDep) -> HTMLResponse:
     """Страница «Профиль и безопасность» (§9.3 п. 5).
 
     Охрана — шаг `'full'` (§8.2) и любая из трёх ролей (§1.1, §9.3 п. 5 «любая роль»), как у
@@ -194,8 +330,14 @@ def security_page(request: Request, principal: ConsoleSession) -> HTMLResponse:
     Счётчик частоты на `GET` не тратится на тех же основаниях, что и у списка и подтверждения
     отзыва (§8.3 считает запросы-мутации; лимит на просмотр страницы дал бы способ устроить отказ
     человеку, который обновил страницу).
+
+    Срез `R3` задачи `T-111` добавляет половину п. 5, для которой домен готов: состояние второго
+    фактора словами, состояние резервных кодов числом и словами, и честные границы там, где данных
+    нет (привязка Telegram — `T-409`, личные настройки уведомлений — не заведены, `T-116` даёт
+    журнал решений порога, а не настройки). Сама форма смены пароля не менялась: она заведена срезом
+    `R3f` задачи `T-102`.
     """
-    return _render(request, principal, detail="", status_code=200)
+    return _render(request, principal, store, detail="", status_code=200)
 
 
 @router.post(SECURITY_PATH, response_class=Response)
@@ -241,25 +383,25 @@ async def change_password_submit(
     moment = utc_now()
 
     if not current or not new or not repeat:
-        return _render(request, principal, detail=EMPTY_FORM_DETAIL, status_code=400)
+        return _render(request, principal, store, detail=EMPTY_FORM_DETAIL, status_code=400)
     if new != repeat:
-        return _render(request, principal, detail=REPEAT_MISMATCH_DETAIL, status_code=400)
+        return _render(request, principal, store, detail=REPEAT_MISMATCH_DETAIL, status_code=400)
 
     user = load_account(store, principal)
 
     try:
         ensure_login_allowed(user, now=moment)
     except LoginLockedError as exc:
-        return _denied_locked(request, principal, _lock_detail(exc.until), exc.until, moment)
+        return _denied_locked(request, principal, store, _lock_detail(exc.until), exc.until, moment)
 
     if not verify_password(password=current, stored_hash=user.password_hash):
         locked_until = register_login_failure(user, now=moment)
         store.commit()
         if locked_until is not None:
             return _denied_locked(
-                request, principal, _lock_detail(locked_until), locked_until, moment
+                request, principal, store, _lock_detail(locked_until), locked_until, moment
             )
-        return _render(request, principal, detail=WRONG_CURRENT_DETAIL, status_code=401)
+        return _render(request, principal, store, detail=WRONG_CURRENT_DETAIL, status_code=401)
 
     candidates = store.user_sessions(user.id, not_expired_before=moment)
     try:
@@ -267,7 +409,9 @@ async def change_password_submit(
             user, new, current=principal.session, others=candidates, now=moment
         )
     except PasswordPolicyError as exc:
-        return _render(request, principal, detail=f"{POLICY_DETAIL_PREFIX}{exc}", status_code=400)
+        return _render(
+            request, principal, store, detail=f"{POLICY_DETAIL_PREFIX}{exc}", status_code=400
+        )
     except SessionInvalidError as exc:
         # Сеанс перестал быть живым между охраной маршрута и самой сменой (отзыв другим входом,
         # граница idle): это известная причина, и пользователь обязан увидеть страницу состояния,

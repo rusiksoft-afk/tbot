@@ -46,7 +46,7 @@ from __future__ import annotations
 import ast
 import pathlib
 import re
-from typing import Final
+from typing import Final, get_args
 
 from apps.web.main import (
     STATIC_MOUNT_PATH,
@@ -56,13 +56,24 @@ from apps.web.main import (
     STYLESHEET_URL,
 )
 from apps.web.security.headers import CSP_POLICY
+from apps.web.security.sessions import MFA_ENROLL_PATH, MFA_RECOVERY_PATH
 from apps.web.ui_labels import (
+    CODE_STATE_CSS_CLASSES,
+    CODE_STATE_CSS_UNKNOWN,
+    CODE_STATE_HINTS,
+    CODE_STATE_LABELS,
+    MFA_STATE_CSS_CLASSES,
+    MFA_STATE_CSS_UNKNOWN,
+    MFA_STATE_HINTS,
+    MFA_STATE_LABELS,
     ROLE_LABELS,
     STATE_CSS_CLASSES,
     STATE_CSS_UNKNOWN,
     STATE_LABELS,
+    CodeState,
 )
 from packages.identity.authorization import ROLES
+from packages.identity.totp_enrollment import EnrollmentState
 
 _ROOT: Final = pathlib.Path(__file__).resolve().parents[2]
 _APPS_DIR: Final = _ROOT / "apps"
@@ -73,6 +84,9 @@ _PROFILE_PY: Final = _APPS_DIR / "web" / "routes" / "profile.py"
 _TZ_UI: Final = _ROOT / "docs" / "tz" / "09-web-ui-and-design.md"
 _ADR_044: Final = _ROOT / "docs" / "adr" / "ADR-044-web-design-layer-and-profile-page.md"
 _ADR_045: Final = _ROOT / "docs" / "adr" / "ADR-045-sessions-list-on-profile-page.md"
+_ADR_046: Final = (
+    _ROOT / "docs" / "adr" / "ADR-046-profile-security-status-layer-and-honest-boundaries.md"
+)
 _FRAGMENT_SUFFIX: Final = "fragments"
 
 #: Закрытый перечень фрагментов разметки (`ADR-045` п. 2). Фрагмент — не страница: он не наследуется
@@ -494,7 +508,8 @@ def test_профиль_собирает_список_теми_же_слоями
     сборка строк), вернётся расхождение «строка „Последний вход“ называет сеанс, которого в
     таблице нет» — дефект, найденный при разборе среза `R1` и описанный в `ADR-045` п. 3.
     """
-    tree = ast.parse(_PROFILE_PY.read_text(encoding="utf-8"))
+    profile_source = _PROFILE_PY.read_text(encoding="utf-8")
+    tree = ast.parse(profile_source)
     bodies = [
         node
         for node in ast.walk(tree)
@@ -675,6 +690,182 @@ def test_классы_состояний_выбирает_код_из_закры
         ), f"{name}: класс состояния не должен упоминаться в разметке — его выбирает код"
 
     assert set(ROLE_LABELS) == set(ROLES), "подпись роли вне набора ролей (§1.1, `ADR-016` п. 4)"
+
+
+def test_состояния_привязки_и_резервных_кодов_полны_и_описаны_в_слое() -> None:
+    """Две семьи состояний раздела `GET /profile/security` (`T-111` срез `R3`, `ADR-046` п. 3).
+
+    Раздел обязан называть состояние второго фактора и состояние пачки кодов теми же словами, что и
+    соседние разделы, поэтому у него нет права завести свою половину отображения. Правила:
+
+    * **наборы ключей замкнуты доменом**: привязка — закрытый `EnrollmentState` плюс `none`
+      («строки привязки нет» домен не возвращает, это даёт слой доступа), коды — `CodeState`,
+      который возвращает одна функция `backup_code_state`; подписи, объяснения и классы обязаны
+      покрывать весь набор, иначе правка домена доходит до половины (§9.4);
+    * **каждый класс имеет правило в слое** и значение вне набора тоже: страница не оставляет
+      сломанные данные без оформления;
+    * **класс называет состояние, а не цвет**, и не занимает префикс `state-`: тот закреплен за
+      доступом учётной записи (§8.1), и смешать «доступ закрыт» с «второй фактор не привязан» —
+      значит соврать про безопасность (§9.2 «смысл не зависит от цвета»);
+    * **семьи не пересекаются** между собой и с классами доступа: один класс не может означать два
+      разных состояния.
+    """
+    mfa_states = set(get_args(EnrollmentState)) | {"none"}
+    assert (
+        set(MFA_STATE_LABELS) == mfa_states
+    ), "MFA_STATE_LABELS: ключ вне закрытого набора привязки"
+    assert set(MFA_STATE_HINTS) == mfa_states, "MFA_STATE_HINTS: ключ вне закрытого набора привязки"
+    assert (
+        set(MFA_STATE_CSS_CLASSES) == mfa_states
+    ), "MFA_STATE_CSS_CLASSES: ключ вне закрытого набора привязки"
+
+    # Состояния обязаны называться разными словами: две одинаковые подписи на разных состояниях
+    # означают, что страница не различает их (§9.2 «смысл не зависит от цвета» работает только при
+    # различимом слове). Различимость держит и пара семей: «привязан» и «коды выпущены» не могут
+    # называться одинаково, иначе таблица теряет смысл строк.
+    mfa_words = set(MFA_STATE_LABELS.values()) | set(MFA_STATE_HINTS.values())
+    code_words = set(CODE_STATE_LABELS.values()) | set(CODE_STATE_HINTS.values())
+    assert "" not in mfa_words | code_words, "пустая подпись или пустое объяснение состояния"
+    assert len(set(MFA_STATE_LABELS.values())) == len(
+        MFA_STATE_LABELS
+    ), "два состояния привязки названы одним словом"
+    assert len(set(CODE_STATE_LABELS.values())) == len(
+        CODE_STATE_LABELS
+    ), "два состояния кодов названы одним словом"
+    assert not (
+        set(MFA_STATE_LABELS.values()) & set(CODE_STATE_LABELS.values())
+    ), "состояние привязки и состояние кодов названы одним словом"
+    assert len(mfa_words) == len(MFA_STATE_LABELS) + len(
+        MFA_STATE_HINTS
+    ), "объяснение состояния привязки совпадает с подписью — это половина состояния"
+    assert len(code_words) == len(CODE_STATE_LABELS) + len(
+        CODE_STATE_HINTS
+    ), "объяснение состояния кодов совпадает с подписью — это половина состояния"
+
+    code_states = set(get_args(CodeState))
+    assert set(CODE_STATE_LABELS) == code_states, "CODE_STATE_LABELS: ключ вне набора кодов"
+    assert set(CODE_STATE_HINTS) == code_states, "CODE_STATE_HINTS: ключ вне набора кодов"
+    assert (
+        set(CODE_STATE_CSS_CLASSES) == code_states
+    ), "CODE_STATE_CSS_CLASSES: ключ вне набора кодов"
+
+    defined = _selector_classes()
+    families = (MFA_STATE_CSS_CLASSES, CODE_STATE_CSS_CLASSES)
+    unknowns = {MFA_STATE_CSS_UNKNOWN, CODE_STATE_CSS_UNKNOWN}
+    described = {value for family in families for value in family.values()} | unknowns
+    absent = sorted(value for value in described if value not in defined)
+    assert not absent, f"классов состояний без правила в слое: {absent}"
+
+    colored = sorted(
+        value for value in described if any(word in value for word in COLOR_WORDS_IN_CLASS)
+    )
+    assert not colored, f"имена классов называют цвет, а не состояние: {colored}"
+    defined = _selector_classes()
+    families = (MFA_STATE_CSS_CLASSES, CODE_STATE_CSS_CLASSES)
+    absent = sorted(
+        [value for family in families for value in family.values() if value not in defined]
+        + [MFA_STATE_CSS_UNKNOWN, CODE_STATE_CSS_UNKNOWN]
+        if MFA_STATE_CSS_UNKNOWN not in defined or CODE_STATE_CSS_UNKNOWN not in defined
+        else []
+    )
+    assert not absent, f"классов состояний без правила в слое: {absent}"
+
+    colored = sorted(
+        value
+        for family in families
+        for value in set(family.values()) | {MFA_STATE_CSS_UNKNOWN, CODE_STATE_CSS_UNKNOWN}
+        if any(word in value for word in COLOR_WORDS_IN_CLASS)
+    )
+    assert not colored, f"имена классов называют цвет, а не состояние: {colored}"
+
+    reserved = sorted(value for value in described if value.startswith("state-"))
+    assert not reserved, f"занят признак доступа учётной записи (§8.1): {reserved}"
+
+    access_classes = set(STATE_CSS_CLASSES.values()) | {STATE_CSS_UNKNOWN}
+    for family in families:
+        overlap = access_classes & set(family.values())
+        assert not overlap, f"один класс означает два разных состояния: {sorted(overlap)}"
+    assert not set(MFA_STATE_CSS_CLASSES.values()) & set(
+        CODE_STATE_CSS_CLASSES.values()
+    ), "состояние привязки и состояние кодов названы одним классом"
+
+
+def test_раздел_не_заводит_своего_названия_состояний() -> None:
+    """У раздела `GET /profile/security` нет своей таблицы состояний (`ADR-044` п. 3, `ADR-046` п. 3).
+
+    Проба читает `apps/web/routes/profile.py` деревом разбора: в модуле маршрута не может быть
+    словарного литерала, хотя бы два ключа которого — имена состояний привязки или кодов. Именно
+    так выглядит вторая копия подписей: домен отдаёт `confirmed`, а рядом появляется собственный
+    словарь «`confirmed` → удобное слово». Таких копий у проекта уже было две, и обе разъезжались
+    при правке домена (§9.1 «подписи состояний — на одном языке»).
+
+    Вторая половина держит выбор класса кодом: литералы имён классов из слоя в модуле маршрута
+    запрещены, маршрут обязан вызвать отображение. В разметке этих литералов тоже быть не может
+    (проба выше покрывает `state-`, здесь проверяются собственные префиксы).
+    """
+    state_names = set(get_args(EnrollmentState)) | {"none"} | set(get_args(CodeState))
+    profile_source = _PROFILE_PY.read_text(encoding="utf-8")
+    tree = ast.parse(profile_source)
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        for target in node.targets:
+            if not isinstance(target, ast.Name):
+                continue
+            if not isinstance(node.value, ast.Dict):
+                continue
+            keys = [
+                element.value
+                for element in node.value.keys
+                if isinstance(element, ast.Constant) and isinstance(element.value, str)
+            ]
+            overlap = state_names & set(keys)
+            assert len(overlap) < 2, (
+                f"{target.id}: вторая копия подписей состояний ({sorted(overlap)}) — "
+                "единственный носитель подписей закрыт в apps/web/ui_labels.py"
+            )
+
+    source_classes = {
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    invented = sorted(
+        (source_classes & set(MFA_STATE_CSS_CLASSES.values()))
+        | (source_classes & set(CODE_STATE_CSS_CLASSES.values()))
+    )
+    assert (
+        not invented
+    ), f"класс состояния назван литералом в маршруте, а не отображением: {invented}"
+    for accessor in ("mfa_state_css_class(", "code_state_css_class("):
+        assert (
+            accessor in profile_source
+        ), f"маршрут обязан выбирать класс состояния через {accessor[:-1]} общего модуля"
+
+
+def test_границы_раздела_безопасности_зафиксированы_документом() -> None:
+    """Документ `ADR-046` обязан существовать и называть те же границы, что держат пробы.
+
+    Проба не «проверяет текст ADR»: она связывает решение с кодом. В разделе `GET /profile/security`
+    три границы держатся пробами, а не кодом маршрута, — и ровно поэтому они обязаны быть названы в
+    документе:
+
+    * переходов к церемониалам входа нет (`/mfa-enroll` и `/mfa-recovery` названы в документе,
+      проба запрещает их на странице) — иначе отсутствие ссылки читается как недоделка, а не как
+      отказ сослаться на адрес, закрытый шагом входа (`ADR-015` п. 3);
+    * классы состояний раздела не занимают префикс `state-` и называют состояние словом, а не
+      цветом (в документе назван `mfa-lapsed` — доменное `expired` в имя класса брать нельзя);
+    * привязка Telegram и личные настройки уведомлений обозначены общим знаком пустоты
+      (`NO_DATA_LABEL`) с объяснением, а не выдуманным состоянием и не обещанной кнопкой.
+
+    Пропажа документа или переименование этих имён красят CI: решение перестаёт быть тем же самым
+    решением, которое проверяют пробы.
+    """
+    assert _ADR_046.is_file(), f"документ решения не найден: {_ADR_046}"
+    adr = _ADR_046.read_text(encoding="utf-8")
+    for name in (MFA_ENROLL_PATH, MFA_RECOVERY_PATH, "mfa-lapsed", "NO_DATA_LABEL"):
+        assert name in adr, f"`ADR-046` не называет {name} — проба и документ разошлись"
+    assert "state-" in adr, "`ADR-046` не закрепляет, что префикс `state-` занят доступом учётки"
 
 
 def test_слой_без_теней_градиентов_скруглений_больше_4px_и_без_important() -> None:
