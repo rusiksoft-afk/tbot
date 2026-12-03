@@ -23,12 +23,21 @@ services:
   # `compose.prod.yaml`) обязан не содержать пути к локальной сборке вообще, потому что
   # `up -d` с `build` в разобранной модели собирает образ на площадке вместо pull по digest.
   # Те же четыре образа в бою собираются шагами `.github/workflows/image.yml`.
+  #
+  # Штамп сборки (`T-720`, `ADR-042`): у каждого блока сборки он свой, потому что compose берёт
+  # build-аргументы только из объявления `args` — отдельно объявленный блок их не подставляет.
+  # Имена — константы `packages/common/build_stamp.py`, значение по умолчанию — честный `unknown`
+  # (локальная сборка без переменных остаётся нештампованной). Job `compose-smoke` выставляет
+  # переменные хэшем прогона, а потом сверяет ряд `tbot_build_info` в `/metrics` поднятого стенда:
+  # именно там видно, что имена аргументов не разъехались с именами, которые читает процесс.
   web:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
       args:
         APP: web
+        TBOT_BUILD_COMMIT: ${TBOT_BUILD_COMMIT:-unknown}
+        TBOT_BUILD_TIME: ${TBOT_BUILD_TIME:-unknown}
     ports:
       - "127.0.0.1:8080:8080"
     environment:
@@ -90,6 +99,8 @@ services:
       dockerfile: deploy/Dockerfile
       args:
         APP: engine
+        TBOT_BUILD_COMMIT: ${TBOT_BUILD_COMMIT:-unknown}
+        TBOT_BUILD_TIME: ${TBOT_BUILD_TIME:-unknown}
     environment:
       TBOT_LOG_JSON: "false"
       TBOT_LOG_LEVEL: DEBUG
@@ -100,6 +111,8 @@ services:
       dockerfile: deploy/Dockerfile
       args:
         APP: tgbot
+        TBOT_BUILD_COMMIT: ${TBOT_BUILD_COMMIT:-unknown}
+        TBOT_BUILD_TIME: ${TBOT_BUILD_TIME:-unknown}
     environment:
       TBOT_LOG_JSON: "false"
       TBOT_LOG_LEVEL: DEBUG
@@ -113,6 +126,8 @@ services:
       dockerfile: deploy/Dockerfile
       args:
         APP: jobs
+        TBOT_BUILD_COMMIT: ${TBOT_BUILD_COMMIT:-unknown}
+        TBOT_BUILD_TIME: ${TBOT_BUILD_TIME:-unknown}
     environment:
       TBOT_LOG_JSON: "false"
 
@@ -122,6 +137,8 @@ services:
       dockerfile: deploy/Dockerfile
       args:
         APP: web
+        TBOT_BUILD_COMMIT: ${TBOT_BUILD_COMMIT:-unknown}
+        TBOT_BUILD_TIME: ${TBOT_BUILD_TIME:-unknown}
 
 # Объявления только для dev-стенда. Боевой состав (`compose.yaml` + `compose.prod.yaml`) этих
 # имён не содержит: ключ в контейнер базы и архивный каталог на площадке заводит срез `R2c`

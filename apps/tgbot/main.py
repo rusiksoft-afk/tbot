@@ -27,6 +27,7 @@ from dataclasses import dataclass
 import httpx
 
 from packages.common import metrics
+from packages.common.build_stamp import read_build_stamp
 from packages.common.clock import ms_timestamp
 from packages.common.config import ConfigError, Settings, load_settings
 from packages.common.health_server import Check, HealthServer
@@ -37,7 +38,11 @@ log = get_logger("tgbot")
 APP_NAME = "tgbot"
 PROBE_INTERVAL_S = 30.0
 PROBE_TIMEOUT_S = 12.0
-_BUILD = {"version": "0.0.0", "revision": "unknown", "build_time": "unknown"}
+#: Значения сборки приходят из образа, а не из конфига (`TZ` §12.2, `T-720`, `ADR-042`):
+#: имена build-аргументов объявляет `deploy/Dockerfile`, значения подаёт сборка
+#: `.github/workflows/image.yml`. Без штампа в ряду остаётся честный `unknown`
+#: (`packages/common/build_stamp.py`).
+_BUILD = read_build_stamp()
 
 
 @dataclass(frozen=True)

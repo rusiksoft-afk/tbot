@@ -19,6 +19,7 @@ import threading
 import time
 
 from packages.common import metrics
+from packages.common.build_stamp import read_build_stamp
 from packages.common.clock import ms_timestamp, utc_now
 from packages.common.config import ConfigError, Contour, Settings, load_settings
 from packages.common.health_server import Check, CheckResult, HealthServer
@@ -29,7 +30,11 @@ log = get_logger("engine")
 APP_NAME = "engine"
 HEARTBEAT_INTERVAL_S = 10.0
 
-_BUILD = {"version": "0.0.0", "revision": "unknown", "build_time": "unknown"}
+#: Значения сборки приходят из образа, а не из конфига (`TZ` §12.2, `T-720`, `ADR-042`):
+#: имена build-аргументов объявляет `deploy/Dockerfile`, значения подаёт сборка
+#: `.github/workflows/image.yml`. Без штампа в ряду остаётся честный `unknown`
+#: (`packages/common/build_stamp.py`).
+_BUILD = read_build_stamp()
 
 
 def contour_guard(settings: Settings) -> CheckResult:

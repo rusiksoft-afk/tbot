@@ -425,8 +425,17 @@ jobs:
           stat -c '%n %a %u:%g %s' deploy/secrets/kek.json
       - name: docker compose config
         run: docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml config --quiet
-      - name: собрать образы
-        run: docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml build
+      - name: собрать образы со штампом сборки (TZ §12.2, ADR-042, T-720)
+        run: |
+          set -euo pipefail
+          # Имена берёт за собой `deploy/compose.override.yaml` (блок `args` каждого сервиса),
+          # значения — окружение этого шага. Хэшем прогона штампуется именно тот код, который
+          # лежит в рабочем каталоге: шаг ниже сверяет ряд `tbot_build_info` со значением
+          # `$GITHUB_SHA`, и расхождение имени build-аргумента с именем, которое читает процесс,
+          # стало бы красным прогоном, а не зелёной сборкой с `unknown`.
+          export TBOT_BUILD_COMMIT="$GITHUB_SHA"
+          export TBOT_BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml build
       - name: поднять стенд
         run: |
           docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml up -d --wait --wait-timeout 180 \
@@ -657,6 +666,69 @@ jobs:
             exec -T engine python -m packages.common.health_probe --liveness --url http://127.0.0.1:9101/healthz
           docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml \
             exec -T jobs python -m packages.common.health_probe --liveness --url http://127.0.0.1:9103/healthz
+      - name: 'штамп сборки: каждый процесс отдаёт хэш этого прогона, а не unknown (TZ §12.2, ADR-042, T-720)'
+        run: |
+          set -euo pipefail
+          # Ряд `tbot_build_info` был зелёным и до правки: метки на месте, а значения отвечали
+          # `unknown` (замер 2026-12-03 внутри контейнера, протокол
+          # `docs/acceptance/t-717-rollback-rto-and-deploy.md` §7). Поэтому сравнивается
+          # значение, а не наличие метки: иначе проверка сверялась бы с тем, что и так светилось
+          # зелёным. Читаются три процесса стенда — у каждого свой ряд (`contour` обязателен,
+          # иначе четыре выгрузки слились бы в один ряд).
+          want="$GITHUB_SHA"
+          COMPOSE="docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml"
+          probe_stamp() {
+              # probe_stamp <сервис> <порт>. Проба идёт изнутри контейнера к 127.0.0.1: у
+              # процессов, кроме `web`, порты наружу не опубликованы, а читатель ряда — именно
+              # этот процесс, поэтому проба проверяет и выгрузку, и то, что штамп дошёл до него.
+              local svc="$1" port="$2"
+              $COMPOSE exec -T "$svc" python - "$port" "$want" <<'STAMPPROBE'
+          import re
+          import sys
+          import urllib.request
+
+          port, want = sys.argv[1], sys.argv[2]
+          with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=20) as response:
+              body = response.read().decode("utf-8")
+          rows = [line for line in body.splitlines() if line.startswith("tbot_build_info{")]
+          if not rows:
+              print("FAIL: в выгрузке /metrics нет ни одной строки tbot_build_info", file=sys.stderr)
+              raise SystemExit(1)
+          labels = dict(re.findall(r'(\w+)="([^"]*)"', rows[-1]))
+          print(
+              "tbot_build_info: commit={0} revision={1} build_time={2} version={3} contour={4}".format(
+                  labels.get("commit", ""),
+                  labels.get("revision", ""),
+                  labels.get("build_time", ""),
+                  labels.get("version", ""),
+                  labels.get("contour", ""),
+              )
+          )
+          problems = []
+          if labels.get("commit") != want or labels.get("revision") != want:
+              problems.append(
+                  "commit и revision не равны хэшу прогона: имя build-аргумента разъехалось с "
+                  "именем, которое читает процесс, либо штамп не дошёл до образа"
+              )
+          if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", labels.get("build_time", "")):
+              problems.append("build_time не похоже на UTC-время сборки (норма — 2026-12-03T05:25:56Z)")
+          if not labels.get("contour"):
+              problems.append("contour пуст: выгрузки процессов сливаются в один ряд")
+          if set(labels) != {"version", "revision", "build_time", "commit", "contour"}:
+              problems.append(
+                  "набор меток ряда не совпал с закрытым перечнем (`ADR-039`): "
+                  + ",".join(sorted(labels))
+              )
+          if problems:
+              for reason in problems:
+                  print("FAIL: " + reason, file=sys.stderr)
+              raise SystemExit(1)
+          STAMPPROBE
+          }
+          probe_stamp web 8080
+          probe_stamp engine 9101
+          probe_stamp jobs 9103
+          echo 'штамп сборки: web, engine и jobs отдали хэш этого прогона и время сборки в UTC'
       # WAL-архив (TZ §14.10 «и дампы, и WAL шифруются до записи», `ADR-002` п. 2 и п. 4,
       # `ADR-029` пп. 18–20, задача `T-702` срез `R2a`). До этого шага «WAL есть» значило только
       # «сегменты лежат в pg_wal»: здесь тот же сегмент проходит путь до носителя и проверяется

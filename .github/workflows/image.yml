@@ -45,6 +45,14 @@ jobs:
             type=sha,prefix=sha-
             type=ref,event=branch
             type=semver,pattern={{version}}
+      - name: штамп сборки (TZ §12.2, ADR-042, T-720)
+        # Время сборки — UTC с явным `Z` и только через вывод шага: `run`-шаги не наследуют
+        # переменные друг у друга (`ADR-040` поправка 2 п. 1), поэтому общее состояние между
+        # шагами живёт в `$GITHUB_OUTPUT`/`$GITHUB_ENV`, а не в `export`.
+        # Форма значения — та же, что требует `packages/common/build_stamp.py`; всё остальное
+        # процесс сворачивает в честный `unknown`.
+        id: stamp
+        run: printf 'time=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
       - name: собрать и опубликовать
         id: build
         uses: docker/build-push-action@v6
@@ -53,6 +61,8 @@ jobs:
           file: deploy/Dockerfile
           build-args: |
             APP=${{ matrix.app }}
+            TBOT_BUILD_COMMIT=${{ github.sha }}
+            TBOT_BUILD_TIME=${{ steps.stamp.outputs.time }}
           push: ${{ github.event_name != 'pull_request' }}
           provenance: mode=max
           sbom: true

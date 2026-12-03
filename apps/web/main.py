@@ -57,6 +57,7 @@ from apps.web.security.rate_limit import RateLimitExceeded
 from apps.web.security.sessions import REASON_QUERY, SessionRedirect, clear_session_cookie
 from apps.web.store import LoginTiming, StoreUnavailableError, build_session_factory
 from packages.common import metrics
+from packages.common.build_stamp import read_build_stamp
 from packages.common.clock import utc_now
 from packages.common.config import ConfigError, Settings, load_settings
 from packages.common.db import psycopg_dsn
@@ -76,7 +77,11 @@ from packages.storage.audit_store import AuditAppendError
 log = get_logger("web")
 
 APP_NAME = "web"
-_BUILD = {"version": "0.0.0", "revision": "unknown", "build_time": "unknown"}
+#: Значения сборки приходят из образа, а не из конфига (`TZ` §12.2, `T-720`, `ADR-042`):
+#: имена build-аргументов объявляет `deploy/Dockerfile`, значения подаёт сборка
+#: `.github/workflows/image.yml`. Без штампа в ряду остаётся честный `unknown`
+#: (`packages/common/build_stamp.py`).
+_BUILD = read_build_stamp()
 
 #: Шаблоны лежат рядом с кодом процесса, а не в `configs/`: `deploy/Dockerfile` копирует `apps` в
 #: `/srv/tbot` целиком, поэтому путь относительно `__file__` работает и в образе, и в тестах.
