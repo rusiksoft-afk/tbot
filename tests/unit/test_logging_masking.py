@@ -32,6 +32,19 @@ CANARY_BEARER = "eyJhbGciOiJIUzI1NiJ9.CaNaRyIsZeSsIg.T3R0ZXItSG9ja0V4YWN0"
 CANARY_COOKIE_VALUE = "c0ffee-c0ffee-c0ffee"
 CANARY_DB_URL = "postgresql://tbot:dbParol1234567890@127.0.0.1:5432/tbot"
 CANARY_PEM = "-----BEGIN PRIVATE KEY-----\nTUfSKCANARYdGF0aW9u\n-----END PRIVATE KEY-----"
+#: Токен брокера (TZ §8.4 «красное правило»: значения по шаблону `t.[A-Za-z0-9.-]{16,}`). Он
+#: уходит в брокер заголовком `Authorization: Bearer …`, но в журнал HTTP-ошибки способен попасть
+#: и без слова `Bearer` и без пары `ключ = значение` — поэтому у него свой структурный признак.
+CANARY_BROKER_TOKEN = "t.Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St"
+#: Значения, которые маскироваться НЕ должны: они похожи на токен только на первый взгляд. Без
+#: этой пробы шаблон §8.4 можно было бы расширить так, что фильтр стал бы резать обычные строки
+#: логов (адреса хостов, имена модулей), а заметить это было бы нечем.
+NON_MASKING_TEXTS: tuple[str, ...] = (
+    "git.example.com:443",
+    "connect refused to host t.example.org",
+    "t.Ab1Cd2Ef3Gh4",  # короче 16 знаков алфавита из шаблона §8.4
+    "порт 443, время ответа 16ms",
+)
 
 MASKING_CASES: tuple[tuple[str, str], ...] = (
     (CANARY_BOT_TOKEN, f"запрос к https://api.telegram.org/bot{CANARY_BOT_TOKEN}/getMe"),
@@ -44,6 +57,9 @@ MASKING_CASES: tuple[tuple[str, str], ...] = (
     (CANARY_COOKIE_VALUE, "Set-Cookie: sessionid-c0ffee-c0ffee-c0ffee; Path=/"),
     (CANARY_DB_URL, f"строка подключения: {CANARY_DB_URL}"),
     (CANARY_PEM, f"в буфере ключа: {CANARY_PEM}"),
+    (CANARY_BROKER_TOKEN, f"брокер отверг запрос с токеном {CANARY_BROKER_TOKEN}"),
+    (CANARY_BROKER_TOKEN, f"Authorization: Bearer {CANARY_BROKER_TOKEN}"),
+    (CANARY_BROKER_TOKEN, f'{{"token": "{CANARY_BROKER_TOKEN}"}}'),
 )
 
 ALL_CANARIES: tuple[str, ...] = (
@@ -56,6 +72,7 @@ ALL_CANARIES: tuple[str, ...] = (
     CANARY_COOKIE_VALUE,
     CANARY_DB_URL,
     CANARY_PEM,
+    CANARY_BROKER_TOKEN,
 )
 
 
@@ -161,3 +178,53 @@ def test_значение_поля_с_именем_секрет_не_восст�
     # Для полей из перечня секретов маска полная: ни начала, ни конца значения.
     assert "dbParol" not in captured
     assert "lmnopqrstu" not in captured
+
+
+def test_имена_полей_токена_брокера_заменяются_целиком() -> None:
+    """Составные имена полей токена (`broker_token`, `sandbox_token`, `access_token`) — в перечне
+    секретов: точного совпадения с `token` для них не хватает, а §8.4 требует маскировать и их.
+    """
+    event: dict[str, object] = {
+        "event": "token_connect",
+        "broker_token": CANARY_BROKER_TOKEN,
+        "sandbox_token": CANARY_BROKER_TOKEN,
+        "access_token": CANARY_BROKER_TOKEN,
+        "credential_id": "7d2b2b22-22b2-4b2c-8b2e-222222222222",
+        "nested": {"token_cipher": "VEJFM…", "kind": "invest_sandbox"},
+    }
+    masked = mask_event_dict(dict(event))
+    for key in ("broker_token", "sandbox_token", "access_token", "token_cipher"):
+        target: object = masked["nested"]["token_cipher"] if key == "token_cipher" else masked[key]
+        assert target == MASKED_MARKER, f"поле {key} не замаскировано целиком"
+    assert masked["nested"]["kind"] == "invest_sandbox"
+    assert masked["credential_id"] == "7d2b2b22-22b2-4b2c-8b2e-222222222222"
+
+
+def test_шаблон_токена_не_режет_обычные_строки_логов() -> None:
+    """Значения, похожие на токен только внешне, обязаны проходить без изменений.
+
+    Шаблон §8.4 (`t.[A-Za-z0-9.-]{16,}`) сам по себе широк: без этой пробы его легко расширить так,
+    что фильтр начнёт вырезать адреса хостов и имена модулей, а красный прогон тестов маскирования
+    об этом не скажет.
+    """
+    for text in NON_MASKING_TEXTS:
+        assert mask_text(text) == text, f"строка маскируется без основания: {text!r}"
+
+
+def test_лог_процесса_не_содержит_токена_брокера(json_logs: Callable[[], list[str]]) -> None:
+    """Токен не проходит ни как значение поля, ни как часть текста сообщения (ТЗ §8.4, `ADR-043`).
+
+    Прогон через тот же конвейер, что у процесса: отдельно проверять `mask_text` и отдельно
+    процессор structlog — значит пропустить момент, где значение уходит в JSON-строку.
+    """
+    log = get_logger("test.broker")
+    log.warning(
+        "token_rejected",
+        broker_token=CANARY_BROKER_TOKEN,
+        detail=f"брокер ответил 401 на токен {CANARY_BROKER_TOKEN}",
+    )
+    captured = "\n".join(json_logs())
+    assert captured, "запись не дошла до обработчика"
+    assert CANARY_BROKER_TOKEN not in captured
+    # Маска поля полная, а текст сообщения скрыт по шаблону: начало и конец открытого токена.
+    assert "Ab1Cd2Ef3Gh4" not in captured

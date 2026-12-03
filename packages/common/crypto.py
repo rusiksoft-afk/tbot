@@ -3,8 +3,9 @@
 Почему примитивы живут в `common` (№1 Capability Map), а не в `packages/credentials/vault.py`, куда их
 хочет `T-107`: первым потребителем становится `identity` — её таблица `totp_enrollments.secret_enc`,
 а `credentials` (№5) сам зависит от `identity` (№4), поэтому обратное ребро дало бы цикл в
-декларированном графе зависимостей (`ADR-013` п. 11). `T-107` получает поверх этого модуля AAD токенов
-брокера и `make rotate-keys`, ничего не перенося.
+декларированном графе зависимостей (`ADR-013` п. 11). Срез `R1` задачи `T-107` (`ADR-043`) получает
+поверх этого модуля AAD токенов брокера и перешивку одного значения (`rekey_envelope`); обхода
+строк, бэкапа до операции, журнала и глагола `make rotate-keys` здесь по-прежнему нет.
 
 Что закреплено модулем:
 
@@ -39,7 +40,9 @@
 
 Чего здесь сознательно нет (это границы среза, а не недоделка):
 
-- конверта DEK→KEK для токенов брокера и `make rotate-keys` — `T-107`; там же AAD с `kind` токена;
+- обхода записей, бэкапа до операции, журнала операции и глагола `make rotate-keys`: процедура
+  `key-rotation` из `TZ` §12.6 остаётся отложенной позицией реестра `ADR-038` и снимается отдельным
+  доказанным срезом. Здесь лежит примитив перешивки одного значения — `rekey_envelope` (`ADR-043`);
 - генерации файла KEK на площадке: значения секретов пишет только `deploy/vps/secrets-setup.sh`
   (`ADR-004`), а запись в `deploy/compose.prod.yaml` и в скрипт — срез деплоя (`ADR-014` п. 7);
 - обнуления буферов: `bytes` в Python неизменяем, честного `zeroize` у интерпретатора нет, поэтому
@@ -60,7 +63,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final, cast
+from typing import Any, Final, Literal, cast
 from uuid import UUID
 
 from cryptography.exceptions import InvalidTag
@@ -417,6 +420,72 @@ def open_envelope(envelope: bytes, *, aad: bytes, ring: KeyRing) -> bytes:
     )
     return aes_gcm_decrypt(
         dek, payload, nonce=payload_nonce, aad=_scoped_aad(aad, _AAD_PURPOSE_PAYLOAD, key_version)
+    )
+
+
+#: Закрытый перечень исходов перешивки одного значения. Пятого исхода нет намеренно: «не удалось» —
+#: это исключение (`EnvelopeError`, `KeyRingError`, `DecryptionError`), а не вердикт, иначе обход
+#: молча обошёл бы непонятную строку и назвал бы прогон успешным.
+type RekeyVerdict = Literal["already_active", "rekeyed"]
+REKEY_ALREADY_ACTIVE: Final[RekeyVerdict] = "already_active"
+REKEY_REKEYED: Final[RekeyVerdict] = "rekeyed"
+
+
+@dataclass(frozen=True, repr=False)
+class RekeyOutcome:
+    """Итог перешивки значения на активный KEK: вердикт, новое значение и обе версии ключа.
+
+    `plaintext` заполнен только на ветке `REKEYED`: без открытого значения вызывающий слой не может
+    пересчитать маску, а на ветке «значение уже активной версии» открытое значение не читалось — и
+    `None` здесь означает именно это, а не «маску потеряли». В `repr` значения нет: публичные журналы
+    прогонов не должны выкладывать содержимое таблицы (`ADR-019`, §8.4 «красное правило»).
+    """
+
+    verdict: RekeyVerdict
+    envelope: bytes
+    #: Версия KEK в итоговом значении.
+    key_version: int
+    #: Версия KEK, с которой значение пришло.
+    previous_key_version: int
+    plaintext: bytes | None
+
+    def __repr__(self) -> str:
+        return (
+            f"RekeyOutcome(verdict={self.verdict!r}, key_version={self.key_version}"
+            f"<=v{self.previous_key_version}, envelope=<{len(self.envelope)} байт>, "
+            f"plaintext={'<скрыт>' if self.plaintext is not None else 'не читалось'})"
+        )
+
+
+def rekey_envelope(envelope: bytes, *, aad: bytes, ring: KeyRing) -> RekeyOutcome:
+    """Перешить значение на активный KEK; уже активное значение остаётся байт в байт.
+
+    Идемпотентность — не вежливость, а требование §8.4 к операции ротации. Значение, зашитое
+    активной версией, не получает новый DEK и новый nonce: повторный прогон не меняет строку, а
+    прерванная перешивка не оставляет строку в полуизменённом состоянии. Версия читается из
+    заголовка до любого обращения к ключам (`describe_envelope`), поэтому обход выбирает строки,
+    не прикасаясь к секретам.
+
+    `aad` обязан быть тем же составом, что и при шифровании: без него перешивка означает отказ тега
+    (`ADR-014` п. 4), и это единственный случай, когда вызывающему слою приходится носить AAD
+    самостоятельно — доменную обёртку даёт потребитель (`packages/credentials/vault.py`).
+    """
+    previous_version = describe_envelope(envelope).key_version
+    if previous_version == ring.active.version:
+        return RekeyOutcome(
+            verdict=REKEY_ALREADY_ACTIVE,
+            envelope=envelope,
+            key_version=previous_version,
+            previous_key_version=previous_version,
+            plaintext=None,
+        )
+    plain = open_envelope(envelope, aad=aad, ring=ring)
+    return RekeyOutcome(
+        verdict=REKEY_REKEYED,
+        envelope=seal_envelope(plain, aad=aad, ring=ring),
+        key_version=ring.active.version,
+        previous_key_version=previous_version,
+        plaintext=plain,
     )
 
 

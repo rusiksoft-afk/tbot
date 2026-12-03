@@ -34,6 +34,13 @@ type JsonValue = str | int | float | bool | None | list[JsonValue] | dict[str, J
 # цифра стоит сразу после буквы, а `\b` между буквой и цифрой не возникает. Поэтому защита от
 # «часть более длинного числа» сделана отрицательным просмотром назад.
 BOT_TOKEN_RE = re.compile(r"(?<![0-9])\d{8,11}:[A-Za-z0-9_-]{30,64}")
+# Токен брокера (TZ §8.4 «красное правило»: значения по шаблону `t.[A-Za-z0-9.-]{16,}`). Отдельный
+# шаблон нужен потому, что токен уходит в брокер заголовком `Authorization: Bearer <токен>`, а в
+# журнал ошибок HTTP он попадает и без слова `Bearer`: `BEARER_RE` требует префикса, `KEY_VALUE_RE`
+# требует пары `ключ = значение`. Отрицательный просмотр назад не даёт шаблону схватить хвост более
+# длинного слова (в `…git.tools` буквы `t.` стоят внутри адреса). Порядок применения важен:
+# адреса с логином маскируются раньше, чтобы этот шаблон не оставлял в строке «половину DSN».
+BROKER_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9._-])t\.[A-Za-z0-9.\-]{16,}")
 CREDENTIALED_URI_RE = re.compile(
     r"\b(?:ss|vless|trojan|vmess|socks5|socks5h|redis|postgres(?:ql)?|amqp)://[^\s\"'<>]{4,}"
 )
@@ -72,6 +79,15 @@ _MASK_KEYS: frozenset[str] = frozenset(
         # держится на случай коллективной передачи пачки — маскируются обе формы имени.
         "backup_code",
         "totp_secret",
+        # Имена полей, которые появятся вместе с подключением токена брокера (`T-108`), и поле с
+        # шифртекстом: маскируются составные имена, потому что точное совпадение с `token` их не
+        # накрывает (§8.4: «фильтр маскирует поля `token`, `authorization`, `secret*`»). Значение
+        # `token_cipher` секретом не является, но выкладывать шифртекст в публичный лог прогонов
+        # нечего (`ADR-019`).
+        "broker_token",
+        "sandbox_token",
+        "access_token",
+        "token_cipher",
     }
 )
 
@@ -96,6 +112,7 @@ def mask_text(text: str) -> str:
     result = CREDENTIALED_URI_RE.sub(
         lambda m: f"{m.group(0).split('://', 1)[0]}://{MASKED_MARKER}", result
     )
+    result = BROKER_TOKEN_RE.sub(lambda m: mask_secret_value(m.group(0)), result)
     result = BEARER_RE.sub(lambda m: f"{m.group(0).split()[0]} {MASKED_MARKER}", result)
     result = KEY_VALUE_RE.sub(_mask_key_value, result)
     return COOKIE_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{MASKED_MARKER}", result)

@@ -53,6 +53,8 @@ from packages.common.crypto import (
     OFFSET_PAYLOAD,
     OFFSET_PAYLOAD_NONCE,
     OFFSET_WRAPPED_DEK,
+    REKEY_ALREADY_ACTIVE,
+    REKEY_REKEYED,
     WRAPPED_DEK_BYTES,
     DecryptionError,
     EnvelopeError,
@@ -61,6 +63,7 @@ from packages.common.crypto import (
     KeyRingError,
     KeyRingFormatError,
     KeyRingUnusableError,
+    RekeyOutcome,
     aes_gcm_decrypt,
     aes_gcm_encrypt,
     build_aad,
@@ -73,6 +76,7 @@ from packages.common.crypto import (
     new_nonce,
     open_envelope,
     parse_key_ring_document,
+    rekey_envelope,
     seal_envelope,
 )
 
@@ -849,3 +853,96 @@ def test_метаданные_конверта_не_несут_ни_ключа_�
     assert sorted(vars(info)) == ["format_version", "key_version", "payload_bytes"]
     assert _PLAINTEXT.hex() not in repr(info)
     assert _KEK_V2_BYTES.hex() not in repr(info)
+
+
+# ─── 5. перешивка значения на активный KEK (`ADR-043`, `T-107` `R1`) ────────────────────────
+
+#: Связка, где активной сделана версия 2: значение, зашитое версией 1, обязано перешиваться,
+#: а зашитое версией 2 — оставаться байт в байт.
+_RING_V2_ACTIVE: Final = _ring(active=2)
+_RING_V1_ACTIVE: Final = _ring(active=1, keys=((1, _KEK_V1_B64), (2, _KEK_V2_B64)))
+
+
+def test_значение_старой_версии_перешивается_и_остаётся_читаемым() -> None:
+    """`ADR-014` п. 3 в деле: строка, зашифрованная версией 1, читается и после смены активного KEK,
+    а перешивка даёт значение новой версии с тем же открытым содержимым.
+    """
+    old = _sealed(ring=_RING_V1_ACTIVE)
+    assert describe_envelope(old).key_version == 1
+
+    outcome = rekey_envelope(old, aad=_aad(), ring=_RING_V2_ACTIVE)
+
+    assert outcome.verdict == REKEY_REKEYED
+    assert outcome.previous_key_version == 1
+    assert outcome.key_version == 2 == describe_envelope(outcome.envelope).key_version
+    assert outcome.envelope != old
+    assert open_envelope(outcome.envelope, aad=_aad(), ring=_RING_V2_ACTIVE) == _PLAINTEXT
+    #: Открытое значение возвращается только на ветке перешивки: без него вызывающий слой не смог
+    #: бы пересчитать маску (§4.2).
+    assert outcome.plaintext == _PLAINTEXT
+
+
+def test_перешивка_повторным_прогоном_не_меняет_значение() -> None:
+    """Идемпотентность требования §8.4 к ротации: уже активное значение не получает новый DEK.
+
+    Без этой ветки второй прогон менял бы каждую строку таблицы заново (новый DEK, новый nonce),
+    а прерванная операция оставляла бы таблицу в состоянии, которое нельзя сравнить с началом
+    прогона. Второй вызов обязан вернуть ровно те же байты и не читать открытое значение.
+    """
+    current = _sealed(ring=_RING_V2_ACTIVE)
+    outcome = rekey_envelope(current, aad=_aad(), ring=_RING_V2_ACTIVE)
+    assert outcome.verdict == REKEY_ALREADY_ACTIVE
+    assert outcome.envelope == current
+    assert outcome.key_version == outcome.previous_key_version == 2
+    #: Значение не читалось: «маску не пересчитывали» обязано быть различимо от «маску потеряли».
+    assert outcome.plaintext is None
+
+
+def test_перешивка_шифрует_заново_и_берёт_новый_DEK() -> None:
+    """После перешивки DEK снова новый: два значения одного секрета после ротации остаются разными.
+
+    Иначе «DEK на запись» (§8.4) работал бы только при первой записи, а после ротации строки
+    получили бы общий DEK — то есть компрометация одного DEK вскрыла бы несколько записей.
+    """
+    first = rekey_envelope(_sealed(ring=_RING_V1_ACTIVE), aad=_aad(), ring=_RING_V2_ACTIVE)
+    second = rekey_envelope(_sealed(ring=_RING_V1_ACTIVE), aad=_aad(), ring=_RING_V2_ACTIVE)
+    assert first.envelope != second.envelope
+    assert _wrapped_dek(first.envelope) != _wrapped_dek(second.envelope)
+    assert (
+        open_envelope(first.envelope, aad=_aad(), ring=_RING_V2_ACTIVE)
+        == open_envelope(second.envelope, aad=_aad(), ring=_RING_V2_ACTIVE)
+        == _PLAINTEXT
+    )
+
+
+def test_перешивка_с_чужим_AAD_или_без_ключа_отказывает_явно() -> None:
+    """Перешивка не «смягчается»: чужой AAD и неизвестная версия ключа — исключения, не вердикты.
+
+    Пятого вердикта в закрытом перечне нет намеренно. Если бы «не получилось» стало вердиктом,
+    будущий обход записей назвал бы прогон успешным и молча обошёл бы непонятную строку.
+    """
+    old = _sealed(ring=_RING_V1_ACTIVE)
+    with pytest.raises(DecryptionError):
+        rekey_envelope(old, aad=_aad(owner_id=_OTHER_OWNER_ID), ring=_RING_V2_ACTIVE)
+    only_v1 = _ring(active=1, keys=((1, _KEK_V1_B64),))
+    with pytest.raises(KeyRingError):
+        rekey_envelope(_sealed(ring=_RING_V2_ACTIVE), aad=_aad(), ring=only_v1)
+    with pytest.raises(EnvelopeError):
+        rekey_envelope(_PLAINTEXT, aad=_aad(), ring=_RING_V2_ACTIVE)
+    assert sorted({REKEY_ALREADY_ACTIVE, REKEY_REKEYED}) == ["already_active", "rekeyed"]
+
+
+def test_итог_перешивки_не_показывает_секрет_в_repr() -> None:
+    """`RekeyOutcome` в `repr` не показывает ни открытый токен, ни ключевой материал (§8.4, `ADR-019`).
+
+    Журналы прогонов публичные; перешивка — операция, которая держит открытые значения в руках,
+    поэтому случайный `print(outcome)` в отладке не обязан быть безопасным — но и случайным он
+    быть не должен: в `repr` только версии и длина.
+    """
+    outcome = rekey_envelope(_sealed(ring=_RING_V1_ACTIVE), aad=_aad(), ring=_RING_V2_ACTIVE)
+    text = repr(outcome) + str(outcome)
+    assert _PLAINTEXT.hex() not in text
+    assert _KEK_V1_BYTES.hex() not in text
+    assert _KEK_V2_BYTES.hex() not in text
+    assert "скрыт" in text
+    assert isinstance(outcome, RekeyOutcome)
