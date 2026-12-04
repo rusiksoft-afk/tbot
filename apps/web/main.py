@@ -47,6 +47,7 @@ from starlette.templating import Jinja2Templates
 
 from apps.web.forms import FormBodyTooLarge
 from apps.web.http_metrics import HttpMetricsMiddleware
+from apps.web.navigation import CONSOLE_NAVIGATION, NAVIGATION_GLOBAL
 from apps.web.routes import admin_security as admin_security_routes
 from apps.web.routes import admin_users as admin_routes
 from apps.web.routes import invitations as invitation_routes
@@ -159,6 +160,13 @@ def _render_templates(templates_dir: Path) -> Jinja2Templates:
     обработчика: страниц консоли много, и «не передать адрес» в таком случае выглядело бы как
     свёрстанная без оформления страница. Значение одно на приложение, и оно обязано совпадать с
     точкой монтирования (`STYLESHEET_URL`), поэтому и живёт рядом с ней.
+
+    Второй глобальной переменной (`NAVIGATION_GLOBAL`) каркас получает карту разделов консоли
+    (`CONSOLE_NAVIGATION`, `ADR-053`) — по той же причине: переходы нужны каждой странице, а
+    «не передать карту» означало бы страницу без явных путей к разделам, то есть раздел без входа.
+    Значение собирается общим реестром `apps/web/navigation.py`, а не здесь: вторая копия карты
+    внутри фабрики была бы вторым списком разделов, и правили бы её в двух местах. Ни адресов,
+    ни подписей, ни границ словами в разметке после этого нет.
     """
     templates = Jinja2Templates(
         env=Environment(
@@ -168,6 +176,7 @@ def _render_templates(templates_dir: Path) -> Jinja2Templates:
         )
     )
     templates.env.globals[STYLESHEET_GLOBAL] = STYLESHEET_URL
+    templates.env.globals[NAVIGATION_GLOBAL] = CONSOLE_NAVIGATION
     return templates
 
 

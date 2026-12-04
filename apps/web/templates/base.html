@@ -23,6 +23,29 @@
     <a class="skip-link" href="#main">Перейти к содержимому</a>
     <header class="page-header">
       <span class="product-name">tbot</span>
+      {# Карта разделов консоли — вторая глобальная переменная каркаса (`ADR-053`): адреса,
+         подписи переходов и границы словами приходят реестром `apps/web/navigation.py`, а не
+         текстом разметки. Литерал адреса разошёлся бы с адресом маршрута при первой же правке и
+         вёл бы в никуда, а подпись, напечатанная здесь, стала бы вторым именем раздела: правка
+         раздела потребовала бы править два файла, и каждая копия была бы самосогласованна
+         (тот же урок, что `ADR-045` п. 2 про таблицу сеансов). Набор переходов одинаков при
+         любой роли: решение о допуске принимает слой авторизации, а не разметка
+         (`REQ-identity-01`, `ADR-017` п. 2), и оператор видит отказ слоем, а не
+         «исчезнувшую» ссылку. Разделов, которых ещё нет, карта не обещает: переход обещал бы
+         страницу, которой нет (§9.2 строка «Состояния»), поэтому под переходами печатаются
+         границы словами, а не ссылки в `404`. #}
+      <nav class="console-nav" aria-label="{{ console_navigation.aria_label }}">
+        <ul class="console-nav-list">
+          {% for section in console_navigation.sections %}
+          <li>
+            <a class="console-nav-link" href="{{ section.address }}">{{ section.label }}</a>
+          </li>
+          {% endfor %}
+        </ul>
+        {% for note in console_navigation.notes %}
+        <p class="console-nav-note">{{ note }}</p>
+        {% endfor %}
+      </nav>
     </header>
     <main id="main" class="page-main">
       {% block content %}{% endblock %}
