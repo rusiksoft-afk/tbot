@@ -102,6 +102,26 @@ DB_SIZE_BYTES = Gauge(
 )
 
 
+# Бюджет запросов к брокеру (`TZ` §12.2: `tbot_api_budget_remaining{service}` — ряд реестра
+# `ADR-039`, и `tbot_api_budget_exhausted_total`, которую называет `REQ-broker-gateway-03` в
+# `TZ` §3.2). Пишет их сам бюджетный слой `packages/broker_gateway/budget.py` (`T-202`, `ADR-055`):
+# остаток бакета ставится при каждой попытке разрешения (в том числе при отказе — иначе «бюджет
+# кончился» не было бы видно), счётчик исчерпания растёт ровно один раз на событие исчерпания.
+# Значение ряда — **токены бакета**, а не проценты: ряд в токенах нельзя сравнивать с порогом
+# `§12.4` «< 10 %» без знания вместимости, и это расхождение названо позицией реестра.
+API_BUDGET_REMAINING = Gauge(
+    "tbot_api_budget_remaining",
+    "Остаток бюджета запросов к брокеру, токены бакета (`TZ` §3.2)",
+    labelnames=("service",),
+)
+API_BUDGET_EXHAUSTED = Counter(
+    "tbot_api_budget_exhausted",
+    "События исчерпания бюджета запросов (`REQ-broker-gateway-03`; суффикс `_total` добавляет "
+    "`prometheus_client`)",
+    labelnames=("service",),
+)
+
+
 # Итоги периодических задач (`TZ` §12.2: `tbot_job_runs_total{job,state}` и
 # `tbot_job_last_success_timestamp`). Пара отвечает на разные вопросы: счётчик попыток различает
 # «задача запускалась и падала» и «задача не запускалась вовсе», а момент успеха — единственное
@@ -155,6 +175,20 @@ def record_db_size(*, table: str, total_bytes: int) -> None:
     `integrity-check` не обязана знать, какой ряд она выкладывала раньше.
     """
     DB_SIZE_BYTES.labels(table=table).set(float(total_bytes))
+
+
+def record_budget_exhaustion(*, service: str) -> None:
+    """Отметить событие исчерпания бюджета по сервису (`REQ-broker-gateway-03`).
+
+    Счётчик, а не гейдж: правило `§12.4` и приёмка читают прирост, а «сколько раз подряд»
+    процессу неизвестно. Метка одна — `service`, тот же ключ, что у ряда остатка.
+    """
+    API_BUDGET_EXHAUSTED.labels(service=service).inc()
+
+
+def set_budget_remaining(*, service: str, tokens: float) -> None:
+    """Выложить остаток бакета. Ставится, а не накапливается: это состояние на момент попытки."""
+    API_BUDGET_REMAINING.labels(service=service).set(tokens)
 
 
 def set_build_info(*, version: str, revision: str, build_time: str, contour: str) -> None:
