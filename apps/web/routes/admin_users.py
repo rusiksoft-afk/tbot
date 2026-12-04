@@ -82,16 +82,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Final
+from urllib.parse import urlencode
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from apps.web.forms import FIELD_LOGIN, form_fields
+from apps.web.query_params import refusal_text, single_query_param
 from apps.web.routes.sessions import FullMutation, last_login_column_values
 from apps.web.routes.totp import FIELD_CODE, confirm_second_factor
 from apps.web.security.authorization import (
@@ -102,7 +105,13 @@ from apps.web.security.authorization import (
 from apps.web.security.csrf import csrf_context
 from apps.web.security.keys import request_key_ring
 from apps.web.security.sessions import Principal, StoreDep, invite_link, session_ip
-from apps.web.store import ACCOUNTS_LIST_LIMIT, Store
+from apps.web.store import (
+    ACCOUNT_STATE_AWAITING,
+    ACCOUNTS_LIST_LIMIT,
+    ACCOUNTS_PAGE_ROWS,
+    AccountTotals,
+    Store,
+)
 from apps.web.ui_labels import (
     NO_DATA_LABEL,
     TELEGRAM_NO_DATA_NOTE,
@@ -141,7 +150,7 @@ from packages.identity.users import (
     suspend_account,
     unsuspend_account,
 )
-from packages.storage.models import Invitation, TotpEnrollment, User
+from packages.storage.models import USER_STATES, Invitation, TotpEnrollment, User
 
 log = get_logger("web")
 
@@ -630,6 +639,325 @@ def _invitation_row(record: Invitation, *, moment: datetime) -> InvitationRow:
     )
 
 
+# ─── параметры списка учётных записей: фильтр состояния и страница (§9.3 п. 6, срез `R6`) ──────
+
+#: Имена параметров адреса. Одна копия на форму, на разбор и на переходы: вторые копии разошлись
+#: бы при первой правке, и форма начала бы отдавать параметры, которые обработчик не читает (тот
+#: же приём, что у имён параметров в `routes/admin_security.py`, `ADR-048`).
+QUERY_STATE: Final = "state"
+QUERY_PAGE: Final = "page"
+
+#: Порядок разбора. Он же — порядок, в котором отказ перечисляет спорные параметры.
+QUERY_PARAMS: Final[tuple[str, ...]] = (QUERY_STATE, QUERY_PAGE)
+
+#: Пустое значение фильтра: «состояние не выбрано», то есть все состояния, включая архивные.
+#: Пустое значение и отсутствие параметра совпадают намеренно (`apps/web/query_params.py`).
+STATE_ANY: Final = ""
+
+#: Подпись этого варианта. Она обязана быть в списке выбора: без неё администратор не отличит
+#: «снимаю фильтр» от «выбираю какое-то состояние».
+STATE_ANY_LABEL: Final = "все состояния"
+
+#: Варианты фильтра — закрытый реестр состояний §4.1 (`USER_STATES`), подписанные общим слоем
+#: `state_label`. Список не строится из наблюдений за таблицей и не имеет своего перечня: правка
+#: домена состояний обязана дойти до фильтра целиком, а контрактная проба сверяет набор с реестром.
+ACCOUNT_STATE_CHOICES: Final[tuple[tuple[str, str], ...]] = tuple(
+    (value, state_label(value)) for value in sorted(USER_STATES)
+)
+
+#: Форма номера страницы: только ASCII-цифры и не больше девяти знаков. `str.isdecimal()` принимает
+#: и цифры других алфавитов, а неразмерное число породило бы невозможный `OFFSET` прежде, чем
+#: проверка диапазона успеет ответить.
+_PAGE_RE: Final = re.compile(r"[0-9]{1,9}")
+
+#: Отказ фильтра по состоянию. Значение вне домена §4.1 отклоняется, а не игнорируется: пустой
+#: список по выдуманному состоянию неотличим от «таких записей нет», а это ровно тот вопрос, ради
+#: которого фильтр и ставят.
+REJECT_STATE: Final = (
+    "Состояние учётной записи вне закрытого набора §4.1. Список вариантов на этой странице "
+    "построен тем же реестром, которым живёт поле `users.state` (`USER_STATES`), и значение вне "
+    "него не имеет производителя: фильтр отклонён, а не проигнорирован. Список не показан, потому "
+    "что показ по непринятому условию был бы показом по чужому условию."
+)
+
+#: Отказ по форме номера страницы.
+REJECT_PAGE_FORM: Final = (
+    "Номер страницы обязан быть натуральным числом (цифры, начиная с 1). Список не показан: "
+    "подставить вместо неразобранного значения первую страницу означало бы показать набор, которого "
+    "администратор не просил, а проигнорировать параметр — означало бы молча вернуть усечение, "
+    "против которого этот список и листается."
+)
+
+#: Переходы по страницам. Подписи держит код, разметка их только печатает; неприменимый переход
+#: просто не печатается, а не превращается в ссылку в никуда.
+PAGE_LINK_FIRST: Final = "Первая страница"
+PAGE_LINK_PREV: Final = "Предыдущая страница"
+PAGE_LINK_NEXT: Final = "Следующая страница"
+PAGE_LINK_LAST: Final = "Последняя страница"
+
+#: Подсказка под формой фильтра: границы, которые администратор обязан видеть до запроса.
+FILTER_HINT: Final = (
+    f"Фильтр по состоянию и номер страницы относятся только к таблице «Учётные записи»: очередь "
+    f"одобрения и открытые выпуски печатаются без фильтра и без номера страницы. Размер страницы — "
+    f"{ACCOUNTS_PAGE_ROWS} записей, он один для списка и для очереди; при смене фильтра номер "
+    "сбрасывается на первую. Порядок — по времени создания, а при одинаковом времени — по `id` "
+    "(ранние записи сверху), поэтому одна запись не может попасть на две страницы."
+)
+
+#: Почему при отказе фильтра не показаны **все** списки раздела, а не только тот, к которому
+#: относится параметр.
+LISTS_HIDDEN_NOTE: Final = (
+    "Ни один список раздела не показан: фильтр не принят, а значит к базе не было ни одного "
+    "обращения. Показать очередь одобрения и выпуски, молча пропустив список учётных записей, "
+    "значило бы оставить страницу, где половина ответов относится к непринятому условию."
+)
+
+#: Границы, названные под списком (остаток среза, а не «сделано и не нужно»).
+LISTING_BOUNDARY_NOTE: Final = (
+    "Действие раздела возвращает к первой странице списка без фильтра: исход действия назван "
+    "заметкой вверху страницы, а сама запись находится фильтром по состоянию и переходами по "
+    f"страницам. Список открытых приглашений листания не имеет и показывает не больше "
+    f"{ACCOUNTS_LIST_LIMIT} выпусков — это названный остаток (`ADR-049` п. 7), а не «выпусков "
+    "столько, сколько есть»."
+)
+
+
+@dataclass(frozen=True)
+class RequestedValues:
+    """Значения фильтра, как их предъявил администратор — для эха при отказе.
+
+    Отказ обязан показать введённое, иначе «фильтр не принят» означает ещё и «ваши значения
+    потерялись» (§9.4: состояние объясняется, а не показывается).
+    """
+
+    state: str
+    page: str
+
+
+@dataclass(frozen=True)
+class AccountsFilter:
+    """Принятый фильтр: тем он и отличается от `RequestedValues`, что значения уже разобраны."""
+
+    state: str | None
+    page: int
+
+
+@dataclass(frozen=True)
+class AccountsListing:
+    """Одна страница списка учётных записей вместе с числом строк под фильтром.
+
+    `totals` держится рядом с `rows` намеренно: «показано N из M» — утверждение и о непросмотренной
+    части таблицы, а собирать его из `len(rows)` означало бы называть число, о котором страница
+    ничего не знает (`ADR-049` п. 4).
+    """
+
+    rows: tuple[User, ...]
+    totals: AccountTotals
+    pages: int
+    page: int
+    state: str | None
+
+    @property
+    def first_row(self) -> int:
+        """Номер первой показанной строки в порядке списка (первый, если страница первая)."""
+        return (self.page - 1) * ACCOUNTS_PAGE_ROWS + 1
+
+    @property
+    def last_row(self) -> int:
+        """Номер последней показанной строки того же порядка."""
+        return (self.page - 1) * ACCOUNTS_PAGE_ROWS + len(self.rows)
+
+
+def _presented(raw: Mapping[str, str]) -> RequestedValues:
+    """Значения фильтра теми же именами, что видит человек в адресе и в форме."""
+    return RequestedValues(state=raw[QUERY_STATE], page=raw[QUERY_PAGE])
+
+
+def _state_caption(state: str | None) -> str:
+    """Словесное название состояния фильтра: общим слоем, а не местной копией подписей."""
+    return state_label(state) if state is not None else STATE_ANY_LABEL
+
+
+def _listing_url(*, state: str | None, page: int) -> str:
+    """Адрес той же страницы списка: фильтр и номер страницы переносятся целиком.
+
+    Ссылка «перечитать» и переходы по страницам обязаны сохранять фильтр, иначе переход «вперёд»
+    молча менял бы набор строк. Пустой набор параметров даёт чистый адрес раздела: номер первой
+    страницы в адресе не нужен, а «листать назад» из первой страницы некуда.
+    """
+    params: list[tuple[str, str]] = []
+    if state is not None:
+        params.append((QUERY_STATE, state))
+    if page > 1:
+        params.append((QUERY_PAGE, str(page)))
+    if not params:
+        return ADMIN_USERS_PATH
+    return f"{ADMIN_USERS_PATH}?{urlencode(params)}"
+
+
+def _page_links(listing: AccountsListing) -> tuple[tuple[str, str], ...]:
+    """Переходы, применимые к этой странице. Неприменимые не печатаются вовсе.
+
+    «Первая» и «Предыдущая» из первой страницы, «Следующая» и «Последняя» из последней — ссылки в
+    никуда: адрес под них существует, но отвечает `400` тем самым «страницы такой нет». Набор
+    переходов держит код, разметка только печатает подписи.
+    """
+    state = listing.state
+    links: list[tuple[str, str]] = []
+    if listing.page > 1:
+        links.append((PAGE_LINK_FIRST, _listing_url(state=state, page=1)))
+        links.append((PAGE_LINK_PREV, _listing_url(state=state, page=listing.page - 1)))
+    if listing.page < listing.pages:
+        links.append((PAGE_LINK_NEXT, _listing_url(state=state, page=listing.page + 1)))
+        links.append((PAGE_LINK_LAST, _listing_url(state=state, page=listing.pages)))
+    return tuple(links)
+
+
+def _listing_note(listing: AccountsListing) -> str:
+    """Сколько строк под фильтром, какие из них показаны и сколько страниц всего.
+
+    Строка обязана называть полное число: молчаливое усечение лимитом и было тем дефектом, из-за
+    которого раздел мог не показать часть учётных записей. Здесь нет ни голого «показано N», ни
+    догадки о непросмотренном — есть число из агрегата базы и границы показанного окна.
+    """
+    caption = _state_caption(listing.state)
+    if listing.totals.matching == 0:
+        return (
+            f"Записей под фильтр «{caption}»: 0. Число страниц: 1. Показывать нечего — это ответ "
+            "фильтра, а не отсутствие учётных записей в системе."
+        )
+    return (
+        f"Показаны записи с {listing.first_row} по {listing.last_row}. Записей под фильтр "
+        f"«{caption}»: {listing.totals.matching}. Страница {listing.page} из {listing.pages}; "
+        f"размер страницы — {ACCOUNTS_PAGE_ROWS}."
+    )
+
+
+def _listing_rest_note(listing: AccountsListing) -> str:
+    """Что именно не показано на этой странице и как это посмотреть.
+
+    Отдельная строка, а не часть общей: «сколько не показано» и «как перейти» — два разных вопроса,
+    и второй обязан называть страницы, куда делось остальное. Читаются два направления, а не одно:
+    записи **после** показанного окна и записи **до** него. Вторая половина важна ровно так же,
+    как первая: на второй странице администратор видит шесть строк и двадцать уже пройденных, и
+    строка «не показано записей: 0» была бы неправдой: набор не показан целиком.
+
+    Когда усечения нет ни в одну сторону, называется пустота перехода, а не молчание: «других
+    страниц нет» — это ответ на вопрос, который администратор мог задать по прежнему потолку.
+    """
+    после = listing.totals.matching - listing.last_row
+    до = listing.first_row - 1
+    части: list[str] = []
+    if после > 0:
+        части.append(
+            f"Не показано записей: {после}. Они на страницах с {listing.page + 1} по "
+            f"{listing.pages}; переходы под таблицей."
+        )
+    if до > 0:
+        части.append(
+            f"До показанного окна: {до} записей — они на страницах с 1 по {listing.page - 1}; "
+            "переходы под таблицей."
+        )
+    if not части:
+        части.append(
+            f"На этой странице показаны все оставшиеся {listing.totals.matching} записей фильтра — "
+            "других страниц нет."
+        )
+    return " ".join(части)
+
+
+def _queue_note(totals: AccountTotals, shown: int) -> str:
+    """Число строк очереди одобрения: она печатается без фильтра страницы и тоже имеет потолок.
+
+    Очередь — отдельный список со своим предикатом (§9.3 п. 6 «одобрение ожидающих»), и её число
+    берётся из того же агрегата, что и число списка: два ответа об одном наборе строк разошлись бы
+    числами. Когда очередь больше потолка, названы и число, и способ дочитать до конца — фильтр по
+    состоянию «ждёт одобрения» плюс переходы по страницам того же списка.
+    """
+    if totals.awaiting <= shown:
+        return f"Записей в очереди одобрения: {totals.awaiting}."
+    return (
+        f"Записей в очереди одобрения: {totals.awaiting}, показано {shown}. Остальные перечитываются "
+        f"списком учётных записей с фильтром «{state_label(ACCOUNT_STATE_AWAITING)}» и переходами по "
+        f"страницам (размер страницы — {ACCOUNTS_PAGE_ROWS})."
+    )
+
+
+def _accounts_filter_of(request: Request) -> tuple[AccountsFilter | None, RequestedValues, str]:
+    """Разобрать параметры адреса. Причина непустая — фильтр не принят, к базе идти нельзя.
+
+    Порядок проверки фиксирован: сначала однократность параметров (её нельзя увидеть через
+    `request.query_params`), потом состояние (закрытый реестр), потом форма номера страницы.
+    Диапазон номера проверяется позже — после единственного агрегатного обращения: «сколько
+    страниц» знает только база, и ни одно из чисел страница не вправе выдумывать.
+    """
+    raw: dict[str, str] = dict.fromkeys(QUERY_PARAMS, "")
+    for name in QUERY_PARAMS:
+        value, reason = single_query_param(request, name)
+        # При отказе в `raw` уже лежат разобранные значения и первое вхождение спорного
+        # параметра: отказ обязан показать то, что администратор действительно ввёл.
+        raw[name] = value
+        if reason:
+            return None, _presented(raw), refusal_text(reason, ((name, value),))
+    presented = _presented(raw)
+
+    state = raw[QUERY_STATE] or None
+    if state is not None and state not in USER_STATES:
+        return None, presented, refusal_text(REJECT_STATE, ((QUERY_STATE, raw[QUERY_STATE]),))
+
+    page = 1
+    raw_page = raw[QUERY_PAGE]
+    if raw_page:
+        if _PAGE_RE.fullmatch(raw_page) is None:
+            return None, presented, refusal_text(REJECT_PAGE_FORM, ((QUERY_PAGE, raw_page),))
+        page = int(raw_page)
+        if page < 1:
+            return None, presented, refusal_text(REJECT_PAGE_FORM, ((QUERY_PAGE, raw_page),))
+    return AccountsFilter(state=state, page=page), presented, ""
+
+
+def _accounts_listing(
+    request: Request, store: Store
+) -> tuple[AccountsListing | None, RequestedValues, str]:
+    """Один проход чтения списка: сначала счётчик, затем страница.
+
+    Порядок не случайный. Агрегат идёт первым, потому что он отвечает и за «сколько страниц», и за
+    честную строку «показано N из M»: при номере страницы вне диапазона отказ происходит **до**
+    обращений за строками, а после единственного счётчика. Обратный порядок (сначала строки)
+    заставил бы страницу прочитать набор, который она затем отказывается показать.
+
+    Непустой отказ означает «ничего не показано»: число обращений к базе при отказе формата — ноль,
+    при отказе диапазона — один агрегат (`ADR-049` п. 5).
+    """
+    listing_filter, presented, refusal = _accounts_filter_of(request)
+    if listing_filter is None:
+        return None, presented, refusal
+
+    state = listing_filter.state
+    states = (state,) if state is not None else None
+    totals = store.accounts_totals(states=states)
+    pages = max(1, (totals.matching + ACCOUNTS_PAGE_ROWS - 1) // ACCOUNTS_PAGE_ROWS)
+    if listing_filter.page > pages:
+        reason = (
+            f"Записей под текущий фильтр: {totals.matching}. Число страниц: {pages} (размер "
+            f"страницы — {ACCOUNTS_PAGE_ROWS}). Номер страницы в адресе — {listing_filter.page}: "
+            "списка с таким номером нет. Показ не выполнен: подставить вместо запрошенного другой "
+            "номер значило бы показать набор, которого администратор не просил, а показать пустую "
+            "таблицу — означало бы соврать про пустоту."
+        )
+        return None, presented, refusal_text(reason, ((QUERY_PAGE, presented.page),))
+
+    rows = store.accounts(
+        states=states,
+        limit=ACCOUNTS_PAGE_ROWS,
+        offset=(listing_filter.page - 1) * ACCOUNTS_PAGE_ROWS,
+    )
+    listing = AccountsListing(
+        rows=rows, totals=totals, pages=pages, page=listing_filter.page, state=state
+    )
+    return listing, presented, ""
+
+
 def _note_text(request: Request) -> str:
     """Объяснение исхода предыдущей мутации: текст берётся по коду из закрытого набора.
 
@@ -654,44 +982,81 @@ def _render_section(
     Второй страницы раздела не будет: форма выпуска живёт над списками, и отказ формы обязан
     показать те же списки с той же формой, иначе «не приняли значение» выглядело бы как потеря
     раздела.
+
+    Отказ фильтра списка — тот же ответ, но **без списков вовсе** (`ADR-049` п. 5): набор строк по
+    непринятому условию был бы неправдой, а ноль обращений к базе держит проверку «отказ дешёвый и
+    ничего не читает». Форма фильтра при этом печатается всегда и с введёнными значениями: иначе
+    «фильтр не принят» означало бы ещё и «ваши значения потерялись».
     """
-    queue_accounts = tuple(store.accounts(states=("awaiting_approval",)))
-    listed_accounts = tuple(store.accounts(limit=ACCOUNTS_LIST_LIMIT))
-    issued_invitations = tuple(store.pending_invitations(limit=ACCOUNTS_LIST_LIMIT))
-    # Одно массовое чтение на обе таблицы (§9.3 п. 6, срез `R4`): раздел платит двумя запросами
-    # независимо от числа строк — основание и границы числа в `ADR-047` п. 4.
-    extras = _account_extras(store, _shown_accounts(queue_accounts, listed_accounts), moment)
-    context = {
+    listing, presented, refusal = _accounts_listing(request, store)
+    refused = listing is None
+    status = 400 if (refused and status_code == 200) else status_code
+    context: dict[str, object] = {
         "page_title": "Пользователи и приглашения",
         "note": _note_text(request),
         "section_note": ADMIN_USERS_NOTE,
-        "detail": detail,
-        "queue": [
-            _account_row(principal, account, extras[account.id]) for account in queue_accounts
-        ],
-        "accounts": [
-            _account_row(principal, account, extras[account.id]) for account in listed_accounts
-        ],
-        "invitations": [_invitation_row(record, moment=moment) for record in issued_invitations],
-        "empty_queue_note": EMPTY_QUEUE_NOTE,
-        "empty_accounts_note": EMPTY_ACCOUNTS_NOTE,
-        "empty_invitations_note": EMPTY_INVITATIONS_NOTE,
+        "detail": detail or refusal,
+        "filter_refused": refused,
+        "lists_hidden_note": LISTS_HIDDEN_NOTE,
+        # Форма фильтра — `GET` без тела, поэтому токена ей не нужно (`ADR-008`); она обязана
+        # показать отклонённое значение эхом, а не подставить допустимое.
+        "filter_form_url": ADMIN_USERS_PATH,
+        "field_state": QUERY_STATE,
+        "state_choices": ACCOUNT_STATE_CHOICES,
+        "state_any_value": STATE_ANY,
+        "state_any_label": STATE_ANY_LABEL,
+        "state_value": presented.state,
+        "filter_hint": FILTER_HINT,
+        "listing_url": _listing_url(
+            state=listing.state if listing is not None else None,
+            page=listing.page if listing is not None else 1,
+        ),
         "role_choices": ISSUE_ROLE_CHOICES,
         "issue_url": ADMIN_INVITATIONS_PATH,
         "users_url": ADMIN_USERS_PATH,
-        "action_note": ACTION_COLUMN_NOTE,
-        "invitations_note": INVITATIONS_NOTE,
         "field_login": FIELD_LOGIN,
         "field_email": FIELD_EMAIL,
         "field_role": FIELD_ROLE,
         "self_label": "это ваша учётная запись",
-        "last_login_note": LAST_LOGIN_COLUMN_NOTE,
-        "mfa_note": MFA_COLUMN_NOTE,
-        "telegram_note": TELEGRAM_NO_DATA_NOTE,
         "no_data_label": NO_DATA_LABEL,
-    } | csrf_context(principal)
+    }
+    if listing is not None:
+        # Очередь читается тем же размером страницы, что и список: у раздела один размер набора,
+        # и «показано 20» означает одно и то же число в обеих строках (`ADR-049` п. 4). Прежний
+        # потолок `ACCOUNTS_LIST_LIMIT` дал бы два разных потолка на одной странице.
+        queue_accounts = tuple(
+            store.accounts(states=(ACCOUNT_STATE_AWAITING,), limit=ACCOUNTS_PAGE_ROWS)
+        )
+        issued_invitations = tuple(store.pending_invitations(limit=ACCOUNTS_LIST_LIMIT))
+        # Одно массовое чтение на обе таблицы (§9.3 п. 6, срез `R4`): раздел платит двумя запросами
+        # независимо от числа строк — основание и числа в `ADR-047` п. 4 и `ADR-049` п. 4.
+        extras = _account_extras(store, _shown_accounts(queue_accounts, listing.rows), moment)
+        context |= {
+            "queue": [
+                _account_row(principal, account, extras[account.id]) for account in queue_accounts
+            ],
+            "accounts": [
+                _account_row(principal, account, extras[account.id]) for account in listing.rows
+            ],
+            "invitations": [
+                _invitation_row(record, moment=moment) for record in issued_invitations
+            ],
+            "empty_queue_note": EMPTY_QUEUE_NOTE,
+            "empty_accounts_note": EMPTY_ACCOUNTS_NOTE,
+            "empty_invitations_note": EMPTY_INVITATIONS_NOTE,
+            "action_note": ACTION_COLUMN_NOTE,
+            "invitations_note": INVITATIONS_NOTE,
+            "last_login_note": LAST_LOGIN_COLUMN_NOTE,
+            "mfa_note": MFA_COLUMN_NOTE,
+            "telegram_note": TELEGRAM_NO_DATA_NOTE,
+            "listing_note": _listing_note(listing),
+            "listing_rest_note": _listing_rest_note(listing),
+            "listing_boundary_note": LISTING_BOUNDARY_NOTE,
+            "page_links": _page_links(listing),
+            "queue_note": _queue_note(listing.totals, len(queue_accounts)),
+        }
     response: HTMLResponse = request.app.state.templates.TemplateResponse(
-        request, "admin_users.html", context, status_code=status_code
+        request, "admin_users.html", context | csrf_context(principal), status_code=status
     )
     return response
 

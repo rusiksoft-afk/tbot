@@ -37,7 +37,14 @@ from apps.web.security.sessions import (
     Principal,
     require_full_session,
 )
-from apps.web.store import ACCOUNTS_LIST_LIMIT, BucketWindow, Store, get_store
+from apps.web.store import (
+    ACCOUNT_STATE_AWAITING,
+    ACCOUNTS_LIST_LIMIT,
+    AccountTotals,
+    BucketWindow,
+    Store,
+    get_store,
+)
 from packages.common.clock import utc_now
 from packages.common.config import Settings
 from packages.common.ids import uuid7
@@ -241,6 +248,7 @@ class MemoryStore:
         states: Sequence[str] | None = None,
         role: str | None = None,
         limit: int = ACCOUNTS_LIST_LIMIT,
+        offset: int = 0,
     ) -> tuple[User, ...]:
         """Зеркало `SqlStore.accounts`: фильтры по состоянию и роли.
 
@@ -254,7 +262,34 @@ class MemoryStore:
             for user in self._users.values()
             if (states is None or user.state in set(states)) and (role is None or user.role == role)
         ]
-        return tuple(rows[: min(int(limit), ACCOUNTS_LIST_LIMIT)])
+        # Смещение и потолок зеркалятся побайтово, включая clamp потолка
+        # (`min(limit, ACCOUNTS_LIST_LIMIT)`) и неотрицательность смещения: иначе проба
+        # «страницы не теряют и не дублируют записей» проверяла бы семантику памяти, а не
+        # семантику слоя (`ADR-049` п. 4).
+        start = max(0, int(offset))
+        return tuple(rows[start : start + min(int(limit), ACCOUNTS_LIST_LIMIT)])
+
+    def accounts_totals(
+        self,
+        *,
+        states: Sequence[str] | None = None,
+        role: str | None = None,
+    ) -> AccountTotals:
+        """Зеркало `SqlStore.accounts_totals`: те же предикаты, два числа одним ответом.
+
+        Числа считаются по тем же условиям, что и список выше, а не из `len(rows)` и не из числа
+        показанных строк: «показано N из M» на памяти обязано означать то же, что на базе. Чего
+        память не доказывает: что счёт исполняет база (`count(*) FILTER (WHERE …)`) и что оба числа
+        приходят одним запросом — это держит живая половина `test_invitations_db.py`
+        (`ADR-049` п. 4).
+        """
+        matching = sum(
+            1
+            for user in self._users.values()
+            if (states is None or user.state in set(states)) and (role is None or user.role == role)
+        )
+        awaiting = sum(1 for user in self._users.values() if user.state == ACCOUNT_STATE_AWAITING)
+        return AccountTotals(matching=matching, awaiting=awaiting)
 
     def pending_invitations(self, *, limit: int = ACCOUNTS_LIST_LIMIT) -> tuple[Invitation, ...]:
         """Зеркало `SqlStore.pending_invitations`: только `pending`, срок не фильтруется.
@@ -956,43 +991,81 @@ _TAG_RE: Final = re.compile(r"<[^>]+>")
 _CLASS_RE: Final = re.compile(r'class="([^"]*)"')
 
 
-def admin_accounts_row(html: str, login_value: str) -> tuple[list[str], dict[str, str]]:
-    """Заголовки таблицы списка записей и клетки строки этой записи по заголовкам колонок.
+_ROW_RE: Final = re.compile(r"<tr\b.*?</tr>", re.DOTALL)
+_ROW_HEAD_RE: Final = re.compile(r'<th scope="row"[^>]*>(.*?)</th>', re.DOTALL)
+_LOGIN_TOKEN_RE: Final = re.compile(r"[\w.-]+")
 
-    Раздел печатает три таблицы, и подписи таблиц — текст страницы, нигде не закреплённый
+
+def _accounts_table_block(html: str) -> str:
+    """Блок таблицы списка записей: единственная таблица с колонками пункта 6.
+
+    Раздел печатает три таблицы, а подписи таблиц — текст страницы, нигде не закреплённый
     константами: искать таблицу по подписи означало бы краснеть на правке формулировки, а не на
-    правке набора колонок. Таблица выбирается признаком колонок пункта 6, а внутри неё ищется
-    строка с логином: очередь одобрения печатает те же логины, и одного логина для выбора клетки
-    недостаточно.
+    правке набора колонок. Признак колонок §9.3 п. 6 стоит только у списка учётных записей:
+    очередь одобрения печатает те же логины, но тех колонок не имеет (`ADR-047` п. 3), поэтому
+    именно он и различает таблицы.
 
-    Клетки берутся от найденного заголовка строки до `</tr>`: внутри самой клетки заголовка стоит
-    пометка «это вы», и резать по длине заголовка нельзя. Первая колонка таблицы — сам заголовок
-    строки (`th scope="row"`), поэтому клеток на одну меньше, чем заголовков: это сверяется, а не
-    подразумевается — строка с лишней или пропущенной клеткой есть тот же дефект, что съехавшая
-    колонка, и виден он только при сверке длины.
+    Отсутствие таблицы — отдельный отказ: при непринятом фильтре раздела списки не печатаются
+    (`ADR-049` п. 5), и «клетки нет» должно отличаться от «клетку негде прочитать».
     """
-    finder = re.compile(rf'<th scope="row">\s*{re.escape(login_value)}(?![\w.-])', re.DOTALL)
     blocks = [
         block
         for block in re.split(r"<table\b", html)[1:]
-        if finder.search(block) and set(ADMIN_COLUMNS_P6) <= set(_HEADER_RE.findall(block))
+        if set(ADMIN_COLUMNS_P6) <= set(_HEADER_RE.findall(block))
     ]
-    assert (
-        len(blocks) == 1
-    ), f"строка «{login_value}» найдена в {len(blocks)} таблицах — проверка не знает, чью клетку читать"
-    table = blocks[0]
-    headers = _HEADER_RE.findall(table)
-    start = finder.search(table)
-    assert start is not None, f"строка «{login_value}» не разобрана"
-    tail = table[start.end() :]
-    end = tail.find("</tr>")
-    assert end != -1, f"строка «{login_value}» не дошла до конца строки таблицы"
-    cells = _CELL_RE.findall(tail[:end])
-    assert len(cells) + 1 == len(headers), (
-        f"строка «{login_value}» содержит {len(cells)} клеток при {len(headers)} заголовках — "
-        "колонки списка съехали (первая колонка — сама строка заголовка)"
+    assert len(blocks) == 1, (
+        f"таблица списка записей найдена {len(blocks)} раз — проверка не знает, чью клетку читать "
+        "(второй носитель колонок запрещает `ADR-047` п. 3, а при отказе фильтра таблиц нет вовсе)"
     )
-    return headers, dict(zip(headers[1:], cells, strict=True))
+    return blocks[0]
+
+
+def admin_accounts_table(html: str) -> tuple[list[str], list[str], dict[str, dict[str, str]]]:
+    """Заголовки, порядок строк и клетки таблицы списка учётных записей.
+
+    Порядок строк возвращается именно в том виде, в каком их напечатала таблица: проверка
+    «переходы по страницам не теряют и не дублируют записей» сравнивает последовательность, а не
+    множество — иначе повторная запись на двух страницах прошла бы зелёной.
+
+    Логины берутся из заголовка строки (`th scope="row"`) и срезаются до первого токена: рядом с
+    логином стоит пометка «это ваша учётная запись», и сравнение полного текста заголовка
+    краснело бы на правке самой пометки. Клетки берутся от заголовка строки до её конца, и первая
+    колонка таблицы — сам заголовок строки, поэтому клеток на одну меньше, чем заголовков: это
+    сверяется, а не подразумевается — строка с лишней или пропущенной клеткой есть тот же дефект,
+    что съехавшая колонка, и виден он только при сверке длины.
+    """
+    table = _accounts_table_block(html)
+    headers = _HEADER_RE.findall(table)
+    body = table[table.index("<tbody>") :] if "<tbody>" in table else table
+    order: list[str] = []
+    cells_by_login: dict[str, dict[str, str]] = {}
+    for row in _ROW_RE.findall(body):
+        head = _ROW_HEAD_RE.search(row)
+        assert head is not None, f"строка таблицы записей без заголовка строки: {row[:120]}"
+        match = _LOGIN_TOKEN_RE.search(_TAG_RE.sub(" ", head.group(1)).strip())
+        assert match is not None, f"заголовок строки не начинается с логина: {head.group(1)[:80]}"
+        login_value = match.group(0)
+        cells = _CELL_RE.findall(row[head.end() :])
+        assert len(cells) + 1 == len(headers), (
+            f"строка «{login_value}» содержит {len(cells)} клеток при {len(headers)} заголовках — "
+            "колонки списка съехали (первая колонка — сама строка заголовка)"
+        )
+        order.append(login_value)
+        cells_by_login[login_value] = dict(zip(headers[1:], cells, strict=True))
+    return headers, order, cells_by_login
+
+
+def admin_accounts_row(html: str, login_value: str) -> tuple[list[str], dict[str, str]]:
+    """Заголовки таблицы списка записей и клетки строки этой записи по заголовкам колонок.
+
+    Общий разбор — `admin_accounts_table`: две копии разбора клетки означают однажды сверить не ту
+    колонку и остаться зелёным (офлайновая и живая половинки читали бы разные таблицы).
+    """
+    headers, order, cells_by_login = admin_accounts_table(html)
+    assert (
+        login_value in cells_by_login
+    ), f"строка «{login_value}» не найдена в таблице списка записей: {order}"
+    return headers, cells_by_login[login_value]
 
 
 def cell_text(cells: Mapping[str, str], header: str) -> str:

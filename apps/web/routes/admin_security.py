@@ -53,10 +53,7 @@
   просмотра разошёлся бы с первым.
 
 **Формы.** Фильтры — `GET` без тела, поэтому CSRF-токен не нужен (`ADR-008`: токен обязателен
-мутирующим методам), и мутаций у раздела нет вовсе. Значения разбирает этот модуль, а не
-валидатор параметров маршрута: на неразбираемом значении FastAPI отвечает `422` с перечнем полей,
-и «ввели мусор» отличался бы от «такого значения нет», а раздел начал бы рассказывать про
-внутренности своей схемы параметров (`ADR-017` п. 4, тот же приём, что у `_uuid_or_none` в
+мутирующим методам), и мутаций у раздела нет вовсе. Значение извлекает общий слой `apps/web/query_params.py` (срез `R6` задачи `T-111`), а допустимость значения решает этот модуль, а не валидатор параметров маршрута: на неразбираемом значении FastAPI отвечает `422` с перечнем полей, и «ввели мусор» отличался бы от «такого значения нет», а раздел начал бы рассказывать про внутренности своей схемы параметров (`ADR-017` п. 4, тот же приём, что у `_uuid_or_none` в
 `routes/admin_users.py`). Разбор один на страницу и на выгрузку, и он заканчивается **до**
 обращения к базе: фильтр, который не приняли, не должен порождать запрос.
 
@@ -74,12 +71,17 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Annotated, Final
-from urllib.parse import parse_qsl, urlencode
+from urllib.parse import urlencode
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, Response
 
+from apps.web.query_params import (
+    REPEATED_PARAM_REASON,
+    refusal_text,
+    single_query_param,
+)
 from apps.web.security.authorization import require_admin_role
 from apps.web.security.csrf import csrf_context
 from apps.web.security.sessions import Principal, StoreDep
@@ -213,13 +215,11 @@ REJECT_ACTOR: Final = (
     "существующей учётной записи: пустой список по выдуманному имени неотличим от «такая "
     "запись ничего не делала», а это ровно тот вопрос, ради которого журнал и читают."
 )
-REJECT_REPEATED: Final = (
-    "Один и тот же параметр периода, действия или актора задан в адресе несколько раз. "
-    "Фильтр отклонён, а не сведён к первому или последнему значению: при двух разных "
-    "значениях любой выбор был бы набором, которого администратор не просил, а «фильтр "
-    "повторяется» — единственная причина, которую нельзя починить правкой значения. Внизу "
-    "показаны первые вхождения спорных параметров."
-)
+#: Причина перенесена в общий слой `apps/web/query_params.py` (срез `R6` задачи `T-111`): то же
+#: правило держит теперь и фильтр списка учётных записей, а две формулировки одной причины
+#: разошлись бы при первой же правке. Имя `REJECT_REPEATED` сохранено здесь явным присваиванием,
+#: а не реэкспортом: на него ссылаются и этот модуль, и проверки раздела, и `ADR-048`.
+REJECT_REPEATED: Final = REPEATED_PARAM_REASON
 
 #: Постоянная шапка раздела: что здесь есть и чего здесь нет. Одна строка, которая называет
 #: половину пункта, иначе раздел читается как исполненный п. 7 целиком.
@@ -317,25 +317,6 @@ CSV_COLUMNS: Final[tuple[str, ...]] = (
     "ip",
     "request_id",
 )
-
-
-def _refusal_text(reason: str, values: tuple[tuple[str, str], ...]) -> str:
-    """Текст отказа фильтра: причина и названные значения.
-
-    Эхо введённого значения обязательно. Голословное «фильтр отклонён» без значения означало
-    бы, что страница потеряла то, что набрал человек, и ему пришлось бы угадывать, какой из
-    четырёх параметров ей не понравился. Значение печатается как есть и экранируется
-    шаблонизатором: страница не пытается его «починить» и не подставляет вместо него
-    допустимое — иначе список выглядел бы отфильтрованным по чужому условию.
-
-    Пустые значения в перечисление не попадают намеренно: пустой параметр — это «фильтр не
-    задан», а не отклонённое значение, и предъявлять человеку пустоту в кавычках значило бы
-    претензию за то, чего он не вводил.
-    """
-    parts = [f"{name} = «{value}»" for name, value in values if value]
-    if not parts:
-        return reason
-    return f"{reason} Отклонённые значения фильтра: {'; '.join(parts)}."
 
 
 CSV_MEDIA_TYPE: Final = "text/csv; charset=utf-8"
@@ -468,28 +449,6 @@ def _period_of(
     return (since, until, from_value, to_value), ""
 
 
-def _single_param(request: Request, name: str) -> tuple[str, str]:
-    """Значение параметра адреса: одно, либо причина отказа.
-
-    Разбор идёт по сырой строке запроса (`request.url.query`), а не по телу: форма фильтров —
-    `GET`, и парсер тела (`python-multipart`) у раздела появляться не должен — он бы принял
-    значения из тела, где им не место (`ADR-008`: токен и тело нужны мутирующим методам).
-
-    Повторный параметр — отказ, а не «взяли первый» и не «взяли последний»: при двух разных
-    значениях любой из наборов был бы набором, которого не просили, а молчаливый выбор сделал бы адрес-ссылку («перешлю ссылку на период») источником расхождения. Отсутствие параметра и
-    пустое значение здесь совпадают намеренно: оба означают «фильтр не задан», и дефолт у него
-    один (подсказка под формой называет числа).
-    """
-    values = [
-        value for key, value in parse_qsl(request.url.query, keep_blank_values=True) if key == name
-    ]
-    if len(values) > 1:
-        # Значения возвращаются склейкой, чтобы отказ мог их перечислить: «параметр повторён»
-        # без названных значений не сказал бы, какое из двух страница сочла лишним.
-        return " \u00b7 ".join(values), REJECT_REPEATED
-    return (values[0] if values else ""), ""
-
-
 def _presented(raw: Mapping[str, str]) -> RequestedValues:
     """Значения формы из разобранных параметров — теми же именами, что видит человек."""
     return RequestedValues(
@@ -511,12 +470,12 @@ def _filters_of(
     """
     raw: dict[str, str] = dict.fromkeys(QUERY_PARAMS, "")
     for name in QUERY_PARAMS:
-        value, reason = _single_param(request, name)
+        value, reason = single_query_param(request, name)
         # При отказе в `raw` уже лежат разобранные значения и первое вхождение спорного
         # параметра: отказ обязан показать то, что администратор действительно ввёл.
         raw[name] = value
         if reason:
-            return None, _presented(raw), _refusal_text(reason, ((name, value),))
+            return None, _presented(raw), refusal_text(reason, ((name, value),))
     presented = _presented(raw)
 
     period, reason = _period_of(raw[QUERY_FROM], raw[QUERY_TO], now=now)
@@ -524,12 +483,12 @@ def _filters_of(
         return (
             None,
             presented,
-            _refusal_text(reason, ((QUERY_FROM, raw[QUERY_FROM]), (QUERY_TO, raw[QUERY_TO]))),
+            refusal_text(reason, ((QUERY_FROM, raw[QUERY_FROM]), (QUERY_TO, raw[QUERY_TO]))),
         )
 
     action: str | None = raw[QUERY_ACTION] or None
     if action is not None and action not in AUDIT_ACTIONS:
-        return None, presented, _refusal_text(REJECT_ACTION, ((QUERY_ACTION, raw[QUERY_ACTION]),))
+        return None, presented, refusal_text(REJECT_ACTION, ((QUERY_ACTION, raw[QUERY_ACTION]),))
 
     actor_login = raw[QUERY_ACTOR] or None
     actor_id: UUID | None = None
@@ -539,7 +498,7 @@ def _filters_of(
             return (
                 None,
                 presented,
-                _refusal_text(REJECT_ACTOR, ((QUERY_ACTOR, raw[QUERY_ACTOR]),)),
+                refusal_text(REJECT_ACTOR, ((QUERY_ACTOR, raw[QUERY_ACTOR]),)),
             )
         actor_id = account.id
 

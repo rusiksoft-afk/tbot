@@ -39,7 +39,9 @@ from fastapi.testclient import TestClient
 from httpx import Response
 
 from apps.web.forms import FIELD_LOGIN, FIELD_PHRASE
+from apps.web.query_params import REPEATED_PARAM_REASON
 from apps.web.routes.admin_users import (
+    ACCOUNT_STATE_CHOICES,
     ACTION_NOTES,
     ADMIN_ACCOUNT_APPROVE_PATH,
     ADMIN_ACCOUNT_ARCHIVE_PATH,
@@ -50,18 +52,29 @@ from apps.web.routes.admin_users import (
     ADMIN_INVITATIONS_PATH,
     ADMIN_USERS_PATH,
     ARCHIVE_WARNING,
+    EMPTY_ACCOUNTS_NOTE,
     EMPTY_INVITATIONS_NOTE,
     EMPTY_QUEUE_NOTE,
     FIELD_EMAIL,
     FIELD_ROLE,
     LAST_LOGIN_COLUMN_NOTE,
+    LISTS_HIDDEN_NOTE,
     MFA_COLUMN_NOTE,
     NOTE_QUERY,
+    PAGE_LINK_FIRST,
+    PAGE_LINK_LAST,
+    PAGE_LINK_NEXT,
+    PAGE_LINK_PREV,
+    QUERY_PAGE,
+    QUERY_STATE,
+    REJECT_PAGE_FORM,
+    REJECT_STATE,
     REVOKE_WARNING,
     ROLE_ARCHIVED_HINT,
     ROLE_LAST_ADMIN_HINT,
     ROLE_SELF_WARNING,
     ROLE_WARNING,
+    STATE_ANY_LABEL,
     SUSPEND_WARNING,
 )
 from apps.web.routes.invitations import (
@@ -86,7 +99,12 @@ from apps.web.security.sessions import (
     SESSIONS_PATH,
     display_reason_codes,
 )
-from apps.web.store import ACCOUNTS_LIST_LIMIT
+from apps.web.store import (
+    ACCOUNT_STATE_AWAITING,
+    ACCOUNTS_LIST_LIMIT,
+    ACCOUNTS_PAGE_ROWS,
+    AccountTotals,
+)
 from apps.web.ui_labels import (
     MFA_STATE_CSS_CLASSES,
     MFA_STATE_LABELS,
@@ -95,6 +113,7 @@ from apps.web.ui_labels import (
     STATE_LABELS,
     TELEGRAM_NO_DATA_NOTE,
     human_moment,
+    state_label,
 )
 from packages.common.config import Settings
 from packages.common.crypto import KeyMaterial, KeyRing, seal_envelope
@@ -115,6 +134,7 @@ from tests.integration.web_support import (
     TEST_PASSWORD,
     MemoryStore,
     admin_accounts_row,
+    admin_accounts_table,
     build_client,
     cell_class,
     cell_text,
@@ -1268,7 +1288,8 @@ def test_клетка_telegram_обозначена_знаком_пустоты_
 
 
 class _СчётчикЧтений(MemoryStore):
-    """Репозиторий, который считает обращения к чтениям колонок (`ADR-047` п. 4).
+    """Репозиторий, который считает обращения к чтениям списка и колонок (`ADR-047` п. 4,
+    `ADR-049` п. 4).
 
     Ограничение «одна страница — фиксированное число запросов» иначе не проверить: список печатает
     до `ACCOUNTS_LIST_LIMIT` записей, и по одному обращению на строку выглядело бы зелёным на любой
@@ -1276,9 +1297,13 @@ class _СчётчикЧтений(MemoryStore):
     обращения не считались вместо страницы.
     """
 
-    #: Читаемые методы: два массовых (ими и надо обходиться) и три построчных (ими обходиться
-    #: нельзя: каждый вызов — отдельный `SELECT` на строку списка).
+    #: Читаемые методы: массовые (ими и надо обходиться: три на страницу — набор записей, счётчик
+    #: под тем же предикатом, сеансы и привязки) и построчные (ими обходиться нельзя: каждый вызов
+    #: — отдельный `SELECT` на строку списка).
     WATCHED: Final = (
+        "accounts",
+        "accounts_totals",
+        "pending_invitations",
         "sessions_of_users",
         "active_enrollments",
         "user_sessions",
@@ -1289,6 +1314,27 @@ class _СчётчикЧтений(MemoryStore):
     def __init__(self) -> None:
         super().__init__()
         self.counts: dict[str, int] = dict.fromkeys(self.WATCHED, 0)
+
+    def accounts(
+        self,
+        *,
+        states: Sequence[str] | None = None,
+        role: str | None = None,
+        limit: int = ACCOUNTS_LIST_LIMIT,
+        offset: int = 0,
+    ) -> tuple[User, ...]:
+        self.counts["accounts"] += 1
+        return super().accounts(states=states, role=role, limit=limit, offset=offset)
+
+    def accounts_totals(
+        self, *, states: Sequence[str] | None = None, role: str | None = None
+    ) -> AccountTotals:
+        self.counts["accounts_totals"] += 1
+        return super().accounts_totals(states=states, role=role)
+
+    def pending_invitations(self, *, limit: int = ACCOUNTS_LIST_LIMIT) -> tuple[Invitation, ...]:
+        self.counts["pending_invitations"] += 1
+        return super().pending_invitations(limit=limit)
 
     def user_sessions(
         self, user_id: UUID, *, not_expired_before: datetime
@@ -1363,3 +1409,507 @@ def test_колонки_не_стоят_за_каждой_строкой_спи�
     assert найдено == dict.fromkeys(
         построчные, 0
     ), f"страница читает колонки построчно — это N+1 на списке: {дельта}"
+
+
+# ─── навигация списка записей: фильтр по состоянию и переходы по страницам ──────────────────
+#     (срез `R6` задачи `T-111`, `ADR-049`)
+
+#: Размер страницы, подписи переходов и тексты отказа читаются из констант слоя и маршрута, а не
+#: пишутся в проверке литералами: правка размера страницы обязана перекрасить проверки, иначе
+#: «сколько показано» разойдётся с тем, что напечатано, а проверка останется зелёной.
+
+PAGE_NOTE_RE: Final = re.compile(r'<p class="page-note">([^<]*)</p>')
+ALERT_NOTE_RE: Final = re.compile(r'<p role="alert">([^<]*)</p>')
+PARAGRAPH_RE: Final = re.compile(r"<p[^>]*>(.*?)</p>", re.DOTALL)
+LINK_LABEL_RE: Final = re.compile(r'<a href="[^"]*">([^<]*)</a>')
+STATE_SELECT_RE: Final = re.compile(r'<select id="accounts-state"[^>]*>(.*?)</select>', re.DOTALL)
+OPTION_RE: Final = re.compile(r'<option value="([^"]*)"(?: selected)?>\s*([^<]*)')
+SELECTED_OPTION_RE: Final = re.compile(r'<option value="([^"]*)"\s+selected>')
+TAG_STRIP_RE: Final = re.compile(r"<[^>]+>")
+
+
+def _переходы(ответ: Response) -> list[tuple[str, str]]:
+    """Ссылки на адрес раздела: парами «подпись, адрес» в порядке печати.
+
+    Порядок «пар» держится рядом, а не двумя отдельными списками: подпись «Последняя страница»,
+    ведущая на первую страницу, — это тот же дефект, что и ссылка в никуда, и увидеть его можно,
+    только читая пару целиком.
+
+    Адрес читается и с параметрами, и без: первая страница — значение по умолчанию, и ссылка на неё
+    сознательно чистый адрес раздела (`ADR-049` п. 2). Фильтр при этом обязан сохраниться: переход
+    «вперёд», потерявший состояние, молча меняет набор строк под ногами у администратора.
+    """
+    return [
+        (метка, адрес)
+        for адрес, метка in re.findall(
+            rf'href="({re.escape(ADMIN_USERS_PATH)}(?:\?[^"]*)?)">([^<]*)<', ответ.text
+        )
+    ]
+
+
+def _примечание_о_размере(ответ: Response) -> str:
+    """Строка «показано какие строки, сколько записей под фильтром, сколько страниц».
+
+    Ровно одна: две строки о наборе разошлись бы числами, а ноль означает молчаливое усечение —
+    тот дефект, из-за которого навигация этого списка и заведена.
+    """
+    совпадения: list[str] = PAGE_NOTE_RE.findall(ответ.text)
+    assert len(совпадения) == 1, (
+        f"признак усечения списка напечатан {len(совпадения)} раз: молчаливое усечение лимитом — "
+        "дефект списка, а два ответа об одном наборе строк разошлись бы числами"
+    )
+    return совпадения[0]
+
+
+def _отказ(ответ: Response) -> str:
+    """Текст отказа фильтра (`<p role="alert">`) — целиком, а не поиском подстроки по странице."""
+    совпадения: list[str] = ALERT_NOTE_RE.findall(ответ.text)
+    assert len(совпадения) == 1, f"отказ фильтра напечатан {len(совпадения)} раз: {совпадения}"
+    return совпадения[0]
+
+
+def _абзац(ответ: Response, начало: str) -> str:
+    """Единственный абзац, начинающийся с `начало`.
+
+    Границы списка — это два разных высказывания («сколько не показано» и «как это посмотреть»), и
+    поиск подстроки по странице не различает «сказано одно и обещано другое».
+    """
+    совпадения = [
+        TAG_STRIP_RE.sub("", текст).strip()
+        for текст in PARAGRAPH_RE.findall(ответ.text)
+        if TAG_STRIP_RE.sub("", текст).strip().startswith(начало)
+    ]
+    assert len(совпадения) == 1, f"абзацев с началом «{начало}» найдено {len(совпадения)}"
+    return совпадения[0]
+
+
+def _заполнитель(store: MemoryStore, админ_id: UUID, всего: int) -> dict[str, int]:
+    """Записи сверх размера страницы, разных состояний.
+
+    Одной страницы мало, чтобы увидеть усечение: фикстура обязана быть больше размера страницы.
+    Часть записей блокируется — иначе отфильтрованный набор совпал бы со всем списком, и
+    «фильтр работает» свёлся бы к наличию подписи у окна выбора.
+    """
+    состояния = ("suspended", "active", "active", "active", "invited")
+    счётчик: dict[str, int] = {}
+    for номер in range(всего - 1):
+        состояние = состояния[номер % len(состояния)]
+        _учётка(
+            store,
+            f"op.r6-{номер:02d}",
+            role=OPERATOR_ROLE,
+            state=состояние,
+            approved_by=админ_id,
+        )
+        счётчик[состояние] = счётчик.get(состояние, 0) + 1
+    return счётчик
+
+
+def test_список_записей_называет_усечение_и_даёт_переход_к_остальному(
+    settings: Settings,
+) -> None:
+    """Сколько записей под фильтром, что не показано и как это посмотреть — названо на странице.
+
+    Список имел потолок `ACCOUNTS_LIST_LIMIT` и молчал: администратор видел полный набор строк и не
+    мог узнать, что записей больше (`ADR-049` п. 4). Поэтому проверка читает три разных
+    высказывания: границы показанного окна и полное число под фильтр, «сколько не показано и на
+    каких страницах остальное», и ссылки перехода. Каждое из них — утверждение о непросмотренной
+    части таблицы, поэтому их готовит код, а не разметка.
+
+    Переход обязан быть ссылкой (`ADR-049` п. 2): слой статики HTMX/Alpine не вводит (§9.2,
+    `ADR-044` п. 6), а ссылка того же адреса копируется и остаётся рабочим адресом того же
+    фильтра. Последняя страница не имеет перехода вперёд: ссылка под неё существовала бы и
+    отвечала бы `400`.
+    """
+    store = MemoryStore()
+    админ = _учётка(store, ADMIN_LOGIN, role="admin")
+    всего = ACCOUNTS_PAGE_ROWS + 6
+    _заполнитель(store, админ.id, всего)
+    страниц = (всего + ACCOUNTS_PAGE_ROWS - 1) // ACCOUNTS_PAGE_ROWS
+
+    with build_client(store, settings) as client:
+        _сеанс(store, админ.id, device="but-r6-size", client=client)
+        ответ = client.get(ADMIN_USERS_PATH, headers=_заголовки(ADMIN_ADDRESS))
+        assert ответ.status_code == 200, ответ.text[:300]
+        примечание = _примечание_о_размере(ответ)
+        assert (
+            f"с 1 по {ACCOUNTS_PAGE_ROWS}" in примечание
+        ), f"размер показанного окна не назван: {примечание}"
+        assert f"{всего}." in примечание, f"число записей под фильтр не названо: {примечание}"
+        assert (
+            f"Страница 1 из {страниц}" in примечание
+        ), f"граница нумерации не названа: {примечание}"
+
+        остальное = _абзац(ответ, "Не показано записей:")
+        assert (
+            str(всего - ACCOUNTS_PAGE_ROWS) in остальное
+        ), f"число непросмотренных записей не названо: {остальное}"
+        assert f"с 2 по {страниц}" in остальное, f"не названо, куда делось остальное: {остальное}"
+        подписи = [метка for метка, _ in _переходы(ответ)]
+        for переход in (PAGE_LINK_NEXT, PAGE_LINK_LAST):
+            assert переход in подписи, f"перехода к остальным записям нет: {подписи}"
+        for переход in (PAGE_LINK_FIRST, PAGE_LINK_PREV):
+            assert переход not in подписи, f"из первой страницы есть переход назад: {подписи}"
+        for метка, адрес in _переходы(ответ):
+            if метка in (PAGE_LINK_NEXT, PAGE_LINK_LAST):
+                assert (
+                    f"{QUERY_PAGE}=2" in адрес
+                ), f"«{метка}» ведёт не на вторую страницу того же набора: {адрес}"
+
+        вторая = client.get(
+            ADMIN_USERS_PATH, params={QUERY_PAGE: "2"}, headers=_заголовки(ADMIN_ADDRESS)
+        )
+        assert вторая.status_code == 200, вторая.text[:300]
+        assert f"Страница 2 из {страниц}" in _примечание_о_размере(вторая)
+        пройденное = _абзац(вторая, "До показанного окна:")
+        assert (
+            f"{ACCOUNTS_PAGE_ROWS} записей" in пройденное
+        ), f"сколько записей осталось за пределами окна — не названо: {пройденное}"
+        assert "с 1 по 1" in пройденное, f"не названо, на каких страницах пройденное: {пройденное}"
+        assert (
+            "Не показано записей:" not in вторая.text
+        ), "на последней странице обещаны записи, которых после этого окна нет"
+        back = [метка for метка, _ in _переходы(вторая)]
+        for переход in (PAGE_LINK_NEXT, PAGE_LINK_LAST):
+            assert переход not in back, f"у последней страницы есть переход вперёд: {back}"
+        пары = _переходы(вторая)
+        for переход in (PAGE_LINK_FIRST, PAGE_LINK_PREV):
+            assert переход in back, f"со второй страницы нельзя вернуться: {back}"
+        for переход in (PAGE_LINK_FIRST, PAGE_LINK_PREV):
+            assert (переход, ADMIN_USERS_PATH) in пары, (
+                f"«{переход}» ведёт не на первую страницу — чистый адрес раздела есть значение "
+                f"первой страницы по умолчанию: {пары}"
+            )
+
+
+def test_переходы_по_страницам_не_теряют_и_не_повторяют_записей(settings: Settings) -> None:
+    """Объединение страниц — ровно полный набор, без повторов и в том же порядке.
+
+    Порядок «по времени создания» без разрешающей колонки неустойчив у записей с одинаковой
+    отметкой, а `LIMIT`/`OFFSET` поверх неустойчивого порядка теряет строки на первой половине и
+    печатает их второй раз на второй (`ADR-049` п. 3). Проверка сравнивает последовательность, а не
+    множество: повтор записи на двух страницах прошёл бы зелёным при сравнении множеств.
+
+    Эталон — полный набор, прочитанный слоем без навигации: «потерь нет» обязано сверяться с тем,
+    что слой умеет показать целиком, а не с тем, что удалось собрать постранично.
+    """
+    store = MemoryStore()
+    админ = _учётка(store, ADMIN_LOGIN, role="admin")
+    всего = ACCOUNTS_PAGE_ROWS + 6
+    _заполнитель(store, админ.id, всего)
+    эталон = [account.login for account in store.accounts(states=None, limit=ACCOUNTS_LIST_LIMIT)]
+    assert len(эталон) == всего, "фикстура обязана влезать в прежний потолок: сравнение идёт с ним"
+
+    with build_client(store, settings) as client:
+        _сеанс(store, админ.id, device="but-r6-order", client=client)
+        страниц = (всего + ACCOUNTS_PAGE_ROWS - 1) // ACCOUNTS_PAGE_ROWS
+        собрано: list[str] = []
+        for номер in range(1, страниц + 1):
+            ответ = client.get(
+                ADMIN_USERS_PATH, params={QUERY_PAGE: str(номер)}, headers=_заголовки(ADMIN_ADDRESS)
+            )
+            assert ответ.status_code == 200, ответ.text[:300]
+            _, порядок, клетки = admin_accounts_table(ответ.text)
+            assert len(клетки) == len(порядок), "на одной странице встретилась повторная запись"
+            собрано.extend(порядок)
+
+    assert len(собрано) == len(эталон), (
+        f"страницы дали {len(собрано)} строк при {len(эталон)} записях: потеряно "
+        f"{sorted(set(эталон) - set(собрано))}, повторено "
+        f"{sorted({имя for имя in собрано if собрано.count(имя) > 1})}"
+    )
+    assert собрано == эталон, "страницы идут не в том порядке, который задаёт слой"
+
+
+def test_кривое_состояние_фильтра_отклоняется_до_обращений_к_репозиторию(
+    settings: Settings,
+) -> None:
+    """Непринятое значение: `400`, эхом, без единого обращения к набору и без таблицы.
+
+    Молчаливая пустая таблица неотличима от «записей нет» (§9.4), а подставить допустимое
+    состояние вместо отклонённого — значит показать набор, которого администратор не просил.
+    Поэтому отказ проверяется счётчиком вызовов репозитория: страница не обязана читать ни списка,
+    ни счётчика, ни очередей.
+
+    Эхо отклонённого значения — часть отказа: без него «фильтр не принят» означало бы ещё и
+    «ваши значения потерялись». Значение — имя состояния из открытого перечня, и в журнал раздела
+    оно не попадает: раздел при `GET` не пишет ничего, а экранное эхо экранируется шаблонизатором.
+    """
+    store = _СчётчикЧтений()
+    админ = _учётка(store, ADMIN_LOGIN, role="admin")
+    _заполнитель(store, админ.id, ACCOUNTS_PAGE_ROWS + 1)
+
+    with build_client(store, settings) as client:
+        _сеанс(store, админ.id, device="but-r6-bad-state", client=client)
+        снимок = dict(store.counts)
+        ответ = client.get(
+            ADMIN_USERS_PATH, params={QUERY_STATE: "expired"}, headers=_заголовки(ADMIN_ADDRESS)
+        )
+        дельта = {имя: store.counts[имя] - снимок[имя] for имя in store.counts}
+
+    assert ответ.status_code == 400, f"несуществующее состояние принято: {ответ.status_code}"
+    assert REJECT_STATE in ответ.text, "причина отказа не названа"
+    assert "expired" in _отказ(ответ), "отклонённое значение не напечатано эхом"
+    assert LISTS_HIDDEN_NOTE in ответ.text, "не названо, что показ набора не выполнен"
+    assert (
+        ответ.text.count(f'<th scope="col">{COL_LAST_LOGIN}</th>') == 0
+    ), "таблица напечатана при отказе — набор показан под отклонённым условием"
+    assert (
+        EMPTY_ACCOUNTS_NOTE not in ответ.text
+    ), "отказ печатает «записей нет»: пустота под непринятым условием и пустота набора — разные вещи"
+    чтения = ("accounts", "accounts_totals", "pending_invitations")
+    assert (
+        sum(дельта[имя] for имя in чтения) == 0
+    ), f"отказ сошёл на половину набора — условие не было проверено до чтений: {дельта}"
+
+
+def test_номер_страницы_вне_диапазона_отклоняется_и_называет_число_страниц(
+    settings: Settings,
+) -> None:
+    """Страницы, которой нет: отказ с границей, список за отказом не читается.
+
+    Молча показать первую страницу вместо запрошенной девятой — тот же дефект, что подставить
+    допустимое значение вместо отклонённого (`ADR-049` п. 5). Проверка различает «форма числа
+    неправильная» и «списка с таким номером нет»: обе обязаны быть отказом, и обе обязаны назвать
+    границу, а вторая — ещё и число страниц, которое знает только счётчик.
+
+    Отказ по диапазону дорог ровно на одно агрегатное обращение: именно счётчик отвечает за
+    «сколько страниц», поэтому он прочитан, а строки списка — нет.
+    """
+    store = _СчётчикЧтений()
+    админ = _учётка(store, ADMIN_LOGIN, role="admin")
+    _заполнитель(store, админ.id, ACCOUNTS_PAGE_ROWS + 1)
+    страниц = (ACCOUNTS_PAGE_ROWS + 1 + ACCOUNTS_PAGE_ROWS - 1) // ACCOUNTS_PAGE_ROWS
+
+    with build_client(store, settings) as client:
+        _сеанс(store, админ.id, device="but-r6-bad-page", client=client)
+        снимок = dict(store.counts)
+        ответ = client.get(
+            ADMIN_USERS_PATH, params={QUERY_PAGE: "99"}, headers=_заголовки(ADMIN_ADDRESS)
+        )
+        дельта = {имя: store.counts[имя] - снимок[имя] for имя in store.counts}
+        кривая = client.get(
+            ADMIN_USERS_PATH, params={QUERY_PAGE: "2,5"}, headers=_заголовки(ADMIN_ADDRESS)
+        )
+        снимок_2 = dict(store.counts)
+        нулевая = client.get(
+            ADMIN_USERS_PATH, params={QUERY_PAGE: "0"}, headers=_заголовки(ADMIN_ADDRESS)
+        )
+
+    assert ответ.status_code == 400, "страница вне диапазона принята"
+    отказ = _отказ(ответ)
+    assert f"Число страниц: {страниц}" in отказ, f"граница диапазона не названа: {отказ}"
+    assert "Номер страницы в адресе — 99" in отказ, f"отклонённый номер не назван эхом: {отказ}"
+    assert (
+        REJECT_PAGE_FORM not in ответ.text
+    ), "число вне диапазона объяснено неправильной формой — граница не названа"
+    assert дельта["accounts"] == 0, f"за отказом список всё равно прочитан: {дельта}"
+    assert дельта["accounts_totals"] == 1, f"отказ знает границу без счётчика: {дельта}"
+    assert (
+        дельта["pending_invitations"] == 0
+    ), f"за отказом прочитан ещё и список выпусков: {дельта}"
+
+    assert кривая.status_code == 400, "нечисловой номер принят молча"
+    assert (
+        REJECT_PAGE_FORM in кривая.text
+    ), "нечисловой номер объяснен диапазоном — форма не названа"
+    assert "2,5" in _отказ(кривая), "введённый номер не напечатан эхом"
+
+    assert нулевая.status_code == 400, "нулевой номер страницы принят молча"
+    assert (
+        REJECT_PAGE_FORM in нулевая.text
+    ), f"нулевой номер объяснён чем-то другим: {нулевая.status_code}"
+    assert "0" in _отказ(нулевая), f"нулевой номер не напечатан эхом: {_отказ(нулевая)}"
+    дельта_2 = {имя: store.counts[имя] - снимок_2[имя] for имя in store.counts}
+    assert дельта_2["accounts"] == 0, f"за отказом нулевого номера список прочитан: {дельта_2}"
+    assert (
+        дельта_2["accounts_totals"] == 0
+    ), f"нулевой номер ушёл в счётчик вместо отказа по форме: {дельта_2}"
+
+
+def test_повторный_параметр_в_адресе_отклоняется_а_не_сводится_к_одному(
+    settings: Settings,
+) -> None:
+    """Два значения одного параметра — отказ, а не «первое» и не «последнее».
+
+    Свести повтор к одному значению — значит показать набор по условию, которого в адресе нет, и
+    сделать поведение зависимым от порядка пар в строке запроса. Разбор держит общий слой
+    (`apps/web/query_params.py`, `ADR-049` п. 5): тот же порядок, что у фильтров раздела журнала
+    (`ADR-048` п. 5), а не вторая копия правила в модуле маршрута.
+    """
+    store = _СчётчикЧтений()
+    админ = _учётка(store, ADMIN_LOGIN, role="admin")
+    _заполнитель(store, админ.id, 3)
+
+    with build_client(store, settings) as client:
+        _сеанс(store, админ.id, device="but-r6-repeat", client=client)
+        снимок = dict(store.counts)
+        ответ = client.get(
+            f"{ADMIN_USERS_PATH}?{QUERY_STATE}=active&{QUERY_STATE}=archived",
+            headers=_заголовки(ADMIN_ADDRESS),
+        )
+        дельта = {имя: store.counts[имя] - снимок[имя] for имя in store.counts}
+
+    assert ответ.status_code == 400, "повторный параметр сведён к одному значению"
+    отказ = TAG_STRIP_RE.sub("", _отказ(ответ))
+    assert REPEATED_PARAM_REASON in ответ.text, (
+        "причина отказа — не повтор параметра: набор значений свёрнут, а отказ выглядит как "
+        "несуществующее состояние"
+    )
+    assert (
+        REJECT_STATE not in ответ.text
+    ), "повтор не был замечен: отказ объясняет состояние вне реестра — значит значение уже свёрнуто"
+    assert "active · archived" in отказ, f"оба значения не названы эхом: {отказ}"
+    assert sum(дельта.values()) == 0, f"набор читался до отказа: {дельта}"
+
+
+def test_фильтр_по_состоянию_видно_по_содержимому_таблицы_а_не_по_подписи(
+    settings: Settings,
+) -> None:
+    """Отфильтрованный список содержит ровно подходящие записи.
+
+    Подпись фильтра и `selected` у окна выбора ничего не доказывают: таблица могла остаться
+    полной. Поэтому проверка читает строки таблицы и сверяет их с предикатом репозитория, а не с
+    текстом страницы, и отдельно сверяет, что запись другого состояния из таблицы исчезла, а
+    клетка состояния у оставшихся называет то же состояние.
+
+    Набор вариантов окна строится реестром состояний домена (`ADR-049` п. 6): у разметки нет права
+    завести своё название состояния, а порядок — по имени значения, чтобы перечень был предсказуем
+    и не зависел от порядка объявления переходов состояния.
+    """
+    store = MemoryStore()
+    админ = _учётка(store, ADMIN_LOGIN, role="admin")
+    счётчик = _заполнитель(store, админ.id, 13)
+    заблокированные = [
+        account.login
+        for account in store.accounts(states=("suspended",), limit=ACCOUNTS_LIST_LIMIT)
+    ]
+    открытые = [
+        account.login for account in store.accounts(states=("active",), limit=ACCOUNTS_LIST_LIMIT)
+    ]
+    assert счётчик["suspended"], "фикстура обязана давать заблокированные записи"
+    assert счётчик["active"], "фикстура обязана давать записи с открытым доступом"
+
+    with build_client(store, settings) as client:
+        _сеанс(store, админ.id, device="but-r6-filter", client=client)
+        ответ = client.get(
+            ADMIN_USERS_PATH, params={QUERY_STATE: "suspended"}, headers=_заголовки(ADMIN_ADDRESS)
+        )
+
+    assert ответ.status_code == 200, ответ.text[:300]
+    _, порядок, клетки = admin_accounts_table(ответ.text)
+    assert (
+        порядок == заблокированные
+    ), f"таблица показывает не тот набор, что даёт предикат фильтра: {порядок}"
+    assert not set(порядок) & set(открытые), "фильтр изменил подпись, а не содержимое таблицы"
+    подпись = state_label("suspended")
+    assert подпись in _примечание_о_размере(
+        ответ
+    ), "фильтр не назван в признаке усечения: число записей было бы непонятно чьё"
+    assert all(
+        подпись in cell_text(клетки[логин], "Состояние") for логин in порядок
+    ), "клетка состояния не подтверждает фильтр — строки таблицы отфильтрованы не по состоянию"
+
+    варианты = STATE_SELECT_RE.findall(ответ.text)
+    assert len(варианты) == 1, f"окно фильтра состояния напечатано {len(варианты)} раз"
+    значения = [(значение, текст.strip()) for значение, текст in OPTION_RE.findall(варианты[0])]
+    assert значения == [
+        ("", STATE_ANY_LABEL),
+        *list(ACCOUNT_STATE_CHOICES),
+    ], f"окно выбора рисует не закрытый реестр состояний: {значения}"
+    assert SELECTED_OPTION_RE.findall(варианты[0]) == [
+        "suspended"
+    ], "принятый фильтр не отмечен в окне выбора"
+    assert SELECTED_OPTION_RE.findall(ответ.text) == [
+        "suspended"
+    ], "на странице отмечено лишнее значение: фильтр нельзя снять, не снимая набора"
+
+
+def test_очередь_одобрения_называет_число_записей_и_границу_показа(settings: Settings) -> None:
+    """У очереди одобрения тот же размер набора, и её полное число называется целиком.
+
+    Раздел печатает очередь отдельным списком (это другой предикат того же пункта §9.3 п. 6), и без
+    общего счётчика администратор увидел бы ровно размер страницы, приняв их за всю очередь
+    (`ADR-049` п. 4). Поэтому проверка требует назвать полное число очереди, число показанного и
+    способ дочитать остальное — фильтр по состоянию ожидания плюс переходы списка.
+
+    Число очереди и число списка берутся из одного агрегата: два ответа об одном наборе строк
+    разошлись бы числами при первой же правке предиката.
+    """
+    store = MemoryStore()
+    админ = _учётка(store, ADMIN_LOGIN, role="admin")
+    всего = ACCOUNTS_PAGE_ROWS + 4  # вместе с администратором: он одобрения не ждёт
+    ожидание = всего - 1
+    for номер in range(ожидание):
+        _учётка(store, f"op.r6q-{номер:02d}", role=OPERATOR_ROLE, state="awaiting_approval")
+
+    with build_client(store, settings) as client:
+        _сеанс(store, админ.id, device="but-r6-queue", client=client)
+        ответ = client.get(ADMIN_USERS_PATH, headers=_заголовки(ADMIN_ADDRESS))
+
+    assert ответ.status_code == 200, ответ.text[:300]
+    очередь = _абзац(ответ, "Записей в очереди одобрения:")
+    assert f"одобрения: {ожидание}," in очередь, f"полное число очереди не названо: {очередь}"
+    assert (
+        f"показано {ACCOUNTS_PAGE_ROWS}" in очередь
+    ), f"граница показа очереди не названа: {очередь}"
+    assert (
+        state_label(ACCOUNT_STATE_AWAITING) in очередь
+    ), "не названо, каким фильтром и переходами дочитывать очередь"
+    _, порядок, _ = admin_accounts_table(ответ.text)
+    assert len(порядок) == ACCOUNTS_PAGE_ROWS, "список записей не ограничен размером страницы"
+    _, страницы_фильтра, _ = admin_accounts_table(
+        client.get(
+            ADMIN_USERS_PATH,
+            params={QUERY_STATE: ACCOUNT_STATE_AWAITING},
+            headers=_заголовки(ADMIN_ADDRESS),
+        ).text
+    )
+    assert (
+        len(страницы_фильтра) == ACCOUNTS_PAGE_ROWS
+    ), "фильтр по состоянию ожидания не даёт дочитать очередь по страницам"
+
+
+def test_стоимость_страницы_не_растёт_с_числом_записей_и_с_номером_страницы(
+    settings: Settings,
+) -> None:
+    """Три массовых чтения и ни одного построчного — на любой странице и при любом наборе.
+
+    `ADR-047` п. 4 разрешает два массовых чтения колонок; срез добавляет ровно одно — счётчик
+    записей под тот же предикат, без него «показано N из M» было бы догадкой разметки о
+    непросмотренном (`ADR-049` п. 4). Проверка считает дельту вызовов вокруг одного `GET` на
+    фикстуре больше размера страницы и сверяет её с фиксированным числом: построчное чтение или
+    второй счётчик не видны ни на одной фикстуре, но видны в счётчике.
+
+    Дельта одинакова на первой и на второй странице: иначе навигация стоила бы дороже самого
+    списка, а смысл листания — в том, чтобы страница была дешёвой.
+    """
+    store = _СчётчикЧтений()
+    админ = _учётка(store, ADMIN_LOGIN, role="admin")
+    _заполнитель(store, админ.id, ACCOUNTS_PAGE_ROWS + 6)
+
+    with build_client(store, settings) as client:
+        _сеанс(store, админ.id, device="but-r6-cost", client=client)
+        дельты: list[dict[str, int]] = []
+        for номер in ("1", "2"):
+            снимок = dict(store.counts)
+            ответ = client.get(
+                ADMIN_USERS_PATH, params={QUERY_PAGE: номер}, headers=_заголовки(ADMIN_ADDRESS)
+            )
+            assert ответ.status_code == 200, ответ.text[:300]
+            дельты.append({имя: store.counts[имя] - снимок[имя] for имя in store.counts})
+
+    ожидаемо = {
+        "accounts": 2,
+        "accounts_totals": 1,
+        "pending_invitations": 1,
+        "sessions_of_users": 1,
+        "active_enrollments": 1,
+        "user_sessions": 0,
+        "session_of_user": 0,
+        "active_enrollment": 0,
+    }
+    for номер, дельта in zip(("1", "2"), дельты, strict=True):
+        assert (
+            дельта == ожидаемо
+        ), f"стоимость страницы {номер} не равна трём массовым чтениям: {дельта}"

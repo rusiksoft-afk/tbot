@@ -69,7 +69,7 @@ from typing import Any, Final, Protocol, cast
 from uuid import UUID
 
 from fastapi import Request
-from sqlalchemy import Select, create_engine, func, insert, or_, select, update
+from sqlalchemy import ColumnElement, Select, create_engine, func, insert, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.engine import CursorResult, Engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -117,6 +117,36 @@ USER_AGENT_MAX_LEN: int = 256
 #: производительности, а чтобы у маршрута не появилось соблазна вытащить таблицу целиком.
 #: Постраничность — за кадром этого среза (`ADR-020` п. 8).
 ACCOUNTS_LIST_LIMIT: int = 200
+
+#: Размер страницы списка учётных записей (§9.3 п. 6, `T-111` срез `R6`, `ADR-049`). Потолок
+#: `ACCOUNTS_LIST_LIMIT` остаётся потолком **одного обращения** к таблице: страница обязана быть
+#: меньше него, иначе «листание» превратилось бы в способ прочитать таблицу целиком одним
+#: запросом. Число взято из плотности раздела: на экране 2 vCPU / 3.8 ГиБ страница списка — это
+#: таблица, которую перечитывают глазами, а не выгрузка.
+ACCOUNTS_PAGE_ROWS: int = 20
+
+#: Состояние «ждёт одобрения» (§4.1). Значение названо константой, потому что его носителей два:
+#: очередь одобрения (`accounts(states=…)`) и счётчик очереди (`accounts_totals`), и вторая копия
+#: литерала в маршруте разошлась бы с предикатом счёта при первой же правке домена.
+ACCOUNT_STATE_AWAITING: Final = "awaiting_approval"
+
+
+@dataclass(frozen=True)
+class AccountTotals:
+    """Два числа об одном наборе учётных записей: их читает база одним агрегатом (`ADR-049` п. 4).
+
+    `matching` — сколько строк имеет фильтр списка (`states=None` — сколько всего строк в `users`),
+    `awaiting` — сколько строк ждут одобрения. Второй число держится потому, что очередь одобрения
+    печатается **без** фильтра страницы: сказать «показаны 200 из …» про неё было бы невозможно,
+    если считать только отфильтрованный набор.
+
+    Числа приходят из базы, а не из `len(rows)`: «показано N из M» о непросмотренной части таблицы
+    было бы утверждением о том, чего страница не видела. Один запрос с двумя агрегатами держит и
+    стоимость: счётчик не зависит от числа страниц и не добавляет обращений при переходе вперёд.
+    """
+
+    matching: int
+    awaiting: int
 
 
 @dataclass(frozen=True)
@@ -291,6 +321,7 @@ class Store(Protocol):
         states: Sequence[str] | None = None,
         role: str | None = None,
         limit: int = ACCOUNTS_LIST_LIMIT,
+        offset: int = 0,
     ) -> tuple[User, ...]:
         """Строки `users` по фильтру состояния и роли: очередь одобрения и список учётных записей.
 
@@ -305,6 +336,40 @@ class Store(Protocol):
         строк не собирается. Значение состояния вне домена запросом не отсеивается молча — его
         обязана заметить доменная проверка (`ensure_account_state`), иначе опечатка в фильтре
         выглядела бы как «таких учётных записей нет».
+
+        `offset` — смещение в том же порядке (`ADR-049` п. 2). Он написан здесь, а не в маршруте:
+        только слой доступа решает, что смещение не бывает отрицательным, а потолок одного обращения
+        не обходится листанием (`min(limit, ACCOUNTS_LIST_LIMIT)`). Порядок по паре
+        (`created_at`, `id`) полный, и именно он делает страницу повторяемой: порядок по одному
+        `created_at` оставил бы два порядка для записей, выпущенных в одну и ту же секунду, и одна
+        запись попала бы на две страницы или не попала бы ни на одну. Страница отвечает за то, что
+        `offset` обязан быть кратен размеру страницы и не выходить за число строк под фильтром, —
+        это знает только вызывающий слой, потому что число страниц он читает из `accounts_totals`.
+
+        """
+
+    def accounts_totals(
+        self,
+        *,
+        states: Sequence[str] | None = None,
+        role: str | None = None,
+    ) -> AccountTotals:
+        """Сколько строк под фильтр списка и сколько ждут одобрения — **одной** выборкой базы.
+
+        Это то единственное дополнительное массовое обращение, которое позволяет себе страница
+        списка (`ADR-047` п. 4 про два массовых чтения колонок, `ADR-049` п. 4 про это). Без него
+        фраза «показаны записи 1–20 из 137» была бы неправдой: `len(rows)` знает только про
+        показанное, а о непросмотренной части таблицы страница могла бы молчать ровно так же, как
+        молчала про усечение лимитом до этого среза.
+
+        Оба числа считаются базой в одном запросе с предикатами внутри агрегатов
+        (`count(*) FILTER (WHERE …)`): отдельного `WHERE` у запроса нет намеренно, потому что
+        одному ответу нужны два разных набора — отфильтрованный список и очередь, которая фильтру
+        страницы не подлежит. Второй запрос ради второго числа означал бы два ответа об одном
+        наборе строк и расхождение чисел между таблицами одной страницы.
+
+        Отдельного индекса под счёт не заводилось (условия те же, что у `accounts`, а `users` —
+        таблица порядка десятков-сотен строк), и слот Alembic `0008` этим срезом не занимался.
         """
 
     def pending_invitations(self, *, limit: int = ACCOUNTS_LIST_LIMIT) -> tuple[Invitation, ...]:
@@ -717,6 +782,28 @@ class BucketWindow:
     attempts: int
 
 
+def _accounts_conditions(
+    states: Sequence[str] | None, role: str | None
+) -> tuple[ColumnElement[bool], ...]:
+    """Одно правило отбора строк `users`: его читают и список, и счёт.
+
+    Предикат один, потому что у страницы два вопроса об **одном** наборе строк: «какие строки
+    показать на этой странице» (`accounts`) и «сколько таких строк всего» (`accounts_totals`).
+    Написанные отдельно, они непременно разошлись бы — и «показано N из M» стало бы утверждением о
+    другом наборе. Значение `states=None` означает «все состояния, включая архивные»: список
+    отзывов (§1.2 «отказ выражается архивированием») без архивных строк не собирается.
+
+    Пустой кортеж — законный ответ: SQLAlchemy склеивает переданные критерии через `AND`, а без
+    критериев `count(*)` считается без `FILTER`, что и означает «всего».
+    """
+    conditions: list[ColumnElement[bool]] = []
+    if states is not None:
+        conditions.append(User.state.in_(tuple(states)))
+    if role is not None:
+        conditions.append(User.role == role)
+    return tuple(conditions)
+
+
 class SqlStore:
     """Реализация `Store` поверх одного соединения текущего запроса."""
 
@@ -806,16 +893,31 @@ class SqlStore:
         states: Sequence[str] | None = None,
         role: str | None = None,
         limit: int = ACCOUNTS_LIST_LIMIT,
+        offset: int = 0,
     ) -> tuple[User, ...]:
-        statement = select(User)
-        if states is not None:
-            statement = statement.where(User.state.in_(tuple(states)))
-        if role is not None:
-            statement = statement.where(User.role == role)
-        statement = statement.order_by(User.created_at, User.id).limit(
-            min(int(limit), ACCOUNTS_LIST_LIMIT)
+        statement = select(User).where(*_accounts_conditions(states, role))
+        statement = (
+            statement.order_by(User.created_at, User.id)
+            # Потолок и смещение держит слой, а не маршрут: `limit` заведомо не может стать больше
+            # `ACCOUNTS_LIST_LIMIT` («листание» не обходит потолок одним запросом), а `offset`
+            # никогда не бывает отрицательным. Порядок по паре (`created_at`, `id`) полный: `id`
+            # уникален, поэтому двух строк с одинаковым `created_at` порядок не теряет — иначе
+            # одна запись попала бы на две страницы или не попала бы ни на одну (`ADR-049` п. 2).
+            .limit(min(int(limit), ACCOUNTS_LIST_LIMIT))
+            .offset(max(0, int(offset)))
         )
         return tuple(self._session.execute(statement).scalars())
+
+    def accounts_totals(
+        self,
+        *,
+        states: Sequence[str] | None = None,
+        role: str | None = None,
+    ) -> AccountTotals:
+        matching = func.count().filter(*_accounts_conditions(states, role))
+        awaiting = func.count().filter(User.state == ACCOUNT_STATE_AWAITING)
+        totals = self._session.execute(select(matching, awaiting).select_from(User)).one()
+        return AccountTotals(matching=int(totals[0]), awaiting=int(totals[1]))
 
     def pending_invitations(self, *, limit: int = ACCOUNTS_LIST_LIMIT) -> tuple[Invitation, ...]:
         statement = (
