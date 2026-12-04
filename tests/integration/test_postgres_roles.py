@@ -29,6 +29,11 @@
   `CREATE` на схеме не должно приводить к владению журналом;
 * таблицы будущих ревизий получают DML автоматически (`ALTER DEFAULT PRIVILEGES`), иначе следующая
   миграция «забудет» выдать права, и приложение упадёт на площадке;
+* отношение `credentials` (`ADR-051`, ревизия `0008`) получает полный DML явным перечнем и **не**
+  получает `REFERENCES`/`TRIGGER`/`TRUNCATE`: ссылку следующей ревизии создаёт роль-владелец, и это
+  закреплено поведением (временная дочерняя таблица с внешним ключом), а не только функцией прав;
+  при этом `UPDATE` по `credentials` под ролью приложения проходит, а `UPDATE` по журналу — отказ,
+  то есть полный DML здесь — следствие решения «не append-only», а не дыра в правах.
 * файл прав можно запускать повторно.
 
 Запуск: та же `TBOT_DB_URL`, что у `test_identity_schema_db.py`. Без переменной группа пропускается
@@ -443,6 +448,77 @@ def test_таблицы_будущих_ревизий_получают_прав�
         )
     finally:
         admin_connection.execute("DROP TABLE roles_probe_future")
+
+
+def test_отношение_credentials_получает_dml_а_ссылку_создаёт_роль_владелец(
+    admin_connection: psycopg.Connection[tuple[Any, ...]],
+    app_session: psycopg.Connection[tuple[Any, ...]],
+) -> None:
+    """Права на `credentials` (`ADR-051` п. 5): полный DML приложению, `REFERENCES` — нет.
+
+    Замер на площадке 2026-12-04 (окно ревизии `0008`) показал, что роль приложения **не** держит
+    `REFERENCES` на этом отношении: явный `GRANT` п. 3.1 и `ALTER DEFAULT PRIVILEGES` п. 5 файла
+    прав выдают только DML. Прежняя формулировка `ADR-051` («без `REFERENCES` создание внешней
+    ссылки отказывает кодом `42501`») была неверной: `42501` в прецеденте `ADR-006`/`ADR-018` давал
+    отсутствующий `CREATE` на схему, а не `REFERENCES`. Здесь закрепляется измеренная модель:
+    ссылку следующей ревизии (`credential_accounts`, слот `0009`) создаёт роль-владелец `tbot` —
+    у неё права на собственное отношение полные по определению, и это проверяется поведением, а не
+    функцией прав: временная дочерняя таблица с внешним ключом к `credentials` создаётся и удаляется
+    прямо здесь.
+
+    Отдельная половина — что DML приложению выдан не только на бумаге: `UPDATE` по отношению без
+    строк проходит под ролью приложения, тогда как `UPDATE` по журналу (`test_audit_append_only_role`)
+    остаётся отказом. То есть полный DML у `credentials` — следствие решения «не append-only», а не
+    дыра в правах: прежняя модель прав журнала при этом не изменилась.
+    """
+    for privilege in ("select", "insert", "update", "delete"):
+        assert _has_table_privilege(admin_connection, "credentials", privilege), (
+            f"у роли приложения нет права {privilege.upper()} на `credentials`: перешивка значения,"
+            " итог read-only проверки и отзыв правят эту строку (`ADR-051` п. 5)"
+        )
+    extra = [
+        privilege
+        for privilege in ("truncate", "references", "trigger")
+        if _has_table_privilege(admin_connection, "credentials", privilege)
+    ]
+    assert not extra, (
+        f"роль приложения получила {extra} на `credentials`: файл прав выдаёт отношению только DML,"
+        " а лишние полномочия противоречат `ADR-018` (DDL — роль-владелец)"
+    )
+
+    # Право есть не только в каталоге: оператор проходит под ролью приложения (0 строк — значения
+    # не меняются, но проверка прав базой состоялась).
+    cursor = app_session.execute("UPDATE credentials SET last_check_at = now() WHERE false")
+    assert cursor.rowcount == 0, "проба не должна менять строк"
+
+    owner_row = admin_connection.execute(
+        "SELECT has_table_privilege(current_user, 'credentials'::regclass, 'references')"
+    ).fetchone()
+    assert owner_row is not None, "has_table_privilege по `credentials` не вернул строку"
+    assert owner_row[0] is True, (
+        "роль-владелец не держит `REFERENCES` на `credentials`: следующая ревизия не сможет повести"
+        " на отношение внешний ключ"
+    )
+
+    # Поведенческая половина той же границы: DDL следующей ревизии исполняет роль-владелец, и он
+    # вправе повести внешний ключ к `credentials` (он же `ON DELETE RESTRICT`, как у самой ссылки).
+    admin_connection.execute(
+        "CREATE TABLE credentials_fk_probe ("
+        "    credential_id uuid NOT NULL REFERENCES credentials (id) ON DELETE RESTRICT"
+        ")"
+    )
+    try:
+        guards = admin_connection.execute(
+            "SELECT count(*) FROM pg_constraint"
+            " WHERE conrelid = 'credentials_fk_probe'::regclass AND contype = 'f'"
+        ).fetchone()
+        assert guards is not None, "подсчёт внешних ключей пробной таблицы не вернул строку"
+        assert guards[0] == 1, (
+            "внешний ключ к `credentials` не создан ролью-владельцем: основание следующего среза"
+            " (`credential_accounts`, слот `0009`) не подтверждено"
+        )
+    finally:
+        admin_connection.execute("DROP TABLE credentials_fk_probe")
 
 
 def test_права_переустанавливаются_повторно(
