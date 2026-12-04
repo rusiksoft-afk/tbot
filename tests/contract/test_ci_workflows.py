@@ -1317,7 +1317,8 @@ def test_guard_живости_оформлен_и_назван_в_докумен
         "e3066e40-0205-4deb-990f-6a32bbebf394",
         CARRIER.CARRIER_LIVENESS_CI_JOB,
         CARRIER_MODULE,
-        "36",
+        "36 часов",
+        "LIVENESS_STALE",
         "LIVENESS_UNMEASURED",
         "ADR-036",
         "ADR-037",
@@ -1326,7 +1327,12 @@ def test_guard_живости_оформлен_и_назван_в_докумен
         assert marker in adr_text, f"в `ADR-052` нет опоры на {marker}: граница решения не названа"
 
     runbook = CARRIER_RUNBOOK.read_text(encoding="utf-8")
-    for marker in (CARRIER.CARRIER_LIVENESS_CI_JOB, "ADR-052", "36"):
+    for marker in (
+        CARRIER.CARRIER_LIVENESS_CI_JOB,
+        "ADR-052",
+        "36 часов",
+        "LIVENESS_STALE",
+    ):
         assert marker in runbook, (
             f"ранбук периметра не называет guard живости (пропущен маркер {marker!r}): оператор "
             "не найдёт, кто докладывает о пропущенном плановом слоте"
