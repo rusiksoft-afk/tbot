@@ -115,10 +115,14 @@ USER_AGENT_MAX_LEN: int = 256
 #: Потолок списка учётных записей и приглашений (§9.3 п. 6). Строка `users` растёт приглашениями
 #: и архивированием, поэтому порядок величины здесь — десятки, а не миллионы; потолок нужен не для
 #: производительности, а чтобы у маршрута не появилось соблазна вытащить таблицу целиком.
-#: Постраничность — за кадром этого среза (`ADR-020` п. 8).
+#: Постраничность заведена срезами `R6`/`R7` задачи `T-111` (`ADR-049` и его поправка 1): потолок
+#: остаётся потолком **одного обращения** слоя и листанием не обходится (`min(limit, …)` у
+#: `SqlStore.accounts` и `SqlStore.pending_invitations`).
 ACCOUNTS_LIST_LIMIT: int = 200
 
-#: Размер страницы списка учётных записей (§9.3 п. 6, `T-111` срез `R6`, `ADR-049`). Потолок
+#: Размер окна раздела (§9.3 п. 6, `T-111` срезы `R6` и `R7`, `ADR-049` и его поправка 1). Эта же
+#: величина держит список учётных записей, очередь одобрения и список открытых приглашений: у
+#: раздела одно число плотности, и «показаны 20» означает одно и то же число в обеих таблицах. Потолок
 #: `ACCOUNTS_LIST_LIMIT` остаётся потолком **одного обращения** к таблице: страница обязана быть
 #: меньше него, иначе «листание» превратилось бы в способ прочитать таблицу целиком одним
 #: запросом. Число взято из плотности раздела: на экране 2 vCPU / 3.8 ГиБ страница списка — это
@@ -372,7 +376,9 @@ class Store(Protocol):
         таблица порядка десятков-сотен строк), и слот Alembic `0008` этим срезом не занимался.
         """
 
-    def pending_invitations(self, *, limit: int = ACCOUNTS_LIST_LIMIT) -> tuple[Invitation, ...]:
+    def pending_invitations(
+        self, *, limit: int = ACCOUNTS_LIST_LIMIT, offset: int = 0
+    ) -> tuple[Invitation, ...]:
         """Неиспользованные и неотозванные выпуски — список приглашений (§9.3 п. 6).
 
         Просроченные в этот список попадают: `state` у них остаётся `pending`, а срок — отдельное
@@ -380,6 +386,27 @@ class Store(Protocol):
         нельзя фильтровать его в `invitation_by_hash`: в слое доступа поселился бы второй
         календарь, и «приглашение протухло» зависело бы от часов процесса в одном месте и от
         часов базы в другом (§2.7). То, что выпуск просрочен, показывает интерфейс.
+
+        `offset` — смещение в том же полном порядке (`ADR-049` п. 3 и поправка 1): окно выпускает
+        база, а не Python после выборки, иначе раздел читал бы таблицу выпусков на каждый заход.
+        Порядок по паре (`created_at`, `id`) уже был полным — `id` уникален, — и именно он делает
+        страницу выпусков повторяемой: выпуски, созданные в одной транзакции, имеют одинаковую
+        отметку, и порядок по одной `created_at` оставил бы им два порядка.
+        """
+
+    def invitations_total(self) -> int:
+        """Сколько открытых выпусков в таблице — агрегат по **тому же** предикату, что у списка.
+
+        Без этого числа строка «показаны выпуски 1–20 из 137» была бы догадкой разметки о
+        непросмотренном наборе: `len(rows)` знает только про показанное окно (`ADR-049` п. 4).
+        Счёт считает база (`count(*)` с предикатом `state = 'pending'` в `WHERE`), а предикат один
+        на список и на счёт — внутренний `_open_invitation_conditions`, тот же приём, что
+        `_accounts_conditions` (`ADR-049` п. 4): два написанных разных правила сделали бы «показано
+        N из M» утверждением о другом наборе строк.
+
+        Это ровно одно новое массовое обращение раздела (`ADR-049` поправка 1 п. 2): число не
+        зависит от номера страницы и не добавляет обращений при переходе вперёд. Индекса под счёт
+        не заводилось, слот Alembic `0008` не занимался.
         """
 
     def claim_invitation(self, *, invitation_id: UUID, now: datetime) -> bool:
@@ -782,6 +809,19 @@ class BucketWindow:
     attempts: int
 
 
+def _open_invitation_conditions() -> tuple[ColumnElement[bool], ...]:
+    """Одно правило отбора строк `invitations`: его читают и окно списка, и счёт.
+
+    Предикат один (`ADR-049` поправка 1), потому что у раздела два вопроса об одном наборе
+    выпусков: «какие выпуски показать на этой странице» (`pending_invitations`) и «сколько открытых
+    выпусков всего» (`invitations_total`). Написанные отдельно, они разошлись бы при первой же
+    правке (например при заведении отдельного состояния «истёк»), и «показано N из M» стало бы
+    утверждением о другом наборе. Просроченный выпуск остаётся открытым, пока его не отозвали:
+    срок — отдельное свойство (`expires_at`), решения о живости в слое доступа нет (§2.7).
+    """
+    return (Invitation.state == "pending",)
+
+
 def _accounts_conditions(
     states: Sequence[str] | None, role: str | None
 ) -> tuple[ColumnElement[bool], ...]:
@@ -919,14 +959,27 @@ class SqlStore:
         totals = self._session.execute(select(matching, awaiting).select_from(User)).one()
         return AccountTotals(matching=int(totals[0]), awaiting=int(totals[1]))
 
-    def pending_invitations(self, *, limit: int = ACCOUNTS_LIST_LIMIT) -> tuple[Invitation, ...]:
+    def pending_invitations(
+        self, *, limit: int = ACCOUNTS_LIST_LIMIT, offset: int = 0
+    ) -> tuple[Invitation, ...]:
         statement = (
             select(Invitation)
-            .where(Invitation.state == "pending")
+            .where(*_open_invitation_conditions())
             .order_by(Invitation.created_at, Invitation.id)
+            # Потолок и смещение держит слой, а не маршрут — тот же порядок, что у `accounts`
+            # (`ADR-049` п. 2): `limit` не может стать больше потолка одного обращения, `offset`
+            # никогда не бывает отрицательным.
             .limit(min(int(limit), ACCOUNTS_LIST_LIMIT))
+            .offset(max(0, int(offset)))
         )
         return tuple(self._session.execute(statement).scalars())
+
+    def invitations_total(self) -> int:
+        return int(
+            self._session.execute(
+                select(func.count()).select_from(Invitation).where(*_open_invitation_conditions())
+            ).scalar_one()
+        )
 
     def claim_invitation(self, *, invitation_id: UUID, now: datetime) -> bool:
         statement = (

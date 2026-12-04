@@ -57,7 +57,7 @@ from apps.web.security.sessions import (
     SESSION_EXPIRED_PATH,
     display_reason_codes,
 )
-from apps.web.store import USER_AGENT_MAX_LEN
+from apps.web.store import ACCOUNTS_LIST_LIMIT, USER_AGENT_MAX_LEN
 from packages.common.config import Settings
 from packages.identity.audit import AUDIT_ACTIONS
 from packages.identity.sessions import ABSOLUTE_TIMEOUT, IDLE_TIMEOUT
@@ -1112,3 +1112,186 @@ def test_границы_журнала_аудита_зафиксированы_�
         "audit_log",
     ):
         assert name in text, f"`ADR-048` не называет {name} — проба и документ разошлись"
+
+
+# ─── окно списка выпусков: окно вырезает слой, параметры разбираются один раз ──────────────────
+#     (срез `R7` задачи `T-111`, `ADR-049` п. 1 и поправка 1)
+
+
+def _calls_named(узел: ast.AST, имя: str) -> int:
+    """Сколько вызовов функции с именем `имя` встречается в поддереве."""
+    найдено = 0
+    for дочерний in ast.walk(узел):
+        if not isinstance(дочерний, ast.Call):
+            continue
+        func = дочерний.func
+        if (isinstance(func, ast.Name) and func.id == имя) or (
+            isinstance(func, ast.Attribute) and func.attr == имя
+        ):
+            найдено += 1
+    return найдено
+
+
+def test_окно_выпусков_вырезает_слой_а_предикат_открытости_один() -> None:
+    """`LIMIT`/`OFFSET` списка выпусков держит слой, а список и счётчик ходят по одному условию.
+
+    `ADR-049` п. 2 уже объяснял это для списка учётных записей: окно, вырезанное Python после
+    выборки, читает таблицу на каждый заход, а «сколько записей всего» и «какие показаны» начинают
+    относиться к разным наборам. Срез `R7` переносит то же решение на второй список раздела, и у
+    него появляется ровно тот же соблазн:
+
+    * **второй предикат.** Счётчику проще написать `Invitation.state == "pending"` заново, чем
+      позвать общий помощник. Тогда «показаны выпуски 1–20 из 137» становится утверждением о двух
+      наборах: строки считает один предикат, число — другой, и расхождение не видно ни на одной
+      фикстуре, потому что каждая страница самосогласованна;
+    * **окно без порядка и без потолка.** `offset` без полного порядка теряет строки на первой
+      половине и печатает их второй раз, а `limit` без потолка превращает «размер страницы» в
+      «сколько принёс клиент».
+
+    Порядок обязана замыкать уникальная колонка: пары (`created_at`, `id`) достаточно, и она была в
+    запросе до среза — проверка держит, чтобы листание не выросло поверх неустойчивого порядка.
+    """
+    слой = _read(_ROOT / "apps" / "web" / "store.py")
+    дерево = ast.parse(слой)
+    определения = [
+        узел
+        for узел in ast.walk(дерево)
+        if isinstance(узел, ast.FunctionDef | ast.AsyncFunctionDef)
+        and узел.name in {"pending_invitations", "invitations_total"}
+    ]
+    assert len(определения) == 4, (
+        "у слоя чтения выпусков ожидалось по определению на протокол и на реализацию для "
+        f"`pending_invitations` и `invitations_total`, найдено {len(определения)}"
+    )
+
+    for имя in ("pending_invitations", "invitations_total"):
+        тела = [узел for узел in определения if узел.name == имя]
+        assert any(_calls_named(узел, "_open_invitation_conditions") for узел in тела), (
+            f"`{имя}` не пользуется общим предикатом открытых выпусков: у списка и счётчика "
+            "появляется второе написанное условие (`ADR-049` поправка 1 п. 2)"
+        )
+        for узел in тела:
+            сам_предикат = any(
+                isinstance(сравнение, ast.Compare)
+                and isinstance(сравнение.left, ast.Attribute)
+                and сравнение.left.attr == "state"
+                and any(
+                    isinstance(значение, ast.Constant) and значение.value == "pending"
+                    for значение in сравнение.comparators
+                )
+                for сравнение in ast.walk(узел)
+            )
+            assert not сам_предикат, (
+                f"`{имя}` описывает открытость заново: предикат один — `_open_invitation_conditions` "
+                "(`ADR-049` поправка 1 п. 2)"
+            )
+
+    реализация = [
+        узел
+        for узел in определения
+        if узел.name == "pending_invitations" and _calls_named(узел, "execute")
+    ]
+    assert (
+        реализация
+    ), "реализация окна выпусков не найдена — проба читает только заглушку протокола"
+    окно = реализация[0]
+    for метод in ("order_by", "limit", "offset"):
+        assert _calls_named(окно, метод), f"окно выпусков не вырезает запросом `{метод}`"
+    порядок = [
+        узел
+        for узел in ast.walk(окно)
+        if isinstance(узел, ast.Call)
+        and isinstance(узел.func, ast.Attribute)
+        and узел.func.attr == "order_by"
+    ]
+    assert len(порядок) == 1, (
+        "у окна выпусков не одна точка порядка: два `order_by` означают, что страница зависит от "
+        "того, какой из них применён последним"
+    )
+    assert len(порядок[0].args) >= 2, (
+        "порядок окна выпусков не замкнут уникальной колонкой: без `id` строки с равной `created_at` "
+        "получают два порядка, и страницы теряют одних и печатают других (`ADR-049` п. 3)"
+    )
+    assert _calls_named(окно, "min"), (
+        "окно выпусков не ограничено потолком одного обращения слоя: `limit` обязан упираться в "
+        f"`ACCOUNTS_LIST_LIMIT` ({ACCOUNTS_LIST_LIMIT}), иначе листание снимает потолок чтения"
+    )
+
+
+def test_параметры_адреса_раздела_разбираются_один_раз_и_закрытым_набором() -> None:
+    """Три параметра `GET /admin/users` разбираются одним слоем и в обход не читаются.
+
+    Срез добавил разделу третий параметр — номер страницы списка выпусков. Соблазн прочитать его
+    напрямую появляется ровно в этот момент: `request.query_params` не различает одно значение и
+    два, и прямой доступ превращает повтор параметра в «взяли первое» или «взяли последнее» —
+    зависящее от порядка пар в строке запроса (`ADR-049` п. 5, поправка 1 п. 4).
+
+    Проверка держит три вещи: имена параметров замкнуты константой `QUERY_PARAMS`; разбор в
+    обработчике — один вызов `single_query_param`, идущий по этому перечню; и ни один из параметров
+    навигации не читается `request.query_params` в обход слоя. Параметр `note` под запретом не
+    числится намеренно: он не навигация, а код исхода предыдущей мутации, и объяснение по нему
+    выбирается закрытым словарём, а значение в разметку не уходит (`ADR-020` п. 6).
+    """
+    маршрут = _read(_ROOT / "apps" / "web" / "routes" / "admin_users.py")
+    дерево = ast.parse(маршрут)
+
+    объявление = [
+        узел
+        for узел in дерево.body
+        if isinstance(узел, ast.AnnAssign)
+        and isinstance(узел.target, ast.Name)
+        and узел.target.id == "QUERY_PARAMS"
+    ]
+    assert len(объявление) == 1, (
+        f"перечень параметров адреса раздела объявлен {len(объявление)} раз: имена обязаны быть "
+        "одной закрытой константой, иначе разбор и форма расходятся"
+    )
+    значение = объявление[0].value
+    assert isinstance(значение, ast.Tuple), "перечень параметров раздела — не кортеж констант"
+    имена = [узла.id for узла in значение.elts if isinstance(узла, ast.Name)]
+    assert имена == ["QUERY_STATE", "QUERY_PAGE", "QUERY_INVITATIONS_PAGE"], (
+        f"перечень параметров раздела изменился: {имена}. Новый параметр обязан быть разобран "
+        "общим слоем и назван в поправке к `ADR-049`"
+    )
+
+    разбор = [
+        узел
+        for узел in дерево.body
+        if isinstance(узел, ast.FunctionDef) and узел.name == "_query_values"
+    ]
+    assert len(разбор) == 1, "разбор параметров адреса раздела объявлен не один раз"
+    тело = разбор[0]
+    assert _calls_named(тело, "single_query_param") == 1, (
+        "разбор параметров раздела зовёт общий слой не один раз: второй вызов означает вторую "
+        "копию правила однократности (`ADR-049` п. 5)"
+    )
+    циклы = [
+        узел
+        for узел in ast.walk(тело)
+        if isinstance(узел, ast.For | ast.AsyncFor)
+        and isinstance(узел.iter, ast.Name)
+        and узел.iter.id == "QUERY_PARAMS"
+    ]
+    assert циклы, (
+        "разбор раздела не идёт по закрытому перечню `QUERY_PARAMS`: параметр, которого нет в "
+        "цикле, останется неразобранным молча"
+    )
+
+    for прямое in (
+        "query_params.get(QUERY_STATE",
+        "query_params.get(QUERY_PAGE",
+        "query_params.get(QUERY_INVITATIONS_PAGE",
+        'query_params.get("page"',
+        'query_params.get("state"',
+        'query_params.get("invitations_page"',
+    ):
+        assert прямое not in маршрут, (
+            f"параметр навигации читается мимо общего разбора ({прямое}): `request.query_params` "
+            "не различает повтор, и отказ по нему не печатается"
+        )
+
+    adr = _ROOT / "docs" / "adr" / "ADR-049-admin-users-list-navigation-and-state-filter.md"
+    assert adr.is_file(), f"документ решения не найден: {adr}"
+    документ = adr.read_text(encoding="utf-8")
+    for имя in ("invitations_page", "invitations_total", "REJECT_PAGE_FORM", "ACCOUNTS_PAGE_ROWS"):
+        assert имя in документ, f"`ADR-049` не называет {имя} — проба и документ разошлись"

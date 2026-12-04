@@ -291,16 +291,34 @@ class MemoryStore:
         awaiting = sum(1 for user in self._users.values() if user.state == ACCOUNT_STATE_AWAITING)
         return AccountTotals(matching=matching, awaiting=awaiting)
 
-    def pending_invitations(self, *, limit: int = ACCOUNTS_LIST_LIMIT) -> tuple[Invitation, ...]:
+    def pending_invitations(
+        self, *, limit: int = ACCOUNTS_LIST_LIMIT, offset: int = 0
+    ) -> tuple[Invitation, ...]:
         """Зеркало `SqlStore.pending_invitations`: только `pending`, срок не фильтруется.
 
         Просроченные выпуски остаются в списке и здесь — не потому, что память о сроке не знает,
         а потому что признак живости решает домен (`ensure_invitation_open`), и у слоя доступа
         не должно быть своего календаря.
+
+        Смещение и потолок зеркалятся побайтово, включая clamp потолка и неотрицательность
+        смещения (`ADR-049` поправка 1): иначе пробы «окно выпусков» и «листание не теряет строк»
+        проверяли бы семантику памяти, а не семантику слоя. Чего память не доказывает: что окно
+        вырезает база (`LIMIT`/`OFFSET` в запросе) и что порядок полный — это держит живая
+        половина `test_invitations_db.py`.
         """
-        return tuple(row for row in self._invitations if row.state == "pending")[
-            : min(int(limit), ACCOUNTS_LIST_LIMIT)
-        ]
+        rows = tuple(row for row in self._invitations if row.state == "pending")
+        start = max(0, int(offset))
+        return rows[start : start + min(int(limit), ACCOUNTS_LIST_LIMIT)]
+
+    def invitations_total(self) -> int:
+        """Зеркало `SqlStore.invitations_total`: тот же предикат, что у списка выше.
+
+        Число считается по тому же условию, а не из длины показанного окна: «показаны выпуски 1–20
+        из 137» на памяти обязано означать то же, что на базе (`ADR-049` п. 4, поправка 1 п. 2).
+        Чего память не доказывает: что счёт исполняет база (`count(*)` с `WHERE` в запросе) — это
+        держит живая половина `test_invitations_db.py`.
+        """
+        return sum(1 for row in self._invitations if row.state == "pending")
 
     def claim_invitation(self, *, invitation_id: UUID, now: datetime) -> bool:
         """Зеркало `SqlStore.claim_invitation`: тот же предикат перехода, что в guarded-`UPDATE`.
@@ -1155,3 +1173,97 @@ def journal_table(
         order.append(row_key)
         matrix[row_key] = dict(zip(headers[1:], cells, strict=True))
     return headers, order, matrix
+
+
+# ─── таблица открытых приглашений раздела администрирования (`TZ` §9.3 п. 6, срез `R7`) ────────
+
+#: Колонки, которые принадлежат **только** списку выпусков (§9.3 п. 6 «приглашения»: адресат, роль,
+#: срок, состояние ссылки). Разбор живёт здесь, потому что таблицу читают две половинки одного
+#: среза, а в разделе три таблицы: искать таблицу по подписи — значит краснеть на правке
+#: формулировки, а не на правке набора колонок. Общие токены разметки (`row.revoke_url`,
+#: «Роль», «Действие») различить таблицы не помогают: они есть и у очереди, и у списка записей.
+INVITATIONS_COLUMN_TARGET: Final = "Кому адресовано"
+INVITATIONS_COLUMN_EXPIRES: Final = "Срок действия"
+INVITATIONS_COLUMN_STATUS: Final = "Состояние ссылки"
+INVITATIONS_COLUMNS_P6: Final = (
+    INVITATIONS_COLUMN_TARGET,
+    INVITATIONS_COLUMN_EXPIRES,
+    INVITATIONS_COLUMN_STATUS,
+)
+
+_PAGE_NOTE_RE: Final = re.compile(r'<p class="page-note">([^<]*)</p>')
+
+
+def _table_start(html: str, columns: Sequence[str]) -> int:
+    """Позиция таблицы, у которой есть все колонки из `columns`.
+
+    Таблица выбирается набором колонок, а не порядком и не подписью: порядок блоков меняют правкой
+    разметки, а подпись — текст страницы, нигде не закреплённый константами. Отсутствие таблицы —
+    отдельный отказ: при непринятом фильтре раздела списки не печатаются вовсе (`ADR-049` п. 5).
+    """
+    starts = [match.start() for match in re.finditer(r"<table\b", html)]
+    found: list[int] = []
+    for index, start in enumerate(starts):
+        end = starts[index + 1] if index + 1 < len(starts) else len(html)
+        if set(columns) <= set(_HEADER_RE.findall(html[start:end])):
+            found.append(start)
+    assert len(found) == 1, (
+        f"таблица с колонками {list(columns)} найдена в {len(found)} экземплярах — проверка не "
+        "знает, чью строку читать (второй носитель этих колонок запрещён)"
+    )
+    return found[0]
+
+
+def invitations_table(
+    html: str,
+) -> tuple[list[str], list[str], dict[str, dict[str, str]]]:
+    """Таблица открытых выпусков: заголовки, порядок строк и клетки по адресату.
+
+    Порядок возвращается в том виде, в каком его напечатала таблица: проверка «страницы выпусков не
+    теряют и не повторяют строк» сравнивает последовательность, а не множество — иначе повторно
+    показанный выпуск прошёл бы зелёным. Повторная строка ловится и отдельно: один и тот же
+    адресат не может стоять в таблице дважды.
+
+    Длина строки сверяется с числом заголовков: потерянная или лишняя клетка — съехавшие колонки,
+    и виден этот дефект только при сверке длины (первая колонка — сам заголовок строки).
+    """
+    start = _table_start(html, INVITATIONS_COLUMNS_P6)
+    end = html.index("</table>", start)
+    table = html[start:end]
+    headers = _HEADER_RE.findall(table)
+    assert headers, "у таблицы выпусков нет строки заголовков"
+    body = table[table.index("<tbody>") :] if "<tbody>" in table else table
+    order: list[str] = []
+    cells_by_target: dict[str, dict[str, str]] = {}
+    for row in _ROW_RE.findall(body):
+        head = _ROW_HEAD_RE.search(row)
+        assert head is not None, f"строка таблицы выпусков без заголовка строки: {row[:120]}"
+        target = _TAG_RE.sub(" ", head.group(1)).strip()
+        assert target, f"заголовок строки выпусков пуст: {row[:120]}"
+        cells = _CELL_RE.findall(row[head.end() :])
+        assert len(cells) + 1 == len(headers), (
+            f"строка «{target}» содержит {len(cells)} клеток при {len(headers)} заголовках — "
+            "колонки таблицы съехали (первая колонка — сама строка заголовка)"
+        )
+        assert target not in cells_by_target, f"выпуск «{target}» показан в таблице дважды"
+        order.append(target)
+        cells_by_target[target] = dict(zip(headers[1:], cells, strict=True))
+    return headers, order, cells_by_target
+
+
+def page_note_of_table(html: str, columns: Sequence[str]) -> str:
+    """Строка `page-note` своей таблицы: ближайшая перед ней.
+
+    Раздел печатает две строки о границах наборов — у списка учётных записей и у списка выпусков —
+    на одном хуке `page-note`. Поэтому «на странице есть строка усечения» ничего не доказывает:
+    читают строку **своей** таблицы, иначе число выпусков сверялось бы с числом записей (два ответа
+    об одном наборе разошлись бы числами, а два ответа о разных наборах обязаны различаться).
+
+    В разметке строка печатается непосредственно перед таблицей, поэтому ближайшая перед ней и есть
+    своя. Пустая таблица — отдельный случай: при пустом наборе таблица не печатается, и такой
+    абзац читают содержимым страницы (`ADR-049` п. 7).
+    """
+    start = _table_start(html, columns)
+    notes: list[str] = _PAGE_NOTE_RE.findall(html[:start])
+    assert notes, f"перед выбранной таблицей нет строки о границах набора: {list(columns)}"
+    return notes[-1]

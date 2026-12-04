@@ -84,7 +84,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Annotated, Final
 from urllib.parse import urlencode
@@ -107,7 +107,6 @@ from apps.web.security.keys import request_key_ring
 from apps.web.security.sessions import Principal, StoreDep, invite_link, session_ip
 from apps.web.store import (
     ACCOUNT_STATE_AWAITING,
-    ACCOUNTS_LIST_LIMIT,
     ACCOUNTS_PAGE_ROWS,
     AccountTotals,
     Store,
@@ -647,8 +646,15 @@ def _invitation_row(record: Invitation, *, moment: datetime) -> InvitationRow:
 QUERY_STATE: Final = "state"
 QUERY_PAGE: Final = "page"
 
-#: Порядок разбора. Он же — порядок, в котором отказ перечисляет спорные параметры.
-QUERY_PARAMS: Final[tuple[str, ...]] = (QUERY_STATE, QUERY_PAGE)
+#: Номер страницы **списка открытых приглашений** (`ADR-049` поправка 1, срез `R7`). Отдельное имя,
+#: а не тот же `page`: параметр `page` держит окно списка учётных записей, и один параметр на два
+#: списка сделал бы переход по выпускам переходом по записям — администратор потеря бы фильтр и
+#: окно записей, нажимая «следующая страница» под другой таблицей.
+QUERY_INVITATIONS_PAGE: Final = "invitations_page"
+
+#: Порядок разбора. Он же — порядок, в котором отказ перечисляет спорные параметры, и порядок, в
+#: котором раздел называет спорный параметр при отказе.
+QUERY_PARAMS: Final[tuple[str, ...]] = (QUERY_STATE, QUERY_PAGE, QUERY_INVITATIONS_PAGE)
 
 #: Пустое значение фильтра: «состояние не выбрано», то есть все состояния, включая архивные.
 #: Пустое значение и отсутствие параметра совпадают намеренно (`apps/web/query_params.py`).
@@ -670,6 +676,18 @@ ACCOUNT_STATE_CHOICES: Final[tuple[tuple[str, str], ...]] = tuple(
 #: проверка диапазона успеет ответить.
 _PAGE_RE: Final = re.compile(r"[0-9]{1,9}")
 
+#: Общий хвост отказа «страницы с таким номером нет». Он один на оба окна раздела (`ADR-049` п. 5,
+#: поправка 1 п. 6): у списка записей и у списка выпусков разные существительное и число, а причина
+#: отказа одна — «подставить другой номер» или «показать пустую таблицу» значило бы соврать.
+#: Две написанные копии разошлись бы при первой правке, и администратор получил бы два объяснения
+#: одного правила (так и вышло до среза `R7`: в одном тексте было «вместо запрошенного», в другом
+#: — нет). Отклонённое значение и имя параметра печатает `refusal_text`, а не этот хвост; от отказа
+#: по форме номера его отличает `REJECT_PAGE_FORM` ниже.
+REJECT_PAGE_RANGE: Final = (
+    "Показ не выполнен: подставить вместо запрошенного другой номер значило бы показать набор, "
+    "которого администратор не просил, а показать пустую таблицу — означало бы соврать про пустоту."
+)
+
 #: Отказ фильтра по состоянию. Значение вне домена §4.1 отклоняется, а не игнорируется: пустой
 #: список по выдуманному состоянию неотличим от «таких записей нет», а это ровно тот вопрос, ради
 #: которого фильтр и ставят.
@@ -680,7 +698,9 @@ REJECT_STATE: Final = (
     "что показ по непринятому условию был бы показом по чужому условию."
 )
 
-#: Отказ по форме номера страницы.
+#: Отказ по форме номера страницы. Одна формулировка на оба номера (`ADR-049` поправка 1 п. 6):
+#: правило «натуральное число» у окна записей и у окна выпусков одно, и вторая копия текста разошлась
+#: бы при первой правке, оставив один список строгим, а второй — нет.
 REJECT_PAGE_FORM: Final = (
     "Номер страницы обязан быть натуральным числом (цифры, начиная с 1). Список не показан: "
     "подставить вместо неразобранного значения первую страницу означало бы показать набор, которого "
@@ -698,10 +718,12 @@ PAGE_LINK_LAST: Final = "Последняя страница"
 #: Подсказка под формой фильтра: границы, которые администратор обязан видеть до запроса.
 FILTER_HINT: Final = (
     f"Фильтр по состоянию и номер страницы относятся только к таблице «Учётные записи»: очередь "
-    f"одобрения и открытые выпуски печатаются без фильтра и без номера страницы. Размер страницы — "
-    f"{ACCOUNTS_PAGE_ROWS} записей, он один для списка и для очереди; при смене фильтра номер "
-    "сбрасывается на первую. Порядок — по времени создания, а при одинаковом времени — по `id` "
-    "(ранние записи сверху), поэтому одна запись не может попасть на две страницы."
+    f"одобрения печатается без фильтра. Открытые приглашения листаются своим номером страницы — "
+    f"`{QUERY_INVITATIONS_PAGE}` (переходы под таблицей выпусков). Размер страницы — "
+    f"{ACCOUNTS_PAGE_ROWS} строк, одно число на список записей, на очередь и на выпуски; при смене "
+    "фильтра номер списка сбрасывается на первый. Порядок — по времени создания, а при одинаковом "
+    "времени — по `id` (ранние строки сверху), поэтому одна строка не может попасть на две "
+    "страницы."
 )
 
 #: Почему при отказе фильтра не показаны **все** списки раздела, а не только тот, к которому
@@ -712,13 +734,23 @@ LISTS_HIDDEN_NOTE: Final = (
     "значило бы оставить страницу, где половина ответов относится к непринятому условию."
 )
 
-#: Границы, названные под списком (остаток среза, а не «сделано и не нужно»).
+#: Границы, названные под списком записей. Срез `R7` снял половину про выпуски: список открытых
+#: приглашений листается тем же механизмом (`ADR-049` поправка 1), и прежняя формулировка «листания
+#: не имеет» была бы неправдой. Осталась граница про мутацию: она возвращает к первой странице.
 LISTING_BOUNDARY_NOTE: Final = (
-    "Действие раздела возвращает к первой странице списка без фильтра: исход действия назван "
-    "заметкой вверху страницы, а сама запись находится фильтром по состоянию и переходами по "
-    f"страницам. Список открытых приглашений листания не имеет и показывает не больше "
-    f"{ACCOUNTS_LIST_LIMIT} выпусков — это названный остаток (`ADR-049` п. 7), а не «выпусков "
-    "столько, сколько есть»."
+    "Действие раздела возвращает к первой странице обоих списков и без фильтра: исход действия "
+    "назван заметкой вверху страницы, а сама запись находится фильтром по состоянию и переходами по "
+    f"страницам (размер окна — {ACCOUNTS_PAGE_ROWS} строк, он один для всех трёх списков раздела)."
+)
+
+#: Границы списка открытых выпусков (`ADR-049` поправка 1): что в набор входит, а что нет, и что
+#: листание не меняет. Строка обязана называть отличие пустоты от «выпусков нет вовсе»: список
+#: считает только открытые строки, принятые и отозванные в него не попадают (`ADR-020` п. 3).
+INVITATIONS_BOUNDARY_NOTE: Final = (
+    "Число и переходы относятся к открытым выпускам: принятые (по ссылке уже создали учётную "
+    "запись) и отозванные в этот список не попадают, поэтому число открытых выпусков — не число "
+    "всех когда-либо выпущенных. Просроченный выпуск остаётся открытым, пока его не отозвали, и "
+    "показывается состоянием «срок истёк»: срок решает домен, а не фильтр списка."
 )
 
 
@@ -732,6 +764,7 @@ class RequestedValues:
 
     state: str
     page: str
+    invitations_page: str
 
 
 @dataclass(frozen=True)
@@ -751,26 +784,64 @@ class AccountsListing:
     ничего не знает (`ADR-049` п. 4).
     """
 
-    rows: tuple[User, ...]
     totals: AccountTotals
     pages: int
     page: int
     state: str | None
+    rows: tuple[User, ...] = ()
+
+    @property
+    def offset(self) -> int:
+        """Смещение этого окна в полном порядке набора."""
+        return (self.page - 1) * ACCOUNTS_PAGE_ROWS
 
     @property
     def first_row(self) -> int:
         """Номер первой показанной строки в порядке списка (первый, если страница первая)."""
-        return (self.page - 1) * ACCOUNTS_PAGE_ROWS + 1
+        return self.offset + 1
 
     @property
     def last_row(self) -> int:
         """Номер последней показанной строки того же порядка."""
-        return (self.page - 1) * ACCOUNTS_PAGE_ROWS + len(self.rows)
+        return self.offset + len(self.rows)
+
+
+@dataclass(frozen=True)
+class InvitationsListing:
+    """Одна страница списка открытых выпусков и полное число открытых выпусков (`ADR-049` п. 1).
+
+    Та же форма, что у `AccountsListing`: `total` держится рядом намеренно, потому что «показаны
+    выпуски 1–20 из 137» — утверждение о непросмотренной части таблицы (`ADR-049` п. 4), а вывода
+    из `len(rows)` у него нет. Число одно, а не два, как у записей: у выпусков у раздела один
+    предикат (открытые), тогда как у записей их два (фильтр списка и очередь одобрения).
+    """
+
+    total: int
+    pages: int
+    page: int
+    rows: tuple[Invitation, ...] = ()
+
+    @property
+    def offset(self) -> int:
+        """Смещение этого окна в полном порядке набора."""
+        return (self.page - 1) * ACCOUNTS_PAGE_ROWS
+
+    @property
+    def first_row(self) -> int:
+        """Номер первой показанной строки в порядке выпуска."""
+        return self.offset + 1
+
+    @property
+    def last_row(self) -> int:
+        """Номер последней показанной строки того же порядка."""
+        return self.offset + len(self.rows)
 
 
 def _presented(raw: Mapping[str, str]) -> RequestedValues:
     """Значения фильтра теми же именами, что видит человек в адресе и в форме."""
-    return RequestedValues(state=raw[QUERY_STATE], page=raw[QUERY_PAGE])
+    return RequestedValues(
+        state=raw[QUERY_STATE], page=raw[QUERY_PAGE], invitations_page=raw[QUERY_INVITATIONS_PAGE]
+    )
 
 
 def _state_caption(state: str | None) -> str:
@@ -778,25 +849,31 @@ def _state_caption(state: str | None) -> str:
     return state_label(state) if state is not None else STATE_ANY_LABEL
 
 
-def _listing_url(*, state: str | None, page: int) -> str:
-    """Адрес той же страницы списка: фильтр и номер страницы переносятся целиком.
+def _section_url(*, state: str | None, page: int, invitations_page: int = 1) -> str:
+    """Адрес раздела с параметрами: фильтр, номер списка записей и номер списка выпусков.
 
-    Ссылка «перечитать» и переходы по страницам обязаны сохранять фильтр, иначе переход «вперёд»
-    молча менял бы набор строк. Пустой набор параметров даёт чистый адрес раздела: номер первой
-    страницы в адресе не нужен, а «листать назад» из первой страницы некуда.
+    Один построитель на обе навигации (`ADR-049` поправка 1): переход по выпускам обязан нести
+    фильтр и окно записей, а переход по записям — окно выпусков. Иначе, нажав «следующая
+    страница» под одной таблицей, администратор молча менял бы набор под другой — тот же дефект,
+    против которого переходы сохраняют фильтр (`ADR-049` п. 2).
+
+    Пустой набор параметров даёт чистый адрес раздела: первые страницы обоих списков есть значения
+    по умолчанию, а «листать назад» из первой страницы некуда.
     """
     params: list[tuple[str, str]] = []
     if state is not None:
         params.append((QUERY_STATE, state))
     if page > 1:
         params.append((QUERY_PAGE, str(page)))
+    if invitations_page > 1:
+        params.append((QUERY_INVITATIONS_PAGE, str(invitations_page)))
     if not params:
         return ADMIN_USERS_PATH
     return f"{ADMIN_USERS_PATH}?{urlencode(params)}"
 
 
-def _page_links(listing: AccountsListing) -> tuple[tuple[str, str], ...]:
-    """Переходы, применимые к этой странице. Неприменимые не печатаются вовсе.
+def _page_links(listing: AccountsListing, invitations_page: int) -> tuple[tuple[str, str], ...]:
+    """Переходы списка записей, применимые к этой странице. Неприменимые не печатаются вовсе.
 
     «Первая» и «Предыдущая» из первой страницы, «Следующая» и «Последняя» из последней — ссылки в
     никуда: адрес под них существует, но отвечает `400` тем самым «страницы такой нет». Набор
@@ -805,11 +882,69 @@ def _page_links(listing: AccountsListing) -> tuple[tuple[str, str], ...]:
     state = listing.state
     links: list[tuple[str, str]] = []
     if listing.page > 1:
-        links.append((PAGE_LINK_FIRST, _listing_url(state=state, page=1)))
-        links.append((PAGE_LINK_PREV, _listing_url(state=state, page=listing.page - 1)))
+        links.append(
+            (PAGE_LINK_FIRST, _section_url(state=state, page=1, invitations_page=invitations_page))
+        )
+        links.append(
+            (
+                PAGE_LINK_PREV,
+                _section_url(state=state, page=listing.page - 1, invitations_page=invitations_page),
+            )
+        )
     if listing.page < listing.pages:
-        links.append((PAGE_LINK_NEXT, _listing_url(state=state, page=listing.page + 1)))
-        links.append((PAGE_LINK_LAST, _listing_url(state=state, page=listing.pages)))
+        links.append(
+            (
+                PAGE_LINK_NEXT,
+                _section_url(state=state, page=listing.page + 1, invitations_page=invitations_page),
+            )
+        )
+        links.append(
+            (
+                PAGE_LINK_LAST,
+                _section_url(state=state, page=listing.pages, invitations_page=invitations_page),
+            )
+        )
+    return tuple(links)
+
+
+def _invitations_page_links(
+    listing: InvitationsListing, accounts: AccountsListing
+) -> tuple[tuple[str, str], ...]:
+    """Переходы списка выпусков (`ADR-049` поправка 1): те же четыре подписи, окно выпусков своё.
+
+    Подписи держат те же константы `PAGE_LINK_*`, что и навигация списка записей: второй набор
+    подписей «перелистнуть выпуски» разошёлся бы с первым при первой правке формулировки, а
+    контракт сверяет их значения с `ADR-049`. Фильтр и окно записей переносятся целиком — переход
+    по выпускам не имеет права сбрасывать читателя в полный список учётных записей.
+    """
+    links: list[tuple[str, str]] = []
+    state, page = accounts.state, accounts.page
+    if listing.page > 1:
+        links.append(
+            (
+                PAGE_LINK_FIRST,
+                _section_url(state=state, page=page, invitations_page=1),
+            )
+        )
+        links.append(
+            (
+                PAGE_LINK_PREV,
+                _section_url(state=state, page=page, invitations_page=listing.page - 1),
+            )
+        )
+    if listing.page < listing.pages:
+        links.append(
+            (
+                PAGE_LINK_NEXT,
+                _section_url(state=state, page=page, invitations_page=listing.page + 1),
+            )
+        )
+        links.append(
+            (
+                PAGE_LINK_LAST,
+                _section_url(state=state, page=page, invitations_page=listing.pages),
+            )
+        )
     return tuple(links)
 
 
@@ -883,13 +1018,61 @@ def _queue_note(totals: AccountTotals, shown: int) -> str:
     )
 
 
-def _accounts_filter_of(request: Request) -> tuple[AccountsFilter | None, RequestedValues, str]:
-    """Разобрать параметры адреса. Причина непустая — фильтр не принят, к базе идти нельзя.
+def _invitations_note(listing: InvitationsListing) -> str:
+    """Сколько открытых выпусков, какие из них показаны и сколько страниц всего.
 
-    Порядок проверки фиксирован: сначала однократность параметров (её нельзя увидеть через
-    `request.query_params`), потом состояние (закрытый реестр), потом форма номера страницы.
-    Диапазон номера проверяется позже — после единственного агрегатного обращения: «сколько
-    страниц» знает только база, и ни одно из чисел страница не вправе выдумывать.
+    Тот же класс дефекта, что у молчаливого потолка `ACCOUNTS_LIST_LIMIT` у списка записей
+    (`ADR-049` п. 1): раздел печатал до `ACCOUNTS_LIST_LIMIT` выпусков и о потолке молчал, поэтому
+    страница из 20 выпусков была неотличима от полного набора. Строка обязана называть полное
+    число из агрегата базы, а не из числа показанных строк.
+    """
+    if listing.total == 0:
+        return (
+            "Открытых выпусков: 0. Число страниц: 1. Показывать нечего — открытых ссылок нет, а "
+            "принятые и отозванные выпуски в этот список не входят."
+        )
+    return (
+        f"Показаны выпуски с {listing.first_row} по {listing.last_row}. Открытых выпусков: "
+        f"{listing.total}. Страница {listing.page} из {listing.pages}; размер страницы — "
+        f"{ACCOUNTS_PAGE_ROWS}."
+    )
+
+
+def _invitations_rest_note(listing: InvitationsListing) -> str:
+    """Что не показано из выпусков на этой странице и как это посмотреть.
+
+    Два направления, а не одно: и после показанного окна, и до него. На второй странице строка
+    «не показано выпусков: 0» была бы неправдой о наборе — пройденные строки тоже не показаны
+    (`ADR-049` п. 7, поправка 1 п. 3).
+    """
+    после = listing.total - listing.last_row
+    до = listing.first_row - 1
+    части: list[str] = []
+    if после > 0:
+        части.append(
+            f"Не показано выпусков: {после}. Они на страницах с {listing.page + 1} по "
+            f"{listing.pages}; переходы под таблицей."
+        )
+    if до > 0:
+        части.append(
+            f"До показанного окна: {до} выпусков — они на страницах с 1 по {listing.page - 1}; "
+            "переходы под таблицей."
+        )
+    if not части:
+        части.append(
+            f"На этой странице показаны все открытые выпуски: {listing.total} — других страниц нет."
+        )
+    return " ".join(части)
+
+
+def _query_values(request: Request) -> tuple[RequestedValues, str]:
+    """Один разбор параметров адреса раздела: значения и причина отказа (пустая — «разобрано»).
+
+    Правила разбора — общий слой `apps/web/query_params.py`, и он один на весь раздел (`ADR-049`
+    п. 5): однократности параметра `request.query_params` не различает, а второй разбор в модуле
+    маршрутов обычно забывает отказ. Здесь проверяется только однократность: допустимость значения
+    решают `_accounts_filter_of` и `_invitations_page_of`. Отказ фиксируется на первом спорном
+    параметре и печатает его значения эхом.
     """
     raw: dict[str, str] = dict.fromkeys(QUERY_PARAMS, "")
     for name in QUERY_PARAMS:
@@ -898,64 +1081,131 @@ def _accounts_filter_of(request: Request) -> tuple[AccountsFilter | None, Reques
         # параметра: отказ обязан показать то, что администратор действительно ввёл.
         raw[name] = value
         if reason:
-            return None, _presented(raw), refusal_text(reason, ((name, value),))
-    presented = _presented(raw)
+            return _presented(raw), refusal_text(reason, ((name, value),))
+    return _presented(raw), ""
 
-    state = raw[QUERY_STATE] or None
+
+def _accounts_filter_of(values: RequestedValues) -> tuple[AccountsFilter | None, str]:
+    """Проверить значения списка записей: состояние из реестра и форма номера страницы.
+
+    Причина непустая — фильтр не принят, к базе идти нельзя. Порядок проверки фиксирован: закрытый
+    реестр состояний (§4.1), потом форма номера страницы. Диапазон номера проверяется позже,
+    после агрегата: «сколько страниц» знает только счётчик (`ADR-049` п. 5).
+
+    Значение состояния вне реестра отклоняется, а не игнорируется: пустой список по выдуманному
+    состоянию неотличим от «таких записей нет», а это ровно тот вопрос, ради которого фильтр и
+    ставят.
+    """
+    state = values.state or None
     if state is not None and state not in USER_STATES:
-        return None, presented, refusal_text(REJECT_STATE, ((QUERY_STATE, raw[QUERY_STATE]),))
+        return None, refusal_text(REJECT_STATE, ((QUERY_STATE, values.state),))
 
     page = 1
-    raw_page = raw[QUERY_PAGE]
-    if raw_page:
-        if _PAGE_RE.fullmatch(raw_page) is None:
-            return None, presented, refusal_text(REJECT_PAGE_FORM, ((QUERY_PAGE, raw_page),))
-        page = int(raw_page)
+    if values.page:
+        if _PAGE_RE.fullmatch(values.page) is None:
+            return None, refusal_text(REJECT_PAGE_FORM, ((QUERY_PAGE, values.page),))
+        page = int(values.page)
         if page < 1:
-            return None, presented, refusal_text(REJECT_PAGE_FORM, ((QUERY_PAGE, raw_page),))
-    return AccountsFilter(state=state, page=page), presented, ""
+            return None, refusal_text(REJECT_PAGE_FORM, ((QUERY_PAGE, values.page),))
+    return AccountsFilter(state=state, page=page), ""
+
+
+def _invitations_page_of(values: RequestedValues) -> tuple[int | None, str]:
+    """Проверить форму номера страницы списка выпусков (`ADR-049` поправка 1, п. 4).
+
+    То же правило и тот же текст отказа, что у номера списка записей: `REJECT_PAGE_FORM` один, а
+    вторая формулировка сделала бы один список строгим, а другой — нет. Диапазон проверяется после
+    агрегата `invitations_total`: «сколько страниц выпусков» знает только счётчик.
+    """
+    raw_page = values.invitations_page
+    if not raw_page:
+        return 1, ""
+    if _PAGE_RE.fullmatch(raw_page) is None:
+        return None, refusal_text(REJECT_PAGE_FORM, ((QUERY_INVITATIONS_PAGE, raw_page),))
+    page = int(raw_page)
+    if page < 1:
+        return None, refusal_text(REJECT_PAGE_FORM, ((QUERY_INVITATIONS_PAGE, raw_page),))
+    return page, ""
+
+
+@dataclass(frozen=True)
+class SectionCounts:
+    """Два агрегата раздела, прочитанные до всякого выбора строк (`ADR-049` п. 5, поправка 1 п. 2).
+
+    Порядок не случайный: счётчики отвечают за «сколько страниц» у обоих списков, поэтому отказ по
+    диапазону любого из них происходит **до** обращений за строками. Обратный порядок (сначала
+    строки) заставил бы прочитать набор, который страница затем отказывается показать.
+
+    Больше двух счётных обращений у раздела нет: `accounts_totals` отвечает и за фильтр списка, и
+    за очередь одобрения (`ADR-049` п. 4), а `invitations_total` — единственное новое обращение
+    этого среза, без него «показаны выпуски 1–20 из 137» было бы догадкой разметки.
+    """
+
+    accounts: AccountTotals
+    invitations: int
+
+
+def _states_of(state: str | None) -> tuple[str, ...] | None:
+    """Фильтр состояния одним значением: `None` — все состояния, включая архивные.
+
+    Один перевод «значение фильтра → предикат слоя» на список и на счётчик: разные записи дали бы
+    «показано N из M» утверждением о другом наборе (`ADR-049` п. 4).
+    """
+    return (state,) if state is not None else None
+
+
+def _section_counts(store: Store, accounts_filter: AccountsFilter) -> SectionCounts:
+    """Единственные счётные обращения раздела: предикаты читает слой, а не разметка."""
+    return SectionCounts(
+        accounts=store.accounts_totals(states=_states_of(accounts_filter.state)),
+        invitations=store.invitations_total(),
+    )
 
 
 def _accounts_listing(
-    request: Request, store: Store
-) -> tuple[AccountsListing | None, RequestedValues, str]:
-    """Один проход чтения списка: сначала счётчик, затем страница.
+    counts: SectionCounts, accounts_filter: AccountsFilter, presented: RequestedValues
+) -> tuple[AccountsListing | None, str]:
+    """Границы окна списка записей по уже прочитанному счётчику; строки — следующим шагом.
 
-    Порядок не случайный. Агрегат идёт первым, потому что он отвечает и за «сколько страниц», и за
-    честную строку «показано N из M»: при номере страницы вне диапазона отказ происходит **до**
-    обращений за строками, а после единственного счётчика. Обратный порядок (сначала строки)
-    заставил бы страницу прочитать набор, который она затем отказывается показать.
-
-    Непустой отказ означает «ничего не показано»: число обращений к базе при отказе формата — ноль,
-    при отказе диапазона — один агрегат (`ADR-049` п. 5).
+    Окно возвращается без `rows`: строки выбираются только после того, как диапазоны **обоих**
+    списков приняты (`ADR-049` п. 5). Непустой отказ означает «ничего не показано»: при отказе
+    формата обращений к базе ноль, при отказе диапазона — только счётчики.
     """
-    listing_filter, presented, refusal = _accounts_filter_of(request)
-    if listing_filter is None:
-        return None, presented, refusal
-
-    state = listing_filter.state
-    states = (state,) if state is not None else None
-    totals = store.accounts_totals(states=states)
+    totals = counts.accounts
     pages = max(1, (totals.matching + ACCOUNTS_PAGE_ROWS - 1) // ACCOUNTS_PAGE_ROWS)
-    if listing_filter.page > pages:
+    if accounts_filter.page > pages:
         reason = (
             f"Записей под текущий фильтр: {totals.matching}. Число страниц: {pages} (размер "
-            f"страницы — {ACCOUNTS_PAGE_ROWS}). Номер страницы в адресе — {listing_filter.page}: "
-            "списка с таким номером нет. Показ не выполнен: подставить вместо запрошенного другой "
-            "номер значило бы показать набор, которого администратор не просил, а показать пустую "
-            "таблицу — означало бы соврать про пустоту."
+            f"страницы — {ACCOUNTS_PAGE_ROWS}). Номер страницы в адресе — {accounts_filter.page}: "
+            f"списка с таким номером нет. {REJECT_PAGE_RANGE}"
         )
-        return None, presented, refusal_text(reason, ((QUERY_PAGE, presented.page),))
+        return None, refusal_text(reason, ((QUERY_PAGE, presented.page),))
+    return (
+        AccountsListing(
+            totals=totals, pages=pages, page=accounts_filter.page, state=accounts_filter.state
+        ),
+        "",
+    )
 
-    rows = store.accounts(
-        states=states,
-        limit=ACCOUNTS_PAGE_ROWS,
-        offset=(listing_filter.page - 1) * ACCOUNTS_PAGE_ROWS,
-    )
-    listing = AccountsListing(
-        rows=rows, totals=totals, pages=pages, page=listing_filter.page, state=state
-    )
-    return listing, presented, ""
+
+def _invitations_listing(
+    counts: SectionCounts, page: int, presented: RequestedValues
+) -> tuple[InvitationsListing | None, str]:
+    """Границы окна списка выпусков по счётчику `invitations_total` (`ADR-049` поправка 1).
+
+    Отказ называет и полное число выпусков, и число страниц, и отклонённый номер: «подставить
+    другой номер» или «показать пустую таблицу» значило бы соврать. Строки выбираются только после
+    того, как диапазоны обоих списков приняты.
+    """
+    pages = max(1, (counts.invitations + ACCOUNTS_PAGE_ROWS - 1) // ACCOUNTS_PAGE_ROWS)
+    if page > pages:
+        reason = (
+            f"Открытых выпусков: {counts.invitations}. Число страниц: {pages} (размер страницы — "
+            f"{ACCOUNTS_PAGE_ROWS}). Номер страницы в адресе — {page}: списка выпусков с таким "
+            f"номером нет. {REJECT_PAGE_RANGE}"
+        )
+        return None, refusal_text(reason, ((QUERY_INVITATIONS_PAGE, presented.invitations_page),))
+    return InvitationsListing(total=counts.invitations, pages=pages, page=page), ""
 
 
 def _note_text(request: Request) -> str:
@@ -983,13 +1233,50 @@ def _render_section(
     показать те же списки с той же формой, иначе «не приняли значение» выглядело бы как потеря
     раздела.
 
-    Отказ фильтра списка — тот же ответ, но **без списков вовсе** (`ADR-049` п. 5): набор строк по
+    Отказ фильтра — тот же ответ, но **без списков вовсе** (`ADR-049` п. 5): набор строк по
     непринятому условию был бы неправдой, а ноль обращений к базе держит проверку «отказ дешёвый и
     ничего не читает». Форма фильтра при этом печатается всегда и с введёнными значениями: иначе
     «фильтр не принят» означало бы ещё и «ваши значения потерялись».
+
+    Порядок этого среза (`ADR-049` поправка 1 п. 2): сначала однократность и форма всех параметров
+    (ноль обращений), затем **оба** счётчика и проверки диапазонов обоих номеров, и только потом
+    выбор строк. Так отказ по любому из номеров не оставляет разделу соблазна показать половину
+    набора: прочитаны счётчики, но не прочитана ни одна строка.
     """
-    listing, presented, refusal = _accounts_listing(request, store)
-    refused = listing is None
+    values, refusal = _query_values(request)
+    accounts_filter: AccountsFilter | None = None
+    invitations_page = 1
+    if not refusal:
+        accounts_filter, refusal = _accounts_filter_of(values)
+    if not refusal:
+        requested_page, invitations_refusal = _invitations_page_of(values)
+        if requested_page is not None:
+            invitations_page = requested_page
+        refusal = invitations_refusal
+
+    accounts: AccountsListing | None = None
+    invitations: InvitationsListing | None = None
+    if not refusal and accounts_filter is not None:
+        counts = _section_counts(store, accounts_filter)
+        accounts, accounts_refusal = _accounts_listing(counts, accounts_filter, values)
+        invitations, invitations_refusal = _invitations_listing(counts, invitations_page, values)
+        if accounts is not None and invitations is not None:
+            accounts = replace(
+                accounts,
+                rows=store.accounts(
+                    states=_states_of(accounts.state),
+                    limit=ACCOUNTS_PAGE_ROWS,
+                    offset=accounts.offset,
+                ),
+            )
+            invitations = replace(
+                invitations,
+                rows=store.pending_invitations(limit=ACCOUNTS_PAGE_ROWS, offset=invitations.offset),
+            )
+        elif not refusal:
+            refusal = accounts_refusal or invitations_refusal
+    refused = bool(refusal) or accounts is None or invitations is None
+    presented = values
     status = 400 if (refused and status_code == 200) else status_code
     context: dict[str, object] = {
         "page_title": "Пользователи и приглашения",
@@ -1007,9 +1294,10 @@ def _render_section(
         "state_any_label": STATE_ANY_LABEL,
         "state_value": presented.state,
         "filter_hint": FILTER_HINT,
-        "listing_url": _listing_url(
-            state=listing.state if listing is not None else None,
-            page=listing.page if listing is not None else 1,
+        "listing_url": _section_url(
+            state=accounts.state if accounts is not None else None,
+            page=accounts.page if accounts is not None else 1,
+            invitations_page=invitations.page if invitations is not None else 1,
         ),
         "role_choices": ISSUE_ROLE_CHOICES,
         "issue_url": ADMIN_INVITATIONS_PATH,
@@ -1020,27 +1308,24 @@ def _render_section(
         "self_label": "это ваша учётная запись",
         "no_data_label": NO_DATA_LABEL,
     }
-    if listing is not None:
+    if accounts is not None and invitations is not None:
         # Очередь читается тем же размером страницы, что и список: у раздела один размер набора,
-        # и «показано 20» означает одно и то же число в обеих строках (`ADR-049` п. 4). Прежний
-        # потолок `ACCOUNTS_LIST_LIMIT` дал бы два разных потолка на одной странице.
+        # и «показано 20» означает одно и то же число во всех таблицах (`ADR-049` п. 4, поправка 1
+        # п. 1). Прежний потолок `ACCOUNTS_LIST_LIMIT` дал бы на странице два разных потолка.
         queue_accounts = tuple(
             store.accounts(states=(ACCOUNT_STATE_AWAITING,), limit=ACCOUNTS_PAGE_ROWS)
         )
-        issued_invitations = tuple(store.pending_invitations(limit=ACCOUNTS_LIST_LIMIT))
         # Одно массовое чтение на обе таблицы (§9.3 п. 6, срез `R4`): раздел платит двумя запросами
         # независимо от числа строк — основание и числа в `ADR-047` п. 4 и `ADR-049` п. 4.
-        extras = _account_extras(store, _shown_accounts(queue_accounts, listing.rows), moment)
+        extras = _account_extras(store, _shown_accounts(queue_accounts, accounts.rows), moment)
         context |= {
             "queue": [
                 _account_row(principal, account, extras[account.id]) for account in queue_accounts
             ],
             "accounts": [
-                _account_row(principal, account, extras[account.id]) for account in listing.rows
+                _account_row(principal, account, extras[account.id]) for account in accounts.rows
             ],
-            "invitations": [
-                _invitation_row(record, moment=moment) for record in issued_invitations
-            ],
+            "invitations": [_invitation_row(record, moment=moment) for record in invitations.rows],
             "empty_queue_note": EMPTY_QUEUE_NOTE,
             "empty_accounts_note": EMPTY_ACCOUNTS_NOTE,
             "empty_invitations_note": EMPTY_INVITATIONS_NOTE,
@@ -1049,11 +1334,15 @@ def _render_section(
             "last_login_note": LAST_LOGIN_COLUMN_NOTE,
             "mfa_note": MFA_COLUMN_NOTE,
             "telegram_note": TELEGRAM_NO_DATA_NOTE,
-            "listing_note": _listing_note(listing),
-            "listing_rest_note": _listing_rest_note(listing),
+            "listing_note": _listing_note(accounts),
+            "listing_rest_note": _listing_rest_note(accounts),
             "listing_boundary_note": LISTING_BOUNDARY_NOTE,
-            "page_links": _page_links(listing),
-            "queue_note": _queue_note(listing.totals, len(queue_accounts)),
+            "page_links": _page_links(accounts, invitations.page),
+            "queue_note": _queue_note(accounts.totals, len(queue_accounts)),
+            "invitations_listing_note": _invitations_note(invitations),
+            "invitations_rest_note": _invitations_rest_note(invitations),
+            "invitations_boundary_note": INVITATIONS_BOUNDARY_NOTE,
+            "invitations_page_links": _invitations_page_links(invitations, accounts),
         }
     response: HTMLResponse = request.app.state.templates.TemplateResponse(
         request, "admin_users.html", context | csrf_context(principal), status_code=status
