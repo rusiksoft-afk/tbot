@@ -24,6 +24,16 @@
 * **просмотр ничего не производит**: страница и выгрузка не исполняют ни одного `INSERT` или
   `UPDATE` в `audit_log`, а число строк журнала не меняется. Раздел лежит на носителе, который по
   `ADR-017` append-only, и событие о собственном просмотре сделало бы журнал самопорождающим.
+* **агрегат «последнего входа» считает максимум база, а не Python** (срез `R8` задачи `T-111`,
+  `ADR-050`): в тексте запроса, который слой реально отправил в базу, стоят `max(` и `GROUP BY`, имя
+  события уходит связываемым значением в `WHERE`, а обращений к `audit_log` ровно одно — независимо
+  от числа строк входа у записи и от числа записей в перечне. Без этой пробы «один агрегат на
+  страницу» оставалось бы утверждением оффлайновой памяти, где тот же код проходит фильтром по
+  списку;
+* **строка «Последний вход» на `/profile` печатает момент, вернувшийся из настоящей колонки
+  `timestamptz`**: клетка сверяется с независимой подписью дня и часов, а не с тем объектом
+  `datetime`, который тест клал в журнал. Перехода через серверное время память не показывает
+  вовсе.
 
 Хронологию журнала задаёт `id` (§4.1), поэтому порядок перечня проверяется по номерам строк, а
 моменты ветки среза фиксированы (`_AT`): проверки не зависят от часов прогона job'а и не
@@ -40,9 +50,10 @@ from __future__ import annotations
 import os
 import re
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
@@ -63,14 +74,26 @@ from apps.web.routes.admin_security import (
     QUERY_FROM,
     QUERY_TO,
 )
-from apps.web.security.sessions import SESSION_COOKIE_NAME
+from apps.web.security.sessions import PROFILE_PATH, SESSION_COOKIE_NAME
 from packages.common.config import Settings
 from packages.common.db import sqlalchemy_url
-from packages.identity.audit import build_audit_entry, make_record
+from packages.identity.audit import (
+    AUDIT_ACTIONS,
+    build_audit_entry,
+    make_record,
+)
 from packages.identity.users import new_user
-from packages.storage.audit_store import read_audit_journal_page
+from packages.storage.audit_store import (
+    LAST_LOGIN_ACTION,
+    read_audit_journal_page,
+    read_last_login_moments,
+)
 from packages.storage.models import AuditLogEntry, User, UserSession
-from tests.integration.web_support import TEST_PASSWORD, session_cookie
+from tests.integration.web_support import (
+    TEST_PASSWORD,
+    profile_last_login_cell,
+    session_cookie,
+)
 
 # Читается до аутофикстуры `clean_tbot_env` (она убирает TBOT_* внутри теста): на уровне модуля
 # решается, идти ли в группу целиком или пропустить её.
@@ -626,3 +649,282 @@ def test_слой_читает_те_же_строки_что_и_страница
     assert str(ids[1]) in str([row.id for row in rows]), "строк ветки нет в наборе слоя"
     for row in rows:
         assert row.ip is None or isinstance(row.ip, str), "адрес не приведён к текстовому значению"
+
+
+# ─── агрегат «последнего входа» (§9.3 пп. 4 и 6, срез `R8` задачи `T-111`, `ADR-050`) ──────────
+
+
+def _слушатель(engine: Engine) -> tuple[list[str], list[str], Callable[[], None]]:
+    """Пара списков «текст запроса» и «значения параметров» за слушателем `Engine` + снятие.
+
+    Значения нужны отдельно: SQLAlchemy подставляет `action` связываемым значением, поэтому «фильтр
+    по действию стоит в `WHERE`, а не нарезан после выборки» одним текстом запроса не проверить.
+    Снятие слушателя отдаётся вызывающему слою: незакрытый слушатель собирал бы запросы следующего
+    теста, а `db` сидит на одном движке модуля.
+    """
+    запросы: list[str] = []
+    значения: list[str] = []
+
+    def _collect(
+        _conn: object,
+        _cursor: object,
+        statement: str,
+        parameters: object,
+        _context: object,
+        _many: object,
+    ) -> None:
+        запросы.append(statement)
+        значения.append(repr(parameters))
+
+    event.listen(engine, "before_cursor_execute", _collect)
+    return запросы, значения, lambda: event.remove(engine, "before_cursor_execute", _collect)
+
+
+def _учётка_среза(session: Session, суффикс: str) -> UUID:
+    """Учётка пробы с уникальным логином ветки среза.
+
+    Суффикс плюс случайная часть: `users.login` уникален, а повторный прогон job'а идёт по той же
+    базе. Аутофикстура `db` закроет такие учётки состоянием `archived` по префиксу `_LOGIN_PREFIX`:
+    удаление невозможно из-за `audit_log.actor` с `ON DELETE RESTRICT` — «действие было, а субъекта
+    нет» (`ADR-017`).
+    """
+    account = new_user(
+        login=f"{_LOGIN_PREFIX}r8-{суффикс}-{uuid.uuid4().hex[:8]}",
+        password=TEST_PASSWORD,
+        role="admin",
+        state="active",
+    )
+    session.add(account)
+    session.commit()
+    return account.id
+
+
+def _журнал_входа(
+    session: Session,
+    *,
+    actor: UUID,
+    метка: str,
+    действие: str,
+    момент: datetime,
+) -> None:
+    """Одна строка журнала этого актора с фиксированным моментом — общим для файла `_branch`.
+
+    `_branch` привязывает строку к хэшу хвоста, поэтому ветка законна для разбора цепочки: находкой
+    она становится только после правки (`_tamper`), а не из-за того, что её вставил тест. Моменты
+    фиксированы (`_AT` плюс сдвиг), уборка идёт по маркеру `_MARKER_PREFIX` в `entity_id`, и каждая
+    ветка получает собственный маркер.
+    """
+    _branch(
+        session,
+        marker=f"{_MARKER_PREFIX}r8-{метка}",
+        actions=(действие,),
+        actor=actor,
+        at=момент,
+    )
+
+
+def test_агрегат_последнего_входа_считает_максимум_база_а_не_python(
+    db: Session, engine: Engine
+) -> None:
+    """`max(at)` и `GROUP BY` уходят в SQL, а не выбираются из перечня строк в Python.
+
+    Колонка раздела (§9.3 п. 6) и строка страницы профиля (§9.3 п. 4) читают журнал одним агрегатом
+    (`ADR-050`). Оффлайновая половинка проверяет поведение на `MemoryStore`, и там тот же код
+    проходит фильтром по списку: «один агрегат на страницу» без этой пробы — слово, а не замер.
+    Здесь проверяется текст запроса, который слой реально отправил в базу.
+
+    Строки входа вставлены не по возрастанию момента, и самая свежая — первой: выбор «первой
+    попавшейся» или «последней вставленной» дал бы другой момент, а база обязана брать значение
+    колонки `at`. Значения параметров сверяются отдельно: `action` подставляется связываемым
+    значением, и без них «условие в `WHERE`» не отличить от нарезки после выборки.
+    """
+    actor = _учётка_среза(db, "max")
+    самый_свежий = _AT + timedelta(hours=3)
+    for номер, момент in enumerate((самый_свежий, _AT + timedelta(hours=1), _AT)):
+        _журнал_входа(
+            db,
+            actor=actor,
+            метка=f"max-{номер}",
+            действие=LAST_LOGIN_ACTION,
+            момент=момент,
+        )
+
+    запросы, значения, снять = _слушатель(engine)
+    try:
+        запросы.clear()
+        значения.clear()
+        моменты = read_last_login_moments(db, user_ids=(actor,))
+    finally:
+        снять()
+
+    assert моменты == {actor: самый_свежий}, (
+        f"агрегат назвал {моменты.get(actor)}, а самый свежий вход — {самый_свежий}: максимум"
+        " выбран по порядку вставки, а не по значению колонки `at`"
+    )
+
+    чтения = [stmt for stmt in запросы if "FROM audit_log" in stmt]
+    assert len(чтения) == 1, f"обращений к журналу {len(чтения)} вместо одного"
+    запрос = чтения[0]
+    assert "max(" in запрос.lower(), f"агрегата счёта нет, база выбирает строки: {запрос}"
+    assert "group by" in запрос.lower(), f"группировки по актору нет: {запрос}"
+    assert "where" in запрос.lower(), f"условие не в `WHERE`, а после выборки: {запрос}"
+    assert any(
+        "session.login" in param for param in значения
+    ), f"имя события не ушло связываемым значением в `WHERE`: {запрос}"
+    assert "hash" not in запрос.lower(), f"агрегат читает материал цепочки: {запрос}"
+
+
+def test_агрегат_не_зависит_от_числа_входов_и_не_читает_лишних_строк(
+    db: Session, engine: Engine
+) -> None:
+    """Одно обращение на перечень: его не меняет ни число входов записи, ни число записей.
+
+    Основание переноса значения на журнал — стоимость: раздел печатает до `ACCOUNTS_LIST_LIMIT`
+    записей, и по одному обращению к журналу на строку были бы сотни `SELECT` на один `GET` на
+    машине площадки 2 vCPU / 3.8 ГиБ (§12.2). Отдельно проверяется пустой перечень: он не идёт в
+    базу вовсе, потому что «`IN ()`» — тот же лишний `SELECT`, только с неопределённой формой, а
+    утверждение «обращений ровно столько-то» обязано оставаться верным и для пустого списка.
+    """
+    много = _учётка_среза(db, "many")
+    мало = _учётка_среза(db, "one")
+    # У первой записи — двенадцать строк входа: форма и число выборок не зависят от этого числа.
+    # У второй — одна строка, и её значение не зависит от соседства с первой.
+    for номер in range(12):
+        _журнал_входа(
+            db,
+            actor=много,
+            метка=f"many-{номер}",
+            действие=LAST_LOGIN_ACTION,
+            момент=_AT + timedelta(minutes=номер),
+        )
+    _журнал_входа(db, actor=мало, метка="one", действие=LAST_LOGIN_ACTION, момент=_AT)
+
+    запросы, _, снять = _слушатель(engine)
+    try:
+        запросы.clear()
+        оба = read_last_login_moments(db, user_ids=(много, мало))
+        одно = [stmt for stmt in запросы if "FROM audit_log" in stmt]
+
+        запросы.clear()
+        пусто = read_last_login_moments(db, user_ids=())
+        пустые = [stmt for stmt in запросы if "FROM audit_log" in stmt]
+    finally:
+        снять()
+
+    assert оба == {много: _AT + timedelta(minutes=11), мало: _AT}, f"значения рознятся: {оба}"
+    assert len(одно) == 1, (
+        f"обращений к журналу {len(одно)} вместо одного для перечня из двух записей с 13 строками"
+        " входа"
+    )
+    assert пусто == {}, f"пустой перечень дал значения: {пусто}"
+    assert not пустые, "пустой перечень прочитан обращением к журналу"
+
+
+def test_агрегат_берёт_только_вход_и_только_своего_актора(db: Session) -> None:
+    """Неподходящие строки журнала в значение не входят: действие и актор — оба ограничения.
+
+    Журнал содержит и отказ входа (`session.login_failed`), и выход (`session.logout`), и события
+    других акторов. У записи с более поздним выходом и более поздним отказом входа значение обязано
+    остаться моментом входа: колонка «Последний вход» не вправе называть бытовую активность или
+    неудачную попытку (§9.3 п. 6, §9.4). Отдельно сверяется, что имя действия — член закрытого
+    реестра §8.7: вывод не имеет права изобрести собственное имя события, а реестр — единственный
+    носитель того, что вход записан.
+    """
+    assert (
+        LAST_LOGIN_ACTION in AUDIT_ACTIONS
+    ), f"{LAST_LOGIN_ACTION!r} нет в закрытом реестре §8.7 — колонка ссылается на вымышленное имя"
+
+    вход = _AT + timedelta(minutes=30)
+    цель = _учётка_среза(db, "mix")
+    сосед = _учётка_среза(db, "mix-neighbor")
+    _журнал_входа(db, actor=цель, метка="mix-login", действие=LAST_LOGIN_ACTION, момент=вход)
+    _журнал_входа(
+        db,
+        actor=цель,
+        метка="mix-logout",
+        действие="session.logout",
+        момент=вход + timedelta(hours=5),
+    )
+    _журнал_входа(
+        db,
+        actor=цель,
+        метка="mix-failed",
+        действие="session.login_failed",
+        момент=вход + timedelta(hours=9),
+    )
+    _журнал_входа(
+        db,
+        actor=сосед,
+        метка="mix-neighbor",
+        действие=LAST_LOGIN_ACTION,
+        момент=вход + timedelta(hours=12),
+    )
+
+    моменты = read_last_login_moments(db, user_ids=(цель,))
+    assert моменты == {цель: вход}, f"в значение попали чужие действия или чужой актор: {моменты}"
+    assert сосед not in моменты, "запрос вернул строку актора, которого в перечне не было"
+
+
+def test_страница_профиля_печатает_момент_из_живой_колонки_timestamptz(
+    client: TestClient,
+    db: Session,
+    captured_sql: list[str],
+) -> None:
+    """Клетка «Последний вход» на `/profile` — момент, вернувшийся из настоящей колонки `at`.
+
+    Значение сверяется с независимой подписью: строка журнала вставлена в 14:00 UTC, а страница
+    обязана напечатать московскую форму `04.05.2077 17:00 МСК` (§9.1 — время по Москве с явной
+    подписью). Сверка с тем же объектом `datetime`, который тест клал в журнал, ничего бы не
+    доказала: переход через `timestamptz` и пересчёт в `Europe/Moscow` видны только по тексту клетки
+    (`ADR-009` про канонический текст `INET` — тот же мотив для времени).
+
+    Строка входа вставлена тестовой ролью-владельцем схемы и по моменту свежее живого входа через
+    `/login`, который пишет приложение (`routes/login.py`): страница обязана взять самый свежий
+    момент журнала, а не момент только что выполненного входа. Так проба различает «взяли агрегат
+    журнала» и «взяли сеанс текущего запроса».
+
+    Второй контроль — стоимость: страница читает `audit_log` ровно один раз, агрегатом. Построчные
+    обращения к журналу на `GET` профиля не видны ни на одной фикстуре, кроме счётчика.
+    """
+    логин = f"{_LOGIN_PREFIX}r8-page-{uuid.uuid4().hex[:8]}"
+    account = new_user(login=логин, password=TEST_PASSWORD, role="admin", state="active")
+    db.add(account)
+    db.commit()
+
+    response = client.post(
+        "/login",
+        data={"login": логин, "password": TEST_PASSWORD},
+        headers={"Origin": "https://testserver", "User-Agent": "journal-live"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 302, response.text[:400]
+    secret = session_cookie(client)
+    assert secret, "после входа куки нет"
+    row = db.execute(select(UserSession).where(UserSession.user_id == account.id)).scalar_one()
+    db.execute(update(UserSession).where(UserSession.id == row.id).values(auth_step="full"))
+    db.commit()
+    db.expire_all()
+
+    _журнал_входа(
+        db,
+        actor=account.id,
+        метка="page",
+        действие=LAST_LOGIN_ACTION,
+        момент=_AT + timedelta(hours=2),
+    )
+
+    captured_sql.clear()
+    профиль = client.get(
+        PROFILE_PATH,
+        headers={"Accept": "text/html", "Cookie": f"{SESSION_COOKIE_NAME}={secret}"},
+    )
+    чтения = [stmt for stmt in captured_sql if "FROM audit_log" in stmt]
+
+    assert профиль.status_code == 200, профиль.text[:400]
+    assert len(чтения) == 1, f"страница профиля читает журнал {len(чтения)} раза вместо одного"
+    assert "max(" in чтения[0].lower(), f"агрегата счёта нет: {чтения[0]}"
+    assert "group by" in чтения[0].lower(), f"группировки по актору нет: {чтения[0]}"
+    assert profile_last_login_cell(профиль.text) == "04.05.2077 17:00 МСК", (
+        "клетка «Последний вход» называет другой момент: переход через живую колонку `at` и"
+        " пересчёт в московское время не совпали с независимой подписью"
+    )

@@ -62,7 +62,7 @@ from packages.identity.notify import (
 )
 from packages.identity.sessions import IssuedSession, token_hash_of
 from packages.identity.users import CONSOLE_STATE, new_user
-from packages.storage.audit_store import JournalRow, NotifyDecisionRow
+from packages.storage.audit_store import LAST_LOGIN_ACTION, JournalRow, NotifyDecisionRow
 from packages.storage.models import (
     AuditLogEntry,
     BackupCode,
@@ -173,27 +173,6 @@ class MemoryStore:
             record
             for record in self._sessions.values()
             if record.user_id == user_id
-            and record.revoked_at is None
-            and record.expires_at > not_expired_before
-        )
-
-    def sessions_of_users(
-        self, user_ids: Sequence[UUID], *, not_expired_before: datetime
-    ) -> tuple[UserSession, ...]:
-        """Зеркало `SqlStore.sessions_of_users`: перечень учётных записей за один вызов.
-
-        Предикат скопирован побайтово (`revoked_at IS NULL`, `expires_at >` границы, совпадение по
-        `user_id`), как у `user_sessions`: иначе офлайновая половина колонки «Последний вход»
-        раздела §9.3 п. 6 и живая половина проверяли бы разные наборы. Чего память не доказывает:
-        что ограничение по перечню уходит в SQL (`WHERE user_id IN (…)`), а не фильтруется после
-        вычитывания таблицы, и что число запросов страницы не зависит от числа строк. Это держит
-        живой файл `tests/integration/test_web_sessions_db.py` (job `миграции`).
-        """
-        wanted = set(user_ids)
-        return tuple(
-            record
-            for record in self._sessions.values()
-            if record.user_id in wanted
             and record.revoked_at is None
             and record.expires_at > not_expired_before
         )
@@ -615,6 +594,35 @@ class MemoryStore:
             if len(rows) >= limit:
                 break
         return tuple(rows)
+
+    def last_login_moments(self, user_ids: Sequence[UUID]) -> dict[UUID, datetime]:
+        """Зеркало `SqlStore.last_login_moments`: максимум `at` по строкам входа (§9.3 пп. 4 и 6).
+
+        Предикат скопирован побайтово (`action == LAST_LOGIN_ACTION`, совпадение по `actor`), как у
+        живой выборки: иначе оффлайновая половина колонки «Последний вход» раздела и строка
+        страницы профиля проверяли бы разные наборы (`ADR-050`). Чего память не доказывает и
+        переносить сюда нельзя: что максимум считает база (`max(at)` с `GROUP BY actor`), что
+        фильтр уходит в `WHERE`, а не отбирается из перечня строк журнала, что опора — пара
+        `ix_audit_log_actor_at`, и что обращений к `audit_log` ровно одно независимо от числа
+        учётных записей перечня и от числа входов у каждой из них. Это держит живой файл
+        `tests/integration/test_web_journal_page_db.py` (job `миграции`).
+
+        Пустой перечень не идёт в базу и здесь: ответ пустой, и утверждение «обращений ровно
+        столько-то» остаётся верным для пустого списка. Отсутствующий ключ — отсутствие значения, а
+        не нулевая дата и не время создания учётной записи (§9.4).
+        """
+        wanted = set(user_ids)
+        if not wanted:
+            return {}
+        moments: dict[UUID, datetime] = {}
+        for entry in self.audit_rows:
+            actor = entry.actor
+            if entry.action != LAST_LOGIN_ACTION or actor is None or actor not in wanted:
+                continue
+            previous = moments.get(actor)
+            if previous is None or entry.at > previous:
+                moments[actor] = entry.at
+        return moments
 
     def _dedup_key_seen(self, key: str) -> bool:
         return any(seen == key for seen in self.notify_keys)

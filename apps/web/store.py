@@ -94,6 +94,7 @@ from packages.storage.audit_store import (
     append_audit_record,
     append_notify_decision,
     read_audit_journal_page,
+    read_last_login_moments,
     read_login_notice_state,
     read_notify_decisions,
 )
@@ -248,28 +249,6 @@ class Store(Protocol):
         Отобранные строки — только **кандидаты**: окончательное решение о живости принимает
         доменный слой (`packages/identity.sessions.session_is_active`), который знает про шаг
         входа, отзыв и сессии «из будущего».
-        """
-
-    def sessions_of_users(
-        self, user_ids: Sequence[UUID], *, not_expired_before: datetime
-    ) -> tuple[UserSession, ...]:
-        """Кандидаты живых сессий сразу для перечня учётных записей (`T-111`, срез `R4`).
-
-        Предикат ровно тот же, что у `user_sessions` (`revoked_at IS NULL` и `expires_at >`
-        границы), и написан он не повторно: обе выборки собирает один внутренний метод `SqlStore`.
-        Повод у массового чтения один — стоимость страницы: раздел администрирования (§9.3 п. 6)
-        печатает до `ACCOUNTS_LIST_LIMIT` записей, и по одному обращению на строку превратили бы
-        список в сотни `SELECT` на один `GET`. Один запрос `WHERE user_id IN (…)` читает
-        кандидатов для всего перечня, и число запросов страницы перестаёт зависеть от числа строк.
-
-        Пустой перечень в базу не ходит: пустой ответ отдаётся без обращения. Иначе «запросов ровно
-        столько-то» было бы утверждением только для непустого списка, а пустой `IN` на базе —
-        отдельная история, которую слой доступа проверять не обязан.
-
-        Строки — те же **кандидаты**, что у `user_sessions`: живость решает доменный слой, и
-        переносить это решение в SQL нельзя. Правила §8.3 (отзыв, простой, абсолютный срок, отметка
-        времени из будущего) в запросе означали бы второй календарь и расхождение со страницей
-        `/profile`, где те же строки показывает `live_session_rows` (`ADR-045`).
         """
 
     def session_of_user(
@@ -770,6 +749,33 @@ class Store(Protocol):
         пустой ответ: страница не имеет права показать «журнал пуст» там, где фильтр собран неверно.
         """
 
+    def last_login_moments(self, user_ids: Sequence[UUID]) -> dict[UUID, datetime]:
+        """Моменты последнего входа перечня записей — **одним** агрегатом журнала (§9.3 пп. 4 и 6).
+
+        Значение и колонки раздела, и строки страницы профиля — максимум `at` по строкам
+        `action = 'session.login'` с этим актором (`ADR-050`, решение заказчика `audit_aggregate`
+        от 2026-12-04): у учётной записи нет колонки времени входа (§4.1), а историю входов ведёт
+        `audit_log` (§8.7). Прежняя половина — «самый свежий из живых сеансов» (`ADR-045` п. 3,
+        `ADR-047` п. 2) — называла сеанс, а не вход: у записи, чьи сеансы отозваны или закрыты
+        сроком, клетка пустела, хотя вход у неё был.
+
+        Реализация обязана делегировать общего читателя журнала
+        (`packages.storage.audit_store:read_last_login_moments`), а не строить `SELECT` здесь: у
+        журнала уже две точки чтения — перечень раздела (`ADR-048`) и разбор цепочки (`ADR-025`), и
+        третья копия предиката в слое входа означала бы «страница показала одно, а
+        `make audit-verify` нашёл другое». Имя события тоже не местное: `LAST_LOGIN_ACTION` того же
+        общего слоя, а закрытый реестр имён — `AUDIT_ACTIONS` (§8.7).
+
+        Стоимость держит агрегат, а не перечень строк: одна выборка `GROUP BY actor` на весь
+        перечень, опора — пара `ix_audit_log_actor_at`. Построчных обращений к журналу у страницы
+        быть не может: это сторожат AST-пробы контракта и живая проба числа выборок (job
+        `миграции`).
+
+        Отсутствующий ключ — отсутствие значения, а не нулевая дата: у записи без строк входа (или
+        у той, чьи строки остались за вырезанным по §2.8 периодом) ответа нет, и страница печатает
+        общий знак «данных нет» с объяснением границы (§9.4).
+        """
+
     def flush(self) -> None:
         """Отправить накопленное в базу, не фиксируя транзакцию.
 
@@ -863,11 +869,13 @@ class SqlStore:
     def _session_candidates(*, not_expired_before: datetime) -> Select[tuple[UserSession]]:
         """Одна запись предиката кандидатов живых сессий (срез `R4` задачи `T-111`).
 
-        Отзыв и срок в запросе пишутся один раз: `user_sessions`, `session_of_user` и
-        `sessions_of_users` обязаны описывать один и тот же набор строк, иначе страница отзыва
-        вела бы на строку, которую список не видит, а список профиля и колонка администратора
-        разошлись бы при первой правке предиката. Порядок строк здесь не задаётся: он у каждой
-        выборки свой, а живость всё равно решает доменный слой.
+        Отзыв и срок в запросе пишутся один раз: `user_sessions` и `session_of_user` обязаны
+        описывать один и тот же набор строк, иначе страница отзыва вела бы на строку, которую
+        список не видит. Порядок строк здесь не задаётся: он у каждой выборки свой, а живость всё
+        равно решает доменный слой.
+
+        Срез `R8` (`ADR-050`) убрал третье чтение этого предиката — массовый `sessions_of_users`
+        перечня колонок: колонка «Последний вход» читает журнал, а не сеансы.
         """
         return select(UserSession).where(
             UserSession.revoked_at.is_(None),
@@ -881,22 +889,6 @@ class SqlStore:
             self._session_candidates(not_expired_before=not_expired_before)
             .where(UserSession.user_id == user_id)
             .order_by(UserSession.last_seen_at.desc())
-        )
-        return tuple(self._session.execute(statement).scalars())
-
-    def sessions_of_users(
-        self, user_ids: Sequence[UUID], *, not_expired_before: datetime
-    ) -> tuple[UserSession, ...]:
-        ids = tuple(dict.fromkeys(user_ids))
-        if not ids:
-            return ()
-        statement = (
-            self._session_candidates(not_expired_before=not_expired_before)
-            .where(UserSession.user_id.in_(ids))
-            # Порядок по ключу, а не по `last_seen_at`: строки всё равно группируются по
-            # учётной записи вызывающим, а детерминированный порядок держит живой прогон
-            # (`tests/integration/test_web_sessions_db.py`) на одном и том же наборе.
-            .order_by(UserSession.user_id, UserSession.id)
         )
         return tuple(self._session.execute(statement).scalars())
 
@@ -1221,6 +1213,9 @@ class SqlStore:
             action=action,
             actor=actor,
         )
+
+    def last_login_moments(self, user_ids: Sequence[UUID]) -> dict[UUID, datetime]:
+        return read_last_login_moments(self._session, user_ids=user_ids)
 
     def flush(self) -> None:
         self._session.flush()
