@@ -22,7 +22,7 @@ import re
 import shutil
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import pytest
 import yaml
@@ -47,6 +47,20 @@ DEV_CLI = ROOT / "scripts" / "dev.py"
 # Строка вызова «только предпосылки» — ровно одна, вне `if`: это базовая проба в отрицательном
 # шаге, по ней отделяется «проверка прав сработала» от «сломано окружение шага».
 _CHECK_CALL = "bash deploy/backup/backup.sh --check --allow-non-root"
+
+#: Колонки, где лежит материал проверочных значений и шифртексты (§8.4, `ADR-029` п. 15,
+#: `ADR-043` п. 8, `ADR-051` п. 7). Содержимое этих колонок не имеет смысла в манифесте копии и
+#: делает манифест второй поверхностью утечки: он на том же носителе, что и копия, и под тем же
+#: ключом. `token_cipher` и `mask` внесены срезом `T-108` R1 — маска это шесть знаков значения.
+SECRET_MATERIAL_COLUMNS: Final[tuple[str, ...]] = (
+    "password_hash",
+    "token_hash",
+    "code_hash",
+    "secret_enc",
+    "dedup_key",
+    "token_cipher",
+    "mask",
+)
 
 module = load_script("backup_catalog")
 
@@ -410,6 +424,45 @@ def test_имена_контрольных_значений_уникальны_�
     for query in queries:
         assert re.fullmatch(r"[a-z][a-z0-9_]{2,40}", query.name), query.name
         assert module.stray_operator(query.sql) is None, f"{query.name}: в запросе два оператора"
+
+
+def test_реестр_контрольных_значений_не_читает_колонок_с_материалом_секретов() -> None:
+    """Ни одно контрольное значение не читает колонок, где лежит материал секретов (§8.4).
+
+    Манифест копии — производный артефакт: он лежит на том же носителе рядом с самой копией и
+    расшифровывается тем же ключом (`ADR-029` п. 15). Отпечаток структуры нужен, чтобы сверить
+    «дамп восстановился целым», а не чтобы стать второй копией секретных колонок: попади
+    `password_hash`, `token_hash`, `code_hash`, `secret_enc`, `dedup_key`, `token_cipher` или
+    `mask` в манифест — и для проверки кандидата пароля, кода или токена больше не нужен ни KEK,
+    ни сам дамп, потому что сравнение идёт по готовой строке.
+
+    `credentials.token_cipher` и `credentials.mask` внесены в запрет именно срезом `T-108` R1
+    (`ADR-051` п. 7, основание `ADR-043` п. 8): маска — шесть знаков начала значения (§4.2), и в
+    паре с отпечатком это уже не «диагностика», а половина значения. Замок перечня держится этой
+    пробой, а не комментарием в файле реестра: комментарий устаревает молча.
+    """
+    queries = module.load_registry(REGISTRY)
+    assert queries, "реестр контрольных значений не разбирается"
+
+    offenders: list[str] = []
+    for query in queries:
+        lowered = query.sql.lower()
+        for column in SECRET_MATERIAL_COLUMNS:
+            if re.search(rf"(?<![a-z0-9_]){column}(?![a-z0-9_])", lowered):
+                offenders.append(f"{query.name}: читает {column}")
+    assert not offenders, (
+        "контрольное значение читает колонку с материалом секретов (§8.4, ADR-029 п. 15, "
+        f"ADR-043 п. 8, ADR-051 п. 7): {'; '.join(offenders)}"
+    )
+
+    # Запрет обязан быть назван в шапке реестра: без неё читатель принимает отпечаток за
+    # «обычную статистику» и вернёт колонку при первом же удобном случае.
+    header = REGISTRY.read_text(encoding="utf-8")
+    for column in SECRET_MATERIAL_COLUMNS:
+        assert column in header, f"шапка реестра не называет исключение {column}"
+    assert (
+        len(SECRET_MATERIAL_COLUMNS) >= 7
+    ), "перечень запрещённых колонок сокращён: ослабление правила — отдельное решение заказчика"
 
 
 # ─── coupling с составом и правами ────────────────────────────────────────────────────────────

@@ -106,6 +106,85 @@ def test_таблицы_реестра_существуют_в_схеме() -> N
     )
 
 
+def _statements_without_comments() -> list[str]:
+    """Операторы файла прав без комментариев: договорённость проверяется по исполняемому тексту.
+
+    Искать по всему тексту файла значило бы требовать, чтобы о запрещённом операторе нельзя было
+    написать объяснение (тот же приём, что у `_без_комментариев` в контракте CI-шагов).
+    """
+    statements: list[str] = []
+    for raw in _sql().splitlines():
+        line = raw.split("--", 1)[0].strip()
+        if line:
+            statements.append(line)
+    return statements
+
+
+def test_отношение_credentials_получает_полный_dml_явным_перечнем() -> None:
+    """`credentials` (`0008`, `ADR-051`, `T-108` `R1`): выдача названа отношением и набором прав.
+
+    Оптовая раздача п. 3 и права по умолчанию из п. 5 покрывают отношение молча — и ровно поэтому
+    «приложение имеет доступ к токен-материалу» перестаёт быть чем-то, что видно в файле прав.
+    Явный перечень — то же требование, что стоит за запретом `GRANT ALL` (см.
+    `test_права_не_выдаются_публично_и_не_оптом`), только применённый к конкретной таблице.
+    """
+    grants = [
+        line
+        for line in _statements_without_comments()
+        if re.match(
+            r"GRANT\s+SELECT,\s*INSERT,\s*UPDATE,\s*DELETE\s+ON\s+TABLE\s+credentials\s+TO\s+tbot_app",
+            line,
+            re.IGNORECASE,
+        )
+    ]
+    assert grants, (
+        "в deploy/postgres/roles.sql нет явной выдачи SELECT/INSERT/UPDATE/DELETE на `credentials`: "
+        "отношение держит шифртекст токена брокера, и его права обязаны быть названы явно"
+    )
+    body = _sql()
+    for marker in ("ADR-051", "APPEND_ONLY_TABLES", "ADR-043"):
+        assert marker in body, (
+            f"в комментарии к раздаче на `credentials` пропал {marker}: отношение выглядит "
+            "кандидатом в append-only, хотя перешивка значения правит строку на месте"
+        )
+
+
+def test_отношение_credentials_не_журнальное_и_прав_не_лишается() -> None:
+    """`credentials` вне реестра append-only, без отзыва прав и без отзыва `REFERENCES`.
+
+    Три следствия одного решения (`ADR-051` п. 5, `ADR-043` п. 4):
+
+    * перешивка значения на активный KEK и итог read-only проверки правят строку на месте, поэтому
+      `UPDATE` здесь необходим, а не «случайно выдан оптом»; защита отнощения как журнала сломала бы
+      будущую ротацию ключей (`key-rotation` — отложенная позиция реестра `ADR-038`);
+    * отзыва прав по этому отношению в файле быть не должно: он выглядел бы заботой о безопасности и
+      при этом сделал бы ротацию невозможной;
+    * `REFERENCES` не отзывается: следующая ревизия (`credential_accounts`, слот `0009` по §4.2)
+        ведёт на `credentials` внешний ключ по общему правилу §4.
+    """
+    assert "credentials" not in APPEND_ONLY_TABLES, (
+        "`credentials` попало в реестр append-only: перешивка значения и запись итога проверки "
+        "требуют `UPDATE` (`ADR-043` п. 4), а append-only означал бы невозможную ротацию ключей"
+    )
+    revoked = [
+        line
+        for line in _statements_without_comments()
+        if re.match(r"REVOKE[^;]*\bON\s+TABLE\s+credentials\b", line, re.IGNORECASE)
+    ]
+    assert not revoked, (
+        f"в deploy/postgres/roles.sql появился отзыв прав на `credentials` ({revoked}): "
+        "это отношение не журнал, и отзыв `UPDATE` ломает перешивку значений (`ADR-051` п. 5)"
+    )
+    assert not re.search(
+        r"REVOKE[^;]*REFERENCES[^;]*\bON\s+TABLE\s+credentials",
+        _sql(),
+        re.IGNORECASE,
+    ), (
+        "у `credentials` отзывается REFERENCES: следующая ревизия `credential_accounts` (слот `0009`, "
+        "§4.2) ведёт на это отношение внешний ключ и упадёт с 42501"
+    )
+
+
 def test_в_файле_прав_нет_секретов() -> None:
     sql = _sql()
     forbidden = [token for token in ("PASSWORD", "IDENTIFIED BY") if token in sql.upper()]

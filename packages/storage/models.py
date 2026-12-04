@@ -4,7 +4,7 @@
 `identity` (T-101…T-109), здесь только то, что обязана выдержать база. Поэтому отображения
 намеренно без `relationship()`: путь доступа задаёт модуль верхнего уровня, а не схема.
 
-Три вещи закреплены здесь специально, чтобы они не всплыли позже как правка схемы.
+Пять вещей закреплены здесь специально, чтобы они не всплыли позже как правка схемы.
 
 1. **Формат хэшей и алгоритм.** `ck_users_password_hash_argon2id` отвергает другой формат,
    потому что §8.1 фиксирует Argon2id: случайно сохранённый bcrypt или открытый пароль — это
@@ -25,6 +25,15 @@
    Индекс держит и этот случай, и дублирование записи на том же месте цепочки — правами базы,
    а не поведением приложения.
 
+5. **У токена брокера в колонке не может быть открытого значения, а копия версии ключа обязана
+   следовать за значением.** `credentials.token_cipher` принимает только конверт `TBE1` (валидатор
+   столбца по образцу `TotpEnrollment`), а `credentials.key_version` сверяется с заголовком этого
+   конверта: §4.2 и §8.4 называют колонку версией «для ротации», но ключ выбирается из заголовка
+   (`ADR-043` п. 2), поэтому разъезд копии с заголовком — дефект данных, а не «две версии». Оба
+   правила держатся на уровне схемы, потому что база форму шифртекста не проверяет (`bytea`
+   принимает любые байты — замер `ADR-043`, повторный замер живой половиной `ADR-051`), и
+   `repr()` модели шифртекста не печатает (`AC-credentials-05` (2)).
+
 Вещественных типов в схеме нет (§4.11, `REQ-storage-02`) — за этим следит
 `tests/contract/test_identity_schema.py`.
 """
@@ -32,13 +41,14 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Final
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     Identity,
@@ -54,7 +64,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import CITEXT, INET, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, validates
 
-from packages.common.crypto import ensure_envelope
+from packages.common.crypto import describe_envelope, ensure_envelope
 from packages.common.ids import uuid7
 from packages.storage.base import Base
 
@@ -90,6 +100,18 @@ AUDIT_NOTIFY_GROUNDS: Final[tuple[str, ...]] = (
     "token.revoked",
     "risk.kill_switch_changed",
 )
+
+#: `credentials.kind` — тем же набором значений живёт и CHECK-ограничение §4.2, и состав AAD §8.4
+#: (`packages/credentials/vault.py`), поэтому третье место не имеет права разъехаться: новое значение
+#: `kind` меняет привязку уже записанных строк, а не «дополняет список». Сверку трёх мест держит
+#: контракт `tests/contract/test_credentials_vault_contract.py` (`ADR-043` п. 1, `ADR-051`).
+CREDENTIAL_KINDS: Final[tuple[str, ...]] = ("invest_prod", "invest_sandbox")
+
+#: `credentials.state` — четыре значения CHECK из §4.2. Домен замкнут базой: состояние «истекает»
+#: (`expiring`) появляется проверкой срока (`REQ-credentials-03`, следующие срезы `T-108`), и
+#: «появится позже» не должно сузить ограничение до уже написанного — тот же приём, что у
+#: `AUDIT_NOTIFY_GROUNDS` (`ADR-028` п. 3).
+CREDENTIAL_STATES: Final[tuple[str, ...]] = ("active", "invalid", "expiring", "revoked")
 
 #: Решение порога на момент вставки строки. `notify` — «уведомление должно уйти, когда канал
 #: появится»; `muted` — «порог решил промолчать, и это решение записано доказательством».
@@ -773,3 +795,206 @@ class RateBucket(Base):
     attempts: Mapped[int] = mapped_column(
         Integer(), nullable=False, server_default=text("0"), default=0
     )
+
+
+class CredentialKeyVersionMismatch(ValueError):
+    """`credentials.key_version` разошлась с заголовком конверта в `token_cipher`.
+
+    Отказ называет колонки и два числа (версии ключа — метаданные, не секрет), но не содержимое
+    колонки: то же красное правило §8.4, что у текстов отказа `packages/credentials/vault.py` и у
+    `ADR-041` п. 6 про файл ключей.
+    """
+
+
+class Credential(Base):
+    """Доступ к брокеру: открытый токен в схеме не лежит никогда (§4.2, §8.4, `ADR-043`, `T-108` `R1`).
+
+    Отношение заведено ревизией `0008` по перечню §4.2; состав колонок и два CHECK-домена
+    сверяются с текстом ТЗ побайтово (`tests/contract/test_credentials_vault_contract.py`).
+    Здесь — только форма хранения и отсечки на границе схемы: проверка токена вызовом брокера,
+    срок в три месяца, напоминания о сроке и страница подключения токена это следующие срезы
+    `T-108` (границы названы в `ADR-051`), и страницы, написавшей бы `state`/`last_check_*`, здесь
+    ещё нет.
+
+    Пять решений стоят отдельно, потому что из §4.2 они не читаются:
+
+    1. **`owner_id` — NOT NULL и `ON DELETE RESTRICT`.** §4.2 пишет `owner_id fk` без пометки
+       заполненности, но
+       `owner_id` входит в состав AAD (§8.4): строка без владельца не может быть ни записана,
+       ни прочитана — шифртекст выводится из тройки `kind` + `credential_id` + `owner_id`.
+       `RESTRICT` — общее правило §4: учётная запись архивируется, а не удаляется, и удаление
+       владельца не должно превращать чужой токен в «бесхозный».
+    2. **`kind` и `state` — NOT NULL.** Ограничение `IN (…)` на `NULL` срабатывает как `NULL`, то
+       есть пустое значение проходит мимо закрытого домена молча (тот же довод, что у
+       `users.state`). Значения при этом **без** `server_default`: в §4.2 умолчания нет, а
+       начальное состояние — продукт проверки токена (`REQ-credentials-01…04`), которого в этом
+       срезе нет; придумать ему значение здесь означало бы решить за следующие срезы.
+    3. **`name` оставлен заполняемым** (в §4.2 у него `not null` нет): это подпись для интерфейса,
+       а §4.2 помечает `not null` там, где смысл пустоты важен (`token_cipher`, `key_version`,
+       `mask`).
+    4. **Индексов и уникальности нет.** §4.2 не называет ни одного индекса у `credentials`, и
+       читательского пути в этом срезе ещё нет (страница подключённых доступов — следующий срез).
+       Отношение ограничено несколькими строками на учётную запись, поэтому и `RESTRICT` из
+       `users`, и будущая выборка строк перед перешивкой (`ADR-043` п. 2: `key_version` заведена
+       именно для этого) стоят на полном скане маленькой таблицы — тот же выбор, что у
+       `ip_allowlist`, где индекса нет по той же причине. Отдельный оговор — уникальности: §4.2 её
+       не задаёт, а правило «один действующий доступ на пару (владелец, контур)» — продуктовое
+       решение будущих срезов `T-108`, которое обязано появиться со своим обоснованием, а не как
+       «очевидный» индекс.
+    5. **Таблица не append-only.** Перешивка значения и итог read-only проверки правят строку на
+       месте (`ADR-043` п. 4, колонки `token_cipher`/`key_version`/`rotated_at`, `state`,
+       `last_check_*`), поэтому отношения нет в `APPEND_ONLY_TABLES`, а `deploy/postgres/roles.sql`
+       (п. 3.1) выдаёт этому отношению полный DML явным перечнем и **не** отзывает `REFERENCES`:
+       следующая ревизия (`credential_accounts`, слот `0009`) ведёт на `credentials` внешний ключ.
+    """
+
+    __tablename__ = "credentials"
+    __table_args__ = (
+        # Домены записаны в DDL из кортежей модуля (тот же приём, что у `rate_buckets`): иначе
+        # «значение появится позже» сужает ограничение до уже написанного. `kind` сверяется ещё и
+        # с перечнем AAD-слоя, и с текстом §4.2 — контракт `test_credentials_vault_contract.py`.
+        CheckConstraint(
+            "kind IN (" + ", ".join(f"'{kind}'" for kind in CREDENTIAL_KINDS) + ")",
+            name="kind",
+        ),
+        CheckConstraint(
+            "state IN (" + ", ".join(f"'{state}'" for state in CREDENTIAL_STATES) + ")",
+            name="state",
+        ),
+        {
+            "comment": (
+                "Доступы к брокеру (TZ §4.2, §8.4). Токен — только шифртекст TBE1 (AES-256-GCM, "
+                "DEK на запись, KEK вне БД), открытый токен не попадает в логи, stderr, трейсы и "
+                "repr(). Отношение не append-only: перешивка значения и итог проверки правят строку "
+                "на месте (ADR-043 п. 4, ADR-051)."
+            )
+        },
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=_new_uuid)
+    # Владелец доступа. Часть AAD, а не «удобный колонка»: без владельца шифртекст не собрать.
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    kind: Mapped[str] = mapped_column(
+        Text(),
+        nullable=False,
+        comment="контур доступа (§4.2); входит в состав AAD, перечень замкнут (§8.4, ADR-043 п. 1)",
+    )
+    # Подпись для интерфейса: §4.2 не требует её заполненной.
+    name: Mapped[str | None] = mapped_column(Text())
+    token_cipher: Mapped[bytes] = mapped_column(
+        LargeBinary(),
+        nullable=False,
+        comment=(
+            "TBE1: метка и версия формата, версия KEK, обёртка DEK, nonce и тело "
+            "(AES-256-GCM, DEK на запись, KEK вне БД; TZ §8.4, ADR-014, ADR-043). "
+            "Открытого токена в колонке быть не может; форма базой не проверяется — guard в слое"
+        ),
+    )
+    key_version: Mapped[int] = mapped_column(
+        Integer(),
+        nullable=False,
+        comment=(
+            "копия версии KEK из заголовка token_cipher для выборки строк перед перешивкой; "
+            "источник истины — заголовок значения (ADR-043 п. 2)"
+        ),
+    )
+    mask: Mapped[str] = mapped_column(
+        Text(),
+        nullable=False,
+        comment='подсказка интерфейсу, напр. "t.XY…9f" (§4.2); 4 знака начала и 2 знака конца',
+    )
+    # Дата, а не момент: §4.2 пишет `issued_hint date null`. Это подсказка о том, когда токен
+    # выдан (брокер её не сообщает надёжно), а не основание для напоминаний: срок считает
+    # `last_check_at`/`created_at` следующих срезов (`REQ-credentials-03`).
+    issued_hint: Mapped[date | None] = mapped_column(Date())
+    last_check_at: Mapped[datetime | None] = mapped_column(TIMESTAMPTZ)
+    # NULL — «проверку ещё не делали», а не «проверка не прошла»: различие обязано читаться.
+    last_check_ok: Mapped[bool | None] = mapped_column(Boolean())
+    check_error: Mapped[str | None] = mapped_column(
+        Text(),
+        comment=(
+            "код или короткий текст отказа read-only проверки; открытого токена здесь быть не "
+            "может — текст правит тот же слой, что и маскирование логов (§8.4)"
+        ),
+    )
+    state: Mapped[str] = mapped_column(
+        Text(),
+        nullable=False,
+        comment="состояние доступа (§4.2): active / invalid / expiring / revoked",
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMPTZ, nullable=False, server_default=text("now()")
+    )
+    rotated_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMPTZ,
+        comment=(
+            "момент перешивки значения на активный KEK; NULL — значение не перешивали "
+            "(`ADR-043` п. 4; сама процедура отложена позицией `key-rotation` реестра `ADR-038`)"
+        ),
+    )
+
+    @validates("token_cipher")
+    def _только_конверт(self, key: str, value: bytes) -> bytes:
+        """Не дать открытому токену лечь в `token_cipher` (§8.4, `ADR-043` п. 3, `ADR-051`).
+
+        Проверка живёт на границе схемы по образцу `TotpEnrollment._только_шифртекст`, а не в
+        `CHECK`: `bytea` принимает любые байты, а `CHECK` по формату конверта продублировал бы
+        криптографический формат в SQL (замер `ADR-043` и живой прогон этого среза: открытый
+        токен, присвоенный в `token_cipher`, сервер принимает молча). Владелец правила один —
+        `packages/common/crypto.ensure_envelope`; тем же примитивом пользуется
+        `packages/credentials/vault.ensure_token_ciphertext`.
+
+        Прямым `INSERT`/`UPDATE` в обход ORM это не держится — для SQL-правок путь один: сначала
+        собрать конверт (`seal_token`), потом писать.
+        """
+        checked = ensure_envelope(value, column=f"{self.__tablename__}.{key}")
+        self._сверить_копию_версии(checked, self.key_version)
+        return checked
+
+    @validates("key_version")
+    def _копия_версии_за_значением(self, key: str, value: int) -> int:
+        """`key_version` обязана совпадать с заголовком конверта в `token_cipher` (§4.2, `ADR-043` п. 2).
+
+        Колонка выбривает строки перед перешивкой, поэтому её разъезд с заголовком стоит дороже
+        опечатки: обход пропустит строку и доложит об успехе. Порядок присваиваний любой — та же
+        проверка стоит и на `token_cipher`, и здесь.
+        """
+        cipher = self.token_cipher
+        if cipher is not None:
+            self._сверить_копию_версии(cipher, value)
+        return value
+
+    @staticmethod
+    def _сверить_копию_версии(token_cipher: bytes, key_version: int | None) -> None:
+        """Сверить копию версии ключа с заголовком значения, не прикасаясь к ключам.
+
+        Заголовок читает `describe_envelope` — тот же разбор, что у
+        `packages/credentials/vault.read_key_version` (источник истины — заголовок, колонка
+        следует за ним).
+        """
+        if key_version is None:
+            return
+        header_version = describe_envelope(token_cipher).key_version
+        if key_version != header_version:
+            raise CredentialKeyVersionMismatch(
+                f"credentials.key_version = {key_version}, а в заголовке конверта "
+                f"{header_version}: копия версии обязана следовать за значением "
+                "(ADR-043 п. 2); открытого токена в тексте отказа нет"
+            )
+
+    def __repr__(self) -> str:
+        """`repr()` называет состояние доступа и маску, но не шифртекст (`AC-credentials-05` (2)).
+
+        Отказ от `repr` по умолчанию — не косметика: SQLAlchemy печатает значения всех колонок,
+        а `token_cipher` попадает в исключения SQLAlchemy (`InvalidRequestError` при отказе флаша,
+        строки журнала `echo=True`) и в вывод отладки. Шифртекст секретом не является, но
+        выкладывать его в журнал прогонов публичного репозитория незачем (`ADR-019`), а открытое
+        значение здесь взять неоткуда: маска — ровно шесть знаков значения (§4.2).
+        """
+        return (
+            f"Credential(id={self.id!r}, owner_id={self.owner_id!r}, kind={self.kind!r}, "
+            f"state={self.state!r}, mask={self.mask!r}, key_version={self.key_version!r}, "
+            "token_cipher=<шифртекст не печатается>)"
+        )

@@ -598,3 +598,162 @@ def test_свежий_идентификатор_записи_не_влияет_
             kind=AAD_KIND_INVEST_SANDBOX,
             ring=_ring(),
         )
+
+
+# ─── модель отношения `credentials`: граница формы живёт на границе схемы ──────────────────────
+
+
+def _row_kwargs(**overrides: object) -> dict[str, object]:
+    """Набор значений строки `credentials` из общего слоя (`seal_token`) — без открытых значений.
+
+    Значения берутся из слоя, а не выписаны вручную: проверка обязана подтверждать, что вывод
+    `seal_token` проходит валидатор модели, а не что модель принимает «удобные» байты
+    (`ADR-043` п. 3, `ADR-051` п. 6).
+    """
+    sealed = _seal()
+    values: dict[str, object] = {
+        "id": _CREDENTIAL_ID,
+        "owner_id": _OWNER_ID,
+        "kind": AAD_KIND_INVEST_SANDBOX,
+        "name": "срез T-108 R1",
+        "token_cipher": sealed.token_cipher,
+        "key_version": sealed.key_version,
+        "mask": sealed.mask,
+        "state": "active",
+    }
+    values.update(overrides)
+    return values
+
+
+def test_модель_отношения_отклоняет_открытое_значение_до_обращения_к_базе() -> None:
+    """`Credential(token_cipher=<открытый токен>)` отказывает на присваивании.
+
+    Это та отсечка, которой нет в базе: живой прогон (`ADR-043` п. 5 и `ADR-051` п. 8) показал, что
+    сервер принимает открытое значение в `token_cipher` молча. Значит, граница обязана стоять на
+    границе схемы — по образцу `TotpEnrollment._только_шифртекст` (`ADR-014` п. 6), и у правила один
+    владелец: `ensure_envelope` из общего слоя, тем же примитивом пользуется
+    `ensure_token_ciphertext`.
+
+    Отказ обязан называть колонку и не называть содержимое (§8.4 «красное правило»).
+    """
+    from packages.storage.models import Credential
+
+    with pytest.raises(EnvelopeError) as caught:
+        Credential(**_row_kwargs(token_cipher=_CANARY_TOKEN.encode("ascii")))
+    text = str(caught.value)
+    assert "token_cipher" in text, f"отказ не называет колонку: {text}"
+    assert _CANARY_TOKEN not in text, "открытый токен в тексте отказа модели"
+    assert _CANARY_TOKEN[4:-2] not in text, "середина токена в тексте отказа модели"
+
+
+def test_модель_сверяет_копию_версии_ключа_в_обе_стороны_присваиваний() -> None:
+    """`key_version` обязана совпадать с заголовком значения при любом порядке присваиваний.
+
+    Колонка выбирает строки перед перешивкой (`ADR-043` п. 2): разъезд с заголовком означал бы, что
+    обход пропустит строку и доложит об успехе. Порядок присваиваний в конструкторе и в правке
+    произволен, поэтому проверка стоит и на `token_cipher`, и на `key_version` — и проба обязана
+    пройти обе ветки: «значение раньше копии» и «копия раньше значения».
+
+    База этого равенства не держит — это измерено живым прогоном (`ADR-051` п. 8), поэтому здесь
+    единственная точка, где разъезд отказывает.
+    """
+    from packages.storage.models import Credential, CredentialKeyVersionMismatch
+
+    correct = Credential(**_row_kwargs())
+    assert correct.key_version == read_key_version(correct.token_cipher) == 2
+
+    older = _seal(ring=_ring(active=1, keys=((1, _KEK_V1_B64), (2, _KEK_V2_B64))))
+    assert read_key_version(older.token_cipher) == 1
+
+    # Ветка 1: значение ставится первым, а копия версии указывает на другую версию ключа.
+    with pytest.raises(CredentialKeyVersionMismatch) as first:
+        Credential(**_row_kwargs(token_cipher=older.token_cipher, key_version=2))
+    text_first = str(first.value)
+    assert "key_version" in text_first, f"отказ не называет колонку: {text_first}"
+    assert "2" in text_first, f"отказ не называет копию версии: {text_first}"
+    assert "1" in text_first, f"отказ не называет версию из заголовка: {text_first}"
+    assert _CANARY_TOKEN not in text_first, "открытый токен в тексте отказа сверки версии"
+
+    # Ветка 2: значение уже стоит, копия правится на неверное.
+    row = Credential(**_row_kwargs())
+    with pytest.raises(CredentialKeyVersionMismatch):
+        row.token_cipher = older.token_cipher
+
+    # Ветка 3: правка копии на единицу в обе стороны отказывает — ровно тот разъезд, который
+    # «похож на опечатку» и не виден в интерфейсе.
+    for drifted in (correct.key_version + 1, correct.key_version - 1):
+        candidate = Credential(**_row_kwargs())
+        with pytest.raises(CredentialKeyVersionMismatch):
+            candidate.key_version = drifted
+
+
+def test_repr_модели_называет_состояние_и_маску_но_не_шифртекст() -> None:
+    """`repr()` отношения не печатает `token_cipher` (`AC-credentials-05` (2), `ADR-019`).
+
+    Значения ORM попадают в исключения SQLAlchemy (`InvalidRequestError` при отказе флаша), в
+    вывод `echo=True` и в отладочный дамп — то есть в журналы прогонов публичного репозитория.
+    Шифртекст секретом не является, но выкладывать содержимое таблицы незачем, а открытое значение
+    в `repr` взять неоткуда: маска — шесть знаков значения (§4.2).
+
+    Проба различима: в тексте обязаны быть маска, состояние и обе версии идентификаторов, но не
+    шифртекст — ни байтами, ни гексом.
+    """
+    from packages.storage.models import Credential
+
+    sealed = _seal()
+    row = Credential(**_row_kwargs(state="expiring"))
+    text = repr(row)
+    assert sealed.mask in text, f"маска не названа в repr: {text}"
+    assert "expiring" in text, f"состояние доступа не названо в repr: {text}"
+    assert str(_OWNER_ID) in text, "владелец не назван в repr: диагностику не собрать"
+    assert str(_CREDENTIAL_ID) in text, "идентификатор записи не назван в repr"
+    assert (
+        "token_cipher=<шифртекст не печатается>" in text
+    ), f"repr не объясняет, что колонка скрыта: {text}"
+    assert sealed.token_cipher.hex() not in text, "шифртекст в repr отношения (гекс)"
+    assert repr(sealed.token_cipher) not in text, "шифртекст в repr отношения (байтовое значение)"
+    assert _CANARY_TOKEN not in text, "открытое значение в repr отношения целиком"
+    assert _CANARY_TOKEN[4:-2] not in text, "середина открытого значения в repr отношения"
+
+
+def test_набор_значений_из_слоя_проходит_валидатор_модели_без_изменений() -> None:
+    """`seal_token` отдаёт ровно тот набор, который принимает модель: правила не разошлись.
+
+    Разъезд выглядел бы как «строка не записывается», а причина была бы в том, что слой и модель
+    по-разному понимают форму значения (`ADR-043` п. 3). Проверка проходит весь набор из трёх колонок
+    и подтверждает, что перенос байтов не меняет содержимое, а `read_key_version` совпадает с
+    копией в колонке.
+    """
+    from packages.storage.models import Credential
+
+    sealed = seal_token(
+        _CANARY_TOKEN_OTHER,
+        credential_id=_OTHER_CREDENTIAL_ID,
+        owner_id=_OTHER_OWNER_ID,
+        kind=AAD_KIND_INVEST_PROD,
+        ring=_ring(),
+    )
+    row = Credential(
+        id=_OTHER_CREDENTIAL_ID,
+        owner_id=_OTHER_OWNER_ID,
+        kind=AAD_KIND_INVEST_PROD,
+        name=None,
+        token_cipher=sealed.token_cipher,
+        key_version=sealed.key_version,
+        mask=sealed.mask,
+        state="active",
+    )
+    assert row.token_cipher == sealed.token_cipher, "модель изменила шифртекст при присваивании"
+    assert row.key_version == read_key_version(row.token_cipher)
+    assert row.mask == token_mask(_CANARY_TOKEN_OTHER) == sealed.mask
+    assert row.name is None, "§4.2 не требует заполненной подписи: пустое значение законно"
+    assert (
+        open_token(
+            row.token_cipher,
+            credential_id=_OTHER_CREDENTIAL_ID,
+            owner_id=_OTHER_OWNER_ID,
+            kind=AAD_KIND_INVEST_PROD,
+            ring=_ring(),
+        )
+        == _CANARY_TOKEN_OTHER
+    )

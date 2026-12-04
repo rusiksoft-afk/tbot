@@ -15,9 +15,12 @@
 #     пять раз (`docs/HANDOFF.md §1.61` п. 6), и чинить его надо было бы подавлением проверки.
 #
 # Что в отпечатки НЕ входит принципиально: `password_hash`, `token_hash`, `code_hash`,
-# `secret_enc`, `dedup_key`, значения `ip` и `user_agent`. Отпечаток — не доказательство
+# `secret_enc`, `dedup_key`, `token_cipher`, `mask`, значения `ip` и `user_agent`. Отпечаток — не доказательство
 # содержания, а контроль воспроизводимости (§8.4 «красное правило»: секреты и шифртексты не
 # копируются в производные артефакты; хэш секрета при маленьком множестве значений перебирается).
+# `mask` из `credentials` исключена по той же причине, что и шифртекст: манифест копии лежит рядом
+# со строкой, а маска — шесть знаков значения (§4.2); отпечаток с маской позволил бы проверять
+# кандидатов-токены по одному манифесту, не имея ни KEK, ни базы (`ADR-051` п. 10).
 #
 # Правка перечня = изменение политики приёмки дампа (TZ §15.5), поэтому имена и ярусы меняются
 # только вместе с записью в `tasks/todo.md`. Новые таблицы появятся в M2/M3 (свечи, заявки,
@@ -69,6 +72,19 @@ name = "backup_codes_fingerprint"
 tier = "hard"
 sql = "select md5(string_agg(case when used_at is null then 'free' else 'used' end, ';' order by id)) from backup_codes"
 
+# `credentials` (`T-108` срез `R1`, `ADR-051`): отпечаток держит контур, состояние доступа и версию
+# KEK — то, что обязано пережить копию и разворот. `token_cipher` и `mask` в отпечаток не берутся
+# (шапка файла про «красное правило» §8.4).
+[[query]]
+name = "credentials_fingerprint"
+tier = "hard"
+sql = "select md5(string_agg(kind || ':' || state || ':' || key_version::text, ';' order by id)) from credentials"
+
+[[query]]
+name = "credentials_checks"
+tier = "hard"
+sql = "select count(*) from pg_constraint where conname like 'ck_credentials%'"
+
 [[query]]
 name = "users_count"
 tier = "advisory"
@@ -98,6 +114,13 @@ sql = "select count(*) from totp_failures"
 name = "ip_allowlist_count"
 tier = "advisory"
 sql = "select count(*) from ip_allowlist"
+
+# Счётчик доступов: между снятием значений и дампом (секунды) строку доступа могли добавить или
+# перешить, поэтому ярус `advisory` — отличие печатается, прогон не валится (`ADR-029` п. 6).
+[[query]]
+name = "credentials_count"
+tier = "advisory"
+sql = "select count(*) from credentials"
 
 [[query]]
 name = "rate_buckets_count"
