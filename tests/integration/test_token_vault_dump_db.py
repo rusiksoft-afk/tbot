@@ -362,13 +362,18 @@ def test_шифртекст_проходит_через_bytea_байт_в_бай
     Перенос бинарных данных через текстовое представление (`\x`, перевод строки, `\0`) — тот класс
     порчи, который не виден ни на одном «человекочитаемом» замере: шифртекст выглядит целым, а тег
     GCM отказывает при чтении. Проверка сравнивает байты, а не «похожесть».
+
+    Контрольная сумма снимается функцией `encode(sha256(...), 'hex')`, а не приведением `::text`:
+    живой прогон в job'е `миграции` показал, что `bytea::text` — это байты в кодировке базы, а не
+    шестнадцатеричная строка (`\xf1ce82…` вместо `f1ce82…`), то есть приведение само попадает в тот
+    класс порчи, который проверка ловит.
     """
     (credential_id, owner_id), cipher = _insert(db, token=_CANARY_TOKEN)
     row = _fetchone(
         db,
         sql.SQL(
             "SELECT token_cipher, pg_typeof(token_cipher), octet_length(token_cipher), "
-            "sha256(token_cipher)::text FROM {} WHERE id = %s"
+            "encode(sha256(token_cipher), 'hex') FROM {} WHERE id = %s"
         ).format(_relation()),
         (credential_id,),
     )
