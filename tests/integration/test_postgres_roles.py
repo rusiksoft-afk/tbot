@@ -463,13 +463,21 @@ def test_отношение_credentials_получает_dml_а_ссылку_с�
     отсутствующий `CREATE` на схему, а не `REFERENCES`. Здесь закрепляется измеренная модель:
     ссылку следующей ревизии (`credential_accounts`, слот `0009`) создаёт роль-владелец `tbot` —
     у неё права на собственное отношение полные по определению, и это проверяется поведением, а не
-    функцией прав: временная дочерняя таблица с внешним ключом к `credentials` создаётся и удаляется
+    функцией прав: дочерняя таблица с внешним ключом к `credentials` создаётся и снимается откатом
     прямо здесь.
 
     Отдельная половина — что DML приложению выдан не только на бумаге: `UPDATE` по отношению без
     строк проходит под ролью приложения, тогда как `UPDATE` по журналу (`test_audit_append_only_role`)
     остаётся отказом. То есть полный DML у `credentials` — следствие решения «не append-only», а не
     дыра в правах: прежняя модель прав журнала при этом не изменилась.
+
+    Порядок внутри пробы — часть доказательства, а не косметика: транзакт сессии приложения
+    завершается сразу после `UPDATE` (иначе табличный замок `ROW EXCLUSIVE` держится до финализатора
+    фикстуры, а создание таблицы с внешним ключом обязано взять на ссылаемую таблицу `ROW SHARE`,
+    который с `ROW EXCLUSIVE` конфликтует), и DDL роли-владельца идёт в явном транзакте с
+    `lock_timeout`. Без этого шага прогон не падает, а висит: именно так и случилось с первой
+    версией этого теста — job `миграции` без `timeout-minutes` держал шаг открытым больше часа
+    (прогон `47359436721`, отменён как несостоявшийся, не зелёный).
     """
     for privilege in ("select", "insert", "update", "delete"):
         assert _has_table_privilege(admin_connection, "credentials", privilege), (
@@ -488,8 +496,19 @@ def test_отношение_credentials_получает_dml_а_ссылку_с�
 
     # Право есть не только в каталоге: оператор проходит под ролью приложения (0 строк — значения
     # не меняются, но проверка прав базой состоялась).
+    #
+    # За этой пробой стоит порядок, а не стиль: `UPDATE` берёт на `credentials` табличный замок
+    # `ROW EXCLUSIVE` и держит его, пока транзакт сессии приложения не завершён (фикстура
+    # `app_session` откатывает транзакт только в финализаторе). Создание таблицы с внешним ключом
+    # обязано взять на ссылаемую таблицу `ROW SHARE`, а `ROW SHARE` с `ROW EXCLUSIVE` конфликтует:
+    # без завершённого транзакта DDL роли-владельца ждал бы освобождения блокировки неопределённо
+    # долго (замер CI `47359436721`: шаг «append-only права роли приложения» висел больше часа,
+    # у job'а `миграции` нет `timeout-minutes`, поэтому прогон не прервался). Поэтому транзакт
+    # пробы завершается здесь же, а ниже DDL идёт с `lock_timeout` — чтобы будущая конфликтующая
+    # блокировка стала отказом проверки, а не зависанием прогона.
     cursor = app_session.execute("UPDATE credentials SET last_check_at = now() WHERE false")
     assert cursor.rowcount == 0, "проба не должна менять строк"
+    app_session.commit()
 
     owner_row = admin_connection.execute(
         "SELECT has_table_privilege(current_user, 'credentials'::regclass, 'references')"
@@ -502,23 +521,44 @@ def test_отношение_credentials_получает_dml_а_ссылку_с�
 
     # Поведенческая половина той же границы: DDL следующей ревизии исполняет роль-владелец, и он
     # вправе повести внешний ключ к `credentials` (он же `ON DELETE RESTRICT`, как у самой ссылки).
-    admin_connection.execute(
-        "CREATE TABLE credentials_fk_probe ("
-        "    credential_id uuid NOT NULL REFERENCES credentials (id) ON DELETE RESTRICT"
-        ")"
-    )
+    #
+    # DDL — в явном транзакте с `lock_timeout`: модульное соединение (`autocommit=True`) иначе ждёт
+    # освобождения блокировки сколько угодно, а откат по завершении снимает пробную таблицу и при
+    # отказе утверждения, и при отказе по тайм-ауту блокировки — осиротевшего объекта в тестовой
+    # базе не остаётся (следующие шаги того же job'а читают `pg_constraint` и `pg_tables` целиком).
+    guards: tuple[Any, ...] | None = None
     try:
+        # `BEGIN`/`ROLLBACK` здесь литеральные: модульное соединение в `autocommit=True`, и
+        # транзакт надо открыть и закрыть явно, чтобы `SET LOCAL` относился ровно к нему.
+        admin_connection.execute("BEGIN")
+        admin_connection.execute("SET LOCAL lock_timeout = '5s'")
+        admin_connection.execute(
+            "CREATE TABLE credentials_fk_probe ("
+            "    credential_id uuid NOT NULL REFERENCES credentials (id) ON DELETE RESTRICT"
+            ")"
+        )
         guards = admin_connection.execute(
             "SELECT count(*) FROM pg_constraint"
             " WHERE conrelid = 'credentials_fk_probe'::regclass AND contype = 'f'"
         ).fetchone()
-        assert guards is not None, "подсчёт внешних ключей пробной таблицы не вернул строку"
-        assert guards[0] == 1, (
-            "внешний ключ к `credentials` не создан ролью-владельцем: основание следующего среза"
-            " (`credential_accounts`, слот `0009`) не подтверждено"
-        )
     finally:
-        admin_connection.execute("DROP TABLE credentials_fk_probe")
+        # откат, а не `DROP TABLE`: объект снимается и при отказе утверждения, и при отказе по
+        # тайм-ауту блокировки, и открытого транзакта на модульном соединении не остаётся
+        admin_connection.execute("ROLLBACK")
+    assert guards is not None, "подсчёт внешних ключей пробной таблицы не вернул строку"
+    assert guards[0] == 1, (
+        "внешний ключ к `credentials` не создан ролью-владельцем: основание следующего среза"
+        " (`credential_accounts`, слот `0009`) не подтверждено"
+    )
+    left = admin_connection.execute(
+        "SELECT count(*) FROM pg_tables WHERE schemaname = 'public' "
+        "AND tablename = 'credentials_fk_probe'"
+    ).fetchone()
+    assert left is not None, "после откатного транзакта подсчёт пробной таблицы не вернул строку"
+    assert left[0] == 0, (
+        "пробная таблица осталась в схеме: откат проверяющего транзакта не снял объект, и "
+        "следующие шаги job'а видели бы чужую таблицу"
+    )
 
 
 def test_права_переустанавливаются_повторно(
