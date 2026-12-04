@@ -5,19 +5,25 @@
 константы проверяются здесь: парсинг YAML, обязательные job'ы, и главное — базовый уровень
 подавлений проверок должен совпадать с фактическим числом в дереве (в CI за этим следит шаг
 `suppress-growth`; здесь мы ловим расхождение до коммита).
+
+С 2026-12-04 здесь же держится контракт на guard живости носителя `SYSTEM`-алертов (`ADR-052`,
+`ADR-037`): job в `ci.yml`, имя и порог из политики, закрытый перечень опций инструмента замера и
+названный носитель в документе оператора. Оффлайновые пробы самого инструмента —
+`tests/unit/test_alert_carrier_liveness.py`.
 """
 
 from __future__ import annotations
 
+import ast
 import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import pytest
 import yaml
 
-from tests.paths import COMPOSE_PROD, load_compose_yaml, run_text
+from tests.paths import COMPOSE_PROD, load_compose_yaml, load_script, run_text
 
 ROOT = Path(__file__).resolve().parents[2]
 _LIVE_DIR = Path(__file__).resolve().parents[1] / "integration"
@@ -30,6 +36,11 @@ PERIMETER_FILE = ROOT / ".github" / "workflows" / "perimeter-tls.yml"
 WORKFLOW_FILES: tuple[Path, ...] = (CI_FILE, IMAGE_FILE, PERIMETER_FILE)
 PROD_ENV_FILE = ROOT / "deploy" / "tbot.prod.env"
 
+# Политика guard'а живости (`ADR-052`): имя job'а, имя носителя, переменная авторизации и порог
+# берутся из самого инструмента, а не переписываются в тесте. Имя job'а из политики — тот же приём,
+# что `REHEARSAL_CI_JOB` в `ADR-040`: ссылка решения на носителя исполнения проверяется машинно.
+CARRIER = load_script("alert_carrier_liveness")
+
 REQUIRED_JOBS: tuple[str, ...] = (
     "quality",
     "tests",
@@ -40,6 +51,7 @@ REQUIRED_JOBS: tuple[str, ...] = (
     "prod-config",
     "deploy-check",
     "broker-tls",
+    CARRIER.CARRIER_LIVENESS_CI_JOB,
 )
 
 
@@ -1004,4 +1016,322 @@ def test_носитель_алерта_назван_в_документе_опе
     assert "continue-on-error" not in PERIMETER_FILE.read_text(encoding="utf-8"), (
         "в workflow-носителе появился шаг, продолжающий зелёным после отказа: алерт "
         "превращается в заметку"
+    )
+
+
+# ─── Живость носителя `SYSTEM`-алертов (`ADR-052`, `ADR-037`, `T-716`) ───────────────────────────
+
+CARRIER_TOOL: Final[Path] = ROOT / "scripts" / "alert_carrier_liveness.py"
+CARRIER_ADR: Final[Path] = ROOT / "docs" / "adr" / "ADR-052-alert-carrier-liveness-guard.md"
+CARRIER_RUNBOOK: Final[Path] = ROOT / "docs" / "runbook" / "tls-perimeter-cert.md"
+
+#: Имя модуля замера берётся из политики: переименование файла без правки шага CI обязано краснеть,
+#: а не превращаться в шаг «python: can't open file».
+CARRIER_MODULE: Final[str] = CARRIER.__name__.split(".")[-1]
+CARRIER_INVOCATION: Final[str] = f"{CARRIER_MODULE}.py"
+CARRIER_ARTIFACT: Final[str] = f"{CARRIER.CARRIER_LIVENESS_CI_JOB}.json"
+
+
+def _carrier_job() -> dict[str, Any]:
+    """Job guard'а по идентификатору из политики, а не по строке в тесте.
+
+    Тот же приём, что у `_rehearsal_job` в контракте `ADR-040`: если workflow переименован, а
+    политика нет (или наоборот), решение ссылается на процедуру, которой больше нет.
+    """
+
+    jobs = _load(CI_FILE)["jobs"]
+    payload = jobs.get(CARRIER.CARRIER_LIVENESS_CI_JOB)
+    assert isinstance(payload, dict), (
+        f"в `ci.yml` нет job'а {CARRIER.CARRIER_LIVENESS_CI_JOB!r}: guard живости носителя "
+        "алертов снят, и молчание планировщика GitHub снова неотличимо от «всё хорошо» "
+        "(`ADR-037`, `ADR-052`)"
+    )
+    return payload
+
+
+def _carrier_steps() -> list[Any]:
+    steps = _carrier_job()["steps"]
+    assert isinstance(steps, list), "шаги job'а guard'а обязаны быть списком"
+    return steps
+
+
+def _carrier_probe_step() -> dict[str, Any]:
+    """Шаг, который исполняет инструмент замера (один, а не два с разными фильтрами)."""
+
+    steps = [step for step in _carrier_steps() if CARRIER_INVOCATION in str(step.get("run", ""))]
+    assert steps, (
+        f"в job'е guard'а нет шага, который исполняет `scripts/{CARRIER_INVOCATION}`: guard "
+        "остаётся комментарием, а не проверкой"
+    )
+    assert len(steps) == 1, (
+        f"замеров живости в job'е {len(steps)} вместо одного: два замера с разными фильтрами "
+        "дают два разных ответа на один вопрос"
+    )
+    first = steps[0]
+    assert isinstance(first, dict), "шаг замера обязан быть отображением"
+    return first
+
+
+def _carrier_executable() -> str:
+    """Исполняемая часть job'а (`run` + `uses`): комментарий имя и число назвать вправе."""
+
+    return "\n".join(f"{step.get('run', '')}\n{step.get('uses', '')}" for step in _carrier_steps())
+
+
+def _cli_options(tool_text: str) -> set[str]:
+    """Опции CLI инструмента из дерева разбора — закрытый перечень того, что можно попросить."""
+
+    options: set[str] = set()
+    for node in ast.walk(ast.parse(tool_text)):
+        if not isinstance(node, ast.Call):
+            continue
+        function = node.func
+        if (
+            isinstance(function, ast.Attribute)
+            and function.attr == "add_argument"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            options.add(str(node.args[0].value))
+    return options
+
+
+def test_guard_живости_заведён_обычными_событиями_ci_а_носитель_не_ослаблен() -> None:
+    """Решение заказчика (пакет `37a4a810-…`, ответ `perimeter_liveness_final`): guard — в `ci.yml`.
+
+    Отдельное расписание для guard'а — тот же режим отказа, что у сверяемого планировщика: если
+    Actions не запускает слот, то не запускает и второй слот. Поэтому guard приходит с `push` и
+    `pull_request`; обратное означало бы «починить» молчание вторым cron'ом и остаться без контроля
+    в недели без коммитов.
+
+    Вторая половина проверки — `ADR-037` запрещает ослаблять сам носитель: расписание
+    `perimeter-tls` (`cron: 17 3 * * *`) обязано остаться, иначе guard докладывал бы о пропуске
+    слота, которого больше нет.
+    """
+
+    payload: dict[Any, Any] = _load(CI_FILE)
+    assert CARRIER.CARRIER_LIVENESS_CI_JOB in REQUIRED_JOBS, (
+        f"job {CARRIER.CARRIER_LIVENESS_CI_JOB!r} пропал из реестра `REQUIRED_JOBS`: снятие job'а "
+        "из `ci.yml` обязано краснеть здесь, а не проявляться тишиной"
+    )
+
+    triggers = payload.get("on", payload.get(True))
+    assert isinstance(triggers, dict), f"триггеры `ci.yml` не разобраны: {triggers!r}"
+    for event in ("push", "pull_request"):
+        assert (
+            event in triggers
+        ), f"guard живости больше не приходит на {event}: проверка привязана не к тем событиям"
+    assert "schedule" not in triggers, (
+        "в `ci.yml` появилось собственное расписание: guard живости стал вторым ежедневным job'ом "
+        "и унаследовал ровно тот же режим отказа, что у сверяемого планировщика (`ADR-052`)"
+    )
+
+    # Носитель алерта не ослаблен: расписание ежедневной пробы и её блокирующий режим на месте.
+    schedule = _perimeter_triggers().get("schedule")
+    assert isinstance(schedule, list), "ежедневное расписание носителя снято"
+    assert schedule, "расписание носителя объявлено, но пустое"
+    assert schedule[0].get("cron") == "17 3 * * *", (
+        "слот ежедневной пробы периметра сдвинут или снят: порог 36 ч (`ADR-052`) рассчитан от "
+        "этого слота и от замера запаздывания планировщика (§1.110)"
+    )
+    assert "continue-on-error" not in PERIMETER_FILE.read_text(
+        encoding="utf-8"
+    ), "workflow-носитель получил шаг, продолжающий зелёным после отказа (`ADR-037` п. 3)"
+
+
+def test_guard_живости_читает_порог_у_политики_и_не_может_его_ослабить() -> None:
+    """Число одно: `LIVENESS_MAX_AGE_HOURS` в политике, а не в тексте workflow и не в копии теста.
+
+    Порог живости — единственное, чем guard отличается от «просто ещё одной проверки»: 24 часа
+    красили бы CI ложным отказом на штатном запаздывании планировщика (замер §1.110: ≈67 минут
+    запаздывания, пауза между плановыми прогонами 25 ч 57 мин). Проверяются три стороны одной
+    границы: значение порога, единственность его экземпляра и отсутствие параметра, которым
+    вызывающий мог бы попросить другой порог.
+    """
+
+    assert CARRIER.LIVENESS_MAX_AGE_HOURS == 36, (
+        "порог живости носителя алертов — 36 ч: это решение заказчика (пакет "
+        "`37a4a810-18a4-4c41-8e13-1dd8d70915d0`, ответ `perimeter_liveness_final`) с основанием в "
+        "замере §1.110. Меньшее число даёт ложнокрасный CI на нормальном запаздывании планировщика "
+        "GitHub, большее — только новым решением заказчика вместе с правкой `ADR-052` и этого числа."
+    )
+
+    tool_text = CARRIER_TOOL.read_text(encoding="utf-8")
+    declared = re.findall(r"LIVENESS_MAX_AGE_HOURS\s*:\s*Final\s*=\s*(\d+)", tool_text)
+    assert declared == ["36"], (
+        "число порога обязано жить в политике ровно одним экземпляром со значением 36, найдено "
+        f"{declared}: второй экземпляр означает «guard мерит по одному числу, а решение принято по "
+        "другому» (`ADR-031`, `ADR-033`, `ADR-036`)"
+    )
+
+    executable = _carrier_executable()
+    assert str(CARRIER.LIVENESS_MAX_AGE_HOURS) not in executable, (
+        "порог вписан в исполняемый шаг workflow: единственный источник — "
+        "`scripts/alert_carrier_liveness.py`"
+    )
+    for path in WORKFLOW_FILES:
+        text = path.read_text(encoding="utf-8")
+        assert "MAX_AGE" not in text, (
+            f"{path.name}: workflow спрашивает порог живости у инструмента — гейт ослабляется "
+            "текстом прогона, а не решением заказчика"
+        )
+        assert "max-age" not in text, (
+            f"{path.name}: у шага замера появился параметр порога: число обязано оставаться "
+            "собственностью политики (`ADR-052`)"
+        )
+
+    options = _cli_options(tool_text)
+    assert options == {"--json", "--facts", "--now"}, (
+        f"закрытый перечень опций замера разъехался: {sorted(options)} — порог и момент замера не "
+        "должны спрашиваться у вызывающего, иначе отказ guard'а становится настраиваемым "
+        "(`ADR-052`)"
+    )
+
+
+def test_guard_живости_обращается_только_к_Actions_API_и_не_трогает_площадку() -> None:
+    """Замер живости — чтение перечня прогонов своего репозитория, и больше ничего.
+
+    Guard приходит в гейт поставки кода, поэтому его границы проверяются так же строго, как у
+    остальных CI-половин: права job'а, переменная прогона вместо секрета, отсутствие доступа к
+    площадке, потолок по часам и разбор отказа в артефакте. Отдельно держится то, что блок прав
+    уровня job **подменяет** права уровня workflow: снять `contents` значило бы остаться без клона
+    репозитория.
+    """
+
+    job = _carrier_job()
+    assert job.get("permissions") == {"contents": "read", "actions": "read"}, (
+        f"права job'а {CARRIER.CARRIER_LIVENESS_CI_JOB} разъехались: нужны ровно `contents: read` "
+        "(клон репозитория) и `actions: read` (перечень прогонов). Блок прав уровня job подменяет "
+        "собой права уровня workflow, поэтому `contents` обязан быть назван заново"
+    )
+    assert _load(CI_FILE).get("permissions") == {"contents": "read"}, (
+        "права уровня `ci.yml` расширены ради одной проверки: все job'ы конвейера получили бы их "
+        "автоматически"
+    )
+    timeout = job.get("timeout-minutes")
+    assert isinstance(timeout, int), "у job'а замера нет потолка по часам"
+    assert 0 < timeout <= 15, (
+        f"потолок job'а замера = {timeout}: шаг ходит в чужую машину, и зависание держало бы "
+        "раннёр часами вместо честного отказа (урок прогона 47359436721)"
+    )
+
+    probe = _carrier_probe_step()
+    env = probe.get("env") or {}
+    assert env.get(CARRIER.AUTH_ENV) == "${{ github.token }}", (
+        f"шаг замера не получает переменную прогона {CARRIER.AUTH_ENV}: запрос ушёл бы без "
+        "авторизации и упёрся в общий лимит запросов на адрес раннёра — отказ выглядел бы как "
+        "«носитель молчит»"
+    )
+    job_text = yaml.safe_dump(job, allow_unicode=True)
+    assert (
+        "secrets." not in job_text
+    ), "guard живости потянул секреты: доступа к площадке и чужим значениям у него быть не должно"
+    assert (
+        "153.51.172.30" not in job_text
+    ), "guard живости касается боевой машины: это проверка прогонов Actions, а не деплой-шаг"
+    assert (
+        PROD_ENV_FILE.name not in job_text
+    ), "guard живости касается боёвого пина дайджестов: разворачиванием образов он не занимается"
+
+    scripts = "\n".join(str(step.get("run", "")) for step in _carrier_steps() if step.get("run"))
+    assert "set -euo pipefail" in scripts, "оболочка шага не обрывается на отказе замера"
+    assert "continue-on-error" not in job_text, (
+        "отказ guard'а превращается в зелёную строку с заметкой — приём, запрещённый `ADR-037` п. 3 "
+        "для носителя алертов"
+    )
+    assert (
+        "|| true" not in scripts
+    ), "отказ guard'а глушится оболочкой: носитель алертов обязан краснеть, а не печатать заметку"
+    assert re.search(rf"{re.escape(CARRIER_INVOCATION)} --json\s*>", scripts) is None, (
+        "вывод замера перенаправлен в файл без `tee`: красный guard нечем разбирать, а код отказа "
+        "может потеряться в конвейере"
+    )
+    uploads = [step for step in _carrier_steps() if "upload-artifact" in str(step.get("uses", ""))]
+    assert uploads, "артефакт замера живости не выгружается"
+    assert (
+        uploads[-1].get("if") == "always()"
+    ), f"артефакт {CARRIER_ARTIFACT} не сохраняется при отказе: красный guard нечем разбирать"
+    assert CARRIER_ARTIFACT in str((uploads[-1].get("with") or {}).get("path", "")), (
+        f"артефакт guard'а живости обязан называться {CARRIER_ARTIFACT}: имя держится "
+        "идентификатором job'а из политики"
+    )
+
+
+def test_guard_живости_не_отключает_доверие_и_не_имеет_второй_точки_сбора() -> None:
+    """Модуль замера: штатный TLS, ни одного дочернего процесса, единственный адрес — Actions API.
+
+    Тот же класс запретов, что держат контракты по пробам TLS (`ADR-007`, `ADR-036`): отключение
+    проверки цепочки и «свой адрес сбора» появляются молча и делают зелёный прогон ничем не
+    доказанным. Подмена точки сбора оффлайном не воспроизводима, поэтому держится запретом приёма
+    и сверкой адреса по тексту модуля.
+    """
+
+    tool_text = CARRIER_TOOL.read_text(encoding="utf-8")
+    assert "ssl.create_default_context()" in tool_text, (
+        "замер живости строит соединение без штатного контекста TLS: подмену точки сбора данных "
+        "зелёный прогон не заметит"
+    )
+    for banned in ("_create_unverified_context", "check_hostname", "CERT_NONE", "verify_mode"):
+        assert (
+            banned not in tool_text
+        ), f"в модуле замера появился приём отключения проверки цепочки ({banned})"
+    assert "subprocess" not in tool_text, (
+        "guard живости поднял дочерние процессы: CI-половина остаётся на стандартной библиотеке "
+        "(`ADR-033`, `ADR-040`), а рост числа подавлений bandit свобод не оплачивает"
+    )
+    hosts = set(re.findall(r"https?://([A-Za-z0-9.\-]+)", tool_text))
+    assert hosts == {
+        "api.github.com"
+    }, f"у замера живости появилась точка сбора данных, кроме Actions API: {sorted(hosts)}"
+    assert CARRIER.DEFAULT_API_URL == "https://api.github.com", (
+        "адрес Actions API по умолчанию разъехался: guard спрашивал бы прогоны не там, где они "
+        "живут"
+    )
+    carrier_file = f"{CARRIER.ALERT_CARRIER_WORKFLOW}.yml"
+    assert (
+        carrier_file == CARRIER.CARRIER_WORKFLOW_FILE
+    ), "файл носителя и имя носителя разошлись: запрос шёл бы по чужому имени и отказал бы"
+    assert (ROOT / ".github" / "workflows" / CARRIER.CARRIER_WORKFLOW_FILE).exists(), (
+        "политика guard'а ссылается на workflow-файл, которого нет: замер обязан краснеть здесь, "
+        "а не выглядеть «носитель молчал»"
+    )
+
+
+def test_guard_живости_оформлен_и_назван_в_документе_оператора() -> None:
+    """`ADR-052` и ранбук периметра называют guard, порог и основание — иначе носитель размыт.
+
+    Повторяет приём контракта по `ADR-037`: носитель алерта обязан быть назван в документе
+    оператора по имени, а не «где-то там краснеет». Здесь проверяется описанность guard'а: имя
+    job'а из политики, порог 36 ч, id пакета решений и ссылки на `ADR-036`/`ADR-037`.
+    """
+
+    assert CARRIER_ADR.exists(), (
+        "guard живости не оформлен отдельным решением: `docs/adr/ADR-052-….md` обязан существовать "
+        "и называть принятый порядок (`ADR-037` той же формы)"
+    )
+    adr_text = CARRIER_ADR.read_text(encoding="utf-8")
+    for marker in (
+        "37a4a810-18a4-4c41-8e13-1dd8d70915d0",
+        "perimeter_liveness_final",
+        "e3066e40-0205-4deb-990f-6a32bbebf394",
+        CARRIER.CARRIER_LIVENESS_CI_JOB,
+        CARRIER_MODULE,
+        "36",
+        "LIVENESS_UNMEASURED",
+        "ADR-036",
+        "ADR-037",
+        "1.110",
+    ):
+        assert marker in adr_text, f"в `ADR-052` нет опоры на {marker}: граница решения не названа"
+
+    runbook = CARRIER_RUNBOOK.read_text(encoding="utf-8")
+    for marker in (CARRIER.CARRIER_LIVENESS_CI_JOB, "ADR-052", "36"):
+        assert marker in runbook, (
+            f"ранбук периметра не называет guard живости (пропущен маркер {marker!r}): оператор "
+            "не найдёт, кто докладывает о пропущенном плановом слоте"
+        )
+    assert "tgbot" in runbook, (
+        "ранбук потерял названный отсутствующий канал доставки ботом: отказ guard'а приняли бы за "
+        "доставленное сообщение оператору (`ADR-037`)"
     )
