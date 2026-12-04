@@ -55,6 +55,25 @@ dependencies = [
     # (`pip-audit --strict` по продакшн-списку). Верхняя граница — следующий мажор:
     # совместимости API вывода матрицы не обещано.
     "segno>=1.6.6,<2",
+    # Верхняя граница на **транзитивную** зависимость: с 0.165 её требует сам `fastapi`
+    # (`Collecting opentelemetry-api>=1.44.0 (from fastapi<0.166,>=0.165->tbot==0.0.0)`), нового
+    # пакета в дереве не появляется — здесь только потолок, чтобы resolver не поставил заведомо
+    # несовместимую ветку. Иначе `fastapi` + `opentelemetry-api` дают отказ на каждом HTTP-запросе:
+    # `fastapi/telemetry/_asgi.py` зовёт `opentelemetry._logs.get_logger("fastapi", <версия>,
+    # <провайдер>, schema_url=…)` — три позиционных аргумента и один keyword-only, а в ветке 1.46
+    # этот вызов принимает только имя. Замер: прогон CI 47378856420 (16:41 UTC) с
+    # `opentelemetry-api 1.45.3` — зелёный, прогон CI 47390719395 (17:47 UTC) тем же составом
+    # пакетов, но с `1.46.0` — отказ job'ов `миграции`, `тесты и покрытие` и `dev-стенд` с текстом
+    # `TypeError: get_logger() takes 1 positional argument but 3 positional arguments (and 1
+    # keyword-only argument) were given`; оффлайн-повтор на dev-машине (`TestClient` на голом
+    # приложении): с 1.45.2 — `200`, с 1.46.0 — тот же `TypeError`. Сам модуль
+    # `opentelemetry._logs` в 1.46.0 помечен устаревшим («Use opentelemetry.logs instead»).
+    # Граница стоит в продакшн-списке, а не в `dev`, потому что ломается рантайм `web`: образ
+    # собирается из этого списка, и голова с 1.46.0 в образе отвечала бы 500 на каждом запросе.
+    # Лицензия `opentelemetry-api` 1.45.3 — Apache-2.0, advisory по ней — ноль (job `audit`).
+    # Потолок временный и обязан быть снят, когда `fastapi` переведёт телеметрию на
+    # `opentelemetry.logs` и совместимость будет доказана прогоном: ведёт запись `docs/HANDOFF.md`.
+    "opentelemetry-api>=1.44,<1.46",
 ]
 
 # Все зависимости для разработки и проверок — в dev: `make lint`/`make test`/CI ставят их
