@@ -1,0 +1,744 @@
+"""Контракт событийного движка бэктеста и общего контракта стратегии: написания `TZ` §11.2,
+эскиз `§2.3`, `REQ-arch-03`/`AC-arch-03` и границы задачи `T-502` (`ADR-057`, срез `R1`).
+
+Поведение держат `tests/unit/test_backtest_event_order.py` и
+`tests/unit/test_backtest_no_lookahead.py`. Здесь проверяется то, что разъезжается тихо:
+
+* **написания фаз из `§11.2`** — стрелки ТЗ и реестр `PHASE_TZ_SPELLINGS` совпадают в обе стороны:
+  «добавить свою фазу» и «забыть названную» красят CI одинаково (`§11.2`: «порядок событий внутри
+  бара строго определён и зафиксирован в тестах»);
+* **режим `bar_close_assumption` назван ТЗ и запрещён для стратегий M1** — движок обязан отказывать,
+  а не исполнять «по просьбе»; третьего режима у `§11.2` нет;
+* **поля и домены `Intent`** — эскиз `§2.3` и датакласс совпадают в обе стороны, а отступления
+  закрыты реестром `ENGINE_ASSIGNED_INTENT_FIELDS` с основанием на каждое;
+* **типы входа и выхода из `REQ-arch-03`** — семь имён, ни одного лишнего; `AC-arch-03` — слои не
+  импортируют `broker_gateway`, `order_executor`, `storage`; второй копии `Intent` в репозитории нет;
+* **половины `T-503`…`T-506` в пакете нет и не изображены**: имена таблицы «Модель исполнения»,
+  имена метрик `§11.2`, имена датасетов и загрузчика `§11.1`, коды предупреждений `§11.4` — все они
+  читаются из текста ТЗ и отсутствуют в исходниках пакета; файлов `fill_model.py`, `metrics.py`,
+  `datasets.py`, `optimizer.py` нет, состав файлов пакета закрыт;
+* **чисел и времени у слоя нет**: `float`-литералов ноль (`§15`), источника времени ноль
+  (`§13.3` п. 8), закрытый список имён констант не содержит имён вида «окно/порог/комиссия»;
+* **проверка «отравленного бара» (`§13.3` п. 7) не подменена пустой**: в файле проверки есть и
+  чувствительная, и безразличная половины;
+* **чекбокс `T-502` не снят**, `ADR-057` называет прочтения и границы, подавлений в файлах среза
+  ноль (база 14).
+"""
+
+from __future__ import annotations
+
+import ast
+import inspect
+import operator
+import re
+from dataclasses import fields, is_dataclass
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Final
+
+import pytest
+
+import packages.backtest as backtest
+import packages.strategy_engine as strategy_engine
+from packages.backtest import (
+    BAR_CLOSE_ASSUMPTION,
+    CLOSED_BARS_ONLY,
+    CLOSED_CANDLE_ONLY_FIELDS,
+    DECISION_PHASES,
+    EVENT_PHASES,
+    LOOKAHEAD_MODES,
+    M1_ALLOWED_LOOKAHEAD_MODES,
+    ORDER_EXECUTION,
+    PHASE_BAR_FIELDS,
+    PHASE_TZ_SPELLINGS,
+    POSITION_AND_CASH_UPDATE,
+    run_bars,
+)
+from packages.indicators import Candle
+from packages.strategy_engine import (
+    ENGINE_ASSIGNED_INTENT_FIELDS,
+    ORDER_TYPES,
+    PRICE_TYPES,
+    SIDES,
+    STRATEGY_INPUT_KINDS,
+    STRATEGY_OUTPUT_KINDS,
+    TIME_IN_FORCE_VALUES,
+    CurrentBarFacts,
+    Intent,
+)
+from tests.paths import ROOT
+
+TZ_BACKTEST: Final = ROOT / "docs" / "tz" / "11-backtest.md"
+TZ_ARCHITECTURE: Final = ROOT / "docs" / "tz" / "02-architecture.md"
+TZ_TESTING: Final = ROOT / "docs" / "tz" / "13-testing-and-acceptance.md"
+ADR_057: Final = (
+    ROOT / "docs" / "adr" / "ADR-057-backtest-event-order-and-single-strategy-contract.md"
+)
+TODO: Final = ROOT / "tasks" / "todo.md"
+
+BACKTEST_PACKAGE: Final = ROOT / "packages" / "backtest"
+STRATEGY_PACKAGE: Final = ROOT / "packages" / "strategy_engine"
+
+#: Состав файлов пакетов закрыт: `metrics.py`, `datasets.py`, `fill_model.py` и `optimizer.py`
+#: появляются своими задачами (`T-504`, `T-501`, `T-503`, `T-505`), а не молча внутри этого среза.
+PACKAGE_FILES: Final[dict[Path, set[str]]] = {
+    BACKTEST_PACKAGE: {"__init__.py", "engine.py", "phases.py"},
+    STRATEGY_PACKAGE: {"__init__.py", "contract.py"},
+}
+
+#: Корни импортов, разрешённые пакетам среза: стандартная библиотека этого срезА и свои пакеты.
+ALLOWED_IMPORT_ROOTS: Final[frozenset[str]] = frozenset(
+    {
+        "__future__",
+        "collections",
+        "dataclasses",
+        "datetime",
+        "decimal",
+        "types",
+        "typing",
+        "uuid",
+    }
+)
+ALLOWED_PROJECT_ROOTS: Final[dict[Path, frozenset[str]]] = {
+    BACKTEST_PACKAGE: frozenset(
+        {"packages.backtest", "packages.indicators", "packages.strategy_engine"}
+    ),
+    STRATEGY_PACKAGE: frozenset({"packages.strategy_engine", "packages.indicators"}),
+}
+
+#: Закрытый список имён констант верхнего уровня обоих пакетов. Любая новая константа обязана быть
+#: названа здесь; имена вида `DEFAULT_PERIOD`, `PARTICIPATION_CAP`, `COMMISSION_MODEL` в этом списке
+#: появиться не могут — это числа отсутствующих половин (`T-503`, `T-502`).
+PACKAGE_CONSTANTS: Final[frozenset[str]] = frozenset(
+    {
+        "BAR_ARRIVAL",
+        "BAR_CLOSE_ASSUMPTION",
+        "CLOSED_BARS_ONLY",
+        "CLOSED_CANDLE_ONLY_FIELDS",
+        "DECISION_PHASES",
+        "ENGINE_ASSIGNED_INTENT_FIELDS",
+        "EVENT_PHASES",
+        "INDICATORS_ON_CLOSED_BARS",
+        "LOOKAHEAD_MODES",
+        "M1_ALLOWED_LOOKAHEAD_MODES",
+        "ORDER_EXECUTION",
+        "ORDER_TYPES",
+        "ORDERS_FOR_NEXT_BAR",
+        "PHASE_BAR_FIELDS",
+        "PHASE_TZ_SPELLINGS",
+        "POSITION_AND_CASH_UPDATE",
+        "PRICE_TYPES",
+        "SIDES",
+        "STRATEGY_INPUT_KINDS",
+        "STRATEGY_OUTPUT_KINDS",
+        "STRATEGY_SIGNALS",
+        "TIME_IN_FORCE_VALUES",
+    }
+)
+
+#: Подстроки, запрещённые в именах констант: окно, порог, комиссия, проскальзывание — всё это
+#: принадлежит конфигурации стратегии (`T-402`) или модели исполнения (`T-503`).
+FORBIDDEN_CONSTANT_NAME_MARKS: Final[tuple[str, ...]] = (
+    "DEFAULT",
+    "PERIOD",
+    "WINDOW",
+    "CAP",
+    "FEE",
+    "BPS",
+    "COMMISSION",
+    "SLIPPAGE",
+    "TOUCH",
+    "PARTICIPATION",
+    "GAP",
+    "THRESHOLD",
+    "TOLERANCE",
+    "INCREMENT",
+)
+
+#: Порядок полей `Intent`, перенесённых в конец: датакласс не собирает поля без значений по
+#: умолчанию после полей с ними. Основание — форма языка, отступление названо `ADR-057`.
+INTENT_TAIL_FIELDS: Final[dict[str, str]] = {
+    "limit_price": "может быть `None` у `market`/`bestprice` (`§2.3`)",
+    "expires_at": "может быть `None` (`§2.3`: время жизни намерения опционально)",
+    "intent_id": "заполняет сторона записи намерения (`§7.2` п. 1)",
+    "strategy_id": "заполняет планировщик экземпляра (`REQ-arch-05`)",
+}
+
+#: Ряды проверок этого среза: файл порядка фаз, файл «отравленного бара» и общий носитель рядов.
+SLICE_TEST_FILES: Final[tuple[Path, ...]] = (
+    ROOT / "tests" / "unit" / "test_backtest_event_order.py",
+    ROOT / "tests" / "unit" / "test_backtest_no_lookahead.py",
+)
+ROWS_SUPPORT: Final = ROOT / "tests" / "unit" / "backtest_rows.py"
+
+
+# --- разбор текста ТЗ ---------------------------------------------------------------------
+
+
+def backtest_tz() -> str:
+    return TZ_BACKTEST.read_text(encoding="utf-8")
+
+
+def architecture_tz() -> str:
+    return TZ_ARCHITECTURE.read_text(encoding="utf-8")
+
+
+def tz_section(start: str, end: str) -> str:
+    """Кусок текста ТЗ между маркерами — ровно так, как это делает контракт `ADR-056`."""
+    text = backtest_tz()
+    begin = text.index(start)
+    stop = text.index(end, begin)
+    return text[begin:stop]
+
+
+def tz_phase_spellings() -> list[str]:
+    """Шесть написаний фаз из строки со стрелками `§11.2`, по порядку ТЗ.
+
+    Чтение — по стрелкам, а не по списку backtick-блоков: вся строка заключена в один блок, и
+    нарезка по обратным кавычкам вернула бы один кусок прозы вместо шести фаз.
+    """
+    block = tz_section("Порядок событий внутри бара", "`close` текущего бара")
+    start = block.index("приход бара")
+    arrow_line = block[start : block.index("`", start)]
+    parts = [item.strip() for item in arrow_line.replace("\n  ", " ").replace("\n", " ").split("→")]
+    return [part.strip().strip(".").strip() for part in parts if part.strip()]
+
+
+def tz_fill_model_names() -> list[str]:
+    """Первый столбец таблицы «Модель исполнения» `§11.2` — параметр, который задаёт оператор."""
+    block = tz_section("### Модель исполнения", "### Метрики")
+    names = re.findall(r"^\| `([^`]+)`", block, flags=re.MULTILINE)
+    delisting = re.findall(r"пометкой `([a-z_]+)`", block)
+    return names + delisting
+
+
+def tz_metric_names() -> list[str]:
+    """Имена из раздела «Метрики» `§11.2`: backtick-идентификаторы плюс названные слова."""
+    block = tz_section("### Метрики", "`REQ-backtest-02`")
+    backticked = [
+        name for name in re.findall(r"`([^`]+)`", block) if re.fullmatch(r"[a-z_.]{4,}", name)
+    ]
+    words = [word for word in ("CAGR", "Sharpe", "Sortino", "Calmar", "VaR95") if word in block]
+    assert words, "не удалось прочитать перечень метрик `§11.2`"
+    return backticked + words
+
+
+def tz_dataset_names() -> list[str]:
+    """Имена датасета, манифеста и разрывов из `§11.1` — половина `T-501` и `T-206`."""
+    block = tz_section("## 11.1 Загрузчик истории", "## 11.2 Событийный движок")
+    return [
+        name
+        for name in re.findall(r"`([a-z_.]{4,}(?:\.[a-z_]+)?)`", block)
+        if name not in {"interval", "limit", "backoff", "history", "whitelist"}
+    ]
+
+
+def tz_warning_codes() -> list[str]:
+    """Коды предупреждений `§11.4` — половина UI (`T-506`)."""
+    block = tz_section("## 11.4 Прозрачность результата", "## 11.5")
+    return sorted(set(re.findall(r"`([A-Z][A-Z_]{3,})`", block)))
+
+
+def tz_intent_sketch() -> list[tuple[str, str]]:
+    """Эскиз `class Intent` из `§2.3`: пары «имя поля → строка типа» по порядку ТЗ."""
+    text = architecture_tz()
+    start = text.index("class Intent:")
+    block = text[start : text.index("```", start)]
+    return re.findall(r"^    ([a-z_]+): ([^\n#]+)", block, flags=re.MULTILINE)
+
+
+def tz_arch_03_kinds() -> list[str]:
+    """Имена входа и выхода из `REQ-arch-03` — по порядку текста ТЗ."""
+    text = architecture_tz()
+    start = text.index("`REQ-arch-03`")
+    block = text[start : text.index("проверяется тестом", start)]
+    return list(re.findall(r"`([A-Z][A-Za-z]+)`", block))
+
+
+def tz_ac_03_forbidden_imports() -> list[str]:
+    """Перечень `AC-arch-03`: что слоям `strategy_*` импортировать нельзя."""
+    text = architecture_tz()
+    start = text.index("`AC-arch-03`")
+    block = text[start : text.index("storage`", start) + len("storage`")]
+    return re.findall(r"`([a-z_]+)`", block)
+
+
+# --- исходники пакетов -------------------------------------------------------------------
+
+
+def package_files(package: Path) -> list[Path]:
+    present = {path.name for path in package.glob("*.py")}
+    assert (
+        present == PACKAGE_FILES[package]
+    ), f"{package}: состав файлов пакета разъехался: {sorted(present)}"
+    return sorted(path for path in package.glob("*.py"))
+
+
+def tree(path: Path) -> ast.Module:
+    return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+
+
+def imported_names(path: Path) -> list[str]:
+    names: list[str] = []
+    for node in ast.walk(tree(path)):
+        if isinstance(node, ast.Import):
+            names.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names.append(node.module)
+    return names
+
+
+def module_constants(path: Path) -> list[str]:
+    """Имена констант верхнего уровня: присваивания и аннотированные, без дундеров."""
+    names: list[str] = []
+    for node in tree(path).body:
+        if isinstance(node, ast.Assign):
+            names.extend(target.id for target in node.targets if isinstance(target, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.append(node.target.id)
+    return [name for name in names if not name.startswith("__")]
+
+
+def slice_sources() -> list[Path]:
+    return [*package_files(BACKTEST_PACKAGE), *package_files(STRATEGY_PACKAGE)]
+
+
+def assert_no_needles(needles: list[str], *, where: str) -> None:
+    offenders: list[str] = []
+    for path in slice_sources():
+        text = path.read_text(encoding="utf-8")
+        for needle in needles:
+            if needle in text:
+                offenders.append(f"{path.relative_to(ROOT)}: {needle}")
+    assert not offenders, f"{where}: {', '.join(sorted(set(offenders)))}"
+
+
+# --- написания и порядок фаз --------------------------------------------------------------
+
+
+def test_написания_фаз_из_ТЗ_и_реестр_пакета_совпадают_в_обе_стороны() -> None:
+    spelled = list(PHASE_TZ_SPELLINGS.values())
+    assert spelled == tz_phase_spellings(), "написания фаз разошлись с текстом `§11.2`"
+    assert set(spelled) == set(tz_phase_spellings())
+    assert len(spelled) == len(set(spelled)) == 6
+
+
+def test_порядок_фаз_в_реестре_совпадает_со_стрелками_ТЗ() -> None:
+    assert tuple(PHASE_TZ_SPELLINGS) == EVENT_PHASES
+    assert list(EVENT_PHASES) == list(PHASE_TZ_SPELLINGS.keys())
+
+
+def test_фаз_которых_в_ТЗ_нет_пакет_не_изобретает() -> None:
+    unknown = set(EVENT_PHASES) - set(PHASE_TZ_SPELLINGS)
+    assert not unknown, f"лишние фазы: {sorted(unknown)}"
+    for name in EVENT_PHASES:
+        assert name in PHASE_BAR_FIELDS, name
+
+
+def test_доступность_полей_текущего_бара_замкнута_и_close_вне_фаз_решения() -> None:
+    """Нижняя граница `§11.2`: на фазах решения — только `open`, `close` — вне фаз решения вовсе."""
+    assert isinstance(PHASE_BAR_FIELDS, MappingProxyType)
+    assert set(PHASE_BAR_FIELDS) == set(EVENT_PHASES)
+    for phase in DECISION_PHASES:
+        assert PHASE_BAR_FIELDS[phase] == frozenset({"open"}), phase
+    assert all("close" not in PHASE_BAR_FIELDS[phase] for phase in DECISION_PHASES)
+    assert DECISION_PHASES == ("strategy_signals", "orders_for_next_bar")
+    assert set(PHASE_BAR_FIELDS[EVENT_PHASES[-1]]) == {
+        "open",
+        "high",
+        "low",
+        "volume",
+        "close",
+    }
+    # `CLOSED_CANDLE_ONLY_FIELDS` — не подпись: это ровно то поле свечи, которое появляется на
+    # последней фазе и отсутствует на фазе исполнения, то есть поле, ставшее историей. Если реестр
+    # опустеет или разъедется, проверка «отравленного бара» (`§13.3` п. 7) станет пустой, а зелёный
+    # CI будет утверждать обратное.
+    assert (
+        PHASE_BAR_FIELDS[POSITION_AND_CASH_UPDATE] - PHASE_BAR_FIELDS[ORDER_EXECUTION]
+        == CLOSED_CANDLE_ONLY_FIELDS
+    )
+    assert {item.name for item in fields(Candle)} >= CLOSED_CANDLE_ONLY_FIELDS
+    declared_current_bar = {item.name for item in fields(CurrentBarFacts)}
+    assert not (
+        CLOSED_CANDLE_ONLY_FIELDS & declared_current_bar
+    ), "поле истории объявлено у текущего бара"
+
+
+def test_режим_с_допущением_назван_в_ТЗ_и_запрещён_для_стратегий_M1() -> None:
+    sentence = tz_section("Заглядывание вперёд запрещено", "- Один код стратегии")
+    assert BAR_CLOSE_ASSUMPTION in sentence, "`§11.2` больше не называет этот режим"
+    assert "запрещён для стратегий M1" in sentence
+    assert set(LOOKAHEAD_MODES) == {CLOSED_BARS_ONLY, BAR_CLOSE_ASSUMPTION}
+    assert M1_ALLOWED_LOOKAHEAD_MODES == (CLOSED_BARS_ONLY,)
+    assert BAR_CLOSE_ASSUMPTION not in M1_ALLOWED_LOOKAHEAD_MODES
+
+
+def test_правило_закрытых_баров_из_ТЗ_названо_в_реестре_режимов() -> None:
+    assert "ts + interval ≤ t" in backtest_tz()
+    assert "ts + interval ≤ t" in LOOKAHEAD_MODES[CLOSED_BARS_ONLY]
+
+
+# --- эскиз `§2.3` и `REQ-arch-03` ---------------------------------------------------------
+
+
+def test_поля_намерения_совпадают_с_эскизом_ТЗ_в_обе_стороны() -> None:
+    sketch = [name for name, _ in tz_intent_sketch()]
+    assert sketch, "не удалось прочитать эскиз `Intent` из `§2.3`"
+    code = [field.name for field in fields(Intent)]
+    assert set(sketch) == set(code), f"поля разошлись: {set(sketch) ^ set(code)}"
+    head = [name for name in sketch if name not in INTENT_TAIL_FIELDS]
+    assert head == [name for name in code if name not in INTENT_TAIL_FIELDS]
+    assert set(INTENT_TAIL_FIELDS) <= set(code)
+    for name, basis in INTENT_TAIL_FIELDS.items():
+        assert basis, f"основание переноса поля `{name}` не названо"
+
+
+def test_ключи_стороны_записи_замкнуты_и_пусты_у_стратегии() -> None:
+    assert isinstance(ENGINE_ASSIGNED_INTENT_FIELDS, MappingProxyType)
+    assert set(ENGINE_ASSIGNED_INTENT_FIELDS) == {
+        "intent_id",
+        "strategy_id",
+    }
+    for name in ENGINE_ASSIGNED_INTENT_FIELDS:
+        field = next(item for item in fields(Intent) if item.name == name)
+        assert field.default is None, f"`{name}` не обязано быть пустым у стратегии"
+        dynamic: Any = ENGINE_ASSIGNED_INTENT_FIELDS
+        with pytest.raises(TypeError):
+            operator.setitem(dynamic, "новое_поле", "основание")
+
+
+def test_домены_значений_из_эскиза_ТЗ_совпадают_в_обе_стороны() -> None:
+    sketch_types = dict(tz_intent_sketch())
+    expected = {
+        "side": SIDES,
+        "order_type": ORDER_TYPES,
+        "price_type": PRICE_TYPES,
+        "time_in_force": TIME_IN_FORCE_VALUES,
+    }
+    for name, registry in expected.items():
+        literal = re.search(r"Literal\[([^\]]+)\]", sketch_types[name])
+        assert literal is not None, f"`§2.3` больше не описывает `{name}` через Literal"
+        values = tuple(value.strip().strip('"') for value in literal.group(1).split(","))
+        assert values == tuple(registry), f"домен `{name}` разошёлся с ТЗ"
+
+
+def test_типы_входа_и_выхода_из_REQ_arch_03_совпадают_в_обе_стороны() -> None:
+    kinds = set(tz_arch_03_kinds())
+    declared = set(STRATEGY_INPUT_KINDS) | set(STRATEGY_OUTPUT_KINDS) | {"Explanation"}
+    assert kinds <= declared, f"ТЗ называет то, чего в реестре нет: {kinds - declared}"
+    assert declared <= kinds, f"реестр содержит лишние имена: {declared - kinds}"
+    assert STRATEGY_INPUT_KINDS == ("MarketSnapshot", "PortfolioSnapshot", "StrategyContext")
+    assert STRATEGY_OUTPUT_KINDS == ("Intent", "CancelRequest", "Nothing")
+    for name in STRATEGY_INPUT_KINDS:
+        assert is_dataclass(getattr(strategy_engine, name)), name
+
+
+def test_второй_копии_Intent_в_репозитории_нет() -> None:
+    """`§2.3` подписывает эскиз адресом `packages/risk_gate/model.py`; копия одна — здесь.
+
+    Класс ищется по всем исходникам `packages/` и `apps/`: вторая копия `Intent` (в `risk_gate` у
+    `T-403` или в `backtest`) означает два разных входа на одном имени — ровно то, что `REQ-arch-03`
+    запрещает словом «один код стратегии».
+    """
+    owners: list[str] = []
+    for root in (ROOT / "packages", ROOT / "apps"):
+        for path in root.rglob("*.py"):
+            if "__pycache__" in path.parts:
+                continue
+            for node in ast.walk(tree(path)):
+                if isinstance(node, ast.ClassDef) and node.name == "Intent":
+                    owners.append(str(path.relative_to(ROOT)))
+    assert owners == [
+        str(STRATEGY_PACKAGE.relative_to(ROOT) / "contract.py")
+    ], f"`Intent` определён в нескольких местах: {owners}"
+    assert not (ROOT / "packages" / "risk_gate").exists()
+
+
+def test_слои_не_импортируют_запрещённое_AC_arch_03() -> None:
+    forbidden = tz_ac_03_forbidden_imports()
+    assert {"broker_gateway", "order_executor", "storage"} <= set(
+        forbidden
+    ), "`AC-arch-03` больше не перечисляет запрещённые импорты"
+    offenders: list[str] = []
+    for path in slice_sources():
+        for name in imported_names(path):
+            if any(part in forbidden for part in name.split(".")):
+                offenders.append(f"{path.relative_to(ROOT)}: {name}")
+    assert not offenders, "запрещённый `AC-arch-03` импорт: " + ", ".join(offenders)
+
+
+def test_импорты_пакетов_замкнуты_стандартной_библиотекой_и_своими_пакетами() -> None:
+    offenders: list[str] = []
+    for package, allowed_project in ALLOWED_PROJECT_ROOTS.items():
+        for path in package_files(package):
+            for name in imported_names(path):
+                root = name.split(".")[0]
+                if root in ALLOWED_IMPORT_ROOTS:
+                    continue
+                if any(name == root or name.startswith(f"{root}.") for root in allowed_project):
+                    continue
+                offenders.append(f"{path.relative_to(ROOT)}: {name}")
+    assert not offenders, "импорт вне замкнутого списка: " + ", ".join(offenders)
+
+
+# --- отсутствующие половины --------------------------------------------------------------
+
+
+def test_имён_модели_исполнения_из_ТЗ_в_пакете_нет() -> None:
+    """`T-503` не исполнен и не подменён: имена его параметров в исходниках не встречаются."""
+    names = tz_fill_model_names()
+    assert {"fill_model.limit_touch", "fill_model.participation_cap"} <= set(
+        names
+    ), "не удалось прочитать таблицу модели исполнения `§11.2`"
+    needles: list[str] = []
+    for name in names:
+        needles.extend(part for part in name.split(".") if len(part) >= 6)
+    needles.extend(
+        prefix for prefix in ("fill_model", "commission", "spread") if prefix in "".join(names)
+    )
+    assert_no_needles(
+        sorted(set(needles)), where="модель исполнения заведена в пакете раньше `T-503`"
+    )
+
+
+def test_имён_метрик_из_ТЗ_в_пакете_нет() -> None:
+    """`REQ-backtest-02` и модуль `backtest.metrics` — половина `T-504`."""
+    names = tz_metric_names()
+    assert "backtest_metrics" in names, "не удалось прочитать раздел «Метрики»"
+    assert_no_needles(names, where="метрики бэктеста заведены в пакете раньше `T-504`")
+    assert not (BACKTEST_PACKAGE / "metrics.py").exists()
+
+
+def test_имён_датасетов_и_загрузчика_из_ТЗ_в_пакете_нет() -> None:
+    """`REQ-backtest-01` (манифест датасета) и загрузчик `§11.1` — половина `T-501` и `T-206`."""
+    names = tz_dataset_names()
+    assert {"datasets.manifest", "history_gaps"} <= set(
+        names
+    ), "не удалось прочитать `§11.1` про манифест и разрывы"
+    needles = sorted(
+        {part for name in names for part in (name, name.split(".")[0]) if len(part) >= 6}
+    )
+    assert_no_needles(needles, where="датасеты и манифест заведены в пакете раньше `T-501`")
+    assert not (BACKTEST_PACKAGE / "datasets.py").exists()
+
+
+def test_кодов_предупреждений_из_ТЗ_в_пакете_нет() -> None:
+    """Предупреждения `§11.4` и `REQ-backtest-03` — половина UI (`T-506`)."""
+    codes = tz_warning_codes()
+    assert {"FRAGILE", "GAPS_IN_DATA", "FORCED_EXITS", "LOOKAHEAD_DISABLED"} <= set(
+        codes
+    ), "не удалось прочитать перечень предупреждений `§11.4`"
+    assert_no_needles(codes, where="предупреждения `§11.4` заведены в пакете раньше `T-506`")
+
+
+def test_оптимизатора_сетки_параметров_и_FRAGILE_в_пакете_нет() -> None:
+    """`§11.3` — половина `T-505`: сетка параметров, критерий `FRAGILE` и бюджеты не заведены."""
+    section = tz_section("## 11.3 Оптимизация", "## 11.4")
+    assert "сетка" in section, "`§11.3` больше не описывает сетку параметров"
+    assert "Walk-forward" in section, "`§11.3` больше не требует окон «обучение → проверка»"
+    assert "FRAGILE" in section, "`§11.3` больше не задаёт критерий переобученности"
+    assert_no_needles(
+        [
+            "grid_search",
+            "random_search",
+            "randomized_search",
+            "walk_forward",
+            "bayesian",
+            "optuna",
+            "optimizer",
+            "SUSPECT_MISMATCH",
+        ],
+        where="оптимизатор заведён в пакете раньше `T-505`",
+    )
+    assert not (BACKTEST_PACKAGE / "optimizer.py").exists()
+
+
+def test_импортов_базы_Alembic_и_метрологии_в_пакетах_нет() -> None:
+    """Голова Alembic `0008`, слоты `0009`/`0010` забронированы `ADR-051`; реестры `ADR-039` закрыты."""
+    assert_no_needles(
+        [
+            "alembic",
+            "sqlalchemy",
+            "sessionmaker",
+            "create_engine",
+            "op.create_table",
+            "backtest_runs",
+            "strategy_events",
+            "tbot_",
+            "prometheus_client",
+            "metric_catalog",
+            "packages.common",
+            "packages.storage",
+        ],
+        where="в пакетах среза появилась база, метрология или журнал",
+    )
+    catalog = (ROOT / "packages" / "common" / "metric_catalog.py").read_text(encoding="utf-8")
+    assert "backtest" not in catalog.lower(), "ряд бэктеста заведён в реестр без основания"
+
+
+def test_имён_интервалов_из_ТЗ_пакет_не_перечисляет() -> None:
+    """Имена интервалов (`§3.7`) принадлежат `market-data`: длительность приходит параметром."""
+    intervals = {"1MIN", "5MIN", "15MIN", "HOUR", "DAY", "WEEK", "MONTH"}
+    offenders: list[str] = []
+    for path in slice_sources():
+        for node in ast.walk(tree(path)):
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and node.value in intervals
+            ):
+                offenders.append(f"{path.relative_to(ROOT)}:{node.lineno}: {node.value}")
+    assert not offenders, "имена интервалов продублированы в слое: " + ", ".join(offenders)
+
+
+def test_источника_времени_у_слоя_нет() -> None:
+    """Своих часов ни у движка, ни у контракта нет: `now_utc` приходит параметром (`ADR-056` п. 1)."""
+    assert_no_needles(
+        [
+            "datetime.now",
+            "utcnow",
+            "fromtimestamp",
+            "time.time",
+            "monotonic",
+            "perf_counter",
+            "zoneinfo",
+            "date.today",
+        ],
+        where="у слоя появился собственный источник времени",
+    )
+
+
+def test_float_литералов_в_пакетах_нет() -> None:
+    """`§15`: `float` для денег запрещён. Числа прогона — только `Decimal`."""
+    offenders: list[str] = []
+    for path in slice_sources():
+        for node in ast.walk(tree(path)):
+            if isinstance(node, ast.Constant) and isinstance(node.value, float):
+                offenders.append(f"{path.relative_to(ROOT)}:{node.lineno}")
+    assert not offenders, "float-литералы в пакетах среза: " + ", ".join(offenders)
+
+
+def test_чисел_по_умолчанию_и_чужих_констант_у_пакетов_нет() -> None:
+    """Ни окон стратегии, ни порогов, ни параметров модели исполнения среди констант нет."""
+    constants = sorted({name for path in slice_sources() for name in module_constants(path)})
+    unknown = set(constants) - PACKAGE_CONSTANTS
+    assert not unknown, f"новые константы не названы контрактом: {unknown}"
+    missing = PACKAGE_CONSTANTS - set(constants)
+    assert not missing, f"константы исчезли из пакетов: {missing}"
+    offenders = [
+        name for name in constants if any(mark in name for mark in FORBIDDEN_CONSTANT_NAME_MARKS)
+    ]
+    assert not offenders, f"имя константы отсылает к чужой половине: {offenders}"
+
+
+def test_значений_по_умолчанию_у_прогона_почти_нет() -> None:
+    """Единственное значение по умолчанию — разрешённый режим; модель и стратегию подставить нельзя."""
+    parameters = inspect.signature(run_bars).parameters
+    defaulted = {
+        name
+        for name, parameter in parameters.items()
+        if parameter.default is not inspect.Parameter.empty
+    }
+    assert defaulted == {
+        "look_ahead_mode"
+    }, f"у прогона появились значения по умолчанию: {defaulted}"
+    assert parameters["look_ahead_mode"].default == CLOSED_BARS_ONLY
+
+
+def test_реестры_пакетов_неизменяемы_и_полны() -> None:
+    for registry in (PHASE_TZ_SPELLINGS, PHASE_BAR_FIELDS, LOOKAHEAD_MODES):
+        assert isinstance(registry, MappingProxyType), "реестр больше не `MappingProxyType`"
+        dynamic: Any = registry
+        with pytest.raises(TypeError):
+            operator.setitem(dynamic, "новые_значения", "X")
+    for name in backtest.__all__:
+        assert hasattr(backtest, name), f"в `__all__` `backtest` нет {name}"
+    for name in strategy_engine.__all__:
+        assert hasattr(strategy_engine, name), f"в `__all__` `strategy_engine` нет {name}"
+
+
+# --- проверки и оформление ---------------------------------------------------------------
+
+
+def test_проверка_отравленного_бара_не_подменена_пустой() -> None:
+    """`§13.3` п. 7 требует теста «отравленный бар в будущем»: в проверке обязаны быть обе половины.
+
+    Безразличная половина («будущее не меняет решений») без чувствительной («подмена закрытого бара
+    меняет решения») зелёная всегда, то есть ровно при том самом дефекте, который проверяется.
+    """
+    testing_tz = TZ_TESTING.read_text(encoding="utf-8")
+    assert "«отравленным» баром" in testing_tz, "`§13.3` п. 7 больше не называет отравленный бар"
+
+    text = SLICE_TEST_FILES[1].read_text(encoding="utf-8")
+    names = re.findall(r"^def (test_[^\(]+)", text, flags=re.MULTILINE)
+    indifferent = [name for name in names if "отравлен" in name]
+    sensitive = [name for name in names if "подмена" in name or "чувствительн" in name]
+    assert len(indifferent) >= 2, f"безразличных проверок не хватает: {indifferent}"
+    assert sensitive, f"нет чувствительной проверки: {names}"
+
+
+def test_общий_носитель_рядов_один_и_файлы_проверок_на_него_ссылаются() -> None:
+    """Вторая копия ряда свечей сделала бы «тот же ряд» непроверяемым утверждением (`ADR-056` приём)."""
+    assert ROWS_SUPPORT.exists()
+    for path in SLICE_TEST_FILES:
+        text = path.read_text(encoding="utf-8")
+        assert "tests.unit.backtest_rows" in text, f"{path.name}: не импортирует общий носитель"
+    support = tree(ROWS_SUPPORT)
+    defined = {
+        node.name for node in support.body if isinstance(node, ast.FunctionDef | ast.ClassDef)
+    }
+    for name in ("rows_of", "poison", "run_of", "ScriptStrategy", "OpenTouchModel"):
+        assert name in defined, f"общий носитель не задаёт {name}"
+    duplicated = [
+        path.name
+        for path in SLICE_TEST_FILES
+        if "def rows_of" in path.read_text(encoding="utf-8")
+        or "class OpenTouchModel" in path.read_text(encoding="utf-8")
+    ]
+    assert not duplicated, f"генераторы рядов разъехались: {duplicated}"
+
+
+def test_чекбокс_T_502_не_снят_и_половины_задачи_названы() -> None:
+    """Срез `R1` — половина задачи: чекбоксы `T-502`…`T-506` обязаны оставаться неснятыми."""
+    text = TODO.read_text(encoding="utf-8")
+    for number in ("T-501", "T-502", "T-503", "T-504", "T-505", "T-506"):
+        assert f"- [ ] **{number}**" in text, f"{number}: чекбокс снят или перечень задачи изменён"
+
+
+def test_ADR_057_называет_прочтения_и_границы_этого_среЗА() -> None:
+    assert ADR_057.exists(), "оформление среза не найдено"
+    text = ADR_057.read_text(encoding="utf-8")
+    marks = (
+        "ADR-057",
+        "REQ-arch-03",
+        "AC-arch-03",
+        "ENGINE_ASSIGNED_INTENT_FIELDS",
+        "packages/strategy_engine/contract.py",
+        "bar_close_assumption",
+        "T-503",
+        "T-504",
+        "T-505",
+        "T-506",
+        "T-501",
+        "T-402",
+        "T-403",
+        "0008",
+        "0009",
+        "ADR-056",
+        "ADR-051",
+    )
+    missing = [mark for mark in marks if mark not in text]
+    assert not missing, f"ADR-057 не называет: {missing}"
+
+
+def test_в_файлах_среза_нет_подавлений_проверок() -> None:
+    """Базовый уровень подавлений — 14 (`AGENTS.md`); файлы этого среза обязаны дать ноль."""
+    needles = ("no" + "qa", "nose" + "c", "type:" + " ignore", "pragma: no" + " cover")
+    paths = [*slice_sources(), ROWS_SUPPORT, *SLICE_TEST_FILES]
+    offenders: list[str] = []
+    for path in paths:
+        for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            if any(needle in line for needle in needles):
+                offenders.append(f"{path.relative_to(ROOT)}:{line_no}")
+    assert not offenders, "подавления в файлах среза: " + "; ".join(offenders)
