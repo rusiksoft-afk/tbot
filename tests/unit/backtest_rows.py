@@ -90,12 +90,20 @@ FLAT: Final[tuple[BarSpec, ...]] = tuple(
 )
 
 
-def rows_of(specs: Sequence[BarSpec], *, start: datetime = T0) -> tuple[Candle, ...]:
-    """Свечи по таблице: `ts` — начало интервала, момент считается от позиции в ряду."""
+def rows_of(
+    specs: Sequence[BarSpec], *, start: datetime = T0, step: timedelta = INTERVAL
+) -> tuple[Candle, ...]:
+    """Свечи по таблице: `ts` — начало интервала, момент считается от позиции в ряду.
+
+    `step` — длительность шага ряда (`INTERVAL` по умолчанию). Метрикам (`T-504`) нужны ряды,
+    где бары разнесены на сутки и на месяц: группировки «по месяцам» и «дневные доходности»
+    `TZ` §11.2 на минутном ряду схлопываются в одну группу. Шаг обязан совпадать с
+    `interval_length` прогона, иначе правило закрытой свечи отнесёт бары к другому ряду.
+    """
     return tuple(
         Candle(
             interval=INTERVAL_NAME,
-            ts=start + index * INTERVAL,
+            ts=start + index * step,
             open=spec.open,
             high=spec.high,
             low=spec.low,
@@ -311,6 +319,154 @@ class ScriptedModel:
     def execute(self, request: ExecutionRequest) -> tuple[OrderFill | ForcedExit, ...]:
         self.calls.append(request.bar.ts)
         return self.script(request)
+
+
+DAY: Final = timedelta(days=1)
+
+#: Ряд метрик строится по закрытиям: эквити длинной позиции = лоты × `close`, поэтому второй
+#: накопитель эквити в проверках не нужен (`ADR-060` п. 1).
+FLAT_CLOSE_DELTA: Final = Decimal(1)
+
+
+def nothing_plan(context: StrategyContext) -> tuple[StrategyDecision, ...]:
+    """План без намерений на каждом баре: прогон, в котором нет ни одного исполнения."""
+    del context
+    return (nothing("намерений нет"),)
+
+
+def specs_by_close(
+    closes: Sequence[Decimal], *, volume: int = 50, delta: Decimal = FLAT_CLOSE_DELTA
+) -> tuple[BarSpec, ...]:
+    """Бары, где `open` = `close`, а `high`/`low` раздвинуты на `delta` от закрытия.
+
+    Нужно метрикам: пока позиция длинная, эквити каждой свечи равно `лоты × close`, то есть ряд
+    закрытий задаёт ряд эквити без второй книги. `low` на единицу ниже закрытия пропускает лимитную
+    покупку по закрытию этого же бара, `high` на единицу выше — лимитную продажу.
+    """
+    return tuple(
+        BarSpec(
+            open=close,
+            high=close + delta,
+            low=close - delta,
+            close=close,
+            volume=volume,
+        )
+        for close in closes
+    )
+
+
+def long_plan(
+    *, lots: int, entry: Decimal
+) -> Callable[[StrategyContext], tuple[StrategyDecision, ...]]:
+    """План одной лимитной покупки по цене `entry` на баре 0, дальше — названное молчание."""
+    order = intent_of(side="buy", lots=lots, limit_price=entry, reason="открытие позиции")
+
+    def plan(context: StrategyContext) -> tuple[StrategyDecision, ...]:
+        if context.bar_index == 0:
+            return (order,)
+        return (nothing("намерений нет"),)
+
+    return plan
+
+
+def long_run(
+    closes: Sequence[Decimal],
+    *,
+    lots: int,
+    step: timedelta = DAY,
+    start: datetime = T0,
+    commission: Decimal = Decimal("0"),
+    last_trading_bar_ts: datetime | None = None,
+) -> BacktestRun:
+    """Длинная позиция по закрытию первого бара: эквити каждой свечи = `лоты × close`.
+
+    Первый бар и бар исполнения обязаны иметь одинаковое закрытие: тогда покупка по лимиту
+    `closes[0]` исполняется по этому же числу, кэш после исполнения обнуляется (начальный капитал
+    равен стоимости позиции), и эквити ряда совпадает с рядом закрытий без поправок. Заявка
+    выпущена на баре 0, исполнена на баре 1 — «заявки на след. бар» (`TZ` §11.2).
+
+    `commission` меняет эквити на постоянное число: в проверках оно названо явно, а не прячется в
+    капитале.
+    """
+    row = tuple(closes)
+    if len(row) < 2:
+        raise ValueError("ряду нужно не меньше двух свечей: заявка исполняется на баре 1")
+    if row[0] != row[1]:
+        raise ValueError(
+            "закрытия первого и второго бара обязаны совпадать: иначе эквити ряда не равно"
+            " `лоты × close`, и проверочные числа пришлось бы вычитать из двух разных схем"
+        )
+    rows = rows_of(specs_by_close(row), start=start, step=step)
+    return run_of(
+        rows,
+        strategy=ScriptStrategy(plan=long_plan(lots=lots, entry=row[0])),
+        model=OpenTouchModel(commission=commission),
+        initial_cash=lots * row[0],
+        interval_length=step,
+        last_trading_bar_ts=last_trading_bar_ts,
+    )
+
+
+def cycle_plan(
+    *,
+    lots: int,
+    buy_price: Decimal,
+    sell_price: Decimal,
+    buy_bar: int = 0,
+    sell_bar: int = 2,
+) -> Callable[[StrategyContext], tuple[StrategyDecision, ...]]:
+    """План одного завершённого цикла: лимитная покупка на `buy_bar`, лимитная продажа на `sell_bar`.
+
+    Цены лимитов обязана касаться `low`/`high` бара **исполнения** (следующего после решения):
+    покупка проходит, когда `low ≤ buy_price`, продажа — когда `high ≥ sell_price`.
+    """
+    buy = intent_of(side="buy", lots=lots, limit_price=buy_price, reason="открытие цикла")
+    sell = intent_of(side="sell", lots=lots, limit_price=sell_price, reason="закрытие цикла")
+
+    def plan(context: StrategyContext) -> tuple[StrategyDecision, ...]:
+        if context.bar_index == buy_bar:
+            return (buy,)
+        if context.bar_index == sell_bar:
+            return (sell,)
+        return (nothing("намерений нет"),)
+
+    return plan
+
+
+def round_trip_run(
+    specs: Sequence[BarSpec],
+    *,
+    lots: int,
+    buy_price: Decimal,
+    sell_price: Decimal,
+    buy_bar: int = 0,
+    sell_bar: int = 2,
+    step: timedelta = DAY,
+    start: datetime = T0,
+    commission: Decimal = Decimal("0"),
+    initial_cash: Decimal = START_CASH,
+) -> BacktestRun:
+    """Ряд с одним завершённым циклом позиции: покупка и продажа лимитными заявками.
+
+    Ряд подаётся таблицей `BarSpec` (не закрытиями): условия касания лимита зависят от
+    `low`/`high`, и тест обязан видеть их явно.
+    """
+    rows = rows_of(tuple(specs), start=start, step=step)
+    return run_of(
+        rows,
+        strategy=ScriptStrategy(
+            plan=cycle_plan(
+                lots=lots,
+                buy_price=buy_price,
+                sell_price=sell_price,
+                buy_bar=buy_bar,
+                sell_bar=sell_bar,
+            )
+        ),
+        model=OpenTouchModel(commission=commission),
+        initial_cash=initial_cash,
+        interval_length=step,
+    )
 
 
 def run_of(

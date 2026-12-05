@@ -562,7 +562,7 @@ def test_базисные_пункты_определены_один_раз() ->
 def test_проверки_названные_ТЗ_для_задачи_существуют_по_одному_разу() -> None:
     """Строка «Проверка» задачи `T-503` перечисляет три имени — все три объявлены в тестах."""
     todo = TODO.read_text(encoding="utf-8")
-    block = todo[todo.index("- [x] **T-503**") : todo.index("- [ ] **T-504**")]
+    block = todo[todo.index("- [x] **T-503**") : todo.index("- [x] **T-504**")]
     names = re.findall(r"`(test_[a-z_]+)`", block)
     assert set(names) == {
         "test_limit_fill_pessimistic",
@@ -583,7 +583,7 @@ def test_проверки_названные_ТЗ_для_задачи_сущес
 def test_файл_задачи_совпадает_со_строкой_перечня() -> None:
     """Строка «Файлы» задачи `T-503` называет `packages/backtest/fill_model.py` — он существует."""
     todo = TODO.read_text(encoding="utf-8")
-    block = todo[todo.index("- [x] **T-503**") : todo.index("- [ ] **T-504**")]
+    block = todo[todo.index("- [x] **T-503**") : todo.index("- [x] **T-504**")]
     files = re.findall(r"`(packages/[^`]+\.py)`", block)
     assert files == [
         "packages/backtest/fill_model.py"

@@ -16,10 +16,12 @@
 * **правил модели исполнения в движке нет**: имена таблицы «Модель исполнения» `§11.2` читаются
   из текста ТЗ и обязаны стоять в `fill_model.py` (`T-503`, `ADR-059`), но их нет в `engine.py` и
   `phases.py` — движок держит форму вердикта, контроль числа и единственное слово `forced_exit`;
-* **половины `T-501`, `T-504`…`T-506` в пакете нет и не изображены**: имена метрик `§11.2`, имена
-  датасетов и загрузчика `§11.1`, коды предупреждений `§11.4` и сетка `§11.3` читаются из текста ТЗ
-  и отсутствуют в исходниках пакета; файлов `metrics.py`, `datasets.py`, `optimizer.py` нет, состав
-  файлов пакета закрыт;
+* **датасетов `T-501` и оптимизатора `T-505`, предупреждений `T-506` в пакете нет и они не
+  изображены**: имена датасетов и загрузчика `§11.1`, коды предупреждений `§11.4` и сетка
+  `§11.3` читаются из текста ТЗ и отсутствуют в исходниках пакета; файлов `datasets.py` и
+  `optimizer.py` нет, состав файлов пакета закрыт. Метрики `§11.2` заведены срезом `T-504`
+  (`metrics.py`, `ADR-060`), а носителя их хранения нет: имя таблицы из ТЗ в коде не
+  заведено, слоты Alembic `0009`/`0010` не занимались;
 * **чисел и времени у слоя нет**: `float`-литералов ноль (`§15`), источника времени ноль
   (`§13.3` п. 8), закрытый список имён констант не содержит имён вида «окно/порог/комиссия»;
 * **проверка «отравленного бара» (`§13.3` п. 7) не подменена пустой**: в файле проверки есть и
@@ -42,6 +44,7 @@ from typing import Any, Final
 import pytest
 
 import packages.backtest as backtest
+import packages.backtest.metrics as metrics
 import packages.strategy_engine as strategy_engine
 from packages.backtest import (
     BAR_CLOSE_ASSUMPTION,
@@ -74,6 +77,7 @@ from tests.paths import ROOT
 TZ_BACKTEST: Final = ROOT / "docs" / "tz" / "11-backtest.md"
 TZ_ARCHITECTURE: Final = ROOT / "docs" / "tz" / "02-architecture.md"
 TZ_TESTING: Final = ROOT / "docs" / "tz" / "13-testing-and-acceptance.md"
+ADR_060: Final = ROOT / "docs" / "adr" / "ADR-060-backtest-metric-set-and-absent-reasons.md"
 ADR_057: Final = (
     ROOT / "docs" / "adr" / "ADR-057-backtest-event-order-and-single-strategy-contract.md"
 )
@@ -82,19 +86,23 @@ TODO: Final = ROOT / "tasks" / "todo.md"
 BACKTEST_PACKAGE: Final = ROOT / "packages" / "backtest"
 STRATEGY_PACKAGE: Final = ROOT / "packages" / "strategy_engine"
 
-#: Состав файлов пакетов закрыт: `metrics.py`, `datasets.py` и `optimizer.py` появляются своими
-#: задачами (`T-504`, `T-501`, `T-505`), а не молча внутри чужого среза. `fill_model.py` заведён
-#: срезом `T-503` (`ADR-059`): это единственный файл пакета, которому
-#: разрешены правила модели.
+#: Состав файлов пакетов закрыт: `datasets.py` и `optimizer.py` появляются своими задачами
+#: (`T-501`, `T-505`), а не молча внутри чужого среза. `fill_model.py` заведён срезом `T-503`
+#: (`ADR-059`) — это единственный файл пакета, которому разрешены правила модели; `metrics.py`
+#: заведён срезом `T-504` (`ADR-060`) и держит формулы метрик, но не правила исполнения и не
+#: носитель хранения: имени таблицы из ТЗ в пакете нет.
 PACKAGE_FILES: Final[dict[Path, set[str]]] = {
-    BACKTEST_PACKAGE: {"__init__.py", "engine.py", "fill_model.py", "phases.py"},
+    BACKTEST_PACKAGE: {"__init__.py", "engine.py", "fill_model.py", "metrics.py", "phases.py"},
     STRATEGY_PACKAGE: {"__init__.py", "contract.py"},
 }
 
-#: Исходники, которым правила модели запрещены вовсе: движок, слово фаз и контракт стратегии.
-#: `fill_model.py` из набора исключён намеренно — он и есть место правил (`ADR-059` п. 1).
+#: Исходники, которым правила модели запрещены вовсе: движок, слово фаз, метрики и контракт
+#: стратегии. `fill_model.py` из набора исключён намеренно — он и есть место правил
+#: (`ADR-059` п. 1). `metrics.py` описывает уже исполненное: проскальзывание он сверяет с
+#: планом заявки, а не пересчитывает правило (`ADR-060` п. 9).
 RULE_FREE_SOURCES: Final[tuple[Path, ...]] = (
     BACKTEST_PACKAGE / "engine.py",
+    BACKTEST_PACKAGE / "metrics.py",
     BACKTEST_PACKAGE / "phases.py",
     STRATEGY_PACKAGE / "__init__.py",
     STRATEGY_PACKAGE / "contract.py",
@@ -199,8 +207,110 @@ PACKAGE_CONSTANTS: Final[frozenset[str]] = frozenset(
         "TAX_MODES",
         "TAX_OFF",
         "UNSUPPORTED_ORDER_TYPES",
+        # --- имена `metrics.py` (`T-504`, `ADR-060`). Чисел оператора здесь нет: шаг
+        # стресс-среза и доверительная вероятность — написания строк `§11.2`, а тариф,
+        # доля объёма бара и проскальзывание остаются у модели (`ADR-059` п. 5).
+        "DAYS_PER_YEAR",
+        "FORMULA_VERSION",
+        "METRIC_ABSENT_REASONS",
+        "METRIC_ADDITIONS",
+        "METRIC_CONTEXT",
+        "METRIC_FORMULAS",
+        "METRIC_NAMES",
+        "METRIC_PRECISION",
+        "METRIC_SERIES_ADDITIONS",
+        "METRIC_SERIES_FORMULAS",
+        "METRIC_SERIES_NAMES",
+        "METRIC_UNITS",
+        "METRIC_UNITS_BY_NAME",
+        "SECONDS_PER_DAY",
+        "STRESS_SHIFT_BASIS_POINTS",
+        "VAR_CONFIDENCE_PERCENT",
     }
 )
+
+#: Строка перечня «Метрики (обязательный набор)» `§11.2` → идентификаторы метрик модуля. Раздел
+#: записан прозой, поэтому соответствие держит этот закрытый реестр контракта: правка ТЗ, пропажа
+#: метрики или новый ряд без основания красят проверку (`ADR-060` п. 3).
+TZ_METRIC_IDS: Final[dict[str, frozenset[str]]] = {
+    "итоговая": frozenset({"return_total"}),
+    "CAGR": frozenset({"cagr"}),
+    "по месяцам": frozenset({"monthly_returns"}),
+    "максимальная просадка (глубина и длительность)": frozenset(
+        {"drawdown_max_depth", "drawdown_max_duration_bars"}
+    ),
+    "макс. просадка в днях восстановления": frozenset({"drawdown_max_recovery_days"}),
+    "волатильность дневных доходностей": frozenset({"volatility_daily"}),
+    "VaR95 (исторический)": frozenset({"var95_daily"}),
+    "Sharpe": frozenset({"sharpe"}),
+    "Sortino": frozenset({"sortino"}),
+    "Calmar": frozenset({"calmar"}),
+    "число сделок": frozenset({"trades_completed"}),
+    "win rate": frozenset({"win_rate"}),
+    "средний профит/убыток": frozenset({"average_profit", "average_loss"}),
+    "profit factor": frozenset({"profit_factor"}),
+    "expectancy": frozenset({"expectancy"}),
+    "средняя длительность позиции": frozenset({"average_position_days"}),
+    "максимальное число последовательных убытков": frozenset({"max_consecutive_losses"}),
+    "средний проскальзывание vs план": frozenset({"slippage_vs_plan_bps"}),
+    "оборот": frozenset({"turnover"}),
+    "доля времени в позиции": frozenset({"time_in_position_share"}),
+    "чувствительность к `slippage_bps ±5`": frozenset({"slippage_stress"}),
+    "суммарные комиссии": frozenset({"commissions_total"}),
+    "доля издержек в P&L-результате": frozenset({"cost_share_of_result"}),
+}
+
+
+#: Единица каждой метрики — литералом контракта. Строка `§11.2` требует отдавать метрику «с
+#: единицей и версией формулы», но сами единицы ТЗ не называет: значит выбор единицы держится
+#: этим перечнем, а не только согласованностью реестров модуля между собой (`ADR-060` п. 3).
+#: Правка единицы («годы» у CAGR стали «долей») красит проверку, а не остаётся зелёной.
+EXPECTED_METRIC_UNITS: Final[dict[str, str]] = {
+    "return_total": "ratio",
+    "net_result": "currency",
+    "cagr": "ratio_per_year",
+    "drawdown_max_depth": "ratio",
+    "drawdown_max_duration_bars": "bars",
+    "drawdown_max_recovery_days": "days",
+    "volatility_daily": "ratio_per_observation",
+    "var95_daily": "ratio_per_observation",
+    "cvar95_daily": "ratio_per_observation",
+    "sharpe": "ratio",
+    "sortino": "ratio",
+    "calmar": "ratio_per_year",
+    "trades_completed": "count",
+    "win_rate": "ratio",
+    "average_profit": "currency",
+    "average_loss": "currency",
+    "profit_factor": "ratio",
+    "expectancy": "currency",
+    "average_position_days": "days",
+    "max_consecutive_losses": "count",
+    "slippage_vs_plan_bps": "basis_points",
+    "turnover": "currency",
+    "time_in_position_share": "ratio",
+    "slippage_stress": "ratio",
+    "commissions_total": "currency",
+    "cost_share_of_result": "ratio",
+    "open_cycle_lots": "lots",
+}
+
+#: Закрытый перечень единиц набора: девятое имя не заводится молча, а правка подписи одной единицы
+#: обязана быть замечена здесь же.
+EXPECTED_UNIT_VOCABULARY: Final[frozenset[str]] = frozenset(
+    {
+        "ratio",
+        "ratio_per_year",
+        "ratio_per_observation",
+        "currency",
+        "bars",
+        "days",
+        "count",
+        "basis_points",
+        "lots",
+    }
+)
+
 
 #: Подстроки, запрещённые в именах констант исходников без правил: окно, порог, комиссия,
 #: проскальзывание, доля участия — всё это принадлежит конфигурации стратегии (`T-402`) или модели
@@ -238,6 +348,8 @@ SLICE_TEST_FILES: Final[tuple[Path, ...]] = (
     ROOT / "tests" / "unit" / "test_backtest_no_lookahead.py",
     ROOT / "tests" / "unit" / "test_backtest_fill_rules.py",
     ROOT / "tests" / "unit" / "test_backtest_forced_exit.py",
+    ROOT / "tests" / "unit" / "test_metrics_reference.py",
+    ROOT / "tests" / "unit" / "test_metrics_degenerate.py",
 )
 ROWS_SUPPORT: Final = ROOT / "tests" / "unit" / "backtest_rows.py"
 
@@ -596,12 +708,148 @@ def test_правил_модели_исполнения_в_движке_и_сл�
     )
 
 
-def test_имён_метрик_из_ТЗ_в_пакете_нет() -> None:
-    """`REQ-backtest-02` и модуль `backtest.metrics` — половина `T-504`."""
+def test_носителя_хранения_метрик_в_срезе_нет() -> None:
+    """`REQ-backtest-02`: модуль `backtest.metrics` заведён, таблицы-носителя — нет.
+
+    Строка `§11.2` требует сохранять каждую метрику в таблицу-носитель прогона. Срез `T-504` `R1`
+    её не исполняет и не изображает: таблиц метрик и прогонов в схеме нет, имя таблицы из ТЗ в
+    исходниках пакета не заведено, голова Alembic — `0008`, слоты `0009`/`0010` забронированы
+    `ADR-051` и этим срезом не занимались. `MetricValue` — значение, которое сохранит вызывающий
+    слой, когда носитель появится (`ADR-060` п. 2).
+    """
     names = tz_metric_names()
     assert "backtest_metrics" in names, "не удалось прочитать раздел «Метрики»"
-    assert_no_needles(names, where="метрики бэктеста заведены в пакете раньше `T-504`")
-    assert not (BACKTEST_PACKAGE / "metrics.py").exists()
+    assert_no_needles(
+        ["backtest_metrics"],
+        where="носитель хранения метрик заведён раньше времени",
+    )
+    assert (
+        BACKTEST_PACKAGE / "metrics.py"
+    ).is_file(), "`T-504` не заводит файл, названный строкой «Файлы» задачи"
+
+
+def test_набор_метрик_накрывает_раздел_Метрики_в_обе_стороны() -> None:
+    """Каждая строка перечня `§11.2` — метрика модуля, и обратно: лишнее обязано быть названо.
+
+    Перечень записан прозой, поэтому соответствие держит закрытый реестр этого контракта
+    (`TZ_METRIC_IDS`): пропажа метрики, переименование или новый ряд без основания красят
+    проверку. Единица, формула и версия — та строка ТЗ, которая требует хранить метрики «с единицей
+    и версией формулы»: у каждого имени обязаны быть все три, причины отсутствия замкнуты, а
+    реестры неизменяемы.
+    """
+    block = " ".join(tz_section("### Метрики", "`REQ-backtest-02`").split())
+    declared = set(metrics.METRIC_NAMES) | set(metrics.METRIC_SERIES_NAMES)
+    lost = [mark for mark in TZ_METRIC_IDS if mark not in block]
+    assert not lost, f"`§11.2` больше не называет: {lost}"
+    for mark, ids in TZ_METRIC_IDS.items():
+        absent = ids - declared
+        assert not absent, f"строка {mark!r} не покрыта метриками модуля: {sorted(absent)}"
+    covered: set[str] = set()
+    for ids in TZ_METRIC_IDS.values():
+        covered |= ids
+    additions = declared - covered
+    justified = set(metrics.METRIC_ADDITIONS) | set(metrics.METRIC_SERIES_ADDITIONS)
+    assert additions == justified, (
+        f"набор метрик и перечень «вне строк ТЗ» разошлись: вне строк {sorted(additions)}, "
+        f"не названо {sorted(justified - additions)}"
+    )
+    for name, basis in [
+        *metrics.METRIC_ADDITIONS.items(),
+        *metrics.METRIC_SERIES_ADDITIONS.items(),
+    ]:
+        assert basis.strip(), f"позиция {name!r} осталась без основания"
+
+    assert set(metrics.METRIC_FORMULAS) == set(metrics.METRIC_NAMES)
+    assert set(metrics.METRIC_SERIES_FORMULAS) == set(metrics.METRIC_SERIES_NAMES)
+    assert set(metrics.METRIC_UNITS_BY_NAME) == set(metrics.METRIC_NAMES)
+    assert dict(metrics.METRIC_UNITS_BY_NAME) == EXPECTED_METRIC_UNITS, (
+        "единицы метрик разъехались с литералом контракта: правка единицы меняет чтение числа "
+        "прогона и обязана быть названа (`ADR-060` п. 3)"
+    )
+    assert set(metrics.METRIC_UNITS) == EXPECTED_UNIT_VOCABULARY
+    assert set(metrics.METRIC_UNITS_BY_NAME.values()) == set(metrics.METRIC_UNITS)
+    for name, formula in metrics.METRIC_FORMULAS.items():
+        assert formula.strip(), f"формула {name!r} пуста"
+    for name, formula in metrics.METRIC_SERIES_FORMULAS.items():
+        assert formula.strip(), f"формула ряда {name!r} пуста"
+    assert (
+        metrics.FORMULA_VERSION.count("/") == 1
+    ), "версия формул обязана быть именем с ревизией (`ADR-060` п. 1)"
+    assert metrics.METRIC_ABSENT_REASONS, "перечень причин отсутствия метрики пуст"
+    assert all(
+        reason == reason.upper() for reason in metrics.METRIC_ABSENT_REASONS
+    ), "причина обязана быть именем из закрытого перечня"
+    for registry in (
+        metrics.METRIC_FORMULAS,
+        metrics.METRIC_SERIES_FORMULAS,
+        metrics.METRIC_UNITS_BY_NAME,
+        metrics.METRIC_ADDITIONS,
+        metrics.METRIC_SERIES_ADDITIONS,
+    ):
+        assert isinstance(registry, MappingProxyType), "реестр метрик больше не неизменяемый"
+        dynamic: Any = registry
+        with pytest.raises(TypeError):
+            operator.setitem(dynamic, "лишняя_метрика", "X")
+
+
+def test_проверки_и_файл_задачи_T_504_совпадают_со_строками_перечня() -> None:
+    """Строки «Проверка» и «Файлы» задачи `T-504`: обе именованные приёмки объявлены по разу.
+
+    ТЗ называет `test_metrics_reference` и `test_metrics_degenerate`: если одна из них пропадёт
+    или будет объявлена в двух файлах, «вырожденные случаи проверены» снова станет словами
+    (`ADR-060` п. 6).
+    """
+    text = TODO.read_text(encoding="utf-8")
+    block = text[text.index("- [x] **T-504**") : text.index("- [ ] **T-505**")]
+    names = re.findall(r"`(test_[a-z_]+)`", block)
+    assert set(names) == {
+        "test_metrics_reference",
+        "test_metrics_degenerate",
+    }, f"`T-504`: перечень проверок задачи изменился: {names}"
+    files = re.findall(r"`(packages/[^`]+\.py)`", block)
+    assert files == ["packages/backtest/metrics.py"], f"перечень файлов задачи изменился: {files}"
+    for name in files:
+        assert (ROOT / name).is_file(), f"файл задачи `{name}` не найден"
+    defined: dict[str, list[str]] = {name: [] for name in names}
+    for path in (ROOT / "tests").rglob("*.py"):
+        for node in ast.walk(tree(path)):
+            if isinstance(node, ast.FunctionDef) and node.name in defined:
+                defined[node.name].append(str(path.relative_to(ROOT)))
+    empty = [name for name, owners in defined.items() if not owners]
+    assert not empty, f"проверок, названных ТЗ, нет ни в одном файле: {empty}"
+    duplicated = {name: owners for name, owners in defined.items() if len(owners) > 1}
+    assert not duplicated, f"одна проверка названа дважды в разных файлах: {duplicated}"
+
+
+def test_ADR_060_называет_прочтения_и_границы_метрического_среза() -> None:
+    """Оформление `T-504` `R1` обязано называть и прочтения ТЗ, и незакрытые половины."""
+    assert ADR_060.is_file(), "оформления среза метрик нет"
+    text = ADR_060.read_text(encoding="utf-8")
+    marks = (
+        "ADR-060",
+        "REQ-backtest-02",
+        "backtest_metrics",
+        "ADR-039",
+        "ADR-051",
+        "ADR-056",
+        "ADR-057",
+        "ADR-059",
+        "0008",
+        "0009",
+        "0010",
+        "T-501",
+        "T-504",
+        "T-505",
+        "T-506",
+        "slippage_bps ±5",
+        "METRIC_ABSENT_REASONS",
+        "cash_after",
+        "position_after",
+        "test_metrics_reference",
+        "test_metrics_degenerate",
+    )
+    missing = [mark for mark in marks if mark not in text]
+    assert not missing, f"ADR-060 не называет: {missing}"
 
 
 def test_имён_датасетов_и_загрузчика_из_ТЗ_в_пакете_нет() -> None:
@@ -819,23 +1067,33 @@ def test_общий_носитель_рядов_один_и_файлы_пров�
 
 
 def test_чекбоксов_задач_бэктеста_без_основания_не_снимают() -> None:
-    """`T-503` закрыт с названной границей; остальные половины обязаны оставаться неснятыми.
+    """`T-503` и `T-504` закрыты с названной границей; остальные половины обязаны быть неснятыми.
 
-    Снятие `T-503` обязано сопровождаться строкой о непринятых опциях (`orderbook`, `raw_prices`,
-    `dividends_reinvest = true`): без неё закрытая задача читалась бы как «исполнена вся таблица»,
-    а это не так (`ADR-059` п. 3).
+    Снятый чекбокс обязан сопровождаться строкой о незакрытом: без него закрытая задача читается
+    как «исполнена вся таблица модели» (`ADR-059` п. 3) или как «метрики сохранены в носителе»
+    (`ADR-060` п. 2).
     """
     text = TODO.read_text(encoding="utf-8")
-    for number in ("T-501", "T-502", "T-504", "T-505", "T-506"):
+    for number in ("T-501", "T-502", "T-505", "T-506"):
         assert f"- [ ] **{number}**" in text, f"{number}: чекбокс снят или перечень задачи изменён"
-    assert "- [x] **T-503**" in text, "срез `T-503` не закрыт в перечне задач"
-    tail = text[text.index("- [x] **T-503**") : text.index("- [ ] **T-504**")]
+    for number in ("T-503", "T-504"):
+        assert f"- [x] **{number}**" in text, f"{number}: срез не закрыт в перечне задач"
+
+    tail = text[text.index("- [x] **T-503**") : text.index("- [x] **T-504**")]
     missing = [
         mark
         for mark in ("orderbook", "raw_prices", "dividends_reinvest", "ADR-059")
         if mark not in tail
     ]
     assert not missing, f"снятый чекбокс `T-503` не называет границы: {missing}"
+
+    tail = text[text.index("- [x] **T-504**") : text.index("- [ ] **T-505**")]
+    missing = [
+        mark
+        for mark in ("REQ-backtest-02", "ADR-060", "0009", "ADR-039", "§11.2")
+        if mark not in tail
+    ]
+    assert not missing, f"снятый чекбокс `T-504` не называет границы: {missing}"
 
 
 def test_ADR_057_называет_прочтения_и_границы_этого_среЗА() -> None:
