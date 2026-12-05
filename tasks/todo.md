@@ -1382,6 +1382,16 @@
   - Проверка: contract-тесты на gRPC-mock (все коды ошибок)
   - Файлы: `packages/broker_gateway/{client,errors,target}.py`, `tests/contract/`
 - [ ] **T-202** Бюджет запросов (token bucket per service, запас 20%) + метрики + `BudgetExhausted`
+  - Статус 2026-12-05: срез **`R1` исполнен** (`docs/HANDOFF.md §1.119`, `ADR-055`, кодовая голова `b30e1dc`, CI `47449631429`):
+    `packages/broker_gateway/budget.py` — токен-бакет на каждое число таблицы `TZ` §3.2 (16 бакетов) плюс
+    бакет жёсткого порога по IP `ip_total` (1000 запросов/мин, сумма табличных разрешений `3144`), запас 20 %
+    прочитан текстом из `REQ-broker-gateway-03`, вместимость бакета равна запасу, отказ `BudgetExhausted`
+    вне родства с `BrokerError`, ряд `tbot_api_budget_remaining{service}` в реестре «измерено» (носитель —
+    память одного процесса). Проверка `test_budget_limits` — 30 контрактных проб по каждой строке таблицы
+    в обе стороны и 28 юнит-проб поведения. Задача **остаётся открытой**: общий между процессами носитель
+    бюджета (ревизия Alembic; слоты `0009`/`0010` забронированы, позиция заказчику), смысл метки `kind` у
+    `tbot_api_requests_total`, оценивающее правило `API_BUDGET_LOW` и связка отказа бюджета со стратегией
+    `Nothing` при появлении клиента.
   - Приёмка: `REQ-broker-gateway-03`, `AC-broker-gateway-04`
   - Проверка: `test_budget_limits` (по каждой строке таблицы лимитов TZ §3.2)
   - Файлы: `packages/broker_gateway/budget.py`, тесты
