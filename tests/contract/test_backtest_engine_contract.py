@@ -13,10 +13,13 @@
   закрыты реестром `ENGINE_ASSIGNED_INTENT_FIELDS` с основанием на каждое;
 * **типы входа и выхода из `REQ-arch-03`** — семь имён, ни одного лишнего; `AC-arch-03` — слои не
   импортируют `broker_gateway`, `order_executor`, `storage`; второй копии `Intent` в репозитории нет;
-* **половины `T-503`…`T-506` в пакете нет и не изображены**: имена таблицы «Модель исполнения»,
-  имена метрик `§11.2`, имена датасетов и загрузчика `§11.1`, коды предупреждений `§11.4` — все они
-  читаются из текста ТЗ и отсутствуют в исходниках пакета; файлов `fill_model.py`, `metrics.py`,
-  `datasets.py`, `optimizer.py` нет, состав файлов пакета закрыт;
+* **правил модели исполнения в движке нет**: имена таблицы «Модель исполнения» `§11.2` читаются
+  из текста ТЗ и обязаны стоять в `fill_model.py` (`T-503`, `ADR-059`), но их нет в `engine.py` и
+  `phases.py` — движок держит форму вердикта, контроль числа и единственное слово `forced_exit`;
+* **половины `T-501`, `T-504`…`T-506` в пакете нет и не изображены**: имена метрик `§11.2`, имена
+  датасетов и загрузчика `§11.1`, коды предупреждений `§11.4` и сетка `§11.3` читаются из текста ТЗ
+  и отсутствуют в исходниках пакета; файлов `metrics.py`, `datasets.py`, `optimizer.py` нет, состав
+  файлов пакета закрыт;
 * **чисел и времени у слоя нет**: `float`-литералов ноль (`§15`), источника времени ноль
   (`§13.3` п. 8), закрытый список имён констант не содержит имён вида «окно/порог/комиссия»;
 * **проверка «отравленного бара» (`§13.3` п. 7) не подменена пустой**: в файле проверки есть и
@@ -79,14 +82,49 @@ TODO: Final = ROOT / "tasks" / "todo.md"
 BACKTEST_PACKAGE: Final = ROOT / "packages" / "backtest"
 STRATEGY_PACKAGE: Final = ROOT / "packages" / "strategy_engine"
 
-#: Состав файлов пакетов закрыт: `metrics.py`, `datasets.py`, `fill_model.py` и `optimizer.py`
-#: появляются своими задачами (`T-504`, `T-501`, `T-503`, `T-505`), а не молча внутри этого среза.
+#: Состав файлов пакетов закрыт: `metrics.py`, `datasets.py` и `optimizer.py` появляются своими
+#: задачами (`T-504`, `T-501`, `T-505`), а не молча внутри чужого среза. `fill_model.py` заведён
+#: срезом `T-503` (`ADR-059`): это единственный файл пакета, которому
+#: разрешены правила модели.
 PACKAGE_FILES: Final[dict[Path, set[str]]] = {
-    BACKTEST_PACKAGE: {"__init__.py", "engine.py", "phases.py"},
+    BACKTEST_PACKAGE: {"__init__.py", "engine.py", "fill_model.py", "phases.py"},
     STRATEGY_PACKAGE: {"__init__.py", "contract.py"},
 }
 
-#: Корни импортов, разрешённые пакетам среза: стандартная библиотека этого срезА и свои пакеты.
+#: Исходники, которым правила модели запрещены вовсе: движок, слово фаз и контракт стратегии.
+#: `fill_model.py` из набора исключён намеренно — он и есть место правил (`ADR-059` п. 1).
+RULE_FREE_SOURCES: Final[tuple[Path, ...]] = (
+    BACKTEST_PACKAGE / "engine.py",
+    BACKTEST_PACKAGE / "phases.py",
+    STRATEGY_PACKAGE / "__init__.py",
+    STRATEGY_PACKAGE / "contract.py",
+)
+
+#: Имена и значения правил из таблицы «Модель исполнения» `§11.2`. `fill_model.py` обязан называть
+#: их все, `engine.py` и `phases.py` — не называть ни одного (`ADR-059` п. 1). Слова `bestprice`
+#: и `FillModel` в списке стоят потому, что порядок цен по типу заявки и имя конфигурации — тоже
+#: правило модели: движок не знает ни того, ни другого.
+MODEL_RULE_MARKS: Final[tuple[str, ...]] = (
+    "bestprice",
+    "commission.model",
+    "corporate_actions",
+    "dividends_reinvest",
+    "FillModel",
+    "flat_bps",
+    "gap_rule",
+    "limit_touch",
+    "market_slippage_bps",
+    "min_fee",
+    "orderbook",
+    "participation",
+    "per_lot_fee",
+    "pessimistic",
+    "queue_position",
+    "spread.from",
+    "worse_price",
+)
+
+#: Корни импортов, разрешённые пакетам среза: стандартная библиотека этого среза и свои пакеты.
 ALLOWED_IMPORT_ROOTS: Final[frozenset[str]] = frozenset(
     {
         "__future__",
@@ -133,11 +171,41 @@ PACKAGE_CONSTANTS: Final[frozenset[str]] = frozenset(
         "STRATEGY_OUTPUT_KINDS",
         "STRATEGY_SIGNALS",
         "TIME_IN_FORCE_VALUES",
+        # --- имена `fill_model.py` и `phases.py` (`T-503`, `ADR-059`). Числа здесь —
+        # написания и значения из таблицы `§11.2`; операторские числа (`commission_flat_bps`,
+        # `spread_constant_bps`) среди констант появления не имеют: их задаёт только оператор.
+        "BASIS_POINTS",
+        "COMMISSION_MODEL_COMPONENTS",
+        "COMMISSION_PER_LOT_FEE",
+        "CORPORATE_ACTIONS_ADJUSTED_PRICES",
+        "CORPORATE_ACTIONS_MODES",
+        "CORPORATE_ACTIONS_RAW_PRICES",
+        "DEFERRED_CARRIERS",
+        "DIVIDENDS_REINVEST_DEFAULT",
+        "FORCED_EXIT_MARKER",
+        "GAP_RULES",
+        "GAP_RULE_WORSE_PRICE",
+        "LIMIT_TOUCH_CONDITIONS",
+        "MARKET_SLIPPAGE_BPS",
+        "OPERATOR_ONLY_FIELDS",
+        "ORDER_TYPE_PRICE_RULES",
+        "PARTICIPATION_CAP",
+        "QUEUE_POSITIONS",
+        "QUEUE_POSITION_PESSIMISTIC",
+        "SPREAD_SOURCE_CONSTANT_BPS",
+        "SPREAD_SOURCE_ORDERBOOK",
+        "SPREAD_SOURCES",
+        "TAX_AGENT_NOTE",
+        "TAX_MODES",
+        "TAX_OFF",
+        "UNSUPPORTED_ORDER_TYPES",
     }
 )
 
-#: Подстроки, запрещённые в именах констант: окно, порог, комиссия, проскальзывание — всё это
-#: принадлежит конфигурации стратегии (`T-402`) или модели исполнения (`T-503`).
+#: Подстроки, запрещённые в именах констант исходников без правил: окно, порог, комиссия,
+#: проскальзывание, доля участия — всё это принадлежит конфигурации стратегии (`T-402`) или модели
+#: исполнения (`T-503`). Проба читает `RULE_FREE_SOURCES`: у `fill_model.py` эти имена законны
+#: ровно потому, что это его таблица (`ADR-059` п. 1).
 FORBIDDEN_CONSTANT_NAME_MARKS: Final[tuple[str, ...]] = (
     "DEFAULT",
     "PERIOD",
@@ -168,6 +236,8 @@ INTENT_TAIL_FIELDS: Final[dict[str, str]] = {
 SLICE_TEST_FILES: Final[tuple[Path, ...]] = (
     ROOT / "tests" / "unit" / "test_backtest_event_order.py",
     ROOT / "tests" / "unit" / "test_backtest_no_lookahead.py",
+    ROOT / "tests" / "unit" / "test_backtest_fill_rules.py",
+    ROOT / "tests" / "unit" / "test_backtest_forced_exit.py",
 )
 ROWS_SUPPORT: Final = ROOT / "tests" / "unit" / "backtest_rows.py"
 
@@ -485,20 +555,44 @@ def test_импорты_пакетов_замкнуты_стандартной_�
 # --- отсутствующие половины --------------------------------------------------------------
 
 
-def test_имён_модели_исполнения_из_ТЗ_в_пакете_нет() -> None:
-    """`T-503` не исполнен и не подменён: имена его параметров в исходниках не встречаются."""
+def test_правил_модели_исполнения_в_движке_и_слове_фаз_нет() -> None:
+    """Разделение движка и модели: `ADR-057` п. 7, `ADR-059` п. 1.
+
+    Прежняя проба «имён модели нет нигде в пакете» (`ADR-057`) зелёной оставляла ровно тот дефект,
+    который она должна была ловить в будущем: правил модели нет вовсе. Теперь она заменена парой
+    половинок — имена обязаны быть в `fill_model.py` и отсутствовать в движке и в слое фаз. Слово
+    `forced_exit` — единственное исключение: это пометка вывода движка, а не правило (`ADR-059`
+    п. 6), и чувствительность исключения держит проба `M` в матрице этого среза.
+    """
     names = tz_fill_model_names()
     assert {"fill_model.limit_touch", "fill_model.participation_cap"} <= set(
         names
     ), "не удалось прочитать таблицу модели исполнения `§11.2`"
-    needles: list[str] = []
-    for name in names:
-        needles.extend(part for part in name.split(".") if len(part) >= 6)
-    needles.extend(
-        prefix for prefix in ("fill_model", "commission", "spread") if prefix in "".join(names)
-    )
-    assert_no_needles(
-        sorted(set(needles)), where="модель исполнения заведена в пакете раньше `T-503`"
+    model_text = (BACKTEST_PACKAGE / "fill_model.py").read_text(encoding="utf-8")
+    missing = [name for name in names if name not in model_text]
+    assert not missing, f"`fill_model.py` не называет строк таблицы `§11.2`: {missing}"
+
+    offenders: list[str] = []
+    for path in (BACKTEST_PACKAGE / "engine.py", BACKTEST_PACKAGE / "phases.py"):
+        body = path.read_text(encoding="utf-8")
+        offenders.extend(
+            f"{path.relative_to(ROOT)}: {mark}" for mark in MODEL_RULE_MARKS if mark in body
+        )
+    assert not offenders, "имя правила модели появилось в слое без правил: " + ", ".join(offenders)
+
+    # чисел модели в слое без правил тоже нет: `Decimal("...")` с цифрами — это ставка, доля или
+    # проскальзывание, то есть число, которое обязано прийти от оператора через модель.
+    number_offenders: list[str] = []
+    for path in (BACKTEST_PACKAGE / "engine.py", BACKTEST_PACKAGE / "phases.py"):
+        for node in ast.walk(tree(path)):
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and re.fullmatch(r"\d+(?:\.\d+)?", node.value)
+            ):
+                number_offenders.append(f"{path.relative_to(ROOT)}:{node.lineno}: {node.value}")
+    assert not number_offenders, "число модели записано литералом в слое без правил: " + ", ".join(
+        number_offenders
     )
 
 
@@ -620,20 +714,38 @@ def test_float_литералов_в_пакетах_нет() -> None:
 
 
 def test_чисел_по_умолчанию_и_чужих_констант_у_пакетов_нет() -> None:
-    """Ни окон стратегии, ни порогов, ни параметров модели исполнения среди констант нет."""
+    """Перечень констант замкнут у обоих пакетов; имена правил — только в `fill_model.py`.
+
+    Первая половина (перечень замкнут и полон) читает все исходники пакетов. Вторая половина —
+    «имя константы отсылает к чужой половине» — читает только `RULE_FREE_SOURCES`: у модели
+    исполнения `PARTICIPATION_CAP`, `MARKET_SLIPPAGE_BPS` и `COMMISSION_PER_LOT_FEE` законны ровно
+    потому, что это её таблица (`ADR-059` п. 1).
+    """
     constants = sorted({name for path in slice_sources() for name in module_constants(path)})
     unknown = set(constants) - PACKAGE_CONSTANTS
     assert not unknown, f"новые константы не названы контрактом: {unknown}"
     missing = PACKAGE_CONSTANTS - set(constants)
     assert not missing, f"константы исчезли из пакетов: {missing}"
+    rule_free_constants = [name for path in RULE_FREE_SOURCES for name in module_constants(path)]
     offenders = [
-        name for name in constants if any(mark in name for mark in FORBIDDEN_CONSTANT_NAME_MARKS)
+        name
+        for name in rule_free_constants
+        if any(mark in name for mark in FORBIDDEN_CONSTANT_NAME_MARKS)
     ]
     assert not offenders, f"имя константы отсылает к чужой половине: {offenders}"
 
 
 def test_значений_по_умолчанию_у_прогона_почти_нет() -> None:
-    """Единственное значение по умолчанию — разрешённый режим; модель и стратегию подставить нельзя."""
+    """Два значения по умолчанию — разрешённый режим и «границы торгов нет».
+
+    `last_trading_bar_ts = None` — не подставленное число: даты делистинга у датасета нет, пока её
+    не принёс источник (`T-501`), а `None` честнее любого значения («ряда, после которого торговать
+    нельзя, в этом наборе нет») (`ADR-059` п. 6). Четыре входа, влияющих на деньги и порядок
+    (`candles`, `strategy`, `execution`, `interval_length`, `initial_cash`), остаются
+    обязательными:
+    подставить модель или стратегию по умолчанию движок не вправе — иначе прогон «с моделью по
+    умолчанию» выглядел бы исполненным, хотя оператор тарифа не назван.
+    """
     parameters = inspect.signature(run_bars).parameters
     defaulted = {
         name
@@ -641,9 +753,16 @@ def test_значений_по_умолчанию_у_прогона_почти_�
         if parameter.default is not inspect.Parameter.empty
     }
     assert defaulted == {
-        "look_ahead_mode"
+        "look_ahead_mode",
+        "last_trading_bar_ts",
     }, f"у прогона появились значения по умолчанию: {defaulted}"
     assert parameters["look_ahead_mode"].default == CLOSED_BARS_ONLY
+    assert parameters["last_trading_bar_ts"].default is None
+    mandatory = {"candles", "strategy", "execution", "interval_length", "initial_cash"}
+    unpinned = sorted(
+        name for name in mandatory if parameters[name].default is not inspect.Parameter.empty
+    )
+    assert not unpinned, f"обязательный вход прогона получил значение по умолчанию: {unpinned}"
 
 
 def test_реестры_пакетов_неизменяемы_и_полны() -> None:
@@ -699,11 +818,24 @@ def test_общий_носитель_рядов_один_и_файлы_пров�
     assert not duplicated, f"генераторы рядов разъехались: {duplicated}"
 
 
-def test_чекбокс_T_502_не_снят_и_половины_задачи_названы() -> None:
-    """Срез `R1` — половина задачи: чекбоксы `T-502`…`T-506` обязаны оставаться неснятыми."""
+def test_чекбоксов_задач_бэктеста_без_основания_не_снимают() -> None:
+    """`T-503` закрыт с названной границей; остальные половины обязаны оставаться неснятыми.
+
+    Снятие `T-503` обязано сопровождаться строкой о непринятых опциях (`orderbook`, `raw_prices`,
+    `dividends_reinvest = true`): без неё закрытая задача читалась бы как «исполнена вся таблица»,
+    а это не так (`ADR-059` п. 3).
+    """
     text = TODO.read_text(encoding="utf-8")
-    for number in ("T-501", "T-502", "T-503", "T-504", "T-505", "T-506"):
+    for number in ("T-501", "T-502", "T-504", "T-505", "T-506"):
         assert f"- [ ] **{number}**" in text, f"{number}: чекбокс снят или перечень задачи изменён"
+    assert "- [x] **T-503**" in text, "срез `T-503` не закрыт в перечне задач"
+    tail = text[text.index("- [x] **T-503**") : text.index("- [ ] **T-504**")]
+    missing = [
+        mark
+        for mark in ("orderbook", "raw_prices", "dividends_reinvest", "ADR-059")
+        if mark not in tail
+    ]
+    assert not missing, f"снятый чекбокс `T-503` не называет границы: {missing}"
 
 
 def test_ADR_057_называет_прочтения_и_границы_этого_среЗА() -> None:

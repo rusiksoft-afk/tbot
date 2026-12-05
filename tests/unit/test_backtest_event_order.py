@@ -31,7 +31,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import Any, cast
+from typing import Any, Final, cast
 from uuid import UUID
 
 import pytest
@@ -79,6 +79,8 @@ from tests.unit.backtest_rows import (
     run_of,
     trend_only_plan,
 )
+
+ZERO: Final = Decimal("0")
 
 
 def phases_of(run: BacktestRun, bar_index: int) -> list[PhaseRecord]:
@@ -351,8 +353,9 @@ def script_model(behaviour: str) -> ScriptedModel:
     """Модель, выдающая ровно то, что ей приказано: проверки контроля движка над портом.
 
     Сценарии закрыты («чужая заявка», «лишние лоты», «повтор», «не Decimal», «не кортеж», «цена
-    не положительная») — у каждого свой отказ движка, и ни один из них не обязан быть вариантом
-    модели исполнения (`T-503` рисует только легальные исходы).
+    не положительная», «комиссия не формы», «вердикт вне порта») — у каждого свой отказ движка, и
+    ни один из них не обязан быть вариантом модели исполнения: `fill_model` рисует только легальные
+    исходы (`ADR-059` п. 7), а движок обязан отвергнуть всё остальное.
     """
 
     def script(request: ExecutionRequest) -> object:
@@ -360,22 +363,96 @@ def script_model(behaviour: str) -> ScriptedModel:
             return ()
         sequence = request.orders[0].sequence
         if behaviour == "unknown":
-            return (OrderFill(sequence=42, price=Decimal("95"), lots=1),)
+            return (OrderFill(sequence=42, price=Decimal("95"), lots=1, commission=ZERO),)
         if behaviour == "too_many_lots":
-            return (OrderFill(sequence=sequence, price=Decimal("95"), lots=99),)
+            return (
+                OrderFill(
+                    sequence=sequence,
+                    price=Decimal("95"),
+                    lots=99,
+                    commission=ZERO,
+                ),
+            )
         if behaviour == "twice":
             return (
-                OrderFill(sequence=sequence, price=Decimal("95"), lots=1),
-                OrderFill(sequence=sequence, price=Decimal("95"), lots=1),
+                OrderFill(
+                    sequence=sequence,
+                    price=Decimal("95"),
+                    lots=1,
+                    commission=ZERO,
+                ),
+                OrderFill(
+                    sequence=sequence,
+                    price=Decimal("95"),
+                    lots=1,
+                    commission=ZERO,
+                ),
             )
         if behaviour == "float_price":
-            return (OrderFill(sequence=sequence, price=cast(Decimal, 95.5), lots=1),)
+            return (
+                OrderFill(
+                    sequence=sequence,
+                    price=cast(Decimal, 95.5),
+                    lots=1,
+                    commission=ZERO,
+                ),
+            )
         if behaviour == "not_a_tuple":
-            return [OrderFill(sequence=sequence, price=Decimal("95"), lots=1)]
+            return [
+                OrderFill(
+                    sequence=sequence,
+                    price=Decimal("95"),
+                    lots=1,
+                    commission=ZERO,
+                )
+            ]
         if behaviour == "zero_price":
-            return (OrderFill(sequence=sequence, price=Decimal("0"), lots=1),)
+            return (
+                OrderFill(
+                    sequence=sequence,
+                    price=Decimal("0"),
+                    lots=1,
+                    commission=ZERO,
+                ),
+            )
         if behaviour == "negative_price":
-            return (OrderFill(sequence=sequence, price=Decimal("-95"), lots=1),)
+            return (
+                OrderFill(
+                    sequence=sequence,
+                    price=Decimal("-95"),
+                    lots=1,
+                    commission=ZERO,
+                ),
+            )
+        if behaviour == "float_commission":
+            return (
+                OrderFill(
+                    sequence=sequence,
+                    price=Decimal("95"),
+                    lots=1,
+                    commission=cast(Decimal, 1.5),
+                ),
+            )
+        if behaviour == "negative_commission":
+            return (
+                OrderFill(
+                    sequence=sequence,
+                    price=Decimal("95"),
+                    lots=1,
+                    commission=Decimal("-1"),
+                ),
+            )
+        if behaviour == "nan_commission":
+            return (
+                OrderFill(
+                    sequence=sequence,
+                    price=Decimal("95"),
+                    lots=1,
+                    commission=Decimal("NaN"),
+                ),
+            )
+        if behaviour == "foreign_verdict":
+            return (object(),)
         raise AssertionError(f"неизвестный сценарий модели {behaviour!r}")
 
     return ScriptedModel(script=cast(Callable[[ExecutionRequest], tuple[OrderFill, ...]], script))
@@ -388,9 +465,13 @@ def script_model(behaviour: str) -> ScriptedModel:
         ("too_many_lots", "больше запрошенных"),
         ("twice", "встречается дважды"),
         ("float_price", "Decimal"),
-        ("not_a_tuple", "кортеж исполнений"),
+        ("not_a_tuple", "кортеж вердиктов"),
         ("zero_price", "положительным"),
         ("negative_price", "положительным"),
+        ("float_commission", "комиссия обязана быть"),
+        ("negative_commission", "комиссия обязана быть"),
+        ("nan_commission", "комиссия обязана быть"),
+        ("foreign_verdict", "вне порта"),
     ],
 )
 def test_кривое_исполнение_модели_отказывается(сценарий: str, ожидание: str) -> None:

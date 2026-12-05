@@ -22,15 +22,21 @@
 4. **Один код стратегии с боевым** (`REQ-arch-03`): контекст, снимки и выход объявлены один раз в
    `packages/strategy_engine`, второй копии этих типов в репозитории контракт не даёт завести.
 
+5. **Модель исполнения — отдельный модуль, а не правило движка** (`fill_model.py`, срез
+   `T-503`, `ADR-059`): условие касания лимита по стороне, пессимистичная очередь в объёме бара,
+   доля объёма бара на одну заявку, проскальзывание рыночных заявок, правило гэпа, тариф
+   комиссии (значения задаёт оператор, потому что API брокера комиссий не отдаёт), источник
+   спреда, корпоративные действия, дивиденды, налог и вердикт о принудительном закрытии позиции
+   при делистинге. Написания и числа ячеек таблицы `§11.2` сверяются с текстом ТЗ в обе стороны
+   контрактом `tests/contract/test_backtest_fill_model_contract.py`; тем же контрактом правилам
+   запрещено появляться в движке — движок держит только контроль над ответом порта (`ADR-057`
+   п. 5 в редакции `ADR-059` п. 2).
+
 Чего здесь сознательно нет (границы, а не недоделка):
 
-- **модели исполнения и комиссий** — условие касания цены, очередь в объёме бара, доля на одну заявку,
-  проскальзывание рыночных заявок, правило гэпа, модель комиссии, источник спреда,
-  реинвест дивидендов, налог и принудительный выход при делистинге (таблица `§11.2`) —
-  это `T-503`. Модель
-  исполнения обязательна, поэтому порт `ExecutionPort` — обязательный параметр прогона: без него
-  прогон отказывает, а не «исполняет по-своему». Реализации модели в этом пакете нет, и её имена
-  держатся пробой контракта;
+- **стакана и событий корпоративных действий** (`T-205`, `T-206`, `T-501`): модель исполнения на
+  отсутствующий носитель отказывает (`DEFERRED_CARRIERS`), а не подменяет его нулевым спредом или
+  «скорректированной» ценой;
 - **метрик** (`§11.2` «Метрики», `REQ-backtest-02`, `backtest.metrics` с покрытием ≥90 % по `§13.2`)
   — `T-504`; в этом пакете нет ни одной формулы доходности, просадки или отношения
   доходности к риску;
@@ -55,16 +61,46 @@
 
 from packages.backtest.engine import (
     AppliedFill,
+    AppliedForcedExit,
     BacktestRun,
     BarDecisions,
     ExecutionPort,
     ExecutionRequest,
+    ForcedExit,
     Ledger,
     OrderFill,
     PhaseRecord,
     PhaseRecorder,
     StrategyPort,
     run_bars,
+)
+from packages.backtest.fill_model import (
+    BASIS_POINTS,
+    COMMISSION_MODEL_COMPONENTS,
+    COMMISSION_PER_LOT_FEE,
+    CORPORATE_ACTIONS_ADJUSTED_PRICES,
+    CORPORATE_ACTIONS_MODES,
+    CORPORATE_ACTIONS_RAW_PRICES,
+    DEFERRED_CARRIERS,
+    DIVIDENDS_REINVEST_DEFAULT,
+    GAP_RULE_WORSE_PRICE,
+    GAP_RULES,
+    LIMIT_TOUCH_CONDITIONS,
+    MARKET_SLIPPAGE_BPS,
+    OPERATOR_ONLY_FIELDS,
+    ORDER_TYPE_PRICE_RULES,
+    PARTICIPATION_CAP,
+    QUEUE_POSITION_PESSIMISTIC,
+    QUEUE_POSITIONS,
+    SPREAD_SOURCE_CONSTANT_BPS,
+    SPREAD_SOURCE_ORDERBOOK,
+    SPREAD_SOURCES,
+    TAX_AGENT_NOTE,
+    TAX_MODES,
+    TAX_OFF,
+    UNSUPPORTED_ORDER_TYPES,
+    FillModel,
+    FillModelConfig,
 )
 from packages.backtest.phases import (
     BAR_ARRIVAL,
@@ -73,6 +109,7 @@ from packages.backtest.phases import (
     CLOSED_CANDLE_ONLY_FIELDS,
     DECISION_PHASES,
     EVENT_PHASES,
+    FORCED_EXIT_MARKER,
     INDICATORS_ON_CLOSED_BARS,
     LOOKAHEAD_MODES,
     M1_ALLOWED_LOOKAHEAD_MODES,
@@ -90,20 +127,46 @@ from packages.backtest.phases import (
 __all__ = [
     "BAR_ARRIVAL",
     "BAR_CLOSE_ASSUMPTION",
+    "BASIS_POINTS",
     "CLOSED_BARS_ONLY",
     "CLOSED_CANDLE_ONLY_FIELDS",
+    "COMMISSION_MODEL_COMPONENTS",
+    "COMMISSION_PER_LOT_FEE",
+    "CORPORATE_ACTIONS_ADJUSTED_PRICES",
+    "CORPORATE_ACTIONS_MODES",
+    "CORPORATE_ACTIONS_RAW_PRICES",
     "DECISION_PHASES",
+    "DEFERRED_CARRIERS",
+    "DIVIDENDS_REINVEST_DEFAULT",
     "EVENT_PHASES",
+    "FORCED_EXIT_MARKER",
+    "GAP_RULES",
+    "GAP_RULE_WORSE_PRICE",
     "INDICATORS_ON_CLOSED_BARS",
+    "LIMIT_TOUCH_CONDITIONS",
     "LOOKAHEAD_MODES",
     "M1_ALLOWED_LOOKAHEAD_MODES",
+    "MARKET_SLIPPAGE_BPS",
+    "OPERATOR_ONLY_FIELDS",
     "ORDERS_FOR_NEXT_BAR",
     "ORDER_EXECUTION",
+    "ORDER_TYPE_PRICE_RULES",
+    "PARTICIPATION_CAP",
     "PHASE_BAR_FIELDS",
     "PHASE_TZ_SPELLINGS",
     "POSITION_AND_CASH_UPDATE",
+    "QUEUE_POSITIONS",
+    "QUEUE_POSITION_PESSIMISTIC",
+    "SPREAD_SOURCES",
+    "SPREAD_SOURCE_CONSTANT_BPS",
+    "SPREAD_SOURCE_ORDERBOOK",
     "STRATEGY_SIGNALS",
+    "TAX_AGENT_NOTE",
+    "TAX_MODES",
+    "TAX_OFF",
+    "UNSUPPORTED_ORDER_TYPES",
     "AppliedFill",
+    "AppliedForcedExit",
     "BacktestError",
     "BacktestInputError",
     "BacktestRun",
@@ -111,6 +174,9 @@ __all__ = [
     "BarDecisions",
     "ExecutionPort",
     "ExecutionRequest",
+    "FillModel",
+    "FillModelConfig",
+    "ForcedExit",
     "Ledger",
     "OrderFill",
     "PhaseRecord",

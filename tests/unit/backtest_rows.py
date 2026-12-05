@@ -16,8 +16,10 @@
 * `trend_only_plan` — план, читающий **только** закрытия закрытых баров: для проверок
   заглядывания вперёд он обязан быть чувствительным к закрытым барам и безразличным к будущим;
 * `OpenTouchModel` — тестовая модель исполнения: лимит по касанию `low`/`high`, рыночная — по
-  `open`; читает только `open`/`high`/`low` (условие касания `§11.2`, `volume` и доля объёма бара —
-  половина `T-503`);
+  `open`; читает только `open`/`high`/`low`, комисию не считает (нуль назван явно) — это
+  заглушка для порядка фаз, а не модель: правила модели исполнения живут в
+  `packages/backtest/fill_model.py` и проверяются `test_backtest_fill_rules` и
+  `test_backtest_forced_exit`;
 * `NoFillModel` — модель, не исполняющая ничего (проверки отзыва и `expires_at`);
 * `ScriptedModel` — модель по скрипту (проверки контроля движка над портом исполнения).
 
@@ -39,6 +41,7 @@ from packages.backtest import (
     BacktestRun,
     ExecutionPort,
     ExecutionRequest,
+    ForcedExit,
     OrderFill,
     StrategyPort,
     run_bars,
@@ -161,6 +164,7 @@ def intent_of(
     order_type: str = "limit",
     limit_price: Decimal | None = Decimal("95"),
     reason: str = "проверка порядка фаз",
+    max_slippage_bps: int = 0,
     expires_at: datetime | None = None,
 ) -> Intent:
     """Намерение в форме `§2.3` с пустыми полями стороны записи (`ADR-057` п. 3)."""
@@ -173,7 +177,7 @@ def intent_of(
         time_in_force="day",
         reason=reason,
         allow_margin=False,
-        max_slippage_bps=0,
+        max_slippage_bps=max_slippage_bps,
         limit_price=limit_price if order_type == "limit" else None,
         expires_at=expires_at,
     )
@@ -241,12 +245,17 @@ class OpenTouchModel:
 
     Это тестовая модель, а не реализация модели исполнения: движок требует порт обязательным
     параметром, а «своя» модель внутри движка означала бы исполнить `T-503` молча.
+
+    Комисия у неё названа нулём явно (`commission`): поле `OrderFill` обязательно с реза `T-503`,
+    и пропустить его заглушка не может, а нулевое значение здесь — отсутствие тарифа у
+    заглушки, а не «комиссия учтена нулевая»: настоящий тариф считает `FillModel`.
     """
 
     max_lots_per_fill: int | None = None
+    commission: Decimal = Decimal("0")
     calls: list[tuple[datetime, tuple[int, ...]]] = field(default_factory=list)
 
-    def execute(self, request: ExecutionRequest) -> tuple[OrderFill, ...]:
+    def execute(self, request: ExecutionRequest) -> tuple[OrderFill | ForcedExit, ...]:
         self.calls.append((request.bar.ts, tuple(order.sequence for order in request.orders)))
         fills: list[OrderFill] = []
         for order in request.orders:
@@ -266,7 +275,14 @@ class OpenTouchModel:
                 lots = min(lots, self.max_lots_per_fill)
             if lots < 1:
                 continue
-            fills.append(OrderFill(sequence=order.sequence, price=fill_price, lots=lots))
+            fills.append(
+                OrderFill(
+                    sequence=order.sequence,
+                    price=fill_price,
+                    lots=lots,
+                    commission=self.commission,
+                )
+            )
         return tuple(fills)
 
 
@@ -276,7 +292,7 @@ class NoFillModel:
 
     calls: list[tuple[datetime, tuple[int, ...]]] = field(default_factory=list)
 
-    def execute(self, request: ExecutionRequest) -> tuple[OrderFill, ...]:
+    def execute(self, request: ExecutionRequest) -> tuple[OrderFill | ForcedExit, ...]:
         self.calls.append((request.bar.ts, tuple(order.sequence for order in request.orders)))
         return ()
 
@@ -289,10 +305,10 @@ class ScriptedModel:
     заявки, лишние лоты и нечисловая цена — это отказы движка, а не варианты модели.
     """
 
-    script: Callable[[ExecutionRequest], tuple[OrderFill, ...]]
+    script: Callable[[ExecutionRequest], tuple[OrderFill | ForcedExit, ...]]
     calls: list[datetime] = field(default_factory=list)
 
-    def execute(self, request: ExecutionRequest) -> tuple[OrderFill, ...]:
+    def execute(self, request: ExecutionRequest) -> tuple[OrderFill | ForcedExit, ...]:
         self.calls.append(request.bar.ts)
         return self.script(request)
 
@@ -306,12 +322,15 @@ def run_of(
     look_ahead_mode: str = CLOSED_BARS_ONLY,
     interval_length: timedelta = INTERVAL,
     uid: str = UID,
+    last_trading_bar_ts: datetime | None = None,
 ) -> BacktestRun:
     """Прогон с общими значениями: `uid`, идентификатор экземпляра, кэш и интервал ряда.
 
     `look_ahead_mode` передаётся явно (тот же разрешённый `closed_bars_only`, что и значение по
     умолчанию у `run_bars`): проверке запрета нужен способ подать запрещённое значение, а менять
-    для этого подпись прогона нельзя.
+    для этого подпись прогона нельзя. `last_trading_bar_ts` —
+    то же, что подаёт датасет (`T-501`): момент последней доступной свечи, на которой
+    движок требует закрыть позицию с пометкой `forced_exit` (`TZ` §11.2).
     """
     return run_bars(
         rows,
@@ -322,4 +341,5 @@ def run_of(
         execution=model,
         initial_cash=initial_cash,
         look_ahead_mode=look_ahead_mode,
+        last_trading_bar_ts=last_trading_bar_ts,
     )
