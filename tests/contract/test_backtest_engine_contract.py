@@ -16,12 +16,14 @@
 * **правил модели исполнения в движке нет**: имена таблицы «Модель исполнения» `§11.2` читаются
   из текста ТЗ и обязаны стоять в `fill_model.py` (`T-503`, `ADR-059`), но их нет в `engine.py` и
   `phases.py` — движок держит форму вердикта, контроль числа и единственное слово `forced_exit`;
-* **датасетов `T-501` и оптимизатора `T-505`, предупреждений `T-506` в пакете нет и они не
-  изображены**: имена датасетов и загрузчика `§11.1`, коды предупреждений `§11.4` и сетка
-  `§11.3` читаются из текста ТЗ и отсутствуют в исходниках пакета; файлов `datasets.py` и
-  `optimizer.py` нет, состав файлов пакета закрыт. Метрики `§11.2` заведены срезом `T-504`
-  (`metrics.py`, `ADR-060`), а носителя их хранения нет: имя таблицы из ТЗ в коде не
-  заведено, слоты Alembic `0009`/`0010` не занимались;
+* **датасетов `T-501` и предупреждений `T-506` в пакете нет и они не изображены**: имена
+  датасетов и загрузчика `§11.1` и коды предупреждений `§11.4` читаются из текста ТЗ и отсутствуют
+  в исходниках пакета; файла `datasets.py` нет, состав файлов пакета закрыт. Метрики `§11.2`
+  заведены срезом `T-504` (`metrics.py`, `ADR-060`), оптимизатор и walk-forward `§11.3` — срезом
+  `T-505` (`optimizer.py`, `ADR-061`); у обоих носителя хранения нет: имя таблицы из ТЗ в коде не
+  заведено, слоты Alembic `0009`/`0010` не занимались. `§11.3` держится закрытыми реестрами слоя и
+  читается из текста ТЗ в обе стороны — и написания методов, и числа (окна, порог, потолок точек,
+  воркеры по контурам, лимит времени, стресс-периоды); Bayesian и Optuna остаются отказом без ADR;
 * **чисел и времени у слоя нет**: `float`-литералов ноль (`§15`), источника времени ноль
   (`§13.3` п. 8), закрытый список имён констант не содержит имён вида «окно/порог/комиссия»;
 * **проверка «отравленного бара» (`§13.3` п. 7) не подменена пустой**: в файле проверки есть и
@@ -60,6 +62,37 @@ from packages.backtest import (
     POSITION_AND_CASH_UPDATE,
     run_bars,
 )
+from packages.backtest.optimizer import (
+    AGGREGATION_MEAN_OUT_OF_SAMPLE,
+    CONTOUR_DEVELOPMENT,
+    CONTOUR_PRODUCTION,
+    LAYER_CONCURRENCY,
+    MAX_GRID_POINTS_DEFAULT,
+    MAX_NEIGHBOUR_DIFFERENCE_PERCENT,
+    MAX_WORKERS_BY_CONTOUR,
+    MAX_WORKERS_DEVELOPMENT,
+    MAX_WORKERS_PRODUCTION,
+    MEMORY_BUDGET_NOTE,
+    METHOD_TZ_SPELLINGS,
+    MIN_STRESS_PERIODS,
+    MIN_WALK_FORWARD_WINDOWS,
+    OBJECTIVE_DIRECTIONS,
+    ROLE_IN_SAMPLE,
+    ROLE_OUT_OF_SAMPLE,
+    ROLE_TZ_SPELLINGS,
+    RUN_TIME_LIMIT_MINUTES,
+    SCORE_ABSENT_REASONS,
+    SEARCH_METHODS,
+    SPLIT_SCHEME_SHIFT_FORWARD,
+    SPLIT_SCHEMES,
+    STABILITY_OVERFIT,
+    STABILITY_STABLE,
+    STABILITY_STATES,
+    STABILITY_UNMEASURED,
+    STABILITY_UNMEASURED_REASONS,
+    WINDOW_AGGREGATIONS,
+    WINDOW_ROLES,
+)
 from packages.indicators import Candle
 from packages.strategy_engine import (
     ENGINE_ASSIGNED_INTENT_FIELDS,
@@ -78,6 +111,9 @@ TZ_BACKTEST: Final = ROOT / "docs" / "tz" / "11-backtest.md"
 TZ_ARCHITECTURE: Final = ROOT / "docs" / "tz" / "02-architecture.md"
 TZ_TESTING: Final = ROOT / "docs" / "tz" / "13-testing-and-acceptance.md"
 ADR_060: Final = ROOT / "docs" / "adr" / "ADR-060-backtest-metric-set-and-absent-reasons.md"
+ADR_061: Final = (
+    ROOT / "docs" / "adr" / "ADR-061-backtest-optimizer-walk-forward-stability-and-budgets.md"
+)
 ADR_057: Final = (
     ROOT / "docs" / "adr" / "ADR-057-backtest-event-order-and-single-strategy-contract.md"
 )
@@ -86,26 +122,46 @@ TODO: Final = ROOT / "tasks" / "todo.md"
 BACKTEST_PACKAGE: Final = ROOT / "packages" / "backtest"
 STRATEGY_PACKAGE: Final = ROOT / "packages" / "strategy_engine"
 
-#: Состав файлов пакетов закрыт: `datasets.py` и `optimizer.py` появляются своими задачами
-#: (`T-501`, `T-505`), а не молча внутри чужого среза. `fill_model.py` заведён срезом `T-503`
+#: Состав файлов пакетов закрыт: `datasets.py` появляется своей задачей (`T-501`), а не молча
+#: внутри чужого среза. `optimizer.py` заведён срезом `T-505` (`ADR-061`) и держит сетку,
+#: walk-forward, вердикт устойчивости, стресс-периоды и бюджеты `§11.3` — но не вторую формулу
+#: показателей и не носитель их хранения. `fill_model.py` заведён срезом `T-503`
 #: (`ADR-059`) — это единственный файл пакета, которому разрешены правила модели; `metrics.py`
 #: заведён срезом `T-504` (`ADR-060`) и держит формулы метрик, но не правила исполнения и не
 #: носитель хранения: имени таблицы из ТЗ в пакете нет.
 PACKAGE_FILES: Final[dict[Path, set[str]]] = {
-    BACKTEST_PACKAGE: {"__init__.py", "engine.py", "fill_model.py", "metrics.py", "phases.py"},
+    BACKTEST_PACKAGE: {
+        "__init__.py",
+        "engine.py",
+        "fill_model.py",
+        "metrics.py",
+        "optimizer.py",
+        "phases.py",
+    },
     STRATEGY_PACKAGE: {"__init__.py", "contract.py"},
 }
 
-#: Исходники, которым правила модели запрещены вовсе: движок, слово фаз, метрики и контракт
-#: стратегии. `fill_model.py` из набора исключён намеренно — он и есть место правил
+#: Исходники, которым правила модели запрещены вовсе: движок, слово фаз, метрики, оптимизатор и
+#: контракт стратегии. `fill_model.py` из набора исключён намеренно — он и есть место правил
 #: (`ADR-059` п. 1). `metrics.py` описывает уже исполненное: проскальзывание он сверяет с
 #: планом заявки, а не пересчитывает правило (`ADR-060` п. 9).
 RULE_FREE_SOURCES: Final[tuple[Path, ...]] = (
     BACKTEST_PACKAGE / "engine.py",
     BACKTEST_PACKAGE / "metrics.py",
+    BACKTEST_PACKAGE / "optimizer.py",
     BACKTEST_PACKAGE / "phases.py",
     STRATEGY_PACKAGE / "__init__.py",
     STRATEGY_PACKAGE / "contract.py",
+)
+
+#: Исходники, где написаний и чисел таблицы «Модель исполнения» не должно быть ни в каком виде:
+#: движок, слой фаз и оптимизатор. Оптимизатор входит в набор потому, что `§11.3` вправе перебирать
+#: только параметры стратегии: тариф, доля объёма бара и проскальзывание — значения оператора
+#: (`ADR-059` п. 5), и оптимизировать их слой не может (`ADR-061` п. 7).
+MODEL_RULE_FREE_SOURCES: Final[tuple[Path, ...]] = (
+    BACKTEST_PACKAGE / "engine.py",
+    BACKTEST_PACKAGE / "phases.py",
+    BACKTEST_PACKAGE / "optimizer.py",
 )
 
 #: Имена и значения правил из таблицы «Модель исполнения» `§11.2`. `fill_model.py` обязан называть
@@ -140,6 +196,7 @@ ALLOWED_IMPORT_ROOTS: Final[frozenset[str]] = frozenset(
         "dataclasses",
         "datetime",
         "decimal",
+        "itertools",
         "types",
         "typing",
         "uuid",
@@ -226,8 +283,81 @@ PACKAGE_CONSTANTS: Final[frozenset[str]] = frozenset(
         "SECONDS_PER_DAY",
         "STRESS_SHIFT_BASIS_POINTS",
         "VAR_CONFIDENCE_PERCENT",
+        # --- имена `optimizer.py` (`T-505`, `ADR-061`). Числа при них — написания и значения
+        # строки `§11.3`; операторских чисел среди них нет: конфигурацию модели исполнения
+        # оптимизатор не перебирает и не подставляет (`ADR-059` п. 5).
+        "AGGREGATION_MEAN_OUT_OF_SAMPLE",
+        "CONTOUR_DEVELOPMENT",
+        "CONTOUR_PRODUCTION",
+        "LAYER_CONCURRENCY",
+        "MAX_GRID_POINTS_DEFAULT",
+        "MAX_NEIGHBOUR_DIFFERENCE_PERCENT",
+        "MAX_WORKERS_BY_CONTOUR",
+        "MAX_WORKERS_DEVELOPMENT",
+        "MAX_WORKERS_PRODUCTION",
+        "MEMORY_BUDGET_NOTE",
+        "METHOD_TZ_SPELLINGS",
+        "MIN_STRESS_PERIODS",
+        "MIN_WALK_FORWARD_WINDOWS",
+        "OBJECTIVE_DIRECTIONS",
+        "PERCENT_SCALE",
+        "ROLE_IN_SAMPLE",
+        "ROLE_OUT_OF_SAMPLE",
+        "ROLE_TZ_SPELLINGS",
+        "RUN_TIME_LIMIT_MINUTES",
+        "SCORE_ABSENT_REASONS",
+        "SEARCH_METHODS",
+        "SPLIT_SCHEMES",
+        "SPLIT_SCHEME_SHIFT_FORWARD",
+        "STABILITY_OVERFIT",
+        "STABILITY_STABLE",
+        "STABILITY_STATES",
+        "STABILITY_UNMEASURED",
+        "STABILITY_UNMEASURED_REASONS",
+        "WINDOW_AGGREGATIONS",
+        "WINDOW_ROLES",
+        "_LCG_ADDEND",
+        "_LCG_MODULUS",
+        "_LCG_MULTIPLIER",
     }
 )
+
+#: Что слой оптимизатора вправе взять из соседних модулей пакета: точку входа прогона, точку входа
+#: метрик и форму отчёта. Всё остальное — внутренние примитивы чужих слоёв, и второй расчёт
+#: показателей начинается ровно с того, что в них заглянут (`ADR-061` п. 2). Проверка двусторонняя:
+#: лишние имена не дают заглянуть внутрь, пропавшие красят CI как отказ слоя читать готовый отчёт.
+OPTIMIZER_ENGINE_IMPORTS: Final[frozenset[str]] = frozenset(
+    {"BacktestRun", "ExecutionPort", "StrategyPort", "run_bars"}
+)
+OPTIMIZER_METRICS_IMPORTS: Final[frozenset[str]] = frozenset(
+    {"METRIC_NAMES", "MetricValue", "MetricsReport", "run_metrics"}
+)
+OPTIMIZER_PHASES_IMPORTS: Final[frozenset[str]] = frozenset({"EVENT_PHASES", "BacktestSetupError"})
+
+#: Имена операций, которых в слое оптимизатора быть не может: они встречаются в формулах
+#: показателей (`metrics.py`) или в арифметике модели (`fill_model.py`). Агрегат совокупности окон —
+#: сложение и деление на число окон; возведения в степень, корней, логарифмов и квантования в нём
+#: нет (`ADR-061` п. 5).
+OPTIMIZER_FORBIDDEN_CALLS: Final[frozenset[str]] = frozenset(
+    {"Context", "exp", "ln", "log", "log2", "log10", "localcontext", "pow", "quantize", "sqrt"}
+)
+
+#: Имена констант `optimizer.py`, которые называет сам `§11.3`. Подстроки `WINDOW`, `PERIOD` и
+#: `DEFAULT` запрещены в именах исходников без правил, потому что отсылают к конфигурации стратегии
+#: (`T-402`) или к модели исполнения (`T-503`) — но окно walk-forward, стресс-период и «по умолчанию
+#: 200» из строки бюджетов относятся к таблице `§11.3`, то есть к самому слою. Основание на каждое
+#: имя; перечень красен и когда имя исчезло из слоя, и когда основания для него забыли (`ADR-061`
+#: п. 8).
+SEARCH_OWN_NUMBER_NAMES: Final[dict[str, str]] = {
+    "MIN_WALK_FORWARD_WINDOWS": "`§11.3`: «минимум 5 окон „обучение → проверка“ сдвигом вперёд»",
+    "MIN_STRESS_PERIODS": "`§11.3`: «3 исторических стресс-периода»",
+    "MAX_GRID_POINTS_DEFAULT": "`§11.3`: «максимум точек сетки на прогон (по умолчанию 200)»",
+    "WINDOW_AGGREGATIONS": "агрегат по окнам той же строки `§11.3`",
+    "WINDOW_ROLES": "роли окон «обучение → проверка» той же строки `§11.3`",
+    "_LCG_MULTIPLIER": "множитель детерминированного генератора случайной выборки (`ADR-061` п. 9)",
+    "_LCG_ADDEND": "слагаемое того же генератора",
+    "_LCG_MODULUS": "модуль того же генератора",
+}
 
 #: Строка перечня «Метрики (обязательный набор)» `§11.2` → идентификаторы метрик модуля. Раздел
 #: записан прозой, поэтому соответствие держит этот закрытый реестр контракта: правка ТЗ, пропажа
@@ -350,6 +480,7 @@ SLICE_TEST_FILES: Final[tuple[Path, ...]] = (
     ROOT / "tests" / "unit" / "test_backtest_forced_exit.py",
     ROOT / "tests" / "unit" / "test_metrics_reference.py",
     ROOT / "tests" / "unit" / "test_metrics_degenerate.py",
+    ROOT / "tests" / "unit" / "test_backtest_optimizer.py",
 )
 ROWS_SUPPORT: Final = ROOT / "tests" / "unit" / "backtest_rows.py"
 
@@ -479,6 +610,27 @@ def module_constants(path: Path) -> list[str]:
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             names.append(node.target.id)
     return [name for name in names if not name.startswith("__")]
+
+
+def direct_calls(function: ast.FunctionDef) -> list[ast.Call]:
+    """Вызовы самой функции: тело вложенных `def` и `class` не считается.
+
+    Нужно ровно для одного: убедиться, что `run_bars` и `run_metrics` стоят в одном методе слоя, а
+    не разбросаны по двум («окно посчитали тут, а метрики — там»).
+    """
+    calls: list[ast.Call] = []
+
+    def visit(node: ast.AST) -> None:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            return
+        if isinstance(node, ast.Call):
+            calls.append(node)
+        for child in ast.iter_child_nodes(node):
+            visit(child)
+
+    for statement in function.body:
+        visit(statement)
+    return calls
 
 
 def slice_sources() -> list[Path]:
@@ -685,7 +837,7 @@ def test_правил_модели_исполнения_в_движке_и_сл�
     assert not missing, f"`fill_model.py` не называет строк таблицы `§11.2`: {missing}"
 
     offenders: list[str] = []
-    for path in (BACKTEST_PACKAGE / "engine.py", BACKTEST_PACKAGE / "phases.py"):
+    for path in MODEL_RULE_FREE_SOURCES:
         body = path.read_text(encoding="utf-8")
         offenders.extend(
             f"{path.relative_to(ROOT)}: {mark}" for mark in MODEL_RULE_MARKS if mark in body
@@ -695,7 +847,7 @@ def test_правил_модели_исполнения_в_движке_и_сл�
     # чисел модели в слое без правил тоже нет: `Decimal("...")` с цифрами — это ставка, доля или
     # проскальзывание, то есть число, которое обязано прийти от оператора через модель.
     number_offenders: list[str] = []
-    for path in (BACKTEST_PACKAGE / "engine.py", BACKTEST_PACKAGE / "phases.py"):
+    for path in MODEL_RULE_FREE_SOURCES:
         for node in ast.walk(tree(path)):
             if (
                 isinstance(node, ast.Constant)
@@ -874,26 +1026,259 @@ def test_кодов_предупреждений_из_ТЗ_в_пакете_не�
     assert_no_needles(codes, where="предупреждения `§11.4` заведены в пакете раньше `T-506`")
 
 
-def test_оптимизатора_сетки_параметров_и_FRAGILE_в_пакете_нет() -> None:
-    """`§11.3` — половина `T-505`: сетка параметров, критерий `FRAGILE` и бюджеты не заведены."""
+def test_реестры_оптимизатора_совпадают_с_числами_и_написаниями_ТЗ() -> None:
+    """Числа и написания `§11.3` читаются из текста ТЗ, а не пересказаны в слое: в обе стороны.
+
+    Правка таблицы ТЗ — «минимум 5 окон» станет «минимум 8», порог `30%` станет `25%` — обязана
+    красить CI: иначе оптимизатор отстаёт от ТЗ ровно тем способом, которым отстаёт текучий код от
+    контракта. Проверяются оба направления: строка ТЗ обязана найтись, а константа слоя — ей
+    равняться. Кардинальности перечней замкнуты: третий метод, вторая схема разделения, третий
+    агрегат и четвёртое состояние устойчивости появиться молча не могут.
+    """
     section = tz_section("## 11.3 Оптимизация", "## 11.4")
-    assert "сетка" in section, "`§11.3` больше не описывает сетку параметров"
-    assert "Walk-forward" in section, "`§11.3` больше не требует окон «обучение → проверка»"
-    assert "FRAGILE" in section, "`§11.3` больше не задаёт критерий переобученности"
-    assert_no_needles(
-        [
-            "grid_search",
-            "random_search",
-            "randomized_search",
-            "walk_forward",
-            "bayesian",
-            "optuna",
-            "optimizer",
-            "SUSPECT_MISMATCH",
-        ],
-        where="оптимизатор заведён в пакете раньше `T-505`",
+
+    pairs = (
+        (r"минимум (\d+) окон", MIN_WALK_FORWARD_WINDOWS, "число окон walk-forward"),
+        (r"более чем на (\d+)%", MAX_NEIGHBOUR_DIFFERENCE_PERCENT, "порог соседних точек"),
+        (r"по умолчанию (\d+)", MAX_GRID_POINTS_DEFAULT, "потолок точек сетки"),
+        (
+            r"ограничение времени прогона \((\d+) минут\)",
+            RUN_TIME_LIMIT_MINUTES,
+            "лимит времени прогона",
+        ),
+        (r"(\d+) исторических стресс-периода", MIN_STRESS_PERIODS, "число стресс-периодов"),
     )
-    assert not (BACKTEST_PACKAGE / "optimizer.py").exists()
+    for pattern, value, label in pairs:
+        found = re.findall(pattern, section)
+        assert len(found) == 1, f"{label}: строка `§11.3` не прочитана ({pattern})"
+        assert int(found[0]) == value, f"{label}: ТЗ называет {found[0]}, слой — {value}"
+
+    workers = re.findall(r"\((\d+) на dev-сервере, (\d+) на проде\)", section)
+    assert len(workers) == 1, "строка о воркерах `§11.3` не прочитана"
+    assert (int(workers[0][0]), int(workers[0][1])) == (
+        MAX_WORKERS_DEVELOPMENT,
+        MAX_WORKERS_PRODUCTION,
+    ), "числа воркеров разъехались с контурами"
+    assert dict(MAX_WORKERS_BY_CONTOUR) == {
+        CONTOUR_DEVELOPMENT: MAX_WORKERS_DEVELOPMENT,
+        CONTOUR_PRODUCTION: MAX_WORKERS_PRODUCTION,
+    }, "контура в перечне воркеров больше двух"
+
+    methods = re.findall(r"^- Методы: ([^\n]+)", section, flags=re.MULTILINE)
+    assert len(methods) == 1, "строка «Методы» `§11.3` не прочитана"
+    missing = [spelling for spelling in METHOD_TZ_SPELLINGS.values() if spelling not in methods[0]]
+    assert not missing, f"написания метода больше нет в ТЗ: {missing}"
+    assert set(SEARCH_METHODS) == {"grid", "random"}, f"методов стало больше: {SEARCH_METHODS}"
+    assert set(METHOD_TZ_SPELLINGS) == set(SEARCH_METHODS), "написание есть, метода нет"
+    assert "Bayesian" in methods[0], "`§11.3` больше не упоминает Bayesian"
+    assert "Optuna" in methods[0], "`§11.3` больше не упоминает Optuna"
+
+    assert "сдвигом вперёд" in section, "`§11.3` больше не требует сдвига вперёд"
+    assert list(SPLIT_SCHEMES) == [
+        SPLIT_SCHEME_SHIFT_FORWARD
+    ], "схем разделения ряда стало больше одной без основания"
+    assert "обучение → проверка" in section, "`§11.3` больше не называет роли окон"
+    assert set(WINDOW_ROLES) == {ROLE_IN_SAMPLE, ROLE_OUT_OF_SAMPLE}, "ролей окна стало больше"
+    assert set(ROLE_TZ_SPELLINGS) == set(WINDOW_ROLES), "роль есть, написания ТЗ нет"
+    assert {ROLE_TZ_SPELLINGS[ROLE_IN_SAMPLE], ROLE_TZ_SPELLINGS[ROLE_OUT_OF_SAMPLE]} == {
+        "обучение",
+        "проверка",
+    }, "написания роли больше нет в строке ТЗ"
+    assert "out-of-sample окон" in section, "`§11.3` больше не оценивает по out-of-sample"
+    assert list(WINDOW_AGGREGATIONS) == [
+        AGGREGATION_MEAN_OUT_OF_SAMPLE
+    ], "агрегатов совокупности окон стало больше одного без решения заказчика"
+    assert set(OBJECTIVE_DIRECTIONS) == {
+        "maximize",
+        "minimize",
+    }, "направлений отбора стало больше двух"
+    assert "переобученными" in section, "`§11.3` больше не называет переобученность"
+    assert set(STABILITY_STATES) == {
+        STABILITY_STABLE,
+        STABILITY_OVERFIT,
+        STABILITY_UNMEASURED,
+    }, "состояний устойчивости стало больше трёх"
+    assert LAYER_CONCURRENCY == 1, "параллельность появилась в слое раньше решения о контуре"
+    assert "памят" in MEMORY_BUDGET_NOTE, "ограничение памяти из `§11.3` в слое не названо"
+    assert (
+        "не измеряет" in MEMORY_BUDGET_NOTE
+    ), "ограничение памяти из `§11.3` не названо честной границей, а не числом"
+
+
+def test_опциональных_методов_Bayesian_и_Optuna_в_пакете_нет() -> None:
+    """`§11.3` относит Bayesian/Optuna к опциональным «с решением через ADR» — ADR этого не выбирал.
+
+    Срез выбирает сетку и случайный поиск: новой зависимости, нового носителя и второго расчёта
+    показателей он не заводил. Проверяются написания библиотек (регистр не важен) и названия
+    методов, которых в слое нет; `SUSPECT_MISMATCH` — код `T-507`, к оптимизатору он не относится.
+    """
+    needles = (
+        "bayesian",
+        "optuna",
+        "skopt",
+        "hyperopt",
+        "scikit",
+        "grid_search",
+        "random_search",
+        "randomized_search",
+        "SUSPECT_MISMATCH",
+    )
+    offenders: list[str] = []
+    for path in slice_sources():
+        body = path.read_text(encoding="utf-8").lower()
+        offenders.extend(
+            f"{path.relative_to(ROOT)}: {needle.lower()}"
+            for needle in needles
+            if needle.lower() in body
+        )
+    assert not offenders, "метод поиска без ADR или чужое имя в пакетах: " + ", ".join(
+        sorted(set(offenders))
+    )
+    adr = ADR_061.read_text(encoding="utf-8")
+    assert "Bayesian" in adr, "ADR-061 не называет, от чего он отказался"
+    assert "Optuna" in adr, "ADR-061 не называет Optuna"
+    assert "`§11.3`" in adr, "ADR-061 не ссылается на раздел ТЗ"
+
+
+def test_оптимизатор_не_считает_показателей_второй_раз() -> None:
+    """Единственная точка расчёта — `run_bars` и `run_metrics` в одном методе слоя.
+
+    Второй расчёт показателей внутри оптимизатора — это ровно тот дефект, из-за которого «лучшая
+    точка» сетки и карточка прогона начали бы расходиться (`ADR-060` п. 2, `ADR-061` п. 2). Поэтому
+    проверяется всё сразу: число обращений к точкам входа, то, что оба стоят в одной функции,
+    закрытый перечень имён, которые слой вправе взять из соседних модулей (в обе стороны), отсутствие
+    счётных библиотек и отсутствие арифметики формул — `sqrt`, `**`, логарифмов и квантования.
+    """
+    path = BACKTEST_PACKAGE / "optimizer.py"
+    module = tree(path)
+
+    entries: list[tuple[str, str]] = []
+    for node in ast.walk(module):
+        if isinstance(node, ast.FunctionDef):
+            for call in direct_calls(node):
+                if isinstance(call.func, ast.Name) and call.func.id in {"run_bars", "run_metrics"}:
+                    entries.append((call.func.id, node.name))
+    assert sorted(name for name, _ in entries) == [
+        "run_bars",
+        "run_metrics",
+    ], f"точка расчёта показателей разъехалась: {entries}"
+    assert (
+        len({function for _, function in entries}) == 1
+    ), f"`run_bars` и `run_metrics` зовут из разных функций: {entries}"
+
+    allowed = {
+        "packages.backtest.engine": OPTIMIZER_ENGINE_IMPORTS,
+        "packages.backtest.metrics": OPTIMIZER_METRICS_IMPORTS,
+        "packages.backtest.phases": OPTIMIZER_PHASES_IMPORTS,
+    }
+    for node in ast.walk(module):
+        if isinstance(node, ast.ImportFrom) and node.module in allowed:
+            names = {alias.name for alias in node.names}
+            extra = names - allowed[node.module]
+            assert not extra, f"{node.module}: слой взял внутренние имена {sorted(extra)}"
+    for module_name, expected in allowed.items():
+        taken = {
+            alias.name
+            for node in ast.walk(module)
+            if isinstance(node, ast.ImportFrom) and node.module == module_name
+            for alias in node.names
+        }
+        absent = expected - taken
+        assert not absent, f"{module_name}: слой больше не читает {sorted(absent)}"
+
+    counted = sorted(
+        name
+        for name in imported_names(path)
+        if name.split(".")[0] in {"math", "statistics", "numpy", "scipy", "random"}
+    )
+    assert not counted, f"счётная или случайная библиотека в слое оптимизатора: {counted}"
+
+    attributes = {
+        node.func.attr
+        for node in ast.walk(module)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    }
+    hit = attributes & OPTIMIZER_FORBIDDEN_CALLS
+    assert not hit, f"в слое появилась формула показателя: {sorted(hit)}"
+    assert not any(
+        isinstance(node, ast.Pow) for node in ast.walk(module)
+    ), "в слое появилось возведение в степень — это формула, а не агрегат по окнам"
+
+
+def test_вердиктов_оптимизатора_среди_кодов_предупреждений_ТЗ_нет() -> None:
+    """Вердикт устойчивости — слово `§11.3`, а не код `§11.4`: коды заводит UI (`T-506`).
+
+    `§11.3` говорит «параметры считаются переобученными» и тут же называет код UI. Слою код не
+    нужен: он выдаёт вердикт и причину, а `FRAGILE` поверх него поставит `T-506`. Пересечения
+    закрытых наборов красят проверку, и lowercase-написание кода в модуле тоже.
+    """
+    codes = set(tz_warning_codes())
+    assert {"FRAGILE", "GAPS_IN_DATA"} <= codes, "перечень `§11.4` больше не читается"
+    overlap = codes & set(STABILITY_STATES)
+    assert not overlap, f"вердикт слоя назван кодом предупреждения: {sorted(overlap)}"
+    assert set(STABILITY_STATES) == {
+        STABILITY_STABLE,
+        STABILITY_OVERFIT,
+        STABILITY_UNMEASURED,
+    }
+    body = (BACKTEST_PACKAGE / "optimizer.py").read_text(encoding="utf-8")
+    assert "fragile" not in body.lower(), "написание кода `§11.4` вернулось в слой"
+    assert set(STABILITY_UNMEASURED_REASONS), "причин неизмеренного вердикта нет вовсе"
+    vague = set(STABILITY_UNMEASURED_REASONS) & {"NOT_MEASURED", "NONE", "UNKNOWN"}
+    assert not vague, f"причина неизмеренного вердикта размыта: {sorted(vague)}"
+    assert set(SCORE_ABSENT_REASONS) == {
+        "OBJECTIVE_METRIC_ABSENT"
+    }, "отсутствие оценки цели названо не одной причиной"
+
+
+def test_названных_проверок_карточек_задач_бэктеста_в_репозитории_по_одной() -> None:
+    """Строка «Проверка» карточек обязана ссылаться на существующие проверки — по одной.
+
+    Второе определение с тем же именем делает строку приёмки невыполнимой: pytest собирает одну из
+    двух, и «проверка есть» перестаёт быть доказательством. Проверка читает карточку задачи, а не
+    список имён в контракте, иначе правка карточки осталась бы незамеченной.
+
+    Карточка `T-502` называет `test_event_order` и `test_no_lookahead_poison_bar`, а проверки того
+    среза названы иначе: ни одного из этих двух имён в репозитории нет. Правка карточки — правка
+    перечня задач, то есть решение заказчика, поэтому расхождение не «чинится» молча: оно держится
+    отдельной пробой ниже и названо позицией `docs/HANDOFF.md §4`.
+    """
+    todo = TODO.read_text(encoding="utf-8")
+    named: dict[str, list[str]] = {}
+    for number in ("T-503", "T-504", "T-505"):
+        begin = todo.index(f"] **{number}**") + 2
+        stop = todo.find("- [", begin)
+        card = todo[begin : stop if stop != -1 else len(todo)]
+        assert card, f"карточка {number} не найдена"
+        for name in re.findall(r"`(test_[a-z_0-9]+)`", card):
+            named.setdefault(name, []).append(number)
+    assert {"test_walkforward_split_integrity", "test_fragile_detection"} <= set(
+        named
+    ), f"карточка `T-505` больше не называет свои проверки: {sorted(named)}"
+
+    listed_files = {path.resolve() for path in SLICE_TEST_FILES}
+    for name in named:
+        hits = [
+            path
+            for path in (ROOT / "tests").rglob("test_*.py")
+            if re.search(rf"^def {name}\(", path.read_text(encoding="utf-8"), re.MULTILINE)
+        ]
+        assert len(hits) == 1, f"{name}: определений {len(hits)}"
+        assert hits[0].resolve() in listed_files, (
+            f"{name}: файл `{hits[0].relative_to(ROOT)}` не перечислен в `SLICE_TEST_FILES`,"
+            " и общий носитель рядов за ним не следится"
+        )
+
+    ghost_cards = ("test_event_order", "test_no_lookahead_poison_bar")
+    for name in ghost_cards:
+        defined = any(
+            re.search(rf"^def {name}\(", path.read_text(encoding="utf-8"), re.MULTILINE)
+            for path in (ROOT / "tests").rglob("test_*.py")
+        )
+        assert not defined, (
+            f"{name}: расхождение карточки `T-502` закрыто, а проба и позиция "
+            "`docs/HANDOFF.md §4` про него остались — обновить их вместе"
+        )
 
 
 def test_импортов_базы_Alembic_и_метрологии_в_пакетах_нет() -> None:
@@ -979,8 +1364,11 @@ def test_чисел_по_умолчанию_и_чужих_констант_у_п
         name
         for name in rule_free_constants
         if any(mark in name for mark in FORBIDDEN_CONSTANT_NAME_MARKS)
+        and name not in SEARCH_OWN_NUMBER_NAMES
     ]
     assert not offenders, f"имя константы отсылает к чужой половине: {offenders}"
+    stale = sorted(name for name in SEARCH_OWN_NUMBER_NAMES if name not in set(rule_free_constants))
+    assert not stale, f"основание названо для имени, которого в слоях нет: {stale}"
 
 
 def test_значений_по_умолчанию_у_прогона_почти_нет() -> None:
@@ -1120,6 +1508,40 @@ def test_ADR_057_называет_прочтения_и_границы_этог�
     )
     missing = [mark for mark in marks if mark not in text]
     assert not missing, f"ADR-057 не называет: {missing}"
+
+
+def test_ADR_061_называет_прочтения_и_границы_этого_среЗА() -> None:
+    assert ADR_061.exists(), "оформление среза `T-505 R1` не найдено"
+    text = ADR_061.read_text(encoding="utf-8")
+    marks = (
+        "ADR-061",
+        "packages/backtest/optimizer.py",
+        "test_walkforward_split_integrity",
+        "test_fragile_detection",
+        "MIN_WALK_FORWARD_WINDOWS",
+        "MAX_NEIGHBOUR_DIFFERENCE_PERCENT",
+        "MIN_STRESS_PERIODS",
+        "MAX_GRID_POINTS_DEFAULT",
+        "RUN_TIME_LIMIT_MINUTES",
+        "MAX_WORKERS_BY_CONTOUR",
+        "mean_out_of_sample",
+        "overfit",
+        "FRAGILE",
+        "instrument_uid",
+        "Bayesian",
+        "Optuna",
+        "ADR-060",
+        "ADR-059",
+        "ADR-057",
+        "ADR-051",
+        "T-501",
+        "T-502",
+        "T-506",
+        "T-402",
+        "0009",
+    )
+    missing = [mark for mark in marks if mark not in text]
+    assert not missing, f"ADR-061 не называет: {missing}"
 
 
 def test_в_файлах_среза_нет_подавлений_проверок() -> None:
