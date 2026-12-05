@@ -16,12 +16,17 @@
 * **правил модели исполнения в движке нет**: имена таблицы «Модель исполнения» `§11.2` читаются
   из текста ТЗ и обязаны стоять в `fill_model.py` (`T-503`, `ADR-059`), но их нет в `engine.py` и
   `phases.py` — движок держит форму вердикта, контроль числа и единственное слово `forced_exit`;
-* **датасетов `T-501` и предупреждений `T-506` в пакете нет и они не изображены**: имена
-  датасетов и загрузчика `§11.1` и коды предупреждений `§11.4` читаются из текста ТЗ и отсутствуют
-  в исходниках пакета; файла `datasets.py` нет, состав файлов пакета закрыт. Метрики `§11.2`
-  заведены срезом `T-504` (`metrics.py`, `ADR-060`), оптимизатор и walk-forward `§11.3` — срезом
-  `T-505` (`optimizer.py`, `ADR-061`); у обоих носителя хранения нет: имя таблицы из ТЗ в коде не
-  заведено, слоты Alembic `0009`/`0010` не занимались. `§11.3` держится закрытыми реестрами слоя и
+* **датасетов `T-501` в пакете нет и они не изображены**: имена датасетов и загрузчика `§11.1`
+  читаются из текста ТЗ и отсутствуют в исходниках пакета; файла `datasets.py` нет, состав файлов
+  пакета закрыт. Метрики `§11.2` заведены срезом `T-504` (`metrics.py`, `ADR-060`), оптимизатор и
+  walk-forward `§11.3` — срезом `T-505` (`optimizer.py`, `ADR-061`), а коды предупреждений `§11.4` —
+  оффлайн-половиной `T-506` (`warnings.py`, `ADR-062`): четыре написания читаются из `§11.4` в обе
+  стороны и обязаны стоять **только** в этом файле, а в движке, слое фаз, модели, метриках и
+  оптимизаторе их быть не может (`ADR-061` п. 7: вердикты оптимизатора с кодами не пересекаются).
+  У метрик и у предупреждений носителя хранения нет: имени таблицы из ТЗ в коде не заведено, слоты
+  Alembic `0009`/`0010` не занимались, страницы `apps/web/routes/backtests.py` и проверки
+  `test_start_blocked_on_warnings` в репозитории нет — это половина `T-506`, ждущая решения
+  заказчика о носителе значения (`docs/HANDOFF.md §4`). `§11.3` держится закрытыми реестрами слоя и
   читается из текста ТЗ в обе стороны — и написания методов, и числа (окна, порог, потолок точек,
   воркеры по контурам, лимит времени, стресс-периоды); Bayesian и Optuna остаются отказом без ADR;
 * **чисел и времени у слоя нет**: `float`-литералов ноль (`§15`), источника времени ноль
@@ -39,6 +44,8 @@ import inspect
 import operator
 import re
 from dataclasses import fields, is_dataclass
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
@@ -47,6 +54,7 @@ import pytest
 
 import packages.backtest as backtest
 import packages.backtest.metrics as metrics
+import packages.backtest.warnings as warnings_layer
 import packages.strategy_engine as strategy_engine
 from packages.backtest import (
     BAR_CLOSE_ASSUMPTION,
@@ -93,6 +101,36 @@ from packages.backtest.optimizer import (
     WINDOW_AGGREGATIONS,
     WINDOW_ROLES,
 )
+from packages.backtest.warnings import (
+    PRODUCTION_USE_BLOCKED,
+    PRODUCTION_USE_BOUNDARY,
+    PRODUCTION_USE_CLEAN,
+    PRODUCTION_USE_UNMEASURED,
+    PRODUCTION_USE_VERDICTS,
+    WARNING_CLEAR,
+    WARNING_CODES,
+    WARNING_DISCLAIMER,
+    WARNING_FORCED_EXITS,
+    WARNING_FRAGILE,
+    WARNING_GAPS_IN_DATA,
+    WARNING_LOOKAHEAD_DISABLED,
+    WARNING_MEASURED_UNITS,
+    WARNING_RAISED,
+    WARNING_REASON_MODE_NOT_REPORTED,
+    WARNING_REASON_NO_TRACES,
+    WARNING_REASON_POINT_NOT_REPORTED,
+    WARNING_REASON_SESSION_CARRIER_ABSENT,
+    WARNING_TZ_BASES,
+    WARNING_UNMEASURABLE_CODES,
+    WARNING_UNMEASURED,
+    WARNING_UNMEASURED_REASONS,
+    WARNING_VERDICTS,
+    RowGeometry,
+    WarningItem,
+    WarningReport,
+    WarningSetupError,
+    production_use_verdict,
+)
 from packages.indicators import Candle
 from packages.strategy_engine import (
     ENGINE_ASSIGNED_INTENT_FIELDS,
@@ -117,6 +155,9 @@ ADR_061: Final = (
 ADR_057: Final = (
     ROOT / "docs" / "adr" / "ADR-057-backtest-event-order-and-single-strategy-contract.md"
 )
+ADR_062: Final = (
+    ROOT / "docs" / "adr" / "ADR-062-backtest-warning-codes-offline-and-production-gate.md"
+)
 TODO: Final = ROOT / "tasks" / "todo.md"
 
 BACKTEST_PACKAGE: Final = ROOT / "packages" / "backtest"
@@ -128,7 +169,9 @@ STRATEGY_PACKAGE: Final = ROOT / "packages" / "strategy_engine"
 #: показателей и не носитель их хранения. `fill_model.py` заведён срезом `T-503`
 #: (`ADR-059`) — это единственный файл пакета, которому разрешены правила модели; `metrics.py`
 #: заведён срезом `T-504` (`ADR-060`) и держит формулы метрик, но не правила исполнения и не
-#: носитель хранения: имени таблицы из ТЗ в пакете нет.
+#: носитель хранения: имени таблицы из ТЗ в пакете нет. `warnings.py` заведён оффлайн-половиной
+#: `T-506` (`ADR-062`) и держит коды `§11.4` и гейт `REQ-backtest-03`, но не страницы, не хранение
+#: и не вторую формулу показателей.
 PACKAGE_FILES: Final[dict[Path, set[str]]] = {
     BACKTEST_PACKAGE: {
         "__init__.py",
@@ -137,31 +180,38 @@ PACKAGE_FILES: Final[dict[Path, set[str]]] = {
         "metrics.py",
         "optimizer.py",
         "phases.py",
+        "warnings.py",
     },
     STRATEGY_PACKAGE: {"__init__.py", "contract.py"},
 }
 
-#: Исходники, которым правила модели запрещены вовсе: движок, слово фаз, метрики, оптимизатор и
-#: контракт стратегии. `fill_model.py` из набора исключён намеренно — он и есть место правил
-#: (`ADR-059` п. 1). `metrics.py` описывает уже исполненное: проскальзывание он сверяет с
-#: планом заявки, а не пересчитывает правило (`ADR-060` п. 9).
+#: Исходники, которым правила модели запрещены вовсе: движок, слово фаз, метрики, оптимизатор,
+#: слой предупреждений и контракт стратегии. `fill_model.py` из набора исключён намеренно — он и
+#: есть место правил (`ADR-059` п. 1). `metrics.py` описывает уже исполненное: проскальзывание он
+#: сверяет с планом заявки, а не пересчитывает правило (`ADR-060` п. 9). `warnings.py` считает
+#: предупреждения по готовому следу и по готовому вердикту: своей арифметики исполнения у него нет
+#: (`ADR-062` п. 6).
 RULE_FREE_SOURCES: Final[tuple[Path, ...]] = (
     BACKTEST_PACKAGE / "engine.py",
     BACKTEST_PACKAGE / "metrics.py",
     BACKTEST_PACKAGE / "optimizer.py",
     BACKTEST_PACKAGE / "phases.py",
+    BACKTEST_PACKAGE / "warnings.py",
     STRATEGY_PACKAGE / "__init__.py",
     STRATEGY_PACKAGE / "contract.py",
 )
 
 #: Исходники, где написаний и чисел таблицы «Модель исполнения» не должно быть ни в каком виде:
-#: движок, слой фаз и оптимизатор. Оптимизатор входит в набор потому, что `§11.3` вправе перебирать
-#: только параметры стратегии: тариф, доля объёма бара и проскальзывание — значения оператора
-#: (`ADR-059` п. 5), и оптимизировать их слой не может (`ADR-061` п. 7).
+#: движок, слой фаз, оптимизатор и слой предупреждений. Оптимизатор входит в набор потому, что
+#: `§11.3` вправе перебирать только параметры стратегии: тариф, доля объёма бара и
+#: проскальзывание — значения оператора (`ADR-059` п. 5), и оптимизировать их слой не может
+#: (`ADR-061` п. 7). Слой предупреждений входит потому, что `FORCED_EXITS` считает по пометке
+#: движка, а не по правилу модели (`ADR-062` п. 4).
 MODEL_RULE_FREE_SOURCES: Final[tuple[Path, ...]] = (
     BACKTEST_PACKAGE / "engine.py",
     BACKTEST_PACKAGE / "phases.py",
     BACKTEST_PACKAGE / "optimizer.py",
+    BACKTEST_PACKAGE / "warnings.py",
 )
 
 #: Имена и значения правил из таблицы «Модель исполнения» `§11.2`. `fill_model.py` обязан называть
@@ -316,6 +366,32 @@ PACKAGE_CONSTANTS: Final[frozenset[str]] = frozenset(
         "STABILITY_UNMEASURED_REASONS",
         "WINDOW_AGGREGATIONS",
         "WINDOW_ROLES",
+        # --- имена `warnings.py` (`T-506` `R1`, `ADR-062`). Чисел оператора здесь нет: гейт
+        # `REQ-backtest-03` не задаёт порога, а `FRAGILE` переводит вердикт оптимизатора, а не
+        # считает отклонение заново (`ADR-061` п. 7).
+        "PRODUCTION_USE_BLOCKED",
+        "PRODUCTION_USE_BOUNDARY",
+        "PRODUCTION_USE_CLEAN",
+        "PRODUCTION_USE_UNMEASURED",
+        "PRODUCTION_USE_VERDICTS",
+        "WARNING_CLEAR",
+        "WARNING_CODES",
+        "WARNING_DISCLAIMER",
+        "WARNING_FORCED_EXITS",
+        "WARNING_FRAGILE",
+        "WARNING_GAPS_IN_DATA",
+        "WARNING_LOOKAHEAD_DISABLED",
+        "WARNING_MEASURED_UNITS",
+        "WARNING_RAISED",
+        "WARNING_REASON_MODE_NOT_REPORTED",
+        "WARNING_REASON_NO_TRACES",
+        "WARNING_REASON_POINT_NOT_REPORTED",
+        "WARNING_REASON_SESSION_CARRIER_ABSENT",
+        "WARNING_TZ_BASES",
+        "WARNING_UNMEASURABLE_CODES",
+        "WARNING_UNMEASURED",
+        "WARNING_UNMEASURED_REASONS",
+        "WARNING_VERDICTS",
         "_LCG_ADDEND",
         "_LCG_MODULUS",
         "_LCG_MULTIPLIER",
@@ -358,6 +434,76 @@ SEARCH_OWN_NUMBER_NAMES: Final[dict[str, str]] = {
     "_LCG_ADDEND": "слагаемое того же генератора",
     "_LCG_MODULUS": "модуль того же генератора",
 }
+
+#: Имена констант `warnings.py`, которым подстрока `GAP` разрешена. Подстрока `GAP` входит в запрет
+#: имён констант, потому что отсылает к правилу модели `gap_rule` из таблицы `§11.2` — их держит
+#: `fill_model.py`, а остальным исходникам правила запрещены (`ADR-059` п. 1). А
+#: `WARNING_GAPS_IN_DATA` — это написание кода предупреждения из строки `§11.4`: состояние ряда,
+#: а не правило исполнения.
+WARNING_CODE_NAME_BASIS: Final[dict[str, str]] = {
+    "WARNING_GAPS_IN_DATA": (
+        "написание кода `GAPS_IN_DATA` из `§11.4` — состояние ряда, а не `gap_rule`"
+    ),
+}
+
+#: Строка гейта `§11.4`: постоянная плашка карточки прогона. Контракт берёт её текстом из ТЗ и
+#: требует посимвольного совпадения со словарём слоя: пересказ «своими словами» — уже другой текст,
+#: а карточка обязана показывать то, что названо в требовании.
+WARNING_DISCLAIMER_TZ: Final = (
+    "результат проверки на истории не гарантирует результат в реальной торговле"
+)
+
+#: Порядок кодов `§11.4` — тот же, что в строках таблицы предупреждений; карточка печатает коды им
+#: же, а не сортировкой (`ADR-062` п. 2). `SUSPECT_MISMATCH` — из `§11.5`: сравнения эталонного
+#: прогона с обычным оффлайн-половина `T-506` не касаются, и своего кода слой не изобретает.
+WARNING_TZ_ORDER_EXPECTED: Final[tuple[str, ...]] = (
+    "FRAGILE",
+    "GAPS_IN_DATA",
+    "FORCED_EXITS",
+    "LOOKAHEAD_DISABLED",
+)
+
+#: Исходы предупреждения — чем закрытый словарь отличается от булева флага. `unmeasured` обязан
+#: отличаться и от «не сработало», и от «сработало» (`ADR-062` п. 3; приём `EXPECTED_ABSENT_REASONS`).
+WARNING_VERDICTS_EXPECTED: Final[dict[str, str]] = {
+    "raised": "условие сработало — карточка обязана показать код и причину",
+    "clear": "условие проверено и не сработало — нужно измеренное число",
+    "unmeasured": "условие не измеримо — обязана быть названа причина",
+}
+
+#: Что мерит каждый код `§11.4`. У `LOOKAHEAD_DISABLED` числа нет: это событие отказа в режиме, а
+#: не величина; у `GAPS_IN_DATA` в этом срезе измерена геометрия ряда, но не сам вердикт.
+WARNING_UNITS_EXPECTED: Final[dict[str, str | None]] = {
+    "FRAGILE": "percent",
+    "GAPS_IN_DATA": "missing_bars",
+    "FORCED_EXITS": "count",
+    "LOOKAHEAD_DISABLED": None,
+}
+
+#: Вердикты гейта `REQ-backtest-03` (`ADR-062` п. 5): «поднятых нет» не равно «можно в бой», пока
+#: хоть одно условие не измерено.
+PRODUCTION_USE_EXPECTED: Final[dict[str, str]] = {
+    "blocked_by_warnings": "хоть одно условие поднято — запуск блокируется",
+    "warnings_unmeasured": "поднятых нет, но хоть одно условие не измерено — допуск не назван",
+    "no_warnings_raised": "все четыре условия сведены нулём или явным «не применимо»",
+}
+
+#: Причины, которые слой вправе называть сам. Отказ от правдоподобных названий: у кодов `§11.4`
+#: единиц в ТЗ нет, и единицу каждого измеренного числа слой называет сам — без второго словаря
+#: написания разъехались бы со слоем.
+WARNING_REASONS_EXPECTED: Final[frozenset[str]] = frozenset(
+    {
+        "RUN_TRACES_NOT_PROVIDED",
+        "REQUESTED_LOOKAHEAD_MODE_NOT_REPORTED",
+        "PARAMETER_POINT_NOT_REPORTED",
+        "TRADING_SESSION_CARRIER_ABSENT",
+    }
+)
+
+#: Коды, которые в этом срезе невозможно измерить. Список здесь и словарь слоя обязаны разойтись
+#: одновременно, когда придёт носитель торговых сессий (`T-205`): пропажа записи с одной стороны
+#: красна (`ADR-062` п. 4).
+WARNING_UNMEASURABLE_EXPECTED: Final[tuple[str, ...]] = ("GAPS_IN_DATA",)
 
 #: Строка перечня «Метрики (обязательный набор)» `§11.2` → идентификаторы метрик модуля. Раздел
 #: записан прозой, поэтому соответствие держит этот закрытый реестр контракта: правка ТЗ, пропажа
@@ -481,6 +627,7 @@ SLICE_TEST_FILES: Final[tuple[Path, ...]] = (
     ROOT / "tests" / "unit" / "test_metrics_reference.py",
     ROOT / "tests" / "unit" / "test_metrics_degenerate.py",
     ROOT / "tests" / "unit" / "test_backtest_optimizer.py",
+    ROOT / "tests" / "unit" / "test_backtest_warnings.py",
 )
 ROWS_SUPPORT: Final = ROOT / "tests" / "unit" / "backtest_rows.py"
 
@@ -550,6 +697,54 @@ def tz_warning_codes() -> list[str]:
     """Коды предупреждений `§11.4` — половина UI (`T-506`)."""
     block = tz_section("## 11.4 Прозрачность результата", "## 11.5")
     return sorted(set(re.findall(r"`([A-Z][A-Z_]{3,})`", block)))
+
+
+def tz_warning_code_order() -> list[str]:
+    """Коды `§11.4` в порядке появления текста раздела — карточка печатает их тем же порядком."""
+    seen: list[str] = []
+    for code in re.findall(
+        r"`([A-Z][A-Z_]{3,})`", tz_section("## 11.4 Прозрачность результата", "## 11.5")
+    ):
+        if code not in seen:
+            seen.append(code)
+    return seen
+
+
+def tz_paper_section() -> str:
+    """Текст `§11.5` до конца файла: сравнение paper с прогоном — половина `T-507`."""
+    text = backtest_tz()
+    begin = text.index("## 11.5 Проверка")
+    return text[begin:]
+
+
+def body_of(path: Path) -> str:
+    """Текст исходника целиком — одна точка чтения, чтобы пробы не разносили способ чтения."""
+    return path.read_text(encoding="utf-8")
+
+
+def hits_outside_docstrings(path: Path, needles: tuple[str, ...]) -> list[str]:
+    """Попадания подстрок вне документаций и комментариев.
+
+    Назвать границу словами можно и нужно; завести носитель хранения, журнал или вставку — нельзя.
+    Без этого разделения «позиция §4» и «половина сделана» выглядели бы одинаково зелёными.
+    """
+    text = path.read_text(encoding="utf-8")
+    tree = ast.parse(text)
+    stripped = text
+    nodes: list[object] = [tree, *getattr(tree, "body", [])]
+    for node in nodes:
+        block = getattr(node, "body", None)
+        if not block:
+            continue
+        first = block[0]
+        if (
+            isinstance(first, ast.Expr)
+            and isinstance(first.value, ast.Constant)
+            and isinstance(first.value.value, str)
+        ):
+            stripped = stripped.replace(first.value.value, "")
+    stripped = "\n".join(line.split("#", 1)[0] for line in stripped.splitlines())
+    return [needle for needle in needles if needle in stripped]
 
 
 def tz_intent_sketch() -> list[tuple[str, str]]:
@@ -1017,13 +1212,115 @@ def test_имён_датасетов_и_загрузчика_из_ТЗ_в_пак
     assert not (BACKTEST_PACKAGE / "datasets.py").exists()
 
 
-def test_кодов_предупреждений_из_ТЗ_в_пакете_нет() -> None:
-    """Предупреждения `§11.4` и `REQ-backtest-03` — половина UI (`T-506`)."""
-    codes = tz_warning_codes()
+def test_коды_предупреждений_из_ТЗ_живут_в_одном_слое_пакета() -> None:
+    """Коды `§11.4` заведены оффлайн-половиной `T-506` и стоят ровно в `warnings.py`.
+
+    Первая версия этого контракта требовала обратного: написаний кодов в пакете быть не могло,
+    потому что предупреждения целиком относились к половине UI. Срез `T-506 R1` заводит вычисление
+    кодов оффлайн (`ADR-062`), поэтому проверка перевёрнута, но не ослаблена: написания обязаны
+    встречаться **только** в слое предупреждений, порядок обязан следовать за текстом `§11.4`,
+    а чужого кода `§11.5` слой принять не вправе — сравнение эталонного прогона с обычным (`T-507`)
+    оффлайн-половина не касается.
+    """
+    codes = tz_warning_code_order()
     assert {"FRAGILE", "GAPS_IN_DATA", "FORCED_EXITS", "LOOKAHEAD_DISABLED"} <= set(
         codes
     ), "не удалось прочитать перечень предупреждений `§11.4`"
-    assert_no_needles(codes, where="предупреждения `§11.4` заведены в пакете раньше `T-506`")
+    assert (
+        tuple(WARNING_CODES) == WARNING_TZ_ORDER_EXPECTED
+    ), f"написания или порядок кодов разошлись с `§11.4`: {WARNING_CODES}"
+    assert tuple(code for code in codes if code in set(WARNING_CODES)) == tuple(
+        WARNING_CODES
+    ), "порядок кодов в слое больше не следует за текстом `§11.4`"
+    assert "SUSPECT_MISMATCH" in tz_paper_section(), "`§11.5` больше не называет свой код"
+    assert "SUSPECT_MISMATCH" not in WARNING_CODES, "слой принял чужой код сравнения прогонов"
+    assert not set(WARNING_CODES) & set(WARNING_VERDICTS), "код предупреждения назван исходом"
+    assert not set(WARNING_CODES) & set(
+        PRODUCTION_USE_VERDICTS
+    ), "код предупреждения назван вердиктом допуска"
+    assert set(WARNING_TZ_BASES) == set(WARNING_CODES), "основание кода `§11.4` пропало"
+    for code, basis in WARNING_TZ_BASES.items():
+        assert basis.strip(), f"{code}: основание не названо"
+        assert "§11.4" in basis, f"{code}: основание не ссылается на `§11.4`"
+    assert WARNING_DISCLAIMER == WARNING_DISCLAIMER_TZ, "плашка `§11.4` пересказана своими словами"
+
+    warnings_path = BACKTEST_PACKAGE / "warnings.py"
+    body = warnings_path.read_text(encoding="utf-8")
+    absent = [code for code in WARNING_CODES if code not in body]
+    assert not absent, f"кода нет в слое предупреждений: {absent}"
+    offenders = [
+        f"{path.relative_to(ROOT)}: {code}"
+        for path in slice_sources()
+        if path != warnings_path
+        for code in WARNING_CODES
+        if code in path.read_text(encoding="utf-8")
+    ]
+    assert not offenders, "код предупреждения уехал в чужой файл пакета: " + ", ".join(offenders)
+
+
+def test_половины_страницы_носителя_и_подтверждения_оператора_не_изображены() -> None:
+    """Оффлайн-половина `T-506` не заводит страницу, носитель, журнал и состояние «закрыто».
+
+    Строка `§11.4` требует сразу трёх вещей: показать предупреждения в карточке, записать
+    подтверждение оператора в `audit_log` и блокировать запуск при незакрытых предупреждениях
+    (`REQ-backtest-03`). Срез взял то, что исполняется оффлайн, — коды, исходы и гейт, — и назвал
+    границу словами. Проверка разделяет «граница названа» и «половина сделана»: подстрки ищутся вне
+    документаций и комментариев, иначе честный текст о незакрытой половине читался бы как нарушение,
+    а настоящая половина — как позиция `docs/HANDOFF.md §4`.
+    """
+    section = tz_section("## 11.4 Прозрачность результата", "## 11.5")
+    assert "REQ-backtest-03" in section, "`§11.4` больше не требует блокировки запуска"
+    assert "audit_log" in section, "`§11.4` больше не требует записи подтверждения оператора"
+    assert (
+        "Карточка прогона обязана показывать" in section
+    ), "`§11.4` больше не называет карточку прогона"
+
+    needles = (
+        "audit_log",
+        "web_audit_outbox",
+        "backtest_runs",
+        "backtest_metrics",
+        "INSERT",
+        "alembic",
+        "op.create_table",
+        "packages.storage",
+        "packages.identity",
+        "apps/web",
+        "jinja2",
+    )
+    offenders: list[str] = []
+    for path in slice_sources():
+        offenders.extend(
+            f"{path.relative_to(ROOT)}: {needle}"
+            for needle in hits_outside_docstrings(path, needles)
+        )
+    assert not offenders, (
+        "половина хранения, страницы или журнала заведена без основания: "
+        + ", ".join(sorted(set(offenders)))
+    )
+
+    assert not (ROOT / "apps" / "web" / "routes" / "backtests.py").exists(), (
+        "страница карточки прогона появилась, а позиция `docs/HANDOFF.md §4` о носителе значения "
+        "не снята — обновляйте их вместе"
+    )
+    ghost = "test_start_blocked_on_warnings"
+    defined = [
+        path
+        for path in (ROOT / "tests").rglob("test_*.py")
+        if re.search(rf"^def {ghost}\(", path.read_text(encoding="utf-8"), re.MULTILINE)
+    ]
+    assert not defined, (
+        f"{ghost} заведена, а страница и носитель подтверждения ждёт решения заказчика — "
+        "проверка и позиция §4 обязаны меняться в одном срезе"
+    )
+
+    audit_source = (ROOT / "packages" / "identity" / "audit.py").read_text(encoding="utf-8")
+    actions = set(re.findall(r'"([a-z][a-z_]*\.[a-z_]+)"', audit_source))
+    assert actions, "реестр событий `§8.7` не прочитан"
+    invented = sorted(name for name in actions if name in body_of(BACKTEST_PACKAGE / "warnings.py"))
+    assert not invented, f"слой сослался на имя журнала `§8.7` ({invented})"
+    assert "журнал" in PRODUCTION_USE_BOUNDARY
+    assert "§8.7" in PRODUCTION_USE_BOUNDARY, "граница подтверждения оператора не названа"
 
 
 def test_реестры_оптимизатора_совпадают_с_числами_и_написаниями_ТЗ() -> None:
@@ -1231,6 +1528,274 @@ def test_вердиктов_оптимизатора_среди_кодов_пр�
     }, "отсутствие оценки цели названо не одной причиной"
 
 
+def test_словари_слоя_предупреждений_замкнуты_и_без_второго_правила() -> None:
+    """Исходы, единицы, причины и вердикты гейта — закрытые словари; вывод допуска — один.
+
+    Открытый словарь превращает предупреждение в строку на глаз: `warning`, `warn`, `low`, `none`
+    выглядят правдоподобно и не обязывают назвать число, причину или единицу. Поэтому перечень
+    сверяется в обе стороны, реестры неизменяемы, а вывод допуска не имеет права разезжаться по
+    второй функции или считать что-то сам (`ADR-062` п. 3, п. 5).
+    """
+    assert tuple(WARNING_VERDICTS) == tuple(
+        WARNING_VERDICTS_EXPECTED
+    ), f"исходы предупреждения разошлись: {WARNING_VERDICTS}"
+    assert set(WARNING_VERDICTS) == {
+        WARNING_RAISED,
+        WARNING_CLEAR,
+        WARNING_UNMEASURED,
+    }, "исход предупреждения появился без основания"
+    assert dict(WARNING_MEASURED_UNITS) == dict(
+        WARNING_UNITS_EXPECTED
+    ), f"единицы измеренных чисел разошлись: {dict(WARNING_MEASURED_UNITS)}"
+    assert (
+        WARNING_MEASURED_UNITS[WARNING_LOOKAHEAD_DISABLED] is None
+    ), "у кода о неприменимом режиме появилось число — второго смысла не у кого спрашивать"
+    assert set(WARNING_MEASURED_UNITS) == set(WARNING_CODES), "код остался без описания единицы"
+    own_reasons = {
+        WARNING_REASON_NO_TRACES,
+        WARNING_REASON_MODE_NOT_REPORTED,
+        WARNING_REASON_POINT_NOT_REPORTED,
+        WARNING_REASON_SESSION_CARRIER_ABSENT,
+    }
+    assert own_reasons == set(WARNING_REASONS_EXPECTED), "причина переименована в слое"
+    assert set(WARNING_UNMEASURED_REASONS) == own_reasons | set(
+        STABILITY_UNMEASURED_REASONS
+    ), "перечень причин уехал от оснований: часть причин принадлежит оптимизатору (`ADR-061` п. 8)"
+    vague = set(WARNING_UNMEASURED_REASONS) & {"NOT_MEASURED", "NONE", "UNKNOWN", ""}
+    assert not vague, f"причина неизмеренного исхода размыта: {sorted(vague)}"
+    assert tuple(PRODUCTION_USE_VERDICTS) == tuple(
+        PRODUCTION_USE_EXPECTED
+    ), f"вердикты гейта разошлись: {PRODUCTION_USE_VERDICTS}"
+    for registry in (WARNING_TZ_BASES, WARNING_MEASURED_UNITS):
+        assert isinstance(registry, MappingProxyType), "реестр слоя больше не `MappingProxyType`"
+        dynamic: Any = registry
+        with pytest.raises(TypeError):
+            operator.setitem(dynamic, "новое_значение", "X")
+
+    module = tree(BACKTEST_PACKAGE / "warnings.py")
+    gate_functions = [
+        node.name
+        for node in module.body
+        if isinstance(node, ast.FunctionDef) and "production_use" in node.name
+    ]
+    assert gate_functions == [
+        "production_use_verdict"
+    ], f"вывод допуска разъехался по функциям: {gate_functions}"
+    calls = {
+        node.func.attr
+        for node in ast.walk(module)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    }
+    names = {
+        node.func.id
+        for node in ast.walk(module)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    self_made = calls & {"run_bars", "run_metrics", "sma", "ema", "rsi_value", "atr"} | names & {
+        "run_bars",
+        "run_metrics",
+    }
+    assert not self_made, f"слой предупреждений считает сам: {sorted(self_made)}"
+    assert not any(
+        isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow) for node in ast.walk(module)
+    ), "в слое предупреждений появилось возведение в степень — это формула, а не подсчёт следа"
+
+
+def test_FRAGILE_переводит_вердикт_оптимизатора_без_второго_порига() -> None:
+    """`FRAGILE` — следствие вердикта `§11.3`, а не второе правило устойчивости.
+
+    Порог 30 % и отклонение считает оптимизатор (`ADR-061` п. 8). Если слой назовёт порог числом
+    или импортирует константу, в репозитории появятся два правила устойчивости: правка одного
+    оставит второе живым, а карточка прогона и вердикт сетки начнут расходиться.
+    """
+    path = BACKTEST_PACKAGE / "warnings.py"
+    body = body_of(path)
+    module = tree(path)
+    assert (
+        "MAX_NEIGHBOUR_DIFFERENCE_PERCENT" in body
+    ), "ссылка на единственный порог устойчивости из слоя исчезла"
+    imported_symbols = {
+        alias.name
+        for node in ast.walk(module)
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+    }
+    assert (
+        "MAX_NEIGHBOUR_DIFFERENCE_PERCENT" not in imported_symbols
+    ), "порог оптимизатора импортируется в слой предупреждений"
+    ints = {
+        node.value
+        for node in ast.walk(module)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, int)
+        and not isinstance(node.value, bool)
+    }
+    assert (
+        MAX_NEIGHBOUR_DIFFERENCE_PERCENT not in ints
+    ), f"порог {MAX_NEIGHBOUR_DIFFERENCE_PERCENT} продублирован в слое числом"
+    optimizer_symbols = {
+        alias.name
+        for node in ast.walk(module)
+        if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("backtest.optimizer")
+        for alias in node.names
+    }
+    assert {
+        "StabilityOutcome",
+        "STABILITY_OVERFIT",
+        "STABILITY_STABLE",
+        "STABILITY_UNMEASURED",
+        "STABILITY_UNMEASURED_REASONS",
+    } <= optimizer_symbols, (
+        "слой предупреждений потерял импорт вердикта устойчивости: без него `FRAGILE` не может "
+        "быть переводом и вынужден считать своё правило"
+    )
+    printed_numbers = [
+        inner.value
+        for node in ast.walk(module)
+        if isinstance(node, ast.FunctionDef)
+        for inner in ast.walk(node)
+        if isinstance(inner, ast.Constant)
+        and isinstance(inner.value, str)
+        and re.search(r"\d+\s?%", inner.value)
+    ]
+    assert not printed_numbers, (
+        f"в строку слоя вписано число правила: {printed_numbers} — карточка напечатала бы порог,"
+        " которого слой не знает"
+    )
+    assert "limit_percent" in body
+    assert (
+        "max_difference_percent" in body
+    ), "числа вердикта оптимизатора в слой не переносятся — карточка не знает порога"
+    for state in (STABILITY_OVERFIT, STABILITY_STABLE, STABILITY_UNMEASURED):
+        assert state in body, f"вердикт оптимизатора `{state}` слой не переводит в исход кода"
+    assert set(STABILITY_UNMEASURED_REASONS) <= set(
+        WARNING_UNMEASURED_REASONS
+    ), "причина неизмеренного вердикта не переносится перечнем оптимизатора"
+
+
+def test_GAPS_IN_DATA_в_этом_срезе_не_измерим_и_не_может_быть_снят() -> None:
+    """Ряд без дыр — это не «разрывов нет»: носителя торгов сессий (`T-205`) в проекте нет.
+
+    `REQ-backtest-01` относит контроль полноты к манифесту датасета, а `T-206` ещё не закрыт, поэтому
+    код о разрывах обязан оставаться `unmeasured` с причиной: снять его — значит утверждать, что все
+    дыры ряда объяснены календарём биржи. Проверка читает и словарь слоя (`WARNING_UNMEASURABLE_CODES`),
+    и тело `gaps_warning`, и поведение `WarningReport`: «clear» по неизмеримому коду нельзя ни
+    посчитать, ни собрать руками.
+    """
+    section = tz_section("## 11.4 Прозрачность результата", "## 11.5")
+    assert WARNING_GAPS_IN_DATA in section, "`§11.4` больше не называет код о разрывах"
+    path = BACKTEST_PACKAGE / "warnings.py"
+    text = body_of(path)
+    module = tree(path)
+    gaps = next(
+        (
+            node
+            for node in module.body
+            if isinstance(node, ast.FunctionDef) and node.name == "gaps_warning"
+        ),
+        None,
+    )
+    assert gaps is not None, "слоя геометрии ряда нет"
+    source = ast.get_source_segment(text, gaps) or ""
+    assert "WARNING_UNMEASURED" in source, "разрывы ряда снимаются вместо честного «не измерено»"
+    assert (
+        "WARNING_REASON_SESSION_CARRIER_ABSENT" in source
+    ), "причина неизмеримости кода о разрывах не названа"
+    assert WARNING_CLEAR not in source, "слой снял код без носителя торговых сессий"
+    assert "T-205" in source, "граница (носитель торгов сессий) в слое не названа"
+    assert (
+        tuple(WARNING_UNMEASURABLE_CODES) == WARNING_UNMEASURABLE_EXPECTED
+    ), "перечень неизмеримых кодов разошёлся между слоем и контрактом"
+    assert set(WARNING_UNMEASURABLE_CODES) <= set(
+        WARNING_CODES
+    ), "неизмеримым назван код, которого в перечне `§11.4` нет"
+
+    geometry = RowGeometry(
+        bars=3,
+        first_bar_ts=datetime(2026, 1, 5, 10, 0, tzinfo=UTC),
+        last_bar_ts=datetime(2026, 1, 5, 10, 2, tzinfo=UTC),
+        interval_length=timedelta(minutes=1),
+        holes=0,
+        missing_bars=0,
+        largest_step_multiple=1,
+    )
+    items = (
+        WarningItem(
+            code=WARNING_FRAGILE,
+            verdict=WARNING_CLEAR,
+            measured=Decimal(0),
+            unit="percent",
+            reasons=(),
+            detail="FRAGILE: 0 percent",
+        ),
+        WarningItem(
+            code=WARNING_GAPS_IN_DATA,
+            verdict=WARNING_CLEAR,
+            measured=Decimal(0),
+            unit="missing_bars",
+            reasons=(),
+            detail="GAPS_IN_DATA: 0 missing_bars",
+        ),
+        WarningItem(
+            code=WARNING_FORCED_EXITS,
+            verdict=WARNING_CLEAR,
+            measured=Decimal(0),
+            unit="count",
+            reasons=(),
+            detail="FORCED_EXITS: 0 count",
+        ),
+        WarningItem(
+            code=WARNING_LOOKAHEAD_DISABLED,
+            verdict=WARNING_CLEAR,
+            measured=None,
+            unit=None,
+            reasons=(),
+            detail="LOOKAHEAD_DISABLED: режим закрытых свечей применён",
+        ),
+    )
+    assert (
+        production_use_verdict(items) == PRODUCTION_USE_CLEAN
+    ), "правило вывода допуска рассинхронизировано с перечнем вердиктов"
+    with pytest.raises(WarningSetupError, match="не измеримы и не могут быть сняты"):
+        WarningReport(
+            items=items,
+            production_use=PRODUCTION_USE_CLEAN,
+            row_geometry=geometry,
+            boundary=PRODUCTION_USE_BOUNDARY,
+        )
+
+
+def test_гейт_допуска_три_ishoda_и_одна_граница() -> None:
+    """`REQ-backtest-03`: «поднятых нет» не равно «можно в бой», а граница не переписывается.
+
+    Третье состояние нужно, потому что в этом срезе часть условий не измерима: без неё прогон с
+    неизмеренным кодом выглядел бы «без предупреждений» и ушёл бы в реальную торговлю (`ADR-062` п. 5).
+    """
+    assert PRODUCTION_USE_BLOCKED in body_of(BACKTEST_PACKAGE / "warnings.py")
+    assert PRODUCTION_USE_UNMEASURED in body_of(BACKTEST_PACKAGE / "warnings.py")
+    assert PRODUCTION_USE_CLEAN in body_of(BACKTEST_PACKAGE / "warnings.py")
+    assert len(set(PRODUCTION_USE_VERDICTS)) == 3, "вердиктов допуска не три"
+    for verdict, basis in PRODUCTION_USE_EXPECTED.items():
+        assert verdict in set(PRODUCTION_USE_VERDICTS), f"вердикт {verdict} вне перечня слоя"
+        assert basis, f"вердикт {verdict} без основания"
+    for part in ("журнал", "§8.7", "T-506"):
+        assert part in PRODUCTION_USE_BOUNDARY, f"граница допуска не называет {part!r}"
+    report_fields = {field.name for field in fields(WarningReport)}
+    assert report_fields == {
+        "items",
+        "production_use",
+        "row_geometry",
+        "boundary",
+    }, "у отчёта появилось поле состояния «предупреждение закрыто» — это половина подтверждения"
+    assert not hasattr(WarningReport, "dismissed")
+    assert not hasattr(WarningItem, "acknowledged"), "слой изобразил подтверждение оператора"
+    for name in ("dismiss", "acknowledge", "confirm"):
+        assert not any(
+            isinstance(node, ast.FunctionDef) and name in node.name.lower()
+            for node in ast.walk(tree(BACKTEST_PACKAGE / "warnings.py"))
+        ), f"слой предлагает закрытие предупреждения ({name}) без носителя и журнала"
+
+
 def test_названных_проверок_карточек_задач_бэктеста_в_репозитории_по_одной() -> None:
     """Строка «Проверка» карточек обязана ссылаться на существующие проверки — по одной.
 
@@ -1365,9 +1930,11 @@ def test_чисел_по_умолчанию_и_чужих_констант_у_п
         for name in rule_free_constants
         if any(mark in name for mark in FORBIDDEN_CONSTANT_NAME_MARKS)
         and name not in SEARCH_OWN_NUMBER_NAMES
+        and name not in WARNING_CODE_NAME_BASIS
     ]
     assert not offenders, f"имя константы отсылает к чужой половине: {offenders}"
-    stale = sorted(name for name in SEARCH_OWN_NUMBER_NAMES if name not in set(rule_free_constants))
+    own_bases = {**SEARCH_OWN_NUMBER_NAMES, **WARNING_CODE_NAME_BASIS}
+    stale = sorted(name for name in own_bases if name not in set(rule_free_constants))
     assert not stale, f"основание названо для имени, которого в слоях нет: {stale}"
 
 
@@ -1542,6 +2109,50 @@ def test_ADR_061_называет_прочтения_и_границы_этог�
     )
     missing = [mark for mark in marks if mark not in text]
     assert not missing, f"ADR-061 не называет: {missing}"
+
+
+def test_ADR_062_называет_прочтения_и_границы_этого_среЗА() -> None:
+    """Оформление оффлайн-половины `T-506`: прочтения `§11.4` и названные отказы среза.
+
+    АDR обязан называть и то, что срез сделал, и то, чего он не делал: иначе «срез предупреждений»
+    читается как «предупреждения закрыты», а половинка страницы остаётся незамеченной.
+    """
+    assert ADR_062.exists(), "оформление оффлайн-половины `T-506` не найдено"
+    text = body_of(ADR_062)
+    marks = (
+        "ADR-062",
+        "§11.4",
+        "REQ-backtest-03",
+        "packages/backtest/warnings.py",
+        "FRAGILE",
+        "GAPS_IN_DATA",
+        "FORCED_EXITS",
+        "LOOKAHEAD_DISABLED",
+        "unmeasured",
+        "TRADING_SESSION_CARRIER_ABSENT",
+        "MAX_NEIGHBOUR_DIFFERENCE_PERCENT",
+        "audit_log",
+        "§8.7",
+        "0009",
+        "0010",
+        "ADR-061",
+        "ADR-060",
+        "ADR-059",
+        "ADR-057",
+        "ADR-025",
+        "ADR-051",
+        "T-506",
+        "T-507",
+        "T-205",
+        "T-402",
+    )
+    missing = [mark for mark in marks if mark not in text]
+    assert not missing, f"ADR-062 не называет: {missing}"
+    assert (
+        warnings_layer.WARNING_DISCLAIMER in text
+    ), "ADR-062 не называет плашку `§11.4`, которую карточка обязана показывать постоянно"
+    for refusal in ("носителя прогонов нет", "страниц", "Alembic", "hypothesis", "optuna"):
+        assert refusal in text, f"ADR-062 не называет отказ среза: {refusal!r}"
 
 
 def test_в_файлах_среза_нет_подавлений_проверок() -> None:
