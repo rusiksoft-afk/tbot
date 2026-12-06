@@ -27,7 +27,8 @@
 7. **Проскальзывание против плана заявки**: у рыночной заявки план — закрытие последнего закрытого
    бара момента решения, у лимитной — её же цена; у заявки до первого закрытого бара плана нет.
 8. **Боевая модель исполнения** (`FillModel`): тариф, доля объёма бара, принудительное закрытие на
-   границе торгов, оборот и доля издержек по тому же следу.
+   границе торгов, оборот и доля издержек по тому же следу. Отдельно — случай, где позиция открыта и
+   закрыта одной свечой (`ADR-063`): выход на баре открытия и переворот через ноль на границе торгов.
 9. **Стресс-срез `slippage_bps ±5`** — разности двух готовых прогонов со знаком «база − ветка».
 10. **Единица и версия формулы** у каждой метрики и каждого ряда, замкнутость набора, отсутствие
     рядов метрологии в модуле и детерминизм: тот же вход — те же числа.
@@ -808,6 +809,206 @@ def test_metrics_reference_боевая_модель_комиссия_и_при�
     assert number(report, "slippage_vs_plan_bps") == ZERO
     assert points(report, "equity_curve")[-1] == Decimal("100049")
     near(number(report, "time_in_position_share"), Decimal(2) / Decimal(4))
+
+
+# --- 8b. выход на баре открытия позиции (`ADR-063`) ---------------------------------------
+
+
+def operator_model(*, flat_bps: int = 10) -> FillModel:
+    """Боевая модель с тарифом оператора: 10 б.п. с суммы сделки, минимума и спреда нет.
+
+    Значений по умолчанию у `FillModelConfig` нет (`ADR-059` п. 5), поэтому и здесь тариф назван
+    явно: комиссия входа 190 × 10 б.п. = 0.19, выхода 210 × 10 б.п. = 0.21, 525 × 10 б.п. = 0.525
+    и 300 × 10 б.п. = 0.30.
+    """
+    return FillModel(
+        config=FillModelConfig(
+            commission_flat_bps=flat_bps,
+            commission_min_fee=ZERO,
+            spread_source="constant_bps",
+            spread_constant_bps=0,
+        )
+    )
+
+
+def boundary_exit_run(
+    specs: Sequence[BarSpec],
+    schedule: Mapping[int, Sequence[Intent]],
+    *,
+    step: timedelta = DAY,
+    start: datetime = T0,
+) -> tuple[BacktestRun, tuple[Candle, ...]]:
+    """Прогон боевой моделью, где граница прекращения торгов — последняя свеча ряда.
+
+    Границу задаёт датасет (`T-501`), а движок требует, чтобы она равнялась `ts` последней свечи
+    (`ADR-059` п. 6). Именно поэтому выход может прийти на тот же бар, что и исполнение заявки:
+    заявка выпущена на предыдущем баре, исполнена на последнем, и там же закрывается позиция.
+    """
+    rows = rows_of(tuple(specs), start=start, step=step)
+    run = run_of(
+        rows,
+        strategy=ScriptStrategy(plan=schedule_plan(schedule)),
+        model=operator_model(),
+        interval_length=step,
+        last_trading_bar_ts=rows[-1].ts,
+    )
+    return run, rows
+
+
+#: Два бара, где последняя свеча одновременно и бар исполнения: покупка 2 лота по 95 исполняется на
+#: баре 1 (касание `low` 90 ≤ 95), закрытие этой же свечи — 105, и им же закрывается позиция.
+OPEN_ON_BOUNDARY: Final = (
+    BarSpec(
+        open=Decimal("100"),
+        high=Decimal("110"),
+        low=Decimal("90"),
+        close=Decimal("100"),
+        volume=100,
+    ),
+    BarSpec(
+        open=Decimal("100"),
+        high=Decimal("110"),
+        low=Decimal("90"),
+        close=Decimal("105"),
+        volume=100,
+    ),
+)
+
+
+def test_metrics_reference_выход_на_баре_открытия_позиции_считан_руками() -> None:
+    """Позиция открыта и закрыта выходом на одной свече: числа выписаны руками, отказа нет.
+
+    Прежняя правка `metrics` выводила сторону выхода из строки следа фазы исполнения — то есть из
+    позиции, **внесённой** в бар, — и на этом прогоне отказывала: «принудительное закрытие на баре 1
+    при нулевой позиции». Строка фазы исполнения показывает состояние до баровых исполнений, а
+    закрываемую позицию порождает сам бар (`ADR-059` п. 6: объём выхода — позиция после исполнений
+    этого бара), поэтому отказ был дефектом слоя метрик, а не легальностью прогона (`ADR-063` п. 1).
+
+    Числа: вход 2 лота по 95 (комиссия 0.19), выход 2 лота по 105 (комиссия 0.21). Кэш — 100 019.60,
+    результат 19.60, комиссии 0.40, оборот 400. Цикл завершён выходом: сделка одна, её длительность
+    — ноль суток (открытие и закрытие на одной свече), и это измеренный ноль, а не отсутствие.
+    Позиции на **конце** обеих свечей нулевые, поэтому и доля времени в позиции — измеренный ноль:
+    она считает строку фазы обновления, а не момент внутри бара (`ADR-060` п. 13).
+    """
+    run, rows = boundary_exit_run(
+        OPEN_ON_BOUNDARY,
+        {0: [intent_of(lots=2, limit_price=Decimal("95"), reason="вход на границе торгов")]},
+    )
+    assert [(item.bar_index, item.lots, item.price) for item in run.forced_exits] == [
+        (1, 2, Decimal("105"))
+    ]
+    assert run.position_lots == 0
+
+    report = report_of(run, rows)
+
+    assert number(report, "net_result") == Decimal("19.60")
+    assert number(report, "return_total") == Decimal("0.000196")
+    assert number(report, "commissions_total") == Decimal("0.40")
+    assert number(report, "turnover") == Decimal("400")
+    assert number(report, "open_cycle_lots") == ZERO
+    assert points(report, "equity_curve") == [Decimal("100000"), Decimal("100019.60")]
+
+    # цикл закрыт выходом, а не заявкой стратегии: сделка всё равно одна и она в плюсе
+    assert number(report, "trades_completed") == Decimal(1)
+    assert number(report, "win_rate") == ONE
+    assert number(report, "expectancy") == Decimal("19.60")
+    assert number(report, "average_position_days") == ZERO
+    assert absent(report, "average_loss") == "NO_LOSSES"
+    assert absent(report, "profit_factor") == "NO_LOSSES"
+
+    # у выхода плана нет: проскальзывание меряет только исполнение заявки (оно ровно по плану)
+    assert number(report, "slippage_vs_plan_bps") == ZERO
+    assert number(report, "time_in_position_share") == ZERO
+    assert absent(report, "drawdown_max_recovery_days") == "ZERO_DRAWDOWN"
+    assert absent(report, "calmar") == "ZERO_DRAWDOWN"
+
+
+def test_metrics_reference_переворот_на_границе_закрыт_выходом_по_новой_позиции() -> None:
+    """На границе торгов заявка переворачивает позицию через ноль: выход закрывает **новую**.
+
+    Длинная позиция из двух лотов, а на последнем баре исполняется лимитная продажа пяти лотов:
+    позиция становится короткой (−3 л.), и принудительный выход обязан быть **покупкой** трёх лотов
+    по закрытию этой же свечи. Прежняя правка выбрала бы сторону по позиции, внесённой в бар
+    (+2 лота), и либо отказала бы («объём не равен позиции следа»), либо назвала бы продажу — тогда
+    денежный поток исполнений разошёлся бы с кэшем следа (`ADR-060` п. 4). Проверка держит и порядок
+    событий внутри бара: выход идёт после баровых исполнений (`ADR-057` п. 2, `ADR-059` п. 6), и без
+    него число завершённых циклов стало бы единым вместо двух.
+
+    Числа (ряд из четырёх свечей по сутки, капитал 100 000):
+    покупка 2 лота по 95 на баре 1 (комиссия 0.19), продажа 5 лотов по 105 на баре 3 (0.525),
+    выход 3 лота по 100 на баре 3 (0.30). Кэш — 100 033.985, результат 33.985, оборот 1015,
+    комиссии 1.015. Циклов два: длинный — от бара 1 до бара 3 с результатом 19.285, короткий —
+    открыт и закрыт на баре 3 с результатом 14.700; сумма результатов равна результату прогона.
+    """
+    specs = (
+        BarSpec(
+            open=Decimal("100"),
+            high=Decimal("110"),
+            low=Decimal("90"),
+            close=Decimal("100"),
+            volume=100,
+        ),
+        BarSpec(
+            open=Decimal("100"),
+            high=Decimal("110"),
+            low=Decimal("90"),
+            close=Decimal("100"),
+            volume=100,
+        ),
+        BarSpec(
+            open=Decimal("100"),
+            high=Decimal("110"),
+            low=Decimal("90"),
+            close=Decimal("105"),
+            volume=100,
+        ),
+        BarSpec(
+            open=Decimal("100"),
+            high=Decimal("110"),
+            low=Decimal("90"),
+            close=Decimal("100"),
+            volume=100,
+        ),
+    )
+    run, rows = boundary_exit_run(
+        specs,
+        {
+            0: [intent_of(lots=2, limit_price=Decimal("95"), reason="длинная позиция")],
+            2: [
+                intent_of(
+                    side="sell", lots=5, limit_price=Decimal("105"), reason="переворот на границе"
+                )
+            ],
+        },
+    )
+    assert [(item.bar_index, item.lots) for item in run.fills] == [(1, 2), (3, 5)]
+    assert [(item.bar_index, item.lots) for item in run.forced_exits] == [(3, 3)]
+    assert run.position_lots == 0
+
+    report = report_of(run, rows)
+
+    assert number(report, "net_result") == Decimal("33.985")
+    assert number(report, "commissions_total") == Decimal("1.015")
+    assert number(report, "turnover") == Decimal("1015")
+    assert number(report, "open_cycle_lots") == ZERO
+    assert points(report, "equity_curve") == [
+        Decimal("100000"),
+        Decimal("100009.81"),
+        Decimal("100019.81"),
+        Decimal("100033.985"),
+    ]
+
+    # цикла два: разворот через ноль закрывает длинный и открывает короткий, который закрыл выход
+    assert number(report, "trades_completed") == Decimal(2)
+    assert number(report, "expectancy") == Decimal("16.9925")
+    assert number(report, "average_profit") == Decimal("16.9925")
+    assert number(report, "average_position_days") == ONE
+    assert number(report, "win_rate") == ONE
+    assert absent(report, "average_loss") == "NO_LOSSES"
+
+    # обе заявки исполнены по своей цене лимита, у выхода плана нет вовсе
+    assert number(report, "slippage_vs_plan_bps") == ZERO
+    assert number(report, "time_in_position_share") == Decimal(2) / Decimal(4)
 
 
 # --- 9. стресс-срез `slippage_bps ±5` -----------------------------------------------------

@@ -8,12 +8,14 @@
 выведена из прогонов, числа которых выписаны руками; вторая половина — отказами: несогласованный
 вход обязан дать `BacktestInputError`, а не правдоподобное число из двух прогонов.
 
-Ряды и прогоны даёт общий носитель `tests/unit/backtest_rows.py`.
+Ряды и прогоны даёт общий носитель `tests/unit/backtest_rows.py`. Отдельный раздел — выход на баре
+открытия позиции (`ADR-063`): легальный прогон, где позиция открыта и закрыта на одной свече,
+считается, а выход, которому нечем закрывать, по-прежнему отказывается.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from decimal import Decimal
 from typing import Final, cast
@@ -26,6 +28,8 @@ from packages.backtest import (
     AppliedForcedExit,
     BacktestInputError,
     BacktestRun,
+    FillModel,
+    FillModelConfig,
 )
 from packages.backtest.metrics import (
     FORMULA_VERSION,
@@ -40,7 +44,7 @@ from packages.backtest.metrics import (
     stress_slice,
 )
 from packages.indicators import Candle
-from packages.strategy_engine import StrategyContext, StrategyDecision
+from packages.strategy_engine import Intent, StrategyContext, StrategyDecision
 from tests.unit.backtest_rows import (
     DAY,
     FLAT,
@@ -727,9 +731,11 @@ def test_metrics_degenerate_итог_прогона_не_совпадает_со
 def test_metrics_degenerate_сторона_принудительного_выхода_читается_следом() -> None:
     """Выход без строки исполнения, выход при нулевой позиции, выход не по позиции — отказы.
 
-    Сторону и объём принудительного закрытия (`ADR-059` п. 6) метрики восстанавливают по строке
-    следа фазы «исполнение заявок» того же бара: восстановить их по своим исполнениям — значит
-    завести вторую книгу позиции. Каждый из трёх отказов называет, какой именно связки нет.
+    Сторону принудительного закрытия (`ADR-059` п. 6) метрики выводят из позиции **на момент**
+    закрытия: позиция, внесённая в бар (строка следа фазы «исполнение заявок» показывает состояние
+    до баровых исполнений), плюс дельта исполнений этого же бара (`ADR-063` п. 2). Имя проверки
+    оставлено прежним: отказывает по-прежнему каждая несогласованность, и каждый отказ называет
+    свою связку.
     """
     run, rows = long_case()
     exit_row = AppliedForcedExit(
@@ -826,3 +832,180 @@ def test_metrics_degenerate_стресс_ряд_не_подменяет_отсу
     assert "trades_completed" not in absent_names(forward)
     assert number(base, "trades_completed") == ZERO
     assert number(branch, "trades_completed") == ZERO
+
+
+# --- 10. выход на баре открытия позиции (`ADR-063`) ---------------------------------------
+
+
+def operator_model(*, flat_bps: int = 10) -> FillModel:
+    """Боевая модель с тарифом оператора: 10 б.п. с суммы сделки, минимума и спреда нет.
+
+    У `FillModelConfig` значений по умолчанию нет (`ADR-059` п. 5), поэтому и здесь тариф назван
+    явно: выход на границе торгов обязан принести свою комиссию, а не «нуль, потому что не
+    посчитали».
+    """
+    return FillModel(
+        config=FillModelConfig(
+            commission_flat_bps=flat_bps,
+            commission_min_fee=ZERO,
+            spread_source="constant_bps",
+            spread_constant_bps=0,
+        )
+    )
+
+
+def schedule_plan(
+    schedule: Mapping[int, Sequence[Intent]],
+) -> Callable[[StrategyContext], tuple[StrategyDecision, ...]]:
+    """План по таблице «номер бара решения → намерения»; пустой бар — названное молчание."""
+
+    def plan(context: StrategyContext) -> tuple[StrategyDecision, ...]:
+        row = tuple(schedule.get(context.bar_index, ()))
+        return row or (nothing("намерений нет"),)
+
+    return plan
+
+
+def flat_pair(*, close_last: Decimal) -> tuple[BarSpec, ...]:
+    """Два суточных бара с одинаковым `high`/`low`/`volume` и разным закрытием второй свечи.
+
+    `high` 110 накрывает лимитную продажу по 105, `low` 90 — лимитную покупку по 95, потолок доли
+    объёма бара `int(100 × 0.05) = 5` лотов не мешает сделке в два лота.
+    """
+    return (
+        BarSpec(
+            open=Decimal("100"),
+            high=Decimal("110"),
+            low=Decimal("90"),
+            close=Decimal("100"),
+            volume=100,
+        ),
+        BarSpec(
+            open=Decimal("100"),
+            high=Decimal("110"),
+            low=Decimal("90"),
+            close=close_last,
+            volume=100,
+        ),
+    )
+
+
+def test_metrics_degenerate_короткая_позиция_на_границе_закрывается_покупкой() -> None:
+    """Короткая позиция открылась на границе торгов: выход — покупка, и прогон посчитан.
+
+    Лимитная продажа двух лотов по 105 выпущена на баре 0 и исполнена на баре 1 — им же задана
+    граница прекращения торгов. Позиции, внесённой в бар, нет (0 л.), закрываемая позиция родится
+    исполнением этого бара (−2 лота), поэтому сторона выхода — покупка, а объём — 2 лота по
+    закрытию 98 (`ADR-059` п. 6). Числа: +210 − 0.21 − 196 − 0.196 = 13.594, комиссии 0.406,
+    оборот 406, цикл один и он закрыт выходом.
+
+    Подмена стороны на «продажу» краснеет не отдельно взятой проверкой, а сверкой денежного следа:
+    поток исполнений перестал бы равняться изменению кэша из следа (`ADR-060` п. 4).
+    """
+    rows = rows_of(flat_pair(close_last=Decimal("98")), step=DAY)
+    run = run_of(
+        rows,
+        strategy=ScriptStrategy(
+            plan=schedule_plan(
+                {
+                    0: [
+                        intent_of(
+                            side="sell",
+                            lots=2,
+                            limit_price=Decimal("105"),
+                            reason="короткая на границе",
+                        )
+                    ]
+                }
+            )
+        ),
+        model=operator_model(),
+        interval_length=DAY,
+        last_trading_bar_ts=rows[-1].ts,
+    )
+    assert [(item.bar_index, item.lots) for item in run.forced_exits] == [(1, 2)]
+    assert run.position_lots == 0
+
+    report = report_of(run, rows)
+    assert number(report, "net_result") == Decimal("13.594")
+    assert number(report, "commissions_total") == Decimal("0.406")
+    assert number(report, "turnover") == Decimal("406")
+    assert number(report, "trades_completed") == Decimal(1)
+    assert number(report, "average_position_days") == ZERO
+    assert number(report, "open_cycle_lots") == ZERO
+
+
+def test_metrics_degenerate_принудительный_выход_при_нулевой_позиции_отвергается() -> None:
+    """Правило `ADR-059` п. 6 не ослаблено: выход, которому нечем закрывать, — отказ.
+
+    Первый случай — прогон без единого исполнения: ни позиции бара, ни его исполнений нет. Второй —
+    прогон, где на одном баре исполнились покупка и продажа стратегии: позиция открылась и закрылась
+    заявками, дельта бара нулевая, и строка `forced_exit` по-прежнему не на что опирается. Причина
+    названа прежней формулировкой (`при нулевой позиции`), а сообщение дополнительно печатает оба
+    слагаемых, чтобы «пусто» и «дельта в ноль» различались словами (`ADR-063` п. 3).
+    """
+    rows = rows_of(FLAT, step=DAY)
+    exit_row = AppliedForcedExit(
+        bar_index=1,
+        bar_ts=rows[1].ts,
+        marker="forced_exit",
+        price=rows[1].close,
+        lots=1,
+        commission=ZERO,
+    )
+    with pytest.raises(BacktestInputError, match="при нулевой позиции"):
+        report_of(replace(quiet_run(rows, cash=START_CASH), forced_exits=(exit_row,)), rows)
+
+    pair = rows_of(flat_pair(close_last=Decimal("100")), step=DAY)
+    net_zero = run_of(
+        pair,
+        strategy=ScriptStrategy(
+            plan=schedule_plan(
+                {
+                    0: [
+                        intent_of(lots=2, limit_price=Decimal("95"), reason="вход"),
+                        intent_of(
+                            side="sell", lots=2, limit_price=Decimal("105"), reason="выход заявкой"
+                        ),
+                    ]
+                }
+            )
+        ),
+        model=operator_model(),
+        interval_length=DAY,
+    )
+    assert [(item.bar_index, item.lots) for item in net_zero.fills] == [(1, 2), (1, 2)]
+    assert net_zero.position_lots == 0
+
+    exit_on_pair = replace(exit_row, bar_ts=pair[1].ts)
+    with pytest.raises(BacktestInputError, match="при нулевой позиции"):
+        report_of(replace(net_zero, forced_exits=(exit_on_pair,)), pair)
+    with pytest.raises(BacktestInputError, match="ни исполнениями этого бара"):
+        report_of(replace(net_zero, forced_exits=(exit_on_pair,)), pair)
+
+
+def test_metrics_degenerate_выход_не_обнулил_позицию_бара_отказывается() -> None:
+    """Строка выхода приписана бару, который её не исполнял: объём совпал, а итог бара — нет.
+
+    Цикл закрыт заявкой стратегии на баре 3, а `forced_exit` приписан бару 1, где тот же объём
+    только открыл позицию. Сторона и объём сходится (100 лотов на момент закрытия), поэтому
+    отказывает четвёртая сверка — итог бара по строке фазы обновления состояния: выход закрывает
+    позицию целиком, и после своего бара она обязана быть нулевой (`ADR-059` п. 6, `ADR-063` п. 2).
+    Сверка читает строку **того** бара, где стоит выход, а не последнюю строку ряда: иначе выход,
+    приписанный середине ряда, прятался бы за нулём последней свечи.
+    """
+    rows = rows_of(FLAT, step=DAY)
+    run = round_trip_run(
+        FLAT, lots=100, buy_price=Decimal("100"), sell_price=Decimal("110"), commission=ZERO
+    )
+    assert [(item.bar_index, item.lots) for item in run.fills] == [(1, 100), (3, 100)]
+    misplaced = AppliedForcedExit(
+        bar_index=1,
+        bar_ts=rows[1].ts,
+        marker="forced_exit",
+        price=rows[1].close,
+        lots=100,
+        commission=ZERO,
+    )
+    with pytest.raises(BacktestInputError, match="не обнулило позицию следа"):
+        report_of(replace(run, forced_exits=(misplaced,)), rows)

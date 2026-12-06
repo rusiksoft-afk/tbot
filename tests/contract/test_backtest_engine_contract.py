@@ -158,6 +158,9 @@ ADR_057: Final = (
 ADR_062: Final = (
     ROOT / "docs" / "adr" / "ADR-062-backtest-warning-codes-offline-and-production-gate.md"
 )
+ADR_063: Final = (
+    ROOT / "docs" / "adr" / "ADR-063-backtest-metrics-forced-exit-side-and-bar-outcome.md"
+)
 TODO: Final = ROOT / "tasks" / "todo.md"
 
 BACKTEST_PACKAGE: Final = ROOT / "packages" / "backtest"
@@ -619,6 +622,20 @@ INTENT_TAIL_FIELDS: Final[dict[str, str]] = {
 }
 
 #: Ряды проверок этого среза: файл порядка фаз, файл «отравленного бара» и общий носитель рядов.
+#: Две точки чтения следа, из которых собирается позиция **на момент** принудительного закрытия
+#: (`ADR-063` п. 2): строка фазы исполнения называет начало бара, дельта — исполнения этого бара.
+#: Одно слагаемое означает чтение позиции «до» баровых заполнений и отвергает легальный прогон с
+#: границей торгов на баре открытия позиции (`ADR-059` п. 6, `ADR-061` §11).
+FORCED_EXIT_READERS: Final = ("_carried_position", "_bar_fill_delta")
+
+#: Два текста оснований отказов слоя метрик, которые срез сохранить обязан: выход при нулевой
+#: позиции (`ADR-059` п. 6) и выход, не обнуливший позицию своего бара (`ADR-063` п. 3 п. 4).
+FORCED_EXIT_REFUSALS: Final = ("при нулевой позиции", "не обнулило позицию следа")
+
+#: Имена фаз, которыми слой метрик читает след (`ADR-057` п. 2): они обязаны приходить из
+#: `phases.py`, а не печататься написаниями в исходнике.
+PHASE_NAMES_USED: Final = ("ORDER_EXECUTION", "POSITION_AND_CASH_UPDATE")
+
 SLICE_TEST_FILES: Final[tuple[Path, ...]] = (
     ROOT / "tests" / "unit" / "test_backtest_event_order.py",
     ROOT / "tests" / "unit" / "test_backtest_no_lookahead.py",
@@ -2051,6 +2068,125 @@ def test_чекбоксов_задач_бэктеста_без_основани�
     assert not missing, f"снятый чекбокс `T-504` не называет границы: {missing}"
 
 
+def test_сторона_выхода_читает_оба_слагаемых_и_итог_того_же_бара() -> None:
+    """Починка `ADR-063`: позиция на момент закрытия — «внесённая в бар» + «дельта этого бара».
+
+    Одна строка фазы `ORDER_EXECUTION` показывает состояние **до** баровых исполнений (`ADR-057`
+    п. 2), поэтому вывод стороны только по ней отвергал легальный прогон, где граница прекращения
+    торгов открывает позицию и тут же закрывает её пометкой `forced_exit` (`ADR-059` п. 6).
+    Поведенческие пробы (`test_metrics_degenerate_*`, `test_metrics_reference_*`) ловят это числом;
+    эта проба — структурная: она не даёт переложить вывод стороны на одно слагаемое, на жёстко
+    заданное значение или на строку последней свечи.
+    """
+    source = BACKTEST_PACKAGE / "metrics.py"
+    module = tree(source)
+    functions = {node.name: node for node in module.body if isinstance(node, ast.FunctionDef)}
+    for name in FORCED_EXIT_READERS:
+        assert name in functions, f"слой потерял точку чтения следа {name!r} (`ADR-063` п. 2)"
+    side = functions.get("_forced_exit_side")
+    assert side is not None, "слой потерял точку вывода стороны принудительного закрытия"
+
+    called = {call.func.id for call in direct_calls(side) if isinstance(call.func, ast.Name)}
+    missing = [name for name in FORCED_EXIT_READERS if name not in called]
+    assert not missing, (
+        "`_forced_exit_side` больше не читает оба слагаемых позиции на момент закрытия"
+        f" (`ADR-063` п. 2): не вызвано {missing} — одно слагаемое значит чтение позиции «до» бара"
+    )
+
+    # сторона обязана оставаться следствием знака позиции, а не словом: возврат без условия по
+    # знаку — это жёстко заданная сторона, и денежный поток исполнений разойдётся с кэшем следа.
+    returns = [node for node in ast.walk(side) if isinstance(node, ast.Return)]
+    assert any(
+        isinstance(node.value, ast.IfExp) for node in returns
+    ), "сторона закрытия перестала быть следствием знака позиции (`ADR-063` п. 2 п. 7)"
+
+    # дельта обязана оставаться дельтой одного бара: фильтр по бару в теле `_bar_fill_delta`
+    delta = functions["_bar_fill_delta"]
+    bar_filters = [
+        node
+        for node in ast.walk(delta)
+        if isinstance(node, ast.Compare)
+        and any(
+            isinstance(item, ast.Attribute) and item.attr == "bar_index"
+            for item in (node.left, *node.comparators)
+        )
+    ]
+    assert bar_filters, "`_bar_fill_delta` перестал фильтровать исполнения по бару (`ADR-063` п. 2)"
+    read_attrs = {node.attr for node in ast.walk(delta) if isinstance(node, ast.Attribute)}
+    assert "fills" in read_attrs, (
+        "`_bar_fill_delta` перестал читать строки исполнений (`ADR-063` п. 2): дельта бара"
+        " собирается по `fills`, тем же чтением, каким сделочные метрики берут исполнения"
+    )
+    assert "forced_exits" not in read_attrs, (
+        "принудительное закрытие попало в собственную дельту (`ADR-063` п. 2 п. 2): объём выхода"
+        " сверялся бы с числом, которое он же и породил"
+    )
+
+    # сверка итога читает строку состояния **того же** бара, а не последний ряд: иначе выход,
+    # приписанный середине ряда, прятался бы за нулём последней свечи.
+    states_reads = [
+        node
+        for node in ast.walk(side)
+        if isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "states"
+    ]
+    assert states_reads, "сверка итога бара пропала из `_forced_exit_side` (`ADR-063` п. 2 п. 4)"
+
+    def reads_last_bar(node: ast.Subscript) -> bool:
+        """Срез `[-1]`: отрицательное число пишется как `UnaryOp`, а не как `Constant`."""
+        window = node.slice
+        if isinstance(window, ast.Constant):
+            return isinstance(window.value, int) and window.value < 0
+        if isinstance(window, ast.UnaryOp) and isinstance(window.op, ast.USub):
+            return isinstance(window.operand, ast.Constant) and isinstance(
+                window.operand.value, int
+            )
+        return False
+
+    last_bar = [node for node in states_reads if reads_last_bar(node)]
+    assert not last_bar, (
+        "`_forced_exit_side` читает итог не своего бара (`ADR-063` п. 2 п. 4): строка последней"
+        " свечи прячет выход, приписанный середине ряда"
+    )
+
+    # фазы читаются именами из `phases.py`, а не написаниями-литералами: литерал разъезжается с
+    # написаниями `§11.2`, которые сверяет с текстом ТЗ другой контроль этого контракта
+    phase_imports = [
+        node
+        for node in ast.walk(module)
+        if isinstance(node, ast.ImportFrom) and node.module == "packages.backtest.phases"
+    ]
+    imported = {alias.name for node in phase_imports for alias in node.names}
+    lost = [name for name in PHASE_NAMES_USED if name not in imported]
+    assert not lost, f"`metrics.py` больше не читает имена фаз из `phases.py`: {lost}"
+    literals = [
+        node.value
+        for node in ast.walk(module)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and node.value in {ORDER_EXECUTION, POSITION_AND_CASH_UPDATE}
+    ]
+    assert (
+        not literals
+    ), f"написание фазы записано литералом ({sorted(set(literals))}), а не именем из `phases.py`"
+
+
+def test_отказ_про_нулевую_позицию_и_сверка_итога_бара_не_сняты() -> None:
+    """`ADR-059` п. 6 не ослаблен: выход без позиции остаётся отказом, и он назван текстом.
+
+    Правка меняет способ **вычислить** позицию на момент закрытия, а не правило: прогон, которому
+    нечем закрывать (ни позицией, внесённой в бар, ни исполнением этого же бара), обязан отказывать.
+    Без текста основания в коде снятие проверки выглядело бы зелёным, а «дефект следа» — нормой.
+    """
+    present = hits_outside_docstrings(BACKTEST_PACKAGE / "metrics.py", FORCED_EXIT_REFUSALS)
+    missing = [needle for needle in FORCED_EXIT_REFUSALS if needle not in present]
+    assert not missing, (
+        "слой метрик перестал отказывать на словах "
+        f"{missing}: правило `ADR-059` п. 6 и сверка `ADR-063` п. 3 п. 4 сняты с места"
+    )
+
+
 def test_ADR_057_называет_прочтения_и_границы_этого_среЗА() -> None:
     assert ADR_057.exists(), "оформление среза не найдено"
     text = ADR_057.read_text(encoding="utf-8")
@@ -2153,6 +2289,56 @@ def test_ADR_062_называет_прочтения_и_границы_этог�
     ), "ADR-062 не называет плашку `§11.4`, которую карточка обязана показывать постоянно"
     for refusal in ("носителя прогонов нет", "страниц", "Alembic", "hypothesis", "optuna"):
         assert refusal in text, f"ADR-062 не называет отказ среза: {refusal!r}"
+
+
+def test_ADR_063_называет_прочтения_и_границы_этого_среЗА() -> None:
+    """Оформление починки слоя метрик: прочтения следа, сохранённое правило и названные отказы.
+
+    Срез чинит отказ, который мешал легальному прогону; без оформления «починено» читалось бы как
+    «правило нулевой позиции снято». Оформление обязано называть и то, чего срез не делал: носителя
+    значений, страниц, ревизий Alembic и новых зависимостей.
+    """
+    assert ADR_063.exists(), "оформление починки слоя метрик не найдено"
+    text = body_of(ADR_063)
+    marks = (
+        "ADR-063",
+        "packages/backtest/metrics.py",
+        "_forced_exit_side",
+        "_carried_position",
+        "_bar_fill_delta",
+        "ORDER_EXECUTION",
+        "POSITION_AND_CASH_UPDATE",
+        "forced_exit",
+        "FORMULA_VERSION",
+        "backtest.metrics/1",
+        "RULE_FREE_SOURCES",
+        "при нулевой позиции",
+        "не обнулило позицию следа",
+        "ADR-061",
+        "ADR-060",
+        "ADR-059",
+        "ADR-057",
+        "ADR-058",
+        "ADR-051",
+        "0009",
+        "0010",
+        "T-504",
+        "T-505",
+        "T-506",
+    )
+    missing = [mark for mark in marks if mark not in text]
+    assert not missing, f"ADR-063 не называет: {missing}"
+    for refusal in ("носителя", "страниц", "Alembic", "hypothesis", "optuna", "подавлений"):
+        assert refusal in text, f"ADR-063 не называет отказ среза: {refusal!r}"
+    for probe in (
+        "test_metrics_degenerate_сторона_принудительного_выхода_читается_следом",
+        "test_metrics_degenerate_короткая_позиция_на_границе_закрывается_покупкой",
+        "test_metrics_degenerate_выход_не_обнулил_позицию_бара_отказывается",
+        "test_metrics_reference_переворот_на_границе_закрыт_выходом_по_новой_позиции",
+        "test_metrics_reference_выход_на_баре_открытия_позиции_считан_руками",
+        "test_metrics_reference_построитель_состояний_не_ведёт_вторую_книгу",
+    ):
+        assert probe in text, f"ADR-063 не называет проверку среза: {probe}"
 
 
 def test_в_файлах_среза_нет_подавлений_проверок() -> None:
