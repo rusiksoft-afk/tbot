@@ -39,10 +39,22 @@
 счётчики строк базы, временá и строки таблиц); и сверка
 содержимого строки для снимков — под неё нужен закрытый реестр притязаний, он измерен и этим
 срезом не заведён.
+
+Третьим слоем этот же носитель держит закрытый реестр **притязаний** (`ADR-066`): ссылка на номер
+строки, абзац которой называет сущность файла-мишени, утверждает не только «файл есть, номер внутри
+диапазона», но и «в названных строках лежит названная сущность». Таких ссылок-снимков по зоне 21
+(20 уникальных начертаний, 4 документа), и 14 из них сегодня названной сущности в названных строках
+не содержат. Притязание обязано быть записано в закрытый реестр `CLAIMS` (24 записи) с вердиктом из
+трёх слов (`совпало` / `разошлось` / `имени_нет`) и датированным основанием; вердикт пересчитывает
+дерево, а не выбирает автор записи. Семь ссылок живого класса в реестр не заносятся: их построчно
+сверяет `ADR-065`, и второй живой слой тех же адресов требует решения заказчика. Граница «абзац»
+широкая: при границе «строка документа» притязаний стало бы 12 вместо 21, и из проверки выпали бы
+восемь начертаний — шесть разошедшихся и два совпавших. Этот шум назван документом, а не спрятан.
 """
 
 from __future__ import annotations
 
+import ast
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -561,3 +573,790 @@ def test_оформление_называет_отметки_гейта_и_ег
     ]
     missing = [marker for marker in markers if marker not in text]
     assert not missing, f"оформление гейта больше не называет отметки: {missing}"
+
+
+# ─────────────────────────── слой притязаний (`ADR-066`) ───────────────────────────
+
+ADR_066: Final = ROOT / "docs" / "adr" / "ADR-066-line-content-claim-registry-gate.md"
+
+#: Закрытая грамматика **сущности притязания** (`ADR-066` п. 2): токен в обратных кавычках с `_`
+#: внутри или со стыком регистра внутри слова. Слэш запрещён: тот же разбор зоны показывает, что
+#: токены со слэшем — путевой шум (`/`, `deploy/`, `tasks/todo.md`, `/readyz`, `/login`), а не
+#: сущности кода, и с ними число притязаний выросло бы с 21 до 26 при пяти записях про пути.
+#: Ветка «либо маршрут с `/`» в прежнем определении `ADR-065` п. 1 — дефект оформления; она
+#: уточнена поправкой 1 к `ADR-065`, а закрытое определение живёт здесь.
+LATIN_JOINT_RE: Final = re.compile(r"[a-z][A-Z]")
+
+#: Основание вердикта обязано содержать дату: «разошлось» без даты неотличимо от «мы не смотрели».
+BASIS_DATE_RE: Final = re.compile(r"20\d{2}-\d{2}-\d{2}")
+
+CLAIM_HOLDS: Final = "совпало"
+CLAIM_DRIFTED: Final = "разошлось"
+CLAIM_NAME_GONE: Final = "имени_нет"
+CLAIM_VERDICTS: Final[tuple[str, ...]] = (CLAIM_HOLDS, CLAIM_DRIFTED, CLAIM_NAME_GONE)
+
+#: Нижние границы слоя (`ADR-066` п. 5.3) — одиннадцать полов по замеру головы среза: 21 ссылка-
+#: притязание, 20 уникальных начертаний, 4 документа, 24 записи, 7 `совпало`, 16 `разошлось`,
+#: 1 `имени_нет`, 7 живых ссылок с названной сущностью, 11 ссылок, абзац которых зовёт только
+#: мёртвые токены; одиннадцатая граница — про два места для отметки оформления (п. 5.4).
+#: это та же дыра, что у `ADR-064` и `ADR-065`.
+MIN_CLAIM_REFS: Final = 20
+MIN_CLAIM_KEYS: Final = 19
+MIN_CLAIM_DOCS: Final = 4
+MIN_CLAIMS: Final = 23
+MIN_CLAIM_HOLDS: Final = 6
+MIN_CLAIM_DRIFT: Final = 16
+MIN_LIVE_ENTITY_REFS: Final = 5
+
+#: `entities` ссылки **не** фильтруются наличием токена в файле-мишени: иначе вердикт
+#: `имени_нет` стал бы недостижимым, и переименование символа вынудило бы удалять запись,
+#: а не назвать её состояние. Замер головы: 14 притязаний из 20 держат такие токены.
+MIN_CLAIMS_WITH_OUTSIDE_TOKENS: Final = 12
+MIN_CLAIM_NAME_GONE: Final = 1
+MIN_ABSENT_TOKEN_REFS: Final = 11
+
+#: Каждой отметке оформления нужно два места документа — таблица границ (`ADR-066` п. 5.3) и
+#: перечень отметок (п. 5.4). Пока отметка стояла в одном месте, снятие одного из мест оставляло
+#: CI зелёным: так вышло с `MIN_CLAIM_REFS` после того, как п. 5.4 назвал её вторым местом
+#: (замер `M22`). Отсюда это число, а снятие строки таблицы границ — отдельный замер `M31`.
+MIN_MARKER_MENTIONS: Final = 2
+
+
+#: Числовые формы границ: оформление обязано назвать не только имя границы, но и её число
+#: (таблица `ADR-066` п. 5.3). Числа берутся из констант носителя, а не переписываются: иначе
+#: столбец «граница» в документе разошёлся бы с кодом, и осевшую границу нельзя было бы увидеть
+#: по числу. AST-проба в проверке оформления запрещает этому кортежу содержать литералы.
+FLOOR_FORMS: Final[tuple[tuple[str, int], ...]] = (
+    ("MIN_CLAIM_REFS", MIN_CLAIM_REFS),
+    ("MIN_CLAIM_KEYS", MIN_CLAIM_KEYS),
+    ("MIN_CLAIMS", MIN_CLAIMS),
+    ("MIN_CLAIM_HOLDS", MIN_CLAIM_HOLDS),
+    ("MIN_CLAIM_DRIFT", MIN_CLAIM_DRIFT),
+    ("MIN_CLAIM_DOCS", MIN_CLAIM_DOCS),
+    ("MIN_LIVE_ENTITY_REFS", MIN_LIVE_ENTITY_REFS),
+    ("MIN_CLAIMS_WITH_OUTSIDE_TOKENS", MIN_CLAIMS_WITH_OUTSIDE_TOKENS),
+    ("MIN_CLAIM_NAME_GONE", MIN_CLAIM_NAME_GONE),
+    ("MIN_ABSENT_TOKEN_REFS", MIN_ABSENT_TOKEN_REFS),
+    ("MIN_MARKER_MENTIONS", MIN_MARKER_MENTIONS),
+)
+
+
+def floor_table_forms(text: str) -> list[str]:
+    """Числовые формы границ, проставленные в таблице границ раздела 5 оформления.
+
+    Текстовая проверка «форма встречается где угодно в документе» оказалась слабее, чем казалась:
+    тот же номер процитирован таблицей подмен раздела 7, и снятая строка таблицы границ оставалась
+    зелёной (первая редакция замера `M31`). Поэтому число ищется именно в строке таблицы границ:
+    строки этой таблицы — отформатированные строки списка раздела 5, начинающиеся с трёх пробелов
+    и `|`. Число вне таблицы не считается.
+    """
+    if "## 5." not in text or "## 6." not in text:
+        return []
+    section = text.split("## 5.")[1].split("## 6.")[0]
+    rows = [line for line in section.splitlines() if line.startswith("   |")]
+    found: list[str] = []
+    for name, value in FLOOR_FORMS:
+        form = f"{name} = {value}"
+        if any(form in row for row in rows):
+            found.append(form)
+    return found
+
+
+class Claim(NamedTuple):
+    """Одна запись закрытого реестра притязаний."""
+
+    #: Имя документа зоны, который зовёт по этим номерам.
+    doc: str
+    #: Начертание ссылки целиком, как оно стоит в документе: путь + хвост с номерами.
+    ref_raw: str
+    #: Сущность файла-мишени, названная в том же абзаце.
+    entity: str
+    #: Класс соотношения ссылки с деревом — его пересчитывает гейт, а не автор записи.
+    verdict: str
+    #: Почему расхождение названо: обязательно с датой для `разошлось` и `имени_нет`.
+    basis: str
+
+
+class ZoneSite(NamedTuple):
+    """Ссылка зоны вместе с абзацем, её грамматикой сущностей и текстом файла-мишени."""
+
+    ref: LineRef
+    source_text: str | None
+    #: Токены абзаца по грамматике сущности — без требования «токен уже в файле»: иначе вердикт
+    #: `имени_нет` стал бы недостижимым, и переименование вынудило бы удалять запись.
+    entities: tuple[str, ...]
+    #: Из них те, что живут в файле-мишени: они и делают ссылку притязанием.
+    present: tuple[str, ...]
+    live: bool
+
+
+#: Закрытый реестр притязаний зоны (`ADR-066` п. 3). Основание у `совпало` пустое намеренно:
+#: основание при совпадении было бы украшением, а не объяснением.
+CLAIMS: Final[tuple[Claim, ...]] = (
+    Claim(
+        "m0-quality.md",
+        "apps/tgbot/main.py:60-63, 104-105, 127-128, 141, 146-147, 157",
+        "_client",
+        CLAIM_HOLDS,
+        "",
+    ),
+    Claim(
+        "m0-quality.md",
+        "packages/common/ids.py:72",
+        "_client",
+        CLAIM_NAME_GONE,
+        (
+            "замер 2026-12-06: шум широкой границы «абзац» — `_client` абзац называет в пункте "
+            "про `apps/tgbot/main.py`, а у самого пункта про идентификаторы своей сущности нет "
+            "(`ADR-066` п. 6.3); адрес 72 в этот токен не ведёт"
+        ),
+    ),
+    Claim(
+        "prod-accept-t106-auth-half.md",
+        "packages/identity/authorization.py:81,84",
+        "ROLE_RANK",
+        CLAIM_DRIFTED,
+        (
+            "замер 2026-12-06: с даты протокола лестница ролей в этом модуле перестроена, "
+            "`ROLE_RANK` из названных строк уехал; протокол — снимок на дату прогона, его адреса "
+            "не правятся (`ADR-065` п. 4)"
+        ),
+    ),
+    Claim(
+        "prod-accept-t106-auth-half.md",
+        "packages/identity/authorization.py:81,84",
+        "ROLE_LADDER",
+        CLAIM_DRIFTED,
+        (
+            "замер 2026-12-06: вторая названная абзацем сущность той же ссылки; уехала вместе "
+            "с `ROLE_RANK`, доказательство прогона не переписывается"
+        ),
+    ),
+    Claim(
+        "prod-accept-t106-auth-half.md",
+        "apps/web/routes/login.py:210",
+        "ensure_same_origin",
+        CLAIM_DRIFTED,
+        (
+            "замер 2026-12-06: слой источника запроса в этом модуле с даты прогона сдвинулся; "
+            "протокол называет адрес наблюдением дня"
+        ),
+    ),
+    Claim(
+        "prod-accept-t106-auth-half.md",
+        "apps/web/routes/sessions.py:322\u2013333",
+        "REVOKE_CURRENT_WARNING",
+        CLAIM_DRIFTED,
+        (
+            "замер 2026-12-06: предупреждение об отзыве своего сеанса из названного диапазона "
+            "уехало; список сеансов и страница подтверждения с той даты переезжали целиком"
+        ),
+    ),
+    Claim(
+        "prod-accept-t106-auth-half.md",
+        "packages/identity/invitations.py:67",
+        "INVITATION_TTL",
+        CLAIM_HOLDS,
+        "",
+    ),
+    Claim(
+        "prod-accept-t106-auth-half.md",
+        "packages/identity/backup_codes.py:81, 295",
+        "RECOVERY_REGENERATION_WINDOW",
+        CLAIM_HOLDS,
+        "",
+    ),
+    Claim(
+        "prod-accept-t106-auth-half.md",
+        "packages/identity/users.py:429",
+        "archive_account",
+        CLAIM_HOLDS,
+        "",
+    ),
+    Claim(
+        "prod-accept-t106-auth-half.md",
+        "apps/web/routes/admin_users.py:37, 769, 796",
+        "revoke_sessions",
+        CLAIM_DRIFTED,
+        (
+            "замер 2026-12-06: обработчики раздела администрирования с даты прогона выросли, "
+            "`revoke_sessions` в названных строках не встречается; адреса оставлены наблюдением"
+        ),
+    ),
+    Claim(
+        "prod-deploy-t105-r7b-web.md",
+        "tests/integration/test_web_role_matrix.py:251-255",
+        '(ADMIN_USERS_PATH, "GET")',
+        CLAIM_DRIFTED,
+        (
+            "замер 2026-12-06: матрица допусков после срезов раздела администрирования "
+            "перестроена, строка адреса консоли уехала из названного диапазона"
+        ),
+    ),
+    Claim(
+        "prod-deploy-t105-r7b-web.md",
+        "tests/integration/test_web_role_matrix.py:251-255",
+        "TIER_ADMIN",
+        CLAIM_DRIFTED,
+        (
+            "замер 2026-12-06: тир раздела встречается в матрице 22 строками, и ни одна из них "
+            "не является названным диапазоном; адрес сегодня в реестр не записывается "
+            "(`ADR-066` п. 1)"
+        ),
+    ),
+    Claim(
+        "prod-deploy-t105-r7b-web.md",
+        "apps/web/security/authorization.py:83",
+        "DENIAL_BODY",
+        CLAIM_DRIFTED,
+        (
+            "замер 2026-12-06: тело отказа допуска из строки 83 уехало; протокол описывает сборку "
+            "той даты"
+        ),
+    ),
+    Claim(
+        "prod-deploy-t105-r7b-web.md",
+        "apps/web/security/sessions.py:374-392",
+        "require_full_session",
+        CLAIM_HOLDS,
+        "",
+    ),
+    Claim(
+        "prod-deploy-t105-r7b-web.md",
+        "apps/web/security/sessions.py:374-392",
+        "ensure_full_auth",
+        CLAIM_DRIFTED,
+        (
+            "замер 2026-12-06: вызываемая сторона пары переехала из названного диапазона, "
+            "вызывающая в нём осталась — тот случай, из-за которого притязание привязано к "
+            "сущности, а не к «любому токену абзаца»"
+        ),
+    ),
+    Claim(
+        "prod-deploy-t105-r7b-web.md",
+        "tests/integration/test_web_backup_codes.py:859",
+        "test_route_requires_full_auth",
+        CLAIM_HOLDS,
+        "",
+    ),
+    Claim(
+        "prod-deploy-t105-r7b-web.md",
+        "tests/integration/test_web_role_matrix.py:312-318",
+        "TIER_CEREMONY",
+        CLAIM_DRIFTED,
+        (
+            "замер 2026-12-06: строка адреса приёма ссылки уехала из названного диапазона; "
+            "тир церемоний живёт в матрице 15 строками"
+        ),
+    ),
+    Claim(
+        "prod-deploy-t105-r7b-web.md",
+        "apps/web/routes/invitations.py:122-126",
+        "UNUSABLE_EXPLANATIONS",
+        CLAIM_DRIFTED,
+        (
+            "замер 2026-12-06: комментарий над словарём объяснений адреса приёма уехал; "
+            "расхождение текстов, которое протокол описывает, с той даты не правилось"
+        ),
+    ),
+    Claim(
+        "prod-deploy-t112-first-account.md",
+        "apps/web/security/csrf.py:146",
+        "ensure_same_origin",
+        CLAIM_DRIFTED,
+        (
+            "замер 2026-12-06: проверка источника в слое CSRF с даты прогона сдвинулась; "
+            "дефект входа в бою, который протокол описывает, закрыт позже"
+        ),
+    ),
+    Claim(
+        "prod-deploy-t112-first-account.md",
+        "apps/web/main.py:203\u2013215",
+        "CsrfRejected",
+        CLAIM_DRIFTED,
+        (
+            "замер 2026-12-06: общий обработчик отказа по источнику в процессе `web` уехал из "
+            "названного диапазона"
+        ),
+    ),
+    Claim(
+        "prod-deploy-t112-first-account.md",
+        "apps/web/routes/login.py:210",
+        "ensure_same_origin",
+        CLAIM_DRIFTED,
+        (
+            "замер 2026-12-06: то же начертание ссылки того же документа, что и выше по тексту: "
+            "притязание определяется начертанием, а не числом упоминаний (`ADR-066` п. 3)"
+        ),
+    ),
+    Claim(
+        "prod-deploy-t112-first-account.md",
+        "apps/web/security/rate_limit.py:75\u201377",
+        "ip_ban",
+        CLAIM_HOLDS,
+        "",
+    ),
+    Claim(
+        "prod-deploy-t112-first-account.md",
+        "tests/integration/test_web_role_matrix.py:131",
+        "TIER_INFRA",
+        CLAIM_DRIFTED,
+        (
+            "замер 2026-12-06: разметка корневого маршрута каркаса `M0` из строки 131 уехала; "
+            "страницы консоли с той даты добавлялись (`T-111`)"
+        ),
+    ),
+    Claim(
+        "prod-deploy-t112-first-account.md",
+        "tests/integration/test_web_role_matrix.py:131",
+        "ROUTE_POLICY",
+        CLAIM_DRIFTED,
+        (
+            "замер 2026-12-06: вторая названная абзацем сущность той же ссылки; набор матрицы "
+            "допусков с даты прогона рос в обе стороны"
+        ),
+    ),
+)
+
+
+def is_entity_token(token: str) -> bool:
+    """Грамматика сущности притязания: идентификатор, а не маршрут и не путь репозитория."""
+    return "/" not in token and ("_" in token or bool(LATIN_JOINT_RE.search(token)))
+
+
+def paragraph_entities(paragraph: str) -> tuple[str, ...]:
+    """Токены абзаца, подходящие под закрытую грамматику сущности."""
+    return tuple(dict.fromkeys(t for t in BACKTICK_RE.findall(paragraph) if is_entity_token(t)))
+
+
+def _target_text(source: str, cache: dict[str, str | None]) -> str | None:
+    if source not in cache:
+        path = ROOT / source
+        cache[source] = path.read_text(encoding="utf-8") if path.is_file() else None
+    return cache[source]
+
+
+def zone_sites() -> list[ZoneSite]:
+    """Все ссылки зоны: класс, абзац, грамматика сущностей и текст файла-мишени."""
+    live = _live_keys(suppression_rows())
+    cache: dict[str, str | None] = {}
+    sites: list[ZoneSite] = []
+    for ref, paragraph in scan_line_refs():
+        text = _target_text(ref.source, cache)
+        entities = paragraph_entities(paragraph)
+        sites.append(
+            ZoneSite(
+                ref=ref,
+                source_text=text,
+                entities=entities,
+                present=tuple(t for t in entities if text is not None and t in text),
+                live=(ref.doc.name, ref.raw) in live,
+            )
+        )
+    return sites
+
+
+def claim_sites() -> dict[tuple[str, str], ZoneSite]:
+    """Притязания зоны: ключ «документ + начертание ссылки» → ссылка с названной сущностью.
+
+    Живые ссылки в множество не входят: их построчно сверяет гейт `ADR-065`, и второй живой слой
+    тех же адресов без решения заказчика недопустим (`ADR-066` п. 5.2). Одно и то же начертание,
+    встреченное в документе дважды, — одно притязание.
+    """
+    return {
+        (site.ref.doc.name, site.ref.raw): site
+        for site in zone_sites()
+        if not site.live and site.present
+    }
+
+
+def entity_pattern(entity: str) -> re.Pattern[str]:
+    """Совпадение имени как целого имени: `ip_ban` не накрывает `ip_ban_scaled`.
+
+    Без границы слова переименование символа в коде (`ip_ban` → `ip_ban_scaled`) оставляло бы
+    притязание зелёным, а запись о несуществующем `_client` читалась бы как `разошлось` только
+    потому, что `is_valid_client_key` содержит `_client` подстрокой. Для начертаний с пунктуацией
+    на краях (`(`, `"`) граница не ставится: такое имя ищется целиком.
+    """
+    pattern = re.escape(entity)
+    first, last = entity[:1], entity[-1:]
+    if first.isalnum() or first == "_":
+        pattern = r"\b" + pattern
+    if last.isalnum() or last == "_":
+        pattern = pattern + r"\b"
+    return re.compile(pattern)
+
+
+def claim_occurrences(entity: str, text: str) -> list[int]:
+    """Номера строк файла-мишени, где сущность стоит как целое имя."""
+    pattern = entity_pattern(entity)
+    return [
+        number for number, line in enumerate(text.splitlines(), start=1) if pattern.search(line)
+    ]
+
+
+def claim_verdict(entity: str, spans: tuple[tuple[int, int], ...], text: str) -> str:
+    """Вердикт притязания: его считает дерево, а не автор записи."""
+    occurrences = claim_occurrences(entity, text)
+    if not occurrences:
+        return CLAIM_NAME_GONE
+    claimed = {number for start, end in spans for number in range(start, end + 1)}
+    if any(number in claimed for number in occurrences):
+        return CLAIM_HOLDS
+    return CLAIM_DRIFTED
+
+
+def test_каждое_притязание_зоны_названо_закрытым_реестром_и_наоборот() -> None:
+    """Ни притязания без записи, ни записи без притязания — зелёными быть не может.
+
+    Притязание — это ссылка на номер строки, абзац которой называет сущность файла-мишени. Без
+    закрытого перечня таких пар проверка «строка обязана содержать названную сущность» виснет на
+    эвристике: в абзаце их десятки токенов, и ссылка зеленела бы, если в названные строки случайно
+    попал любой идентификатор. Запись обязана называть сущность, которую абзац правда называет
+    (иначе реестр выдумывает текст), и не может стоять на ссылке живого класса: живой класс
+    сверяет построчно `ADR-065`, и второй живой слой тех же семи адресов — это второй инвентарь,
+    который заводит заказчик, а не агент.
+    """
+    sites = claim_sites()
+    outside_file = {key for key, site in sites.items() if set(site.entities) - set(site.present)}
+    assert len(outside_file) >= MIN_CLAIMS_WITH_OUTSIDE_TOKENS, (
+        f"притязаний, абзац которых называет токены "
+        f"вне файла-мишени: {len(outside_file)}, ожидалось не "
+        f"меньше {MIN_CLAIMS_WITH_OUTSIDE_TOKENS}: `entities` начали фильтроваться наличием "
+        "токена в файле — вердикт `имени_нет` стал бы недостижимым, и переименование "
+        "символа заставляло бы удалять запись, а не называть её состояние"
+    )
+    all_sites = {(site.ref.doc.name, site.ref.raw): site for site in zone_sites()}
+    problems: list[str] = []
+    seen_keys: set[tuple[str, str]] = set()
+    seen_triples: set[tuple[str, str, str]] = set()
+    for claim in CLAIMS:
+        if claim.verdict not in CLAIM_VERDICTS:
+            problems.append(
+                f"{claim.doc} {claim.ref_raw} → {claim.entity}: вердикт {claim.verdict!r} вне "
+                f"закрытого перечня {list(CLAIM_VERDICTS)}"
+            )
+        key = (claim.doc, claim.ref_raw)
+        triple = (claim.doc, claim.ref_raw, claim.entity)
+        if triple in seen_triples:
+            problems.append(
+                f"дубль записи реестра: {claim.doc} {claim.ref_raw} → {claim.entity}: притязание "
+                "определяется начертанием ссылки и сущностью, а не числом строк в реестре"
+            )
+        seen_triples.add(triple)
+        seen_keys.add(key)
+        site = all_sites.get(key)
+        if site is None:
+            problems.append(
+                f"запись реестра не находит ссылку в зоне: {claim.doc} — {claim.ref_raw}: "
+                "документ перестал звать по этим номерам (правку номеров в датированном "
+                "протоколе реестр не подстраивает — запись приходится снимать осознанно)"
+            )
+            continue
+        if site.live:
+            problems.append(
+                f"запись стоит на ссылке живого класса: {claim.doc} — {claim.ref_raw}: адреса "
+                "инвентаризации подавлений сверяет `ADR-065`, второй живой класс притязаний "
+                "требует решения заказчика"
+            )
+        if claim.entity not in site.entities:
+            problems.append(
+                f"абзац ссылки {claim.ref_raw} в {claim.doc} не называет сущность "
+                f"{claim.entity!r}: реестр не вправе выдумывать то, чего нет в тексте; абзац "
+                f"называет {list(site.entities)}"
+            )
+    missing = sorted(set(sites) - seen_keys)
+    if missing:
+        problems.append(
+            "притязания зоны без записей: "
+            + "; ".join(f"{doc} — {raw}" for doc, raw in missing)
+            + " (новое притязание требует записи с вердиктом, а не молчания)"
+        )
+    assert not problems, "закрытый реестр притязаний разошёлся с зоной: " + "; ".join(problems)
+
+
+def test_вердикт_притязания_пересчитан_деревом_а_основание_названо_датой() -> None:
+    """Вердикт выбирает дерево: совпало / разошлось / имени нет, и расхождение обязано объяснён.
+
+    Запись `совпало` краснеет, когда правка кода уводит сущность из названных строк, — это ровно
+    тот случай `L1`, который `ADR-065` не мог поймать без реестра. Запись `разошлось` краснеет в
+    обе стороны: если сущность вернулась в названные строки, запись обязана стать `совпало`, а
+    если токен исчез из файла — `имени_нет`. Последний вердикт — единственный, который переживает
+    переименование кода, не требуя править датированный протокол. Основание обязательно для двух
+    расходящихся вердиктов и запрещено у совпавшего: текст-заполнитель при совпадении выглядел бы
+    объяснением, не будучи им.
+    """
+    # Три вердикта обязаны быть достижимы: «закрытый набор из трёх», один из которых
+    # невозможен, отличается от набора из двух только словами в оформлении.
+    assert claim_verdict("ip_ban", ((1, 1),), "ip_ban на первой строке") == CLAIM_HOLDS
+    assert (
+        claim_verdict("ip_ban", ((1, 1),), "строка первая\nip_ban ушёл на вторую") == CLAIM_DRIFTED
+    )
+    assert claim_verdict("ip_ban", ((1, 1),), "символа больше нет") == CLAIM_NAME_GONE
+    sites = {(site.ref.doc.name, site.ref.raw): site for site in zone_sites()}
+    problems: list[str] = []
+    for claim in CLAIMS:
+        site = sites.get((claim.doc, claim.ref_raw))
+        if site is None or site.source_text is None:
+            continue  # лишняя запись уже названа первой проверкой
+        if claim.entity not in site.entities:
+            continue  # выдуманная сущность тоже уже названа
+        actual = claim_verdict(claim.entity, site.ref.spans, site.source_text)
+        if actual != claim.verdict:
+            occurrences = ", ".join(
+                str(number) for number in claim_occurrences(claim.entity, site.source_text)[:12]
+            )
+            problems.append(
+                f"{claim.doc} {claim.ref_raw} → {claim.entity}: дерево даёт {actual!r}, реестр "
+                f"заявляет {claim.verdict!r}; вхождения сущности сегодня: {occurrences}"
+            )
+        if actual == CLAIM_HOLDS:
+            if claim.basis:
+                problems.append(
+                    f"{claim.doc} {claim.ref_raw} → {claim.entity}: у совпавшего притязания "
+                    "основание не нужно, а оно заполнено"
+                )
+        elif not claim.basis or not BASIS_DATE_RE.search(claim.basis):
+            problems.append(
+                f"{claim.doc} {claim.ref_raw} → {claim.entity}: вердикт {actual!r} обязан быть "
+                "объяснён основанием с датой наблюдения"
+            )
+    assert not problems, "вердикты притязаний разошлись с деревом: " + "; ".join(problems)
+
+
+def test_числа_притязаний_не_оседают_а_живой_класс_остаётся_вне_реестра() -> None:
+    """Числа слоя зафиксированы: пустое множество притязаний не делает проверки зелёными.
+
+    Отдельно держится граница живого класса: семь ссылок таблицы подавлений тоже называют
+    сущности, и это число не должно исчезнуть молча — оно объясняет, почему реестр их не
+    включает.
+    """
+    sites = zone_sites()
+    claim_refs = [site for site in sites if not site.live and site.present]
+    assert len(claim_refs) >= MIN_CLAIM_REFS, (
+        f"ссылок-притязаний найдено {len(claim_refs)}, ожидалось не меньше {MIN_CLAIM_REFS}: "
+        "грамматика сущности сломалась или документы выпали из зоны"
+    )
+    assert len(claim_sites()) >= MIN_CLAIM_KEYS, (
+        f"уникальных притязаний {len(claim_sites())}, ожидалось не меньше {MIN_CLAIM_KEYS}: "
+        "протокол с притязаниями выпал из зоны или перестал читаться"
+    )
+    docs = {site.ref.doc.name for site in claim_refs}
+    assert len(docs) >= MIN_CLAIM_DOCS, (
+        f"документов с притязаниями {len(docs)}, ожидалось не меньше {MIN_CLAIM_DOCS}: "
+        f"документы {sorted(docs)} — весь слой держится на них"
+    )
+    assert len(CLAIMS) >= MIN_CLAIMS, (
+        f"записей реестра {len(CLAIMS)}, ожидалось не меньше {MIN_CLAIMS}: реестр сжался — при "
+        "пустом реестре проверка покрытия зелёная сама по себе"
+    )
+    declared = {
+        verdict: sum(1 for c in CLAIMS if c.verdict == verdict) for verdict in CLAIM_VERDICTS
+    }
+    assert declared[CLAIM_HOLDS] >= MIN_CLAIM_HOLDS, (
+        f"записей `совпало` {declared[CLAIM_HOLDS]}, ожидалось не меньше {MIN_CLAIM_HOLDS}: "
+        "совпавшие притязания — самая строгая часть слоя, их движение красит голову"
+    )
+    assert declared[CLAIM_DRIFTED] >= MIN_CLAIM_DRIFT, (
+        f"записей `разошлось` {declared[CLAIM_DRIFTED]}, ожидалось не меньше {MIN_CLAIM_DRIFT}: "
+        "разошедшиеся притязания исчезли из реестра — расхождение перестало быть названным"
+    )
+    assert declared[CLAIM_NAME_GONE] >= MIN_CLAIM_NAME_GONE, (
+        f"записей `имени_нет` {declared[CLAIM_NAME_GONE]}, ожидалось не меньше "
+        f"{MIN_CLAIM_NAME_GONE}: третий вердикт держит переименование символа в коде — без него "
+        "запись о несуществующем имени читалась бы как `разошлось`, а правка кода заставила бы "
+        "переписывать датированный протокол, чтобы запись не оказалась ложной"
+    )
+    absent_tokens = [site for site in sites if not site.live and site.entities and not site.present]
+    assert len(absent_tokens) >= MIN_ABSENT_TOKEN_REFS, (
+        f"ссылок, абзац которых называет только мёртвые токены: {len(absent_tokens)}, ожидалось "
+        f"не меньше {MIN_ABSENT_TOKEN_REFS}: притязанием здесь считается ссылка, у которой хотя "
+        "бы один грамматический токен живёт в файле-мишени; с такой ссылки запись не требуется, и "
+        "это названное ограничение слоя (`ADR-066` п. 6.4, замер `M29`), а не находка: число не "
+        "должно оседать молча"
+    )
+
+    live_with_entities = [site for site in sites if site.live and site.present]
+    assert len(live_with_entities) >= MIN_LIVE_ENTITY_REFS, (
+        f"живых ссылок с названной сущностью {len(live_with_entities)}, ожидалось не меньше "
+        f"{MIN_LIVE_ENTITY_REFS}: либо живой класс исчез, либо сущности перестали находиться — "
+        "именно это число объясняет, почему реестр их не включает (`ADR-066` п. 5.2)"
+    )
+
+
+def test_сущность_притязания_идентификатор_а_не_маршрут_или_путь_репозитория() -> None:
+    """Закрытая грамматика сущности держит числа 21 / 26 / 22 и не путает путь с кодом.
+    Ветка «маршрут со слэшем» добавила бы пять ссылок с названным токеном-путём (`/`, `deploy/`,
+    `tasks/todo.md`, `/readyz`, `scripts/deploy_check.py`) — это путевой шум абзацев, а не сущности
+    файлов-мишеней. Ловушка именно в путевых именах с подчёркиванием (`scripts/deploy_check.py`,
+    `packages/storage/audit_store.py`, `tests/integration/test_web_role_matrix.py`): без запрета
+    слэша они прошли бы по грамматике. Промежуточный вариант «маршруты, но не пути, которые лежат
+    на диске» даёт 22: он тоже отвергнут, потому что «лежит на диске» — свойство дерева сегодня, а
+    не свойство текста.
+    """
+    entities = (
+        "ROLE_LADDER",
+        "ROLE_RANK",
+        "create_app",
+        "CsrfRejected",
+        "_client",
+        "RECOVERY_REGENERATION_WINDOW",
+        '(ADMIN_USERS_PATH, "GET")',
+    )
+    for token in entities:
+        assert is_entity_token(token), f"грамматика сущности потеряла идентификатор {token!r}"
+    noise = (
+        "/readyz",
+        "/profile/sessions",
+        "deploy/",
+        "deploy/postgres/tbot.conf",
+        "tasks/todo.md",
+        "scripts/deploy_check.py",
+        "packages/storage/audit_store.py",
+        "tests/integration/test_web_role_matrix.py",
+        "ADR-066",
+    )
+    for token in noise:
+        assert not is_entity_token(
+            token
+        ), f"грамматика сущности читает путевой шум сущностью кода: {token!r}"
+
+    def route_variant(token: str) -> bool:
+        return "_" in token or bool(LATIN_JOINT_RE.search(token)) or "/" in token
+
+    def path_noise_variant(token: str) -> bool:
+        return not (token.endswith("/") or (ROOT / token.lstrip("/")).exists())
+
+    def count_by(predicate: Callable[[str], bool]) -> int:
+        live = _live_keys(suppression_rows())
+        cache: dict[str, str | None] = {}
+        total = 0
+        for ref, paragraph in scan_line_refs():
+            if (ref.doc.name, ref.raw) in live:
+                continue
+            text = _target_text(ref.source, cache)
+            if text is None:
+                continue
+            if any(predicate(t) and t in text for t in BACKTICK_RE.findall(paragraph)):
+                total += 1
+        return total
+
+    identifier = count_by(is_entity_token)
+    with_routes = count_by(route_variant)
+    without_path_noise = count_by(lambda token: route_variant(token) and path_noise_variant(token))
+    assert identifier <= without_path_noise <= with_routes, (
+        f"монотонность грамматики нарушена: {identifier} / {without_path_noise} / {with_routes} "
+        "— расширение перечня токенов не может уменьшать число притязаний"
+    )
+    assert with_routes - identifier >= 5, (
+        f"замер путёвого шума разошёлся: с токенами со слэшем притязаний {with_routes}, без них "
+        f"{identifier}, ожидалась разница не меньше пяти (замер головы: 26 против 21)"
+    )
+
+
+def test_оформление_ADR_066_называет_реестр_вердикты_и_границы() -> None:
+    """Гейт притязаний без оформления не принимается: документ обязан называть свои отметки.
+
+    Каждой отметке нужно два места документа — таблица границ (`ADR-066` п. 5.3) и перечень отметок
+    (п. 5.4). Пока отметка стояла в одном месте, снятие одного из двух мест оставляло CI зелёным:
+    так вышло с `MIN_CLAIM_REFS`, когда п. 5.4 назвал её вторым местом и подмена «строка таблицы
+    убрана» перестала красить голову (замер `M22`). Правило стало числом `MIN_MARKER_MENTIONS`,
+    а снятие строки таблицы — отдельным замером `M31`.
+    """
+    assert ADR_066.exists(), f"оформление гейта притязаний не найдено: {ADR_066}"
+    text = ADR_066.read_text(encoding="utf-8")
+    markers = [
+        "CLAIMS",
+        "CLAIM_HOLDS",
+        "CLAIM_DRIFTED",
+        "CLAIM_NAME_GONE",
+        "CLAIM_VERDICTS",
+        "MIN_CLAIM_REFS",
+        "MIN_CLAIM_KEYS",
+        "MIN_CLAIMS",
+        "MIN_CLAIM_HOLDS",
+        "MIN_CLAIM_DRIFT",
+        "MIN_CLAIM_DOCS",
+        "MIN_LIVE_ENTITY_REFS",
+        "MIN_CLAIMS_WITH_OUTSIDE_TOKENS",
+        "MIN_CLAIM_NAME_GONE",
+        "MIN_ABSENT_TOKEN_REFS",
+        "MIN_MARKER_MENTIONS",
+        "FLOOR_FORMS",
+        "entity_pattern",
+        "совпало",
+        "разошлось",
+        "имени_нет",
+        "zone_documents()",
+        "SNAPSHOT_MARKERS",
+        "ADR-065",
+        "ADR-064",
+        "docs/acceptance",
+        "docs/runbook",
+        "docs/HANDOFF.md",
+        "tasks/todo.md",
+        "AGENTS.md",
+        "многоточием",
+        "24",
+    ]
+    thin = [marker for marker in markers if text.count(marker) < MIN_MARKER_MENTIONS]
+    assert not thin, (
+        f"оформление гейта притязаний называет отметку реже, чем {MIN_MARKER_MENTIONS} раза "
+        "(таблица границ п. 5.3 и перечень п. 5.4 — два места): "
+        f"{thin}"
+    )
+
+    no_number = [
+        f"{name} = {value}" for name, value in FLOOR_FORMS if text.count(f"{name} = {value}") == 0
+    ]
+    assert not no_number, (
+        "оформление больше не называет границу её числом (таблица п. 5.3): имя границы без числа "
+        f"не отвечает на вопрос, где именно граница осела — {no_number}"
+    )
+
+    in_table = floor_table_forms(text)
+    assert len(in_table) == len(FLOOR_FORMS), (
+        "числа нижних границ больше не стоят в строках таблицы границ (раздел 5 оформления "
+        f"`ADR-066`): в таблице найдено {len(in_table)} из {len(FLOOR_FORMS)} — {in_table}. Число "
+        "границы обязано стоять в таблице, а не в любом месте документа: тот же номер цитирует "
+        "таблица подмен раздела 7, и текстовая проверка оставляла снятую строку таблицы зелёной "
+        "(первая редакция замера `M31`)"
+    )
+
+    carrier_tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    literals: list[int] = []
+    for node in ast.walk(carrier_tree):
+        target: ast.expr | None = None
+        value: ast.expr | None = None
+        if isinstance(node, ast.AnnAssign):
+            target, value = node.target, node.value
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+        if isinstance(target, ast.Name) and target.id == "FLOOR_FORMS" and value is not None:
+            literals.extend(
+                item.value
+                for item in ast.walk(value)
+                if isinstance(item, ast.Constant) and isinstance(item.value, int)
+            )
+    assert not literals, (
+        "числовые формы границ переписаны литералами, а не взяты из констант носителя: "
+        f"{literals}"
+    )
+
+
+def test_поправка_к_ADR_065_уточняет_определение_сущности() -> None:
+    """Числа замера `E1` остались те же, а определение в тексте было шире фактического замера.
+
+    Прежняя формулировка содержала ветку «либо маршрут с `/`» — под ней тот же разбор дал бы
+    26 / 19 / 7 вместо напечатанных 21 / 14 / 7. Поправка привела текст в соответствие с
+    фактическим замером; обещание п. 9.1 про «красит голову» исполнено только для совпавших
+    притязаний, и это названо в самой поправке.
+    """
+    text = ADR_065.read_text(encoding="utf-8")
+    for marker in ("Поправка 1", "26 / 19 / 7", "22", "to_msk", "ADR-066"):
+        assert marker in text, f"поправка к `ADR-065` больше не называет отметку {marker!r}"
+    assert "внутри слова, при условии" in text, (
+        "поправка 1 перестала держать узкую формулировку определения "
+        "сущности в п. 1: под широкой веткой «либо маршрут с `/`» числа "
+        "замера `E1` перестают сходиться с машинным разбором"
+    )
