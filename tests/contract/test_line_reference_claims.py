@@ -121,10 +121,59 @@ LINE_REF_SUFFIXES: Final[tuple[str, ...]] = (
 #: Цена второго источника для суффиксов посчитана в `ADR-067` п. 4 и закрыта пробой; номер —
 #: тот же риск: с двумя литералами одна грамматика начинает читать число, которого другая не
 #: видит, и расхождение не красит голову.
+#: Потолок цифр в номере строки — **одна** константа на все грамматики носителя (десятый слой,
+#: `ADR-073`). До него потолок сидел в двух литералах: `{1,4}` внутри `LINE_NUMBER_SPEC` и `{1,4}`
+#: внутри `CONTINUATION_RE`, и подъём одного из них перевёл бы один класс ссылок в другой молча.
+#: Четыре — не значение из дерева и не длина файла: самый большой номер, который сегодня
+#: разрешается файлом в зоне, — 859 (`tests/integration/test_web_backup_codes.py`, 1005 строк),
+#: а самый длинный файл индекса имён — 17 151 строка (`docs/HANDOFF.md`). То есть потолок стоит
+#: **ниже** диапазона самого дерева, и это держит пол `MIN_LONG_RANGE_OVER_CAP`: зазор между
+#: максимумом числа, которое читает обычная грамматика, и диапазоном самого длинного файла
+#: измерен (замеры `C06`, `C16` и `C17`, `ADR-073` п. 2.3).
+MAX_LINE_NUMBER_DIGITS: Final = 4
+
+#: Одна цифра номера: собирается из потолка. Второго литерала `{1,N}` в присваиваниях грамматик
+#: носителя нет — это держит AST-проба пятого и десятого слоёв.
+_DIGIT: Final = "[0-9]"
+
+
+def _digit_range(low: int, high: int | None = None) -> str:
+    r"""Квантификатор прогона цифр: `low` цифр минимум, `high` — максимум.
+
+    Границы приходят только из констант носителя (`ADR-073` п. 2.2): в присваиваниях
+    `NUMBER_DIGITS`, `LINE_NUMBER_SPEC`, `CONTINUATION_RE`, `LONG_NUMBER_SPEC` и
+    `LONG_CONT_RE` литерала диапазона нет, и держит это AST-проба десятого слоя. Верхняя
+    граница одна на обе меры: снять её — значит прочитать начало более длинного числа.
+    """
+    if high is None:
+        return _DIGIT + "{" + str(low) + ",}"
+    return _DIGIT + "{" + str(low) + "," + str(high) + "}"
+
+
+_NUMBER_DIGITS: Final = _digit_range(1, MAX_LINE_NUMBER_DIGITS)
+
+#: Хвост `(?![0-9])` — десятый слой (`ADR-073` п. 2.1): прочитанное число обязано быть **полным**
+#: прогоном цифр. Без него грамматика читает начало более длинного числа: в зоне это одна форма
+#: (шестизначный номер в таблице подмен `ADR-066`), и пятый слой записал в реестр усечённое
+#: начертание `9999`, которого документ не писал. Цена хвоста названа: форма с числом длиннее
+#: потолка перестаёт читаться обычными грамматиками вовсе — её читает длинная грамматика этого
+#: слоя и её реестр.
 LINE_NUMBER_SPEC: Final = (
-    r"[0-9]{1,4}(?:\s*[-\u2013\u2014]\s*[0-9]{1,4})?(?:\s*,\s*[0-9]{1,4}"
-    r"(?:\s*[-\u2013\u2014]\s*[0-9]{1,4})*)*"
+    _NUMBER_DIGITS
+    + r"(?:\s*[-\u2013\u2014]\s*"
+    + _NUMBER_DIGITS
+    + r")?(?:\s*,\s*"
+    + _NUMBER_DIGITS
+    + r"(?:\s*[-\u2013\u2014]\s*"
+    + _NUMBER_DIGITS
+    + r")*)*"
+    + r"(?![0-9])"
 )
+
+#: Число длиннее потолка (`ADR-073` п. 2.2): тот же алфавит цифр, но ровно на цифру больше
+#: потолка, и тоже без усечения. Собрано из того же потолка, что и обычный номер: второй литерал
+#: разорвал бы связь, и подъём потолка перестал бы переснимать домен длинных чисел.
+LONG_NUMBER_SPEC: Final = _digit_range(MAX_LINE_NUMBER_DIGITS + 1) + r"(?![0-9])"
 
 #: Закрытый перечень корневых компонентов пути репозитория (`ADR-069` п. 2.1). До шестого слоя
 #: этот перечень был только началом грамматики полной ссылки; теперь из него собираются три
@@ -1451,15 +1500,19 @@ ADR_067: Final = ROOT / "docs" / "adr" / "ADR-067-line-ref-continuation-and-suff
 #: ограничение: та же зона даёт 52 формы «двоеточие и число» (порты `176.32.39.234:10800`,
 #: сообщение `psql:<stdin>:106:`, JSON, срез хэшей `[:32]`), из них закавыченных — 10, и только
 #: 3 из них — продолжения в смысле «тот же файл, другой номер строки». Четыре цифры — та же
-#: верхняя граница номера, что у полной ссылки: `:10800` портом не становится, оно просто не
-#: читается, и граница названа документом.
+#: верхняя граница номера, что у полной ссылки: `:10800` портом не становится, и до десятого
+#: слоя оно не читалось вовсе. Десятый слой называет границу явно: пять цифр читает
+#: `LONG_CONT_RE`, и каждая такая форма обязана стоять в реестре `LONG_NUMBERS`
+#: (`ADR-073` п. 2.4, поправка 2 к `ADR-067`).
 #: Проба против обхода: альтернатива суффиксов, записанная внутри строкового литерала
 #: присваивания `LINE_REF_PATTERN`, — значит, что список `LINE_REF_SUFFIXES` больше не единственный
 #: источник грамматики и её можно менять в двух местах. Регулярное выражение собирается из
 #: `LINE_REF_SUFFIXES`, поэтому проба обязана находить альтернативу только вне литералов.
 SUFFIX_ALTERNATION_RE: Final = re.compile(r"\\\.\(\?:[a-z|]{2,}\)")
 
-CONTINUATION_RE: Final = re.compile(r"`(?P<token>:[0-9]{1,4})`")
+CONTINUATION_RE: Final = re.compile(
+    r"`(?P<token>:" + _digit_range(1, MAX_LINE_NUMBER_DIGITS) + r")`"
+)
 
 #: Наследование пути (`ADR-067` п. 2.2): ближайшая **предшествующая** полная ссылка того же
 #: абзаца, но не дальше этого числа знаков. Замер головы среза — наибольший фактический зазор
@@ -2325,12 +2378,16 @@ MIN_PROSE_CITATIONS: Final = 11
 MIN_PROSE_TIME: Final = 2
 MIN_PROSE_TABLE: Final = 5
 MIN_PROSE_ROWCOUNTS: Final = 9
-MIN_BARE_FORMS: Final = 16
+#: Числа сняты поправкой 2 к `ADR-068` по замеру десятого слоя (`ADR-073`): форма с числом
+#: длиннее потолка больше не читается `BARE_RE`, и одна запись `вне_диапазона` ушла в реестр
+#: `LONG_NUMBERS`. Замер после хвоста максимальнойности: 15 голых имён в 7 документах, 8 имён,
+#: 10 разрешений, 3 неоднозначных, 2 вне диапазона.
+MIN_BARE_FORMS: Final = 15
 MIN_BARE_DOCS: Final = 7
 MIN_BARE_NAMES: Final = 8
 MIN_BARE_RESOLVED: Final = 10
 MIN_BARE_AMBIGUOUS: Final = 3
-MIN_BARE_OUT_OF_RANGE: Final = 3
+MIN_BARE_OUT_OF_RANGE: Final = 2
 MAX_PROSE_NO_PATH: Final = 4
 MAX_BARE_AMBIGUOUS: Final = 4
 
@@ -2970,11 +3027,14 @@ PROSE_FORMS: Final[tuple[ProseForm, ...]] = (
 )
 
 
-#: Закрытый реестр голых имён зоны (`ADR-068` п. 4.2). Три записи `неоднозначно` — это
-#: `invitations.py`, и путь в них не записан: дерево даёт два файла, а выбрать один — домысел
-#: автора, а не разрешение. Три записи `вне_диапазона` — номера, которых нет ни у одного файла с
-#: этим именем: `0` (нулевой строки не бывает), `9999` и `122-1260` из таблиц подмен
-#: оформлений; каждая названа основанием с датой.
+#: Закрытый реестр голых имён зоны (`ADR-068` п. 4.2, переснят поправкой 2 по замеру десятого
+#: слоя `ADR-073`). Три записи `неоднозначно` — это `invitations.py`, и путь в них не записан:
+#: дерево даёт два файла, а выбрать один — домысел автора, а не разрешение. Две записи
+#: `вне_диапазона` — номера, которых нет ни у одного файла с этим именем: `0` (нулевой строки не
+#: бывает) и `122-1260` из таблицы подмен оформления; каждая названа основанием с датой. Третья
+#: запись этого вердикта **снята** поправкой 2: она стояла на числе, которого документ не писал,
+#: — грамматика прочла из шестизначного номера его первые четыре цифры. Начертание с числом
+#: длиннее потолка перешло в реестр `LONG_NUMBERS` десятого слоя.
 BARE_FORMS: Final[tuple[BareForm, ...]] = (
     BareForm(
         doc="ADR-048-audit-journal-page-and-export.md",
@@ -3018,16 +3078,8 @@ BARE_FORMS: Final[tuple[BareForm, ...]] = (
     ),
     BareForm(
         doc="ADR-066-line-content-claim-registry-gate.md",
-        raw="rate_limit.py:9999",
-        ordinal=2,
-        source="",
-        verdict=OUT_OF_RANGE,
-        basis="строка `M07` таблицы подмен раздела 7: номер искажён замером до девяти тысяч девятисот девяяти девяти, у файла 328 строк (замер 2026-12-06)",
-    ),
-    BareForm(
-        doc="ADR-066-line-content-claim-registry-gate.md",
         raw="users.py:430",
-        ordinal=3,
+        ordinal=2,
         source="packages/identity/users.py",
         verdict=BARE_ONE_FILE,
         basis="",
@@ -3035,7 +3087,7 @@ BARE_FORMS: Final[tuple[BareForm, ...]] = (
     BareForm(
         doc="ADR-066-line-content-claim-registry-gate.md",
         raw="invitations.py:67",
-        ordinal=4,
+        ordinal=3,
         source="",
         verdict=BARE_AMBIGUOUS,
         basis="имя живёт в `apps/web/routes/invitations.py` и `packages/identity/invitations.py`, и оба файла накрывают названный номер: путь в запись не пишется, потому что выбрать один из двух был бы домысел автора, а не разрешение деревом (замер 2026-12-06)",
@@ -3043,7 +3095,7 @@ BARE_FORMS: Final[tuple[BareForm, ...]] = (
     BareForm(
         doc="ADR-066-line-content-claim-registry-gate.md",
         raw="users.py:431",
-        ordinal=5,
+        ordinal=4,
         source="packages/identity/users.py",
         verdict=BARE_ONE_FILE,
         basis="",
@@ -3051,7 +3103,7 @@ BARE_FORMS: Final[tuple[BareForm, ...]] = (
     BareForm(
         doc="ADR-066-line-content-claim-registry-gate.md",
         raw="rate_limit.py:75–77",
-        ordinal=6,
+        ordinal=5,
         source="apps/web/security/rate_limit.py",
         verdict=BARE_ONE_FILE,
         basis="",
@@ -5255,7 +5307,7 @@ LINE_CLAIMS: Final[tuple[LineClaim, ...]] = (
         cls="голое_имя",
         doc="ADR-066-line-content-claim-registry-gate.md",
         raw="rate_limit.py:75–77",
-        ordinal=6,
+        ordinal=5,
         entity="_",
         verdict=CLAIM_NAME_GONE,
         basis="замер 2026-12-06: абзац называет токен `_`, как целое имя его в файле-мишени "
@@ -5265,7 +5317,7 @@ LINE_CLAIMS: Final[tuple[LineClaim, ...]] = (
         cls="голое_имя",
         doc="ADR-066-line-content-claim-registry-gate.md",
         raw="rate_limit.py:75–77",
-        ordinal=6,
+        ordinal=5,
         entity="ip_ban",
         verdict=CLAIM_HOLDS,
         basis="",
@@ -5274,7 +5326,7 @@ LINE_CLAIMS: Final[tuple[LineClaim, ...]] = (
         cls="голое_имя",
         doc="ADR-066-line-content-claim-registry-gate.md",
         raw="users.py:430",
-        ordinal=3,
+        ordinal=2,
         entity="_",
         verdict=CLAIM_DRIFTED,
         basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
@@ -5285,7 +5337,7 @@ LINE_CLAIMS: Final[tuple[LineClaim, ...]] = (
         cls="голое_имя",
         doc="ADR-066-line-content-claim-registry-gate.md",
         raw="users.py:430",
-        ordinal=3,
+        ordinal=2,
         entity="archive_account",
         verdict=CLAIM_DRIFTED,
         basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
@@ -5296,7 +5348,7 @@ LINE_CLAIMS: Final[tuple[LineClaim, ...]] = (
         cls="голое_имя",
         doc="ADR-066-line-content-claim-registry-gate.md",
         raw="users.py:431",
-        ordinal=5,
+        ordinal=4,
         entity="_",
         verdict=CLAIM_DRIFTED,
         basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
@@ -5307,7 +5359,7 @@ LINE_CLAIMS: Final[tuple[LineClaim, ...]] = (
         cls="голое_имя",
         doc="ADR-066-line-content-claim-registry-gate.md",
         raw="users.py:431",
-        ordinal=5,
+        ordinal=4,
         entity="archive_account",
         verdict=CLAIM_DRIFTED,
         basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
@@ -7026,4 +7078,1375 @@ def test_оформление_ADR_072_называет_реестр_границ
     assert "ADR-072-paragraph-coincidence-registry-gate.md" in agents, (
         "запись реестра слотов `AGENTS.md` перестала называть файл оформления девятого слоя: "
         "по записи читатель узнаёт, кем занят номер"
+    )
+
+
+# ==================================================================================================
+# Десятый слой: потолок цифр и номера длиннее потолка (`ADR-073`)
+# ==================================================================================================
+
+ADR_073: Final = ROOT / "docs" / "adr" / "ADR-073-line-number-cap-and-long-number-registry-gate.md"
+
+#: Пятая форма ссылки — полная ссылка. Слова для неё у носителя не было: закрытый перечень
+#: `LINE_CLASSES` восьмого слоя перечисляет **четыре** класса именно потому, что полная ссылка
+#: стоит в своём реестре (`CLAIMS`, `ADR-066`), а восьмой и девятый слои говорят о формах без
+#: пути. Десятому слою полная ссылка нужна: усечь число умеет каждая из пяти грамматик.
+#: Полная ссылка **не** добавляется в `LINE_CLASSES`: это передвинуло бы домен восьмого и
+#: девятого слоёв и заставило бы переснимать `CLAIMS`, `LINE_CLAIMS` и `COINCIDENCES`, а срез
+#: этого не делает (проверка П4 держит `LINE_CLASSES` четырёхсловным).
+LINE_FULL_CLASS: Final = "полная_ссылка"
+
+#: Классы длинного домена — пять грамматик одного семейства: четыре класса восьмого слоя плюс
+#: полная ссылка первого слоя. Второй перечень тех же грамматик срез не заводит: `LONG_GRAMMARS`
+#: и `NORMAL_GRAMMARS` построены одними и теми же константами.
+LONG_CLASSES: Final[tuple[str, ...]] = (*LINE_CLASSES, LINE_FULL_CLASS)
+
+#: Грамматики длинного числа: те же корневые перечни, суффиксы, слова прозы и кавычки, что у
+#: обычных, только число ровно на цифру длиннее потолка. Подстановка идёт из тех же закрытых
+#: перечней, что у обычных грамматик (приём `LINE_REF_SUFFIXES` у `ADR-067` п. 4,
+#: `LINE_REF_ROOTS` у `ADR-069` п. 2.1 и `LINE_NUMBER_SPEC` у `ADR-068` п. 2.2).
+
+LONG_FULL_RE: Final = re.compile(
+    r"(?<![\w./-])(?:"
+    + "|".join(re.escape(root) for root in LINE_REF_ROOTS)
+    + r")/[A-Za-z0-9_./\-]*\.(?:"
+    + "|".join(LINE_REF_SUFFIXES)
+    + r"):(?P<spec>"
+    + LONG_NUMBER_SPEC
+    + r")"
+)
+
+LONG_PARTIAL_RE: Final = re.compile(
+    r"(?<![\w./-])(?!(?:"
+    + "|".join(re.escape(root) for root in LINE_REF_ROOTS)
+    + r")/)(?P<path>(?:[A-Za-z0-9_\-]+/)+[A-Za-z0-9_\-]+\.(?:"
+    + "|".join(LINE_REF_SUFFIXES)
+    + r")):(?P<spec>"
+    + LONG_NUMBER_SPEC
+    + r")"
+)
+
+LONG_BARE_RE: Final = re.compile(
+    r"(?<![\w./-])(?P<name>[A-Za-z0-9_][A-Za-z0-9_\-]*\.(?:"
+    + "|".join(LINE_REF_SUFFIXES)
+    + r"))(?::[ ]?|[ ])(?P<spec>"
+    + LONG_NUMBER_SPEC
+    + r")"
+)
+
+LONG_PROSE_RE: Final = re.compile(
+    r"(?<![\w])(?P<word>" + "|".join(PROSE_WORDS) + r")\s+(?P<spec>" + LONG_NUMBER_SPEC + r")"
+)
+
+LONG_CONT_RE: Final = re.compile(
+    r"`(?P<token>:" + _digit_range(MAX_LINE_NUMBER_DIGITS + 1) + r"(?![0-9]))`"
+)
+
+#: Класс → длинная грамматика. Вычеркнуть строку из этого словаря — значит перевести класс в
+#: «невидимый», ровно тот дефект, из-за которого `ADR-067` п. 4 запретил вычёркивать суффикс.
+LONG_GRAMMARS: Final[dict[str, re.Pattern[str]]] = {
+    LINE_CLASS_PROSE: LONG_PROSE_RE,
+    LINE_CLASS_BARE: LONG_BARE_RE,
+    LINE_CLASS_PARTIAL: LONG_PARTIAL_RE,
+    LINE_CLASS_CONT: LONG_CONT_RE,
+    LINE_FULL_CLASS: LONG_FULL_RE,
+}
+
+#: Обычные грамматики того же носителя — тем же перечнем пользуется и контроль максимальнойности
+#: (П1), и проба непересечения классов (П4). Второй список грамматик срез не заводит.
+NORMAL_GRAMMARS: Final[dict[str, re.Pattern[str]]] = {
+    LINE_CLASS_PROSE: PROSE_RE,
+    LINE_CLASS_BARE: BARE_RE,
+    LINE_CLASS_PARTIAL: PARTIAL_RE,
+    LINE_CLASS_CONT: CONTINUATION_RE,
+    LINE_FULL_CLASS: LINE_REF_RE,
+}
+
+#: Вердикты длинного числа — **три слова, унаследованные** у пятого и шестого слоёв одним числом
+#: и одним словом (тот же приём, что `PARTIAL_VERDICTS` у `ADR-069` п. 3.2): у длинного числа
+#: ровно то же свойство дерева, что у обычного, только число заведомо больше потолка. Новых слов
+#: срез не заводил — второго словаря о том же свойстве проверка П4 не даёт.
+#: Четвёртого слова пятого слоя, `имени_нет`, в перечне нет намеренно: «имени нет» значит
+#: «документ не назвал файл», а у длинной формы имя названо текстом, и отсутствие разрешения —
+#: это `пути_нет` того же семейства, что у слоёв `ADR-065`…`ADR-069`.
+#: Слова `наследует` и `разрыв` четвёртого слоя тоже не унаследованы: длинное число не является
+#: номером строки, поэтому и наследовать путь ему нечего (остаток `ADR-067` п. 6.1 про дальность
+#: наследования этот срез не закрывает).
+LONG_VERDICTS: Final[tuple[str, ...]] = (
+    BARE_ONE_FILE,
+    OUT_OF_RANGE,
+    NO_PATH,
+)
+
+#: Чем названа длинная форма — закрытый перечень причин. У каждого слова обязана быть хотя бы
+#: одна запись (приём `LINE_CLAIM_NOISE_TOKENS` из `ADR-071`): слово без записи — выдуманная
+#: причина, запись без слова — неназванная причина.
+LONG_MATRIX_REASON: Final = "таблицы подмен"
+LONG_CITATION_REASON: Final = "цитата самой границы"
+LONG_PORT_REASON: Final = "порт"
+
+LONG_REASONS: Final[tuple[str, ...]] = (
+    LONG_MATRIX_REASON,
+    LONG_CITATION_REASON,
+    LONG_PORT_REASON,
+)
+
+#: Слово, называющее длину числа. Перечень закрытый и покрывает ровно промежуток между потолком
+#: и девятью цифрами: дерево пересчитывает длину, а основание обязано назвать её тем самым
+#: словом. Число длиннее перечня — отказ переснять перечень замером, а не молчаливое «прочесть
+#: как получится»: у усечённого числа ровно тот же дефект, который закрывает слой.
+LONG_DIGIT_WORDS: Final[dict[int, str]] = {
+    5: "пятизначный",
+    6: "шестизначный",
+    7: "семизначный",
+    8: "восьмизначный",
+    9: "девятизначный",
+}
+
+#: Границы десятого слоя (`ADR-073` п. 6) — по замеру головы среза: 4 длинные формы в
+#: 3 документах, 2 класса из пяти, 2 разные длины числа, 3 причины, вердикты — 1
+#: `вне_диапазона` и 3 `пути_нет`; `один_файл` в зоне не встречается (достижим вызовом
+#: `long_verdict` по файлу, чей диапазон длиннее потолка), `неоднозначно` в перечень слов не
+#: входит: двух файлов с одним именем и диапазоном длиннее потолка в индексе имён нет
+#: (замеры `C17` и `C21`).
+#:
+#: `MAX_LINE_NUMBER_DIGITS` стоит в этой таблице намеренно, как `MAX_INHERIT_GAP_CHARS` у
+#: `ADR-067` и `NAMED_OCCURRENCE_THRESHOLD` у `ADR-070`: потолок цифр — не вывод из дерева, а
+#: решение, и его подъём обязан переснять и реестр, и грамматики. `MIN_LONG_RANGE_OVER_CAP`
+#: держит обратное: у самого длинного файла индекса диапазон **больше** максимального числа,
+#: которое читает обычный номер, поэтому потолок не выглядит «как длина файла». Замер зазора —
+#: 7152 строки (17 151 минус 9999): пол 7000 стоит ниже замера, чтобы просадка самого длинного
+#: файла на полтораста строк голову не красила, а потеря диапазона за потолком — красила.
+MIN_LONG_FORMS: Final = 4
+MIN_LONG_RECORDS: Final = 4
+MIN_LONG_DOCS: Final = 3
+MIN_LONG_CLASSES: Final = 2
+MIN_LONG_LENGTHS: Final = 2
+MIN_LONG_REASONS: Final = 3
+MIN_LONG_DIGIT_WORDS: Final = 5
+MIN_LONG_OUT_OF_RANGE: Final = 1
+MIN_LONG_NO_PATH: Final = 3
+MIN_LONG_CITATIONS: Final = 2
+MIN_LONG_PORT_RECORDS: Final = 1
+MIN_LONG_MATRIX_ROWS: Final = 1
+MIN_LONG_RANGE_FILES: Final = 1
+MIN_LONG_RANGE_OVER_CAP: Final = 7000
+MIN_LONG_PROBE_FORMS: Final = 5
+MAX_LONG_AMBIGUOUS: Final = 0
+MAX_LONG_RESOLVED: Final = 0
+MAX_LONG_TRUNCATIONS: Final = 0
+MAX_LONG_DROPPED: Final = 0
+MAX_LONG_FORMS_PER_DOC: Final = 2
+MAX_LONG_DIGITS: Final = 9
+
+#: Числовые формы границ десятого слоя — тот же приём, что `FLOOR_FORMS` (`ADR-066`),
+#: `FLOOR_FORMS_067`, `FLOOR_FORMS_068`, `FLOOR_FORMS_069`, `FLOOR_FORMS_070`, `FLOOR_FORMS_071`
+#: и `FLOOR_FORMS_072`: литералы в кортеже запрещены AST-пробой, а число каждой границы обязано
+#: стоять в строке таблицы границ раздела 5 оформления.
+FLOOR_FORMS_073: Final[tuple[tuple[str, int], ...]] = (
+    ("MAX_LINE_NUMBER_DIGITS", MAX_LINE_NUMBER_DIGITS),
+    ("MIN_LONG_FORMS", MIN_LONG_FORMS),
+    ("MIN_LONG_RECORDS", MIN_LONG_RECORDS),
+    ("MIN_LONG_DOCS", MIN_LONG_DOCS),
+    ("MIN_LONG_CLASSES", MIN_LONG_CLASSES),
+    ("MIN_LONG_LENGTHS", MIN_LONG_LENGTHS),
+    ("MIN_LONG_REASONS", MIN_LONG_REASONS),
+    ("MIN_LONG_DIGIT_WORDS", MIN_LONG_DIGIT_WORDS),
+    ("MIN_LONG_OUT_OF_RANGE", MIN_LONG_OUT_OF_RANGE),
+    ("MIN_LONG_NO_PATH", MIN_LONG_NO_PATH),
+    ("MIN_LONG_CITATIONS", MIN_LONG_CITATIONS),
+    ("MIN_LONG_PORT_RECORDS", MIN_LONG_PORT_RECORDS),
+    ("MIN_LONG_MATRIX_ROWS", MIN_LONG_MATRIX_ROWS),
+    ("MIN_LONG_RANGE_FILES", MIN_LONG_RANGE_FILES),
+    ("MIN_LONG_RANGE_OVER_CAP", MIN_LONG_RANGE_OVER_CAP),
+    ("MIN_LONG_PROBE_FORMS", MIN_LONG_PROBE_FORMS),
+    ("MAX_LONG_AMBIGUOUS", MAX_LONG_AMBIGUOUS),
+    ("MAX_LONG_RESOLVED", MAX_LONG_RESOLVED),
+    ("MAX_LONG_TRUNCATIONS", MAX_LONG_TRUNCATIONS),
+    ("MAX_LONG_DROPPED", MAX_LONG_DROPPED),
+    ("MAX_LONG_FORMS_PER_DOC", MAX_LONG_FORMS_PER_DOC),
+    ("MAX_LONG_DIGITS", MAX_LONG_DIGITS),
+)
+
+
+class FoundLong(NamedTuple):
+    """Длинная форма зоны: начертание целиком — так, как его написал документ."""
+
+    cls: str
+    doc: str
+    #: Строка документа, где стоит форма — для текста отказа, как у `FoundBare` и `FoundPartial`.
+    doc_line: int
+    #: который по счёту в документе среди длинных форм этого класса (порядок сверху вниз, как у
+    #: `CONTINUATIONS`: неразличимые начертания различаются только порядком).
+    ordinal: int
+    #: Начертание целиком, **со всеми цифрами**: записать усечённое число реестр не может — это
+    #: ровно тот дефект, который закрывает слой.
+    raw: str
+    #: Что назвала форма: путь, имя или пустая строка у продолжения и у прозы.
+    fragment: str
+    #: Что прочитала длинная грамматика: полный прогон цифр, не начало.
+    spec: str
+    paragraph: str
+    paragraph_offset: int
+
+
+class LongNumber(NamedTuple):
+    """Запись закрытого реестра длинных номеров (`ADR-073` п. 5)."""
+
+    cls: str
+    doc: str
+    raw: str
+    ordinal: int
+    #: Причина из закрытого `LONG_REASONS` — единственное, что выбирает автор записи.
+    reason: str
+    #: Датированное основание: чем число стоит в документе и почему оно не номер строки.
+    basis: str
+
+
+class LongFact(NamedTuple):
+    """Длинная форма и всё, что о ней знает дерево после пересчёта."""
+
+    cls: str
+    doc: str
+    #: Строка документа — для текста отказа.
+    doc_line: int
+    ordinal: int
+    raw: str
+    fragment: str
+    spec: str
+    #: Число цифр в прочитанном числе — пересчитывает дерево, а не автор записи.
+    digits: int
+    #: `один_файл` / `вне_диапазона` / `пути_нет` — выбирает дерево.
+    verdict: str
+    #: Файл только при `один_файл`: «не нашли» обязано отличаться от «выбрали наугад».
+    target: str
+    #: Сколько файлов индекса носит названное имя (у продолжения и прозы — ноль).
+    candidates: int
+    #: Ближайшая предшествующая полная ссылка абзаца: у длинного продолжения её быть не может.
+    nearest: str | None
+
+
+def long_candidates(cls: str, fragment: str) -> tuple[str, ...]:
+    """Файлы, которые дерево считает названными этой формой.
+
+    Индекс — тот же `name_index` пятого слоя и те же `partial_candidates` шестого: второго
+    обхода каталога носитель не заводил (`FORBIDDEN_SCANS` не ослаблен). Полная ссылка называет
+    путь прямо, поэтому кандидатом считается только он сам.
+    """
+    if cls == LINE_FULL_CLASS:
+        return () if long_target_lines(fragment) is None else (fragment,)
+    if cls == LINE_CLASS_PARTIAL:
+        return partial_candidates(fragment)
+    if cls == LINE_CLASS_BARE:
+        return paths_named(fragment)
+    return ()
+
+
+def long_fragment(cls: str, match: re.Match[str]) -> str:
+    """Что длинная форма назвала файлом: путь, имя или пустая строка.
+
+    Группа выбирается по классу, а не перебором по тексту: у длинных грамматик те же имена
+    групп, что у обычных, — шестой грамматики пути срез не заводил.
+    """
+    if cls == LINE_FULL_CLASS:
+        return match.group(0).split(":", 1)[0]
+    if cls == LINE_CLASS_PARTIAL:
+        return str(match.group("path"))
+    if cls == LINE_CLASS_BARE:
+        return str(match.group("name"))
+    return ""
+
+
+def long_spec(match: re.Match[str]) -> str:
+    """Прочитанное число: группа `spec`, у продолжения — `token` без ведущего двоеточия.
+
+    У грамматики полной ссылки первого слоя (`LINE_REF_PATTERN`) именованных групп нет — она
+    старше четвёртого слоя, и её десятый слой не переписывает: номер это хвост начертания после
+    последнего двоеточия. Второго разбора пути срез не заводил: путь той же формы берёт
+    `long_fragment` из того же начертания.
+    """
+    groups = match.groupdict()
+    if "spec" in groups:
+        return str(match.group("spec"))
+    if "token" in groups:
+        return str(match.group("token")).lstrip(":")
+    return match.group(0).rsplit(":", 1)[-1]
+
+
+def long_verdict(cls: str, fragment: str, spec: str) -> tuple[str, str]:
+    """Вердикт дерева для длинного числа: один файл / вне диапазона / пути нет.
+
+    Порядок ветвей — часть правила, как у `partial_verdict` (`ADR-069` п. 2.3): сначала «файла
+    нет нигде», затем «номер не покрывается ни одним кандидатом», и только потом «покрывают
+    два». Перестановка второй и третьей ветвей дала бы числу, неверному для обоих файлов,
+    выбрать файл наугад.
+    """
+    if cls in (LINE_CLASS_CONT, LINE_CLASS_PROSE):
+        return NO_PATH, ""
+    candidates = long_candidates(cls, fragment)
+    if not candidates:
+        return NO_PATH, ""
+    spans = _spans(spec)
+    inside = [path for path in candidates if spec_is_inside(spans, target_line_count(path))]
+    if not inside:
+        return OUT_OF_RANGE, ""
+    if len(inside) > 1:
+        # Слова `неоднозначно` в перечне этого слоя нет намеренно: двух файлов с одним именем и
+        # диапазоном строк длиннее потолка в дереве нет (замер `C17`), а подставить сюда чужое
+        # слово без замера — значит сделать вердикт недостижимым числом.
+        return OUT_OF_RANGE, ""
+    return BARE_ONE_FILE, inside[0]
+
+
+def scan_long() -> list[FoundLong]:
+    """Все длинные формы зоны: документ сверху вниз, внутри документа — сверху вниз.
+
+    Обход каталога остаётся одним вызовом `гейт_путей.zone_documents()` — тем же, что у
+    `scan_bare`, `scan_partial` и `scan_continuations`; `FORBIDDEN_SCANS` не ослаблен:
+    собственных обходов каталога носитель не заводил.
+    """
+    found: list[FoundLong] = []
+    for doc in гейт_путей.zone_documents():
+        text = doc.read_text(encoding="utf-8")
+        long_full_spans = tuple(match.span() for match in LONG_FULL_RE.finditer(text))
+        offset = 0
+        ordinals: dict[str, int] = {}
+        for paragraph in гейт_путей.PARAGRAPH_SPLIT_RE.split(text):
+            start = text.index(paragraph, offset) if paragraph else offset
+            offset = start + len(paragraph)
+            for cls, grammar in LONG_GRAMMARS.items():
+                for match in grammar.finditer(paragraph):
+                    # Голое имя или частичный путь внутри длинной полной ссылки — не отдельная
+                    # находка: её уже читает длинная грамматика полной ссылки. Приём тот же, что
+                    # `bare_overlaps` пятого слоя, только по спанам **этой** грамматики: обычная
+                    # `LINE_REF_RE` длинное число не видит, и её спаны ничего не отсекли бы.
+                    if cls in (LINE_CLASS_BARE, LINE_CLASS_PARTIAL) and bare_overlaps(
+                        long_full_spans, start + match.start()
+                    ):
+                        continue
+                    ordinal = ordinals.get(cls, 0) + 1
+                    ordinals[cls] = ordinal
+                    found.append(
+                        FoundLong(
+                            cls=cls,
+                            doc=doc.name,
+                            doc_line=text.count("\n", 0, start + match.start()) + 1,
+                            ordinal=ordinal,
+                            raw=match.group(0),
+                            fragment=long_fragment(cls, match),
+                            spec=long_spec(match),
+                            paragraph=paragraph,
+                            paragraph_offset=match.start(),
+                        )
+                    )
+    return found
+
+
+def long_facts() -> dict[tuple[str, str, int], LongFact]:
+    """Пересчёт длинных форм: длина числа, вердикт, файл-кандидат и предшествующая ссылка."""
+    facts: dict[tuple[str, str, int], LongFact] = {}
+    for form in scan_long():
+        verdict, target = long_verdict(form.cls, form.fragment, form.spec)
+        facts[(form.cls, form.doc, form.ordinal)] = LongFact(
+            cls=form.cls,
+            doc=form.doc,
+            doc_line=form.doc_line,
+            ordinal=form.ordinal,
+            raw=form.raw,
+            fragment=form.fragment,
+            spec=form.spec,
+            digits=len(form.spec),
+            verdict=verdict,
+            target=target,
+            candidates=len(long_candidates(form.cls, form.fragment)),
+            nearest=preceding_targets(form.paragraph, form.paragraph_offset)[0],
+        )
+    return facts
+
+
+#: Закрытый реестр длинных номеров зоны (`ADR-073` п. 5). Запись требуется каждой найденной
+#: длинной форме. Запись краснеет, если документ потерял начертание, если число стало короче
+#: потолка (тогда его читает обычная грамматика, и форма обязана вернуться в реестр своего
+#: класса) и если дерево перестало давать тот же вердикт. Начертание пишется со всеми цифрами.
+LONG_NUMBERS: Final[tuple[LongNumber, ...]] = (
+    LongNumber(
+        cls=LINE_CLASS_BARE,
+        doc="ADR-066-line-content-claim-registry-gate.md",
+        raw="rate_limit.py:999999",
+        ordinal=1,
+        reason=LONG_MATRIX_REASON,
+        basis="замер 2026-12-07: строка `M07` — таблицы подмен раздела 7 оформления `ADR-066` называет начертание как номер, которого не бывает, а не как ссылку на строку; имя носит один файл (`paths_named`), а номер шестизначный и не покрывается 328 строками этого файла (`target_line_count`). До десятого слоя обычная грамматика читала из этого числа первые четыре цифры, и пятый слой держал запись на начертании, которого документ не писал",
+    ),
+    LongNumber(
+        cls=LINE_CLASS_CONT,
+        doc="ADR-067-line-ref-continuation-and-suffix-registry-gate.md",
+        raw="`:10800`",
+        ordinal=1,
+        reason=LONG_CITATION_REASON,
+        basis="замер 2026-12-07: цитата самой границы — оформление четвёртого слоя приводит начертание, объясняя, что оно не читается; номер пятизначный, предшествующей полной ссылки в абзаце нет (`preceding_targets` даёт пустую пару), поэтому файла-мишени у формы нет",
+    ),
+    LongNumber(
+        cls=LINE_CLASS_CONT,
+        doc="ADR-067-line-ref-continuation-and-suffix-registry-gate.md",
+        raw="`:10800`",
+        ordinal=2,
+        reason=LONG_CITATION_REASON,
+        basis="замер 2026-12-07: вторая цитата самой границы того же оформления — в перечне названных границ; начертание неразличимо с первой формой, поэтому обязателен порядок, а не «которая-то из них»: номер пятизначный, предшествующей полной ссылки абзаца нет",
+    ),
+    LongNumber(
+        cls=LINE_CLASS_CONT,
+        doc="telegram-egress-proxy.md",
+        raw="`:10800`",
+        ordinal=1,
+        reason=LONG_PORT_REASON,
+        basis="замер 2026-12-07: порт SOCKS-входа, названный в перечне проверок брандмауэра как проверяемое число; начертание в обратных кавычках, номер пятизначный, предшествующей полной ссылки абзаца нет, файла-мишени у формы нет",
+    ),
+)
+
+
+def long_counts(facts: dict[tuple[str, str, int], LongFact]) -> dict[str, int]:
+    """Замеры домена десятого слоя — те же числа, которые держат границы."""
+    per_doc: dict[str, int] = {}
+    for fact in facts.values():
+        per_doc[fact.doc] = per_doc.get(fact.doc, 0) + 1
+    reasons = Counter(record.reason for record in LONG_NUMBERS)
+    return {
+        "forms": len(facts),
+        "records": len(LONG_NUMBERS),
+        "docs": len({fact.doc for fact in facts.values()}),
+        "classes": len({fact.cls for fact in facts.values()}),
+        "lengths": len({fact.digits for fact in facts.values()}),
+        "reasons": len(reasons),
+        "out_of_range": sum(1 for fact in facts.values() if fact.verdict == OUT_OF_RANGE),
+        "no_path": sum(1 for fact in facts.values() if fact.verdict == NO_PATH),
+        "resolved": sum(1 for fact in facts.values() if fact.verdict == BARE_ONE_FILE),
+        "citations": reasons[LONG_CITATION_REASON],
+        "ports": reasons[LONG_PORT_REASON],
+        "matrix": reasons[LONG_MATRIX_REASON],
+        "per_doc": max(per_doc.values()) if per_doc else 0,
+        "range_files": long_range_files(),
+        "range_over_cap": long_range_over_cap(),
+    }
+
+
+def long_target_lines(path: str) -> int | None:
+    """Строки файла-мишени по пути из индекса имён — или `None`, если это не файл ссылки.
+
+    Индекс имён держит и файлы верхнего уровня без суффикса грамматики (`.coverage`,
+    `pyproject.toml`): у них нет строк, которые могла бы назвать ссылка, а `target_line_count`
+    читает их как текст и на двоичном файле падает (замер на dev-машине: `.coverage` —
+    0xac в первом же блоке). Суффикс берётся из закрытого `LINE_REF_SUFFIXES` — второго
+    перечня «что вообще файл-мишень» десятый слой не заводил.
+    """
+    if Path(path).suffix.lstrip(".") not in LINE_REF_SUFFIXES:
+        return None
+    return target_line_count(path)
+
+
+def long_range_files() -> int:
+    """Сколько файлов индекса имён имеют диапазон строк не меньше потолка обычного номера.
+
+    Держит границу, обратную «четыре цифры — это мало»: длинный номер разрешим ровно там, где
+    файл длиннее потолка, и сколько таких файлов в дереве, считает дерево, а не автор записи
+    (замер `C17`).
+    """
+    cap = 10**MAX_LINE_NUMBER_DIGITS
+    return sum(
+        1
+        for paths in name_index().values()
+        for path in paths
+        if (lines := long_target_lines(path)) is not None and lines >= cap
+    )
+
+
+def long_range_over_cap() -> int:
+    """Насколько диапазон самого длинного файла индекса **больше** максимума обычного номера.
+
+    Без этого замера потолок выглядел бы выведенным из дерева: понижение потолка казалось бы
+    безразличным, хотя у дерева есть строки, которых четырьмя цифрами не выразить. Число
+    отсчитывается от максимального номера, который читает обычная грамматика, — то есть оно
+    само переснимается при правке потолка.
+    """
+    longest = max(
+        (
+            lines
+            for paths in name_index().values()
+            for path in paths
+            if (lines := long_target_lines(path)) is not None
+        ),
+        default=0,
+    )
+    return longest - (10**MAX_LINE_NUMBER_DIGITS - 1)
+
+
+#: Что стоит сразу за прочитанным числом и означает, что грамматика прочла **начало** числа
+#: (усечение) или выбросила элемент диапазона/списка. Хвоста `(?![0-9])` в `LINE_NUMBER_SPEC`
+#: хватает для первого случая; элемент списка мог бы отпасть и без цифры справа.
+_TRUNC_DIGIT_RE: Final = re.compile(r"[0-9]")
+_TRUNC_ELEMENT_RE: Final = re.compile(r"(?:[-\u2013\u2014]\s*[0-9]|,\s*[0-9])")
+
+
+def truncation_kind(text: str, end: int) -> str | None:
+    """Чем является продолжение сразу за прочитанным числом: усечение или выброшенный элемент."""
+    tail = text[end : end + 2]
+    if _TRUNC_DIGIT_RE.match(tail):
+        return "усечение"
+    if _TRUNC_ELEMENT_RE.match(tail):
+        return "выброшенный элемент"
+    return None
+
+
+def number_end(grammar: re.Pattern[str], match: re.Match[str]) -> int:
+    """Где кончается прочитанное число — сразу за последней прочитанной цифрой.
+
+    У продолжения за числом стоит закрывающая кавычка, и она же делает класс максимальным по
+    построению: число длиннее потолка под `CONTINUATION_RE` не попадает вовсе. Отнимать знак
+    нельзя — попадёшь на последнюю цифру, и проба начнёт видеть усечение в каждом продолжении
+    (замер на первой версии контроля: 10 ложных находок на `:222` и `:443`).
+    """
+    if "spec" in grammar.groupindex:
+        return int(match.end("spec"))
+    if "token" in grammar.groupindex:
+        return int(match.end("token"))
+    return int(match.end())
+
+
+def maximality_problems() -> list[tuple[str, str]]:
+    """Где обычная грамматика прочла не полный прогон цифр — по всей зоне и по всем классам."""
+    problems: list[tuple[str, str]] = []
+    for doc in гейт_путей.zone_documents():
+        text = doc.read_text(encoding="utf-8")
+        for cls, grammar in NORMAL_GRAMMARS.items():
+            for match in grammar.finditer(text):
+                kind = truncation_kind(text, number_end(grammar, match))
+                if kind is not None:
+                    problems.append((kind, f"{doc.name}: {cls} прочла {match.group(0)!r}"))
+    return problems
+
+
+def test_прочитанное_число_не_усекается_а_номер_длиннее_потолка_назван_реестром() -> None:
+    """Десятый слой: грамматика читает полный прогон цифр, а число длиннее потолка обязано быть записано.
+
+    Дефект был назван, но не был измерен: `ADR-067` п. 6.2 словами перечислил «номера длиннее
+    четырёх цифр» как остаток. Замер показывает, что остаток не пустой и не безобидный: в зоне
+    стоит начертание с шестизначным числом, обычная грамматика читает из него первые четыре
+    цифры, и пятый слой держал запись на начертании, которого документ не писал. Теперь у
+    носителя две стороны: прочитанное число обязано быть **полным** прогоном цифр, а число
+    длиннее потолка — записью закрытого реестра.
+
+    Контроль держит обе стороны: новая длинная форма без записи красна, запись без находки
+    красна, и красен любой случай, когда обычная грамматика прочла начало числа или выбросила
+    элемент диапазона.
+    """
+    facts = long_facts()
+    problems: list[str] = []
+    keys: set[tuple[str, str, int]] = set()
+
+    for record in LONG_NUMBERS:
+        key = (record.cls, record.doc, record.ordinal)
+        if key in keys:
+            problems.append(f"дубль закрытого реестра: {key}")
+        keys.add(key)
+        if record.cls not in LONG_CLASSES:
+            problems.append(f"класс записи вне закрытого перечня: {record.cls!r} — {record.doc}")
+        fact = facts.get(key)
+        if fact is None:
+            problems.append(
+                f"запись стоит не на длинной форме: {key} — разбор больше не даёт такой формы "
+                "(число стало короче потолка, документ потерял начертание или файл вышел из зоны)"
+            )
+            continue
+        if record.raw != fact.raw:
+            problems.append(
+                f"{record.cls} {record.doc} #{record.ordinal}: реестр записал {record.raw!r}, "
+                f"а тот же разбор даёт {fact.raw!r}: начертание обязано содержать все цифры"
+            )
+
+    unrecorded = sorted(set(facts) - keys)
+    if unrecorded:
+        problems.append(
+            f"{len(unrecorded)} длинных форм не названы записью: "
+            + "; ".join(
+                f"{cls} {doc} #{ordinal} = {facts[(cls, doc, ordinal)].raw!r}"
+                for cls, doc, ordinal in unrecorded[:6]
+            )
+        )
+
+    kinds = Counter(kind for kind, _ in maximality_problems())
+    if kinds["усечение"] > MAX_LONG_TRUNCATIONS:
+        problems.append(
+            f"{kinds['усечение']} раз(а) обычная грамматика прочла **начало** числа "
+            f"(потолок {MAX_LONG_TRUNCATIONS}): хвост максимальнойности в `LINE_NUMBER_SPEC` "
+            "снят, и реестр снова будет хранить число, которого документ не писал"
+        )
+    if kinds["выброшенный элемент"] > MAX_LONG_DROPPED:
+        problems.append(
+            f"{kinds['выброшенный элемент']} раз(а) из диапазона или списка выпал элемент "
+            f"(потолок {MAX_LONG_DROPPED}): прочитанный набор номеров меньше названного"
+        )
+
+    assert not problems, "десятый слой не держит длинные номера: " + "; ".join(problems[:8])
+
+
+def test_обычные_грамматики_не_читают_число_длиннее_потолка_а_проба_невырождена() -> None:
+    """Пять грамматик refusают длинное число, а контроль максимальнойности имеет красный исход.
+
+    Без хвоста `(?![0-9])` каждая грамматика читала бы из длинного числа его начало: у четырёх
+    классов это выглядело бы как «номер вне диапазона», у прозы — как номер строки. Пробы
+    невырожденные: для каждого класса показан и отказ обычной грамматики, и то, что тот же
+    текст читает длинная грамматика.
+    """
+    samples = {
+        LINE_FULL_CLASS: "ссылка ведёт на `docs/runbook/telegram-egress-proxy.md:10800`",
+        LINE_CLASS_PARTIAL: "ссылка ведёт на `security/sessions.py:10800`",
+        LINE_CLASS_BARE: "ссылка ведёт на `sessions.py:10800`",
+        LINE_CLASS_PROSE: "в тексте строка 10800",
+        LINE_CLASS_CONT: "в тексте `:10800`",
+    }
+    executed = 0
+    for cls, sample in samples.items():
+        assert NORMAL_GRAMMARS[cls].search(sample) is None, (
+            f"обычная грамматика класса {cls!r} прочла число длиннее потолка из "
+            f"{sample!r}: потолок цифр перестал быть общим для всех грамматик"
+        )
+        assert LONG_GRAMMARS[cls].search(sample) is not None, (
+            f"длинная грамматика класса {cls!r} не прочла {sample!r}: контроль refusal-проб "
+            "невырожден — отказ обычной грамматики нечем отличить от сломанной длинной"
+        )
+        executed += 1
+    assert executed >= MIN_LONG_PROBE_FORMS, (
+        f"проб на классы {executed}, ожидалось не меньше {MIN_LONG_PROBE_FORMS}: класс выпал из "
+        "контроля, и вычеркнуть его из перечня грамматик стало бы зелёным"
+    )
+
+    # Максимальность числа на форме, похожей на живую: четыре цифры из пяти грамматика не
+    # читает. Имя файла вправе начинаться с цифры (`0008_credentials_broker_token_store.py`),
+    # поэтому левый край имени — не то, что держит хвост `(?![0-9])`.
+    assert BARE_RE.search("sessions.py:35555") is None, (
+        "голая форма прочла четыре цифры из пяти: хвост максимальнойности в `LINE_NUMBER_SPEC` "
+        "снят, и реестр снова начал бы хранить число, которого документ не писал"
+    )
+    assert LINE_REF_RE.search("docs/runbook/telegram-egress-proxy.md:10800") is None, (
+        "полная ссылка прочла начало пятизначного номера: грамматика первого слоя осталась без "
+        "общей константы номера"
+    )
+    assert CONTINUATION_RE.search("`10800`") is None, (
+        "продолжение прочло число без ведущего двоеточия: класс продолжения перестал "
+        "различаться с голой формой"
+    )
+
+    # Оба исхода контроля обязаны быть наблюдаемыми: иначе у контроля нет красного отказа.
+    assert (
+        truncation_kind("файл.py:999999", 12) == "усечение"
+    ), "контроль не опознал усечение числа: снятый хвост максимальнойности зелёным не станет"
+    assert (
+        truncation_kind("файл.py:12,3456789", 10) == "выброшенный элемент"
+    ), "контроль не опознал выброшенный элемент списка: второй вид усечения остался бы незаметен"
+    assert (
+        truncation_kind("файл.py:123`", 11) is None
+    ), "контроль видит усечение там, где числа нет: проба вырождена, и потолок нулю не держится"
+
+
+def test_вердикт_длину_и_причину_длинного_номера_пересчитывает_дерево() -> None:
+    """Длину числа, вердикт и файл выбирает дерево; автор записи называет только причину.
+
+    Проверка сверяет пять вещей: вердикт записи совпадает с пересчётом; путь записан только при
+    `один_файл`; длина числа равна числу цифр в прочитанном; основание датировано, называет
+    ровно одно слово причины и ровно одно слово длины, и оба слова совпадают с пересчётом; у
+    длинного продолжения предшествующей полной ссылки нет — наследовать путь ему нечего.
+
+    Достижимость всех трёх вердиктов держится вызовами `long_verdict`, а не только зоной:
+    `один_файл` достижим только на файле, чей диапазон длиннее потолка (`ADR-073` п. 3.3).
+    """
+    facts = long_facts()
+    problems: list[str] = []
+
+    for record in LONG_NUMBERS:
+        fact = facts.get((record.cls, record.doc, record.ordinal))
+        if fact is None:
+            continue
+        if fact.digits > MAX_LONG_DIGITS:
+            problems.append(
+                f"{record.doc} #{record.ordinal}: число в {fact.digits} цифр длиннее перечня "
+                f"слов длины (потолок {MAX_LONG_DIGITS}): перечень обязан быть переснят замером"
+            )
+        if not BASIS_DATE_RE.search(record.basis):
+            problems.append(f"{record.doc} #{record.ordinal}: основание без даты наблюдения")
+        words = [reason for reason in LONG_REASONS if reason in record.basis]
+        if len(words) != 1:
+            problems.append(
+                f"{record.doc} #{record.ordinal}: в основании {len(words)} слов причины, "
+                "а должно быть ровно одно"
+            )
+        elif words[0] != record.reason:
+            problems.append(
+                f"{record.doc} #{record.ordinal}: основание называет причину {words[0]!r}, "
+                f"а запись — {record.reason!r}"
+            )
+        length_words = [word for word in LONG_DIGIT_WORDS.values() if word in record.basis]
+        if len(length_words) != 1:
+            problems.append(
+                f"{record.doc} #{record.ordinal}: в основании {len(length_words)} слов длины "
+                "числа, а должно быть ровно одно"
+            )
+        elif length_words[0] != LONG_DIGIT_WORDS.get(fact.digits):
+            problems.append(
+                f"{record.doc} #{record.ordinal}: основание называет длину {length_words[0]!r}, "
+                f"а прочитанное число — {fact.digits} цифр"
+            )
+        if fact.cls == LINE_CLASS_CONT and fact.nearest is not None:
+            problems.append(
+                f"{record.doc} #{record.ordinal}: у длинного продолжения появилась "
+                f"предшествующая полная ссылка ({fact.nearest}): слой не наследует путь длинному "
+                "числу, и этот случай обязан переснять замер, а не запись"
+            )
+        if fact.verdict not in LONG_VERDICTS:
+            problems.append(
+                f"{record.doc} #{record.ordinal}: дерево дало вердикт {fact.verdict!r} вне "
+                f"закрытого перечня {list(LONG_VERDICTS)}"
+            )
+        if fact.target and fact.verdict != BARE_ONE_FILE:
+            problems.append(
+                f"{record.doc} #{record.ordinal}: вердикт {fact.verdict!r} записал файл "
+                f"{fact.target!r}: «не нашли» обязано отличаться от «выбрали наугад»"
+            )
+
+    for record in LONG_NUMBERS:
+        fact = facts.get((record.cls, record.doc, record.ordinal))
+        if fact is not None and long_verdict(fact.cls, fact.fragment, fact.spec)[0] != fact.verdict:
+            problems.append(
+                f"{record.doc} #{record.ordinal}: вердикт дерева не сошёлся с пересчётом зоны"
+            )
+
+    counts = long_counts(facts)
+    assert counts["out_of_range"] >= MIN_LONG_OUT_OF_RANGE, (
+        f"вердиктов `вне_диапазона` {counts['out_of_range']}, ожидалось не меньше "
+        f"{MIN_LONG_OUT_OF_RANGE}: перестал держаться случай «файл назван, а число в его "
+        "диапазон не влезает»"
+    )
+    assert counts["no_path"] >= MIN_LONG_NO_PATH, (
+        f"вердиктов `пути_нет` {counts['no_path']}, ожидалось не меньше {MIN_LONG_NO_PATH}: "
+        "продолжения с длинным числом перестали быть названными без пути"
+    )
+
+    resolved = long_verdict(LINE_FULL_CLASS, "docs/HANDOFF.md", "10500")
+    assert resolved[0] == BARE_ONE_FILE, (
+        f"длинный номер на файле, чей диапазон длиннее потолка, дал {resolved!r}: слово "
+        "`один_файл` стало недостижимым, и потолок цифр начал выглядеть выводом из дерева"
+    )
+    assert resolved[1] == "docs/HANDOFF.md", (
+        f"длинный номер разрешился не тем файлом: {resolved[1]!r} — индекс имён читает "
+        "хвост пути: второй файл того же имени выбирался бы наугад"
+    )
+    outside = long_verdict(LINE_FULL_CLASS, "docs/HANDOFF.md", "99999")
+    assert outside == (OUT_OF_RANGE, ""), (
+        f"тот же файл и число длиннее диапазона дали {outside!r}: разрешение перестало "
+        "отличать «не влезает» от «лежит внутри»"
+    )
+    gone = long_verdict(LINE_CLASS_BARE, "netakogo_file.py", "10800")
+    assert gone == (NO_PATH, ""), f"несуществующее имя дало {gone!r}: ветка `пути_нет` сломана"
+
+    assert counts["range_files"] >= MIN_LONG_RANGE_FILES, (
+        f"файлов с диапазоном строк не меньше потолка в индексе {counts['range_files']}, "
+        f"ожидалось не меньше {MIN_LONG_RANGE_FILES}: `один_файл` для длинного номера стал бы "
+        "словом без носителя"
+    )
+    assert counts["range_over_cap"] >= MIN_LONG_RANGE_OVER_CAP, (
+        f"диапазон самого длинного файла индекса превышает потолок обычного номера на "
+        f"{counts['range_over_cap']}: при нулевом зазоре потолок цифр выглядел бы «как длина "
+        "файла», и его понижение не красило бы голову"
+    )
+
+    assert not problems, "десятый слой перестал пересчитывать дерево: " + "; ".join(problems[:8])
+
+
+def test_числа_длинных_номеров_причин_и_потолок_цифр_не_оседают() -> None:
+    """Границы десятого слоя: числа обязаны держаться, а не подстраиваться под оформление."""
+    facts = long_facts()
+    counts = long_counts(facts)
+    floors = (
+        (
+            "длинных форм",
+            counts["forms"],
+            MIN_LONG_FORMS,
+            "форм с числом длиннее потолка стало меньше замера: документ потерял начертание",
+        ),
+        (
+            "записей реестра",
+            counts["records"],
+            MIN_LONG_RECORDS,
+            "реестр осел: часть длинных чисел снова осталась без объяснения",
+        ),
+        (
+            "документов с длинным числом",
+            counts["docs"],
+            MIN_LONG_DOCS,
+            "домен сжался в один текст: зона слоя перестала быть разнодокументной",
+        ),
+        (
+            "классов с длинным числом",
+            counts["classes"],
+            MIN_LONG_CLASSES,
+            "усечение перестало быть свойством нескольких классов: одна грамматика вылетела из домена",
+        ),
+        (
+            "разных длин числа",
+            counts["lengths"],
+            MIN_LONG_LENGTHS,
+            "все длинные числа стали одной длины: перечень слов длины перестал быть измеренным",
+        ),
+        (
+            "слов причины",
+            counts["reasons"],
+            MIN_LONG_REASONS,
+            "причина осела: часть длинных чисел перестала быть названной",
+        ),
+        (
+            "записей со словами длины",
+            len(LONG_DIGIT_WORDS),
+            MIN_LONG_DIGIT_WORDS,
+            "закрытый перечень слов длины укоротился: новое число нечем было бы назвать",
+        ),
+        (
+            "вердиктов `вне_диапазона`",
+            counts["out_of_range"],
+            MIN_LONG_OUT_OF_RANGE,
+            "случай «файл назван, число в диапазон не влезает» перестал встречаться",
+        ),
+        (
+            "вердиктов `пути_нет`",
+            counts["no_path"],
+            MIN_LONG_NO_PATH,
+            "число без файла перестало называться вердиктом: форма стала бы ничем",
+        ),
+        (
+            "записей-цитат границы",
+            counts["citations"],
+            MIN_LONG_CITATIONS,
+            "оформление четвёртого слоя перестало цитировать собственную границу: форма исчезла бы из зоны, а не была бы названа",
+        ),
+        (
+            "записей про вход SOCKS",
+            counts["ports"],
+            MIN_LONG_PORT_RECORDS,
+            "рандучная проверка порта перестала быть в домене: число без пути осталось бы необъяснённым",
+        ),
+        (
+            "записей из таблицы подмен",
+            counts["matrix"],
+            MIN_LONG_MATRIX_ROWS,
+            "строка таблицы подмен перестала быть в домене: усечённое чтение осталось бы незамеченным",
+        ),
+        (
+            "файлов с диапазоном длиннее потолка",
+            counts["range_files"],
+            MIN_LONG_RANGE_FILES,
+            "в дереве не осталось файла, чей диапазон длиннее потолка: слово `один_файл` для длинного номера стало бы пустым",
+        ),
+        (
+            "зазор над потолком номеров",
+            counts["range_over_cap"],
+            MIN_LONG_RANGE_OVER_CAP,
+            "диапазон самого длинного файла перестал превышать максимум обычного номера: потолок цифр начал бы выглядеть выводом из дерева",
+        ),
+    )
+    problems = [
+        f"{name}: {value} вместо {floor} — {why}"
+        for name, value, floor, why in floors
+        if value < floor
+    ]
+
+    ceilings = (
+        (
+            "разрешённых длинных номеров в зоне",
+            counts["resolved"],
+            MAX_LONG_RESOLVED,
+            "длинное число разрешилось файлом: потолок цифр обязан быть переснят замером, а не молча поднят",
+        ),
+        (
+            "длинных форм в одном документе",
+            counts["per_doc"],
+            MAX_LONG_FORMS_PER_DOC,
+            "в одном документе стало больше длинных форм, чем измерено: домен обязан быть переснят",
+        ),
+    )
+    problems += [
+        f"{name}: {value} при потолке {ceil} — {why}"
+        for name, value, ceil, why in ceilings
+        if value > ceil
+    ]
+
+    outside_words = [fact.verdict for fact in facts.values() if fact.verdict not in LONG_VERDICTS]
+    if len(outside_words) > MAX_LONG_AMBIGUOUS:
+        problems.append(
+            f"{len(outside_words)} длинных форм получили вердикт вне перечня слоя "
+            f"(потолок {MAX_LONG_AMBIGUOUS}): дереву потребовалось четвёртое слово — например "
+            "`неоднозначно`, которого в перечне нет по замеру C21"
+        )
+
+    # Каждое слово закрытого перечня вердиктов обязано быть достижимым: фактом зоны или
+    # вызовом пробы. Иначе пятое слово сидело бы в перечне бесплатно, и сужение правил
+    # разрешения (два файла-мишени у одного хвоста) осталось бы незамеченным.
+    reached = {fact.verdict for fact in facts.values()}
+    probed = {
+        long_verdict(LINE_CLASS_BARE, "docs/HANDOFF.md", "10500")[0],
+        long_verdict(LINE_CLASS_PARTIAL, "docs/HANDOFF.md", "10500")[0],
+        long_verdict(LINE_FULL_CLASS, "docs/HANDOFF.md", "10500")[0],
+        long_verdict(LINE_FULL_CLASS, "docs/HANDOFF.md", "99999999")[0],
+        long_verdict(LINE_FULL_CLASS, "apps/web/security/rate_limit.py", "999999")[0],
+        long_verdict(LINE_CLASS_CONT, "docs/HANDOFF.md", "10500")[0],
+    }
+    unreachable = sorted(set(LONG_VERDICTS) - reached - probed)
+    if unreachable:
+        problems.append(
+            f"слова вердиктов {unreachable} не извлекаются ни из одной формы зоны и ни из одной "
+            "пробы: перечень стал шире правил разрешения, а проверка обязана требовать "
+            "достижимости каждого слова"
+        )
+    if set(probed) - set(LONG_VERDICTS):
+        problems.append(
+            f"пробы слоя выводят вердикт вне перечня {sorted(set(probed) - set(LONG_VERDICTS))}"
+        )
+
+    for reason in LONG_REASONS:
+        if not any(record.reason == reason for record in LONG_NUMBERS):
+            problems.append(
+                f"слово причины {reason!r} не стоит ни на одной записи: перечень причин стал бы длиннее домена"
+            )
+    if sorted(LONG_DIGIT_WORDS) != list(range(MAX_LINE_NUMBER_DIGITS + 1, MAX_LONG_DIGITS + 1)):
+        problems.append(
+            f"перечень слов длины числа больше не покрывает диапазон от "
+            f"{MAX_LINE_NUMBER_DIGITS + 1} до {MAX_LONG_DIGITS} цифр: "
+            f"{sorted(LONG_DIGIT_WORDS)}"
+        )
+    if len(set(LONG_DIGIT_WORDS.values())) != len(LONG_DIGIT_WORDS):
+        problems.append("два разных числа цифр названы одним словом: словарь длины разошёлся")
+
+    assert not problems, "границы десятого слоя осели: " + "; ".join(problems[:8])
+
+
+def test_десятый_слой_не_заводит_второго_обхода_не_дублирует_реестры_и_не_трогает_окна() -> None:
+    """Десятый слой отделён от чужих зон: ни новой грамматики пути, ни нового слова вердикта, ни окон.
+
+    * классы длинного домена — четыре класса восьмого слоя плюс полная ссылка первого:
+      `LINE_CLASSES` остаётся четырёхсловным, иначе домен восьмого и девятого слоёв передвинулся
+      бы и потребовал пересъёмки `CLAIMS`, `LINE_CLAIMS` и `COINCIDENCES`;
+    * ни одна длинная форма не читается обычной грамматикой своего класса, и ни одна обычная
+      форма не записана в реестре длинных чисел: у начертания не бывает двух вердиктов;
+    * слова вердиктов только унаследованные — второго словаря о том же свойстве дерева нет;
+    * AST-проба запрещает аналитическим функциям слоя повторное чтение зоны и обход каталога,
+      а разрешение имена берёт у общих `name_index` и `partial_candidates`;
+    * перечень окон `CLAIM_WINDOWS` остаётся значением заказчика
+      (ask `248c0fab-1e7a-41b0-a8bc-9d44ff641153`): ни один длинный номер в него не попал.
+    """
+    facts = long_facts()
+    problems: list[str] = []
+
+    if LINE_FULL_CLASS in LINE_CLASSES:
+        problems.append(
+            "полная ссылка вошла в `LINE_CLASSES`: домены восьмого и девятого слоёв передвинулись "
+            "бы, а их реестры этого среза не переснимали"
+        )
+    if set(LONG_CLASSES) - set(LONG_GRAMMARS) or set(LONG_GRAMMARS) - set(LONG_CLASSES):
+        problems.append("перечень классов и перечень грамматик разошлись: класс выпал из разбора")
+
+    for fact in facts.values():
+        if NORMAL_GRAMMARS[fact.cls].search(fact.raw) is not None:
+            problems.append(
+                f"{fact.doc} #{fact.ordinal}: начертание {fact.raw!r} читается и обычной "
+                f"грамматикой класса {fact.cls!r}: у одного начертания два вердикта"
+            )
+
+    old_words = (
+        set(CLAIM_VERDICTS)
+        | set(PROSE_VERDICTS)
+        | set(BARE_VERDICTS)
+        | set(PARTIAL_VERDICTS)
+        | set(CONT_VERDICTS)
+        | set(COINCIDENCE_VERDICTS)
+    )
+    invented = set(LONG_VERDICTS) - old_words
+    if invented:
+        problems.append(
+            f"десятый слой ввёл новые слова вердикта {sorted(invented)}: то же свойство дерева "
+            "уже названо унаследованным словом"
+        )
+
+    # Начертание формы нормализуется снятием обратных кавычков: у реестра продолжений они не
+    # хранятся (`token` — `:222`), а находка длинной грамматики даёт их полностью.
+    def shape(cls: str, doc: str, raw: str) -> tuple[str, str, str]:
+        return cls, doc, raw.strip("`")
+
+    normal_shapes: set[tuple[str, str, str]] = set()
+    for prose_record in PROSE_FORMS:
+        normal_shapes.add(shape(LINE_CLASS_PROSE, prose_record.doc, prose_record.raw))
+    for bare_record in BARE_FORMS:
+        normal_shapes.add(shape(LINE_CLASS_BARE, bare_record.doc, bare_record.raw))
+    for partial_record in PARTIAL_FORMS:
+        normal_shapes.add(shape(LINE_CLASS_PARTIAL, partial_record.doc, partial_record.raw))
+    for cont_record in CONTINUATIONS:
+        normal_shapes.add(shape(LINE_CLASS_CONT, cont_record.doc, cont_record.token))
+    # Ключ «класс + документ + который по счёту» у реестров разных слоёв совпадает, а вот
+    # начертание совпасть не может: его читает либо обычная грамматика, либо длинная.
+    double = {
+        shape(fact.cls, fact.doc, fact.raw)
+        for fact in facts.values()
+        if shape(fact.cls, fact.doc, fact.raw) in normal_shapes
+    }
+    if double:
+        problems.append(
+            "одно начертание стоит и в реестре своего класса, и в реестре длинных чисел: "
+            + "; ".join(f"{cls} {doc} {raw!r}" for cls, doc, raw in sorted(double)[:5])
+        )
+
+    claimed = {(claim.doc, claim.ref_raw) for claim in CLAIMS}
+    if {(record.doc, record.raw) for record in LONG_NUMBERS} & claimed:
+        problems.append(
+            "длинное число стоит и в реестре полных ссылок `CLAIMS`: адрес получил бы два реестра"
+        )
+
+    window_pairs = {(window.source, window.entity) for window in CLAIM_WINDOWS}
+    if len(window_pairs) != 2:
+        problems.append(
+            f"перечень окон `CLAIM_WINDOWS` больше не состоит из двух пар значения заказчика: "
+            f"{sorted(window_pairs)}"
+        )
+
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    banned_calls = {
+        "read_text",
+        "walk",
+        "scandir",
+        "list" + "dir",
+        "it" + "erdir",
+        "glo" + "b",
+    }
+    analytic = {
+        "long_candidates",
+        "long_fragment",
+        "long_spec",
+        "long_verdict",
+        "long_facts",
+        "long_counts",
+        "long_range_files",
+        "long_range_over_cap",
+        "long_target_lines",
+        "truncation_kind",
+        "number_end",
+    }
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef) or node.name not in analytic:
+            continue
+        calls = {
+            call.func.attr
+            for call in ast.walk(node)
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+        } | {
+            call.func.id
+            for call in ast.walk(node)
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+        }
+        hit = sorted(calls & banned_calls)
+        if hit:
+            problems.append(
+                f"функция {node.name} обращается к обходу каталога или повторному чтению зоны "
+                f"({hit}): обход зоны остаётся одним вызовом `zone_documents()` у слоёв-сканеров, "
+                "а `FORBIDDEN_SCANS` не ослаблен"
+            )
+        if (
+            node.name == "long_candidates"
+            and not {
+                "paths_named",
+                "partial_candidates",
+            }
+            <= calls
+        ):
+            problems.append(
+                "`long_candidates` больше не берёт имена из общего индекса `name_index`: у "
+                "разрешения голых имён появился второй источник"
+            )
+        if node.name == "long_facts" and "preceding_targets" not in calls:
+            problems.append(
+                "`long_facts` больше не спрашивает предшествующую ссылку у `preceding_targets` "
+                "девятого слоя: срез завёл вторую грамматику пути"
+            )
+        names = {item.id for item in ast.walk(node) if isinstance(item, ast.Name)}
+        if node.name == "long_target_lines":
+            if "LINE_REF_SUFFIXES" not in names:
+                problems.append(
+                    "`long_target_lines` больше не берёт суффиксы из закрытого `LINE_REF_SUFFIXES`: "
+                    "у слоя появился второй перечень «что вообще бывает файлом-мишенью»"
+                )
+            for item in ast.walk(node):
+                if (
+                    isinstance(item, ast.Constant)
+                    and isinstance(item.value, str)
+                    and item.value.removeprefix(".") in LINE_REF_SUFFIXES
+                ):
+                    problems.append(
+                        "в теле long_target_lines стоит литерал суффикса "
+                        f"{item.value!r}: второй перечень суффиксов красит голову даже тогда, когда "
+                        "набор совпадает с закрытым"
+                    )
+
+    assert not problems, "десятый слой залез в чужую зону: " + "; ".join(problems[:8])
+
+
+def test_оформление_ADR_073_называет_реестр_границы_потолок_и_поправки() -> None:
+    """Гейт десятого слоя без оформления не принимается, а снятый остаток обязан быть назван."""
+    assert ADR_073.exists(), f"оформление гейта длинных номеров не найдено: {ADR_073}"
+    text = ADR_073.read_text(encoding="utf-8")
+    markers = [
+        "MAX_LINE_NUMBER_DIGITS",
+        "LINE_NUMBER_SPEC",
+        "LONG_NUMBER_SPEC",
+        "_NUMBER_DIGITS",
+        "CONTINUATION_RE",
+        "LINE_REF_RE",
+        "PARTIAL_RE",
+        "BARE_RE",
+        "PROSE_RE",
+        "LONG_FULL_RE",
+        "LONG_PARTIAL_RE",
+        "LONG_BARE_RE",
+        "LONG_PROSE_RE",
+        "LONG_CONT_RE",
+        "LONG_GRAMMARS",
+        "NORMAL_GRAMMARS",
+        "LINE_FULL_CLASS",
+        "LONG_CLASSES",
+        "LINE_CLASSES",
+        "LONG_VERDICTS",
+        "LONG_REASONS",
+        "LONG_MATRIX_REASON",
+        "LONG_CITATION_REASON",
+        "LONG_PORT_REASON",
+        "LONG_DIGIT_WORDS",
+        "FoundLong",
+        "LongNumber",
+        "LongFact",
+        "LONG_NUMBERS",
+        "scan_long",
+        "long_facts",
+        "long_counts",
+        "long_verdict",
+        "long_candidates",
+        "long_fragment",
+        "long_range_files",
+        "long_range_over_cap",
+        "truncation_kind",
+        "maximality_problems",
+        "MAX_LONG_TRUNCATIONS",
+        "MAX_LONG_DROPPED",
+        "MIN_LONG_FORMS",
+        "MIN_LONG_RECORDS",
+        "MIN_LONG_DOCS",
+        "MIN_LONG_CLASSES",
+        "MIN_LONG_LENGTHS",
+        "MIN_LONG_REASONS",
+        "MIN_LONG_DIGIT_WORDS",
+        "MIN_LONG_OUT_OF_RANGE",
+        "MIN_LONG_NO_PATH",
+        "MIN_LONG_CITATIONS",
+        "MIN_LONG_PORT_RECORDS",
+        "MIN_LONG_MATRIX_ROWS",
+        "MIN_LONG_RANGE_FILES",
+        "MIN_LONG_RANGE_OVER_CAP",
+        "MIN_LONG_PROBE_FORMS",
+        "MAX_LONG_AMBIGUOUS",
+        "MAX_LONG_RESOLVED",
+        "MAX_LONG_FORMS_PER_DOC",
+        "MAX_LONG_DIGITS",
+        "FLOOR_FORMS_073",
+        "MIN_MARKER_MENTIONS",
+        "BASIS_DATE_RE",
+        "FORBIDDEN_SCANS",
+        "zone_documents()",
+        "name_index",
+        "partial_candidates",
+        "preceding_targets",
+        "spec_is_inside",
+        "target_line_count",
+        "paths_named",
+        "M07",
+        "CLAIMS",
+        "CLAIM_WINDOWS",
+        "LINE_CLAIMS",
+        "COINCIDENCES",
+        "PROSE_FORMS",
+        "BARE_FORMS",
+        "PARTIAL_FORMS",
+        "CONTINUATIONS",
+        "SNAPSHOT_MARKERS",
+        "LINE_REF_SUFFIXES",
+        "LINE_REF_ROOTS",
+        "MAX_INHERIT_GAP_CHARS",
+        "NAMED_OCCURRENCE_THRESHOLD",
+        "ADR-064",
+        "ADR-065",
+        "ADR-066",
+        "ADR-067",
+        "ADR-068",
+        "ADR-069",
+        "ADR-070",
+        "ADR-071",
+        "ADR-072",
+        "docs/acceptance",
+        "docs/runbook",
+        "docs/HANDOFF.md",
+        "tasks/todo.md",
+        "AGENTS.md",
+    ]
+    thin = [marker for marker in markers if text.count(marker) < MIN_MARKER_MENTIONS]
+    assert not thin, (
+        "оформление гейта длинных номеров называет отметку реже, чем "
+        f"{MIN_MARKER_MENTIONS} раза (таблица границ раздела 5 и текст раздела — два места): "
+        f"{thin}"
+    )
+
+    no_number = [
+        f"{name} = {value}"
+        for name, value in FLOOR_FORMS_073
+        if text.count(f"{name} = {value}") == 0
+    ]
+    assert not no_number, (
+        "оформление больше не называет границу её числом: имя границы без числа не отвечает на "
+        f"вопрос, где именно граница осела — {no_number}"
+    )
+
+    section = _floor_section(text)
+    rows = [line for line in section.splitlines() if line.startswith("   |")]
+    in_table = [
+        f"{name} = {value}"
+        for name, value in FLOOR_FORMS_073
+        if any(f"{name} = {value}" in row for row in rows)
+    ]
+    assert len(in_table) == len(FLOOR_FORMS_073), (
+        "числа границ этого слоя больше не стоят в строках таблицы границ (раздел оформления "
+        f"`ADR-073`): в таблице найдено {len(in_table)} из {len(FLOOR_FORMS_073)} — {in_table}"
+    )
+
+    carrier_tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    literals: list[int] = []
+    grammar_bypass: list[str] = []
+    cap_users = {
+        "LINE_NUMBER_SPEC": {"_NUMBER_DIGITS"},
+        "CONTINUATION_RE": {"MAX_LINE_NUMBER_DIGITS"},
+        "LONG_NUMBER_SPEC": {"MAX_LINE_NUMBER_DIGITS"},
+        "LONG_CONT_RE": {"MAX_LINE_NUMBER_DIGITS"},
+        "_NUMBER_DIGITS": {"MAX_LINE_NUMBER_DIGITS"},
+    }
+    for node in ast.walk(carrier_tree):
+        target: ast.expr | None = None
+        value: ast.expr | None = None
+        if isinstance(node, ast.AnnAssign):
+            target, value = node.target, node.value
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+        if not isinstance(target, ast.Name) or value is None:
+            continue
+        if target.id == "FLOOR_FORMS_073":
+            literals.extend(
+                item.value
+                for item in ast.walk(value)
+                if isinstance(item, ast.Constant) and isinstance(item.value, int)
+            )
+        if target.id in cap_users:
+            names = {item.id for item in ast.walk(value) if isinstance(item, ast.Name)}
+            if not names & cap_users[target.id]:
+                grammar_bypass.append(
+                    f"присваивание {target.id} не ссылается на потолок цифр: у него появился "
+                    "второй источник"
+                )
+            for item in ast.walk(value):
+                if (
+                    isinstance(item, ast.Constant)
+                    and isinstance(item.value, str)
+                    and ("{1," in item.value or "{5," in item.value)
+                ):
+                    grammar_bypass.append(
+                        f"в присваивании {target.id} потолок цифр записан литералом"
+                    )
+        if target.id in {"LONG_FULL_RE", "LONG_PARTIAL_RE", "LONG_BARE_RE", "LONG_PROSE_RE"}:
+            names = {item.id for item in ast.walk(value) if isinstance(item, ast.Name)}
+            if "LONG_NUMBER_SPEC" not in names:
+                grammar_bypass.append(
+                    f"присваивание {target.id} не ссылается на LONG_NUMBER_SPEC: появился второй "
+                    "источник потолка цифр"
+                )
+            if target.id == "LONG_PROSE_RE":
+                if "PROSE_WORDS" not in names:
+                    grammar_bypass.append(
+                        "присваивание LONG_PROSE_RE не ссылается на PROSE_WORDS: слова прозы "
+                        "получили второй перечень"
+                    )
+                for item in ast.walk(value):
+                    if (
+                        isinstance(item, ast.Constant)
+                        and isinstance(item.value, str)
+                        and PROSE_WORD_ALTERNATION_RE.search(item.value)
+                    ):
+                        grammar_bypass.append(
+                            "в присваивании LONG_PROSE_RE стоит литерал альтернативы слов: "
+                            "список PROSE_WORDS больше не единственный источник грамматики"
+                        )
+            elif "LINE_REF_SUFFIXES" not in names:
+                grammar_bypass.append(
+                    f"присваивание {target.id} не ссылается на LINE_REF_SUFFIXES: суффиксы "
+                    "длинной грамматики получили второй перечень"
+                )
+        if target.id == "LONG_GRAMMARS":
+            names = {item.id for item in ast.walk(value) if isinstance(item, ast.Name)}
+            if (
+                not {
+                    "LONG_PROSE_RE",
+                    "LONG_BARE_RE",
+                    "LONG_PARTIAL_RE",
+                    "LONG_CONT_RE",
+                    "LONG_FULL_RE",
+                }
+                <= names
+            ):
+                grammar_bypass.append(
+                    "словарь LONG_GRAMMARS больше не собирается из имён пяти грамматик: у класса "
+                    "появился второй источник разбора"
+                )
+    assert not literals, (
+        "числовые формы границ десятого слоя переписаны литералами, а не взяты из констант "
+        f"носителя: {literals}"
+    )
+    assert not grammar_bypass, (
+        "у потолка цифр или у длинных грамматик появился второй источник: "
+        + "; ".join(grammar_bypass)
+    )
+
+    for name, path in (
+        ("`ADR-067`", ADR_067),
+        ("`ADR-068`", ADR_068),
+    ):
+        amended = path.read_text(encoding="utf-8")
+        assert "ADR-073" in amended, (
+            f"поправка к {name} больше не называет срез `ADR-073`: в ней остаётся текст, который "
+            "объявляет номера длиннее четырёх цифр вне гейта и держит запись на усечённом числе"
+        )
+
+    agents = AGENTS_MD_067.read_text(encoding="utf-8")
+    assert "`ADR-073` занят гейтом" in agents, (
+        "реестр слотов ADR в `AGENTS.md` не закрыт записью про `ADR-073`: следующий срез пришёл "
+        "бы на занятый номер"
+    )
+    assert "ADR-073-line-number-cap-and-long-number-registry-gate.md" in agents, (
+        "запись реестра слотов `AGENTS.md` перестала называть файл оформления десятого слоя: "
+        "по записи читатель узнаёт, кем занят номер"
+    )
+
+    own = ADR_073.read_text(encoding="utf-8")
+    found = [
+        f"{cls}:{match.group(0)}"
+        for cls, grammar in list(NORMAL_GRAMMARS.items()) + list(LONG_GRAMMARS.items())
+        for match in grammar.finditer(own)
+    ]
+    assert not found, (
+        "собственное оформление гейта содержит формы грамматик зоны (тот же урок, что у `ADR-068`, "
+        f"`ADR-071` и `ADR-072`): формы называются словами, а не цитатами — {found[:6]}"
     )
