@@ -35,10 +35,9 @@
 разрешаются) и `tasks/todo.md` (2 ссылки) — та же граница, что у гейта путей; голые имена файлов
 с номерами (7: 5 в протоколах приёмки и 2 в оформлениях `docs/adr/`; из них 2 неоднозначны: `invitations.py` живёт и в
 `apps/web/routes/`, и в `packages/identity/`); ссылки-продолжения без пути — их читает четвёртый слой;
-прозаическая форма «строки 187-195» (6 настоящих ссылок из 18 срабатываний: остальные —
-счётчики строк базы, временá и строки таблиц); и сверка
-содержимого строки для снимков — под неё нужен закрытый реестр притязаний, он измерен и этим
-срезом не заведён.
+сверка содержимого строки для снимков — под неё нужен закрытый реестр притязаний; перечень
+названных границ перечислен в п. 6 оформлений `ADR-065`…`ADR-069`, а не в этом докстринге:
+прозаическая форма и голые имена закрыты пятым слоем (`ADR-068`, поправка 3 к `ADR-065`).
 
 Третьим слоем этот же носитель держит закрытый реестр **притязаний** (`ADR-066`): ссылка на номер
 строки, абзац которой называет сущность файла-мишени, утверждает не только «файл есть, номер внутри
@@ -63,6 +62,16 @@
 объявленным неиспользуемым в `SUFFIX_UNUSED` с датированным основанием и файлом-свидетелем
 этого разряда с диска; доли ссылок по суффиксам держат нижние границы, поэтому снятие суффикса
 не прячется под общим числом ссылок зоны.
+
+Пятым слоем тот же носитель читает прозаическую форму номера строки и голые имена файлов
+(`ADR-068`): класс прозы решает морфология и соседние знаки, а путь к голому имени даёт дерево.
+Шестым слоем — **путь без корневого каталога** (`ADR-069`): фрагмент каталога и файла с номером,
+который не читала ни одна прежняя грамматика носителя (замер остатка — 6 форм в одном протоколе
+приёмки). Форма обязана быть записана реестром `PARTIAL_FORMS`, а файл-мишень в запись пишет
+дерево: хвост фрагмента накрывает единственный путь через тот же индекс имён `name_index`, и
+второго обхода каталога носитель не заводит. Корневой перечень `LINE_REF_ROOTS` стал грамматикой
+трёх классов и держится нижней границей: снять из него компонент — значит молча перевести ссылки
+из одного класса в другой.
 """
 
 from __future__ import annotations
@@ -117,8 +126,27 @@ LINE_NUMBER_SPEC: Final = (
     r"(?:\s*[-\u2013\u2014]\s*[0-9]{1,4})*)*"
 )
 
+#: Закрытый перечень корневых компонентов пути репозитория (`ADR-069` п. 2.1). До шестого слоя
+#: этот перечень был только началом грамматики полной ссылки; теперь из него собираются три
+#: грамматики одного носителя: начало полной ссылки (`LINE_REF_PATTERN`), отрицательный осмотр
+#: частичного пути (`PARTIAL_RE`) и область индекса имён (`BARE_SEARCH_ROOTS` — тот же список, а
+#: не копия). Снять корень из перечня — это не «сужение грамматики», а перевод ссылок в другой
+#: класс: замер снятого `apps` даёт 19 полных ссылок вместо 42 и 29 частичных путей вместо 6
+#: (`ADR-069` п. 2.1). Второго источника альтернативы не держит AST-проба: литерал с
+#: вертикальной чертой в присваивании грамматики красит голову.
+LINE_REF_ROOTS: Final[tuple[str, ...]] = (
+    ".github",
+    "apps",
+    "deploy",
+    "docs",
+    "migrations",
+    "packages",
+    "scripts",
+    "tests",
+)
+
 LINE_REF_PATTERN: Final = (
-    r"(?<![\w./-])(?:apps|packages|scripts|tests|deploy|migrations|docs|\.github)"
+    r"(?<![\w./-])(?:" + "|".join(re.escape(root) for root in LINE_REF_ROOTS) + r")"
     r"/[A-Za-z0-9_./\-]*\.(?:" + "|".join(LINE_REF_SUFFIXES) + r"):" + LINE_NUMBER_SPEC
 )
 LINE_REF_RE: Final = re.compile(LINE_REF_PATTERN)
@@ -2242,16 +2270,11 @@ PROSE_CITATION_TAIL_RE: Final = re.compile(r"\s*»")
 #: вызовом `гейт_путей.zone_documents()`, а индекс отвечает на вопрос «в каких файлах лежит это
 #: имя», который грамматика зоны по построению задать не может — ровно тот дефект, который этот
 #: слой и закрывает.
-BARE_SEARCH_ROOTS: Final[tuple[str, ...]] = (
-    ".github",
-    "apps",
-    "deploy",
-    "docs",
-    "migrations",
-    "packages",
-    "scripts",
-    "tests",
-)
+#: Область индекса имён — **тот же** закрытый перечень корней, что и у грамматики полной
+#: ссылки (`LINE_REF_ROOTS`), а не его копия: два списка разошлись бы на первом же новом
+#: каталоге, и разрешение имени смотрело бы в другую часть дерева, чем разрешение пути
+#: (`ADR-069` п. 2.1, приём одной константы на обе грамматики — `LINE_NUMBER_SPEC`).
+BARE_SEARCH_ROOTS: Final[tuple[str, ...]] = LINE_REF_ROOTS
 BARE_SEARCH_PRUNE: Final[tuple[str, ...]] = (
     ".git",
     ".mypy_cache",
@@ -3541,5 +3564,632 @@ def test_оформление_ADR_068_называет_классы_вердик
     )
     assert "ADR-068-prose-line-number-and-bare-file-name-gate.md" in agents, (
         "запись реестра слотов `AGENTS.md` перестала называть файл оформления пятого "
+        "слоя: по записи читатель узнаёт, кем занят номер"
+    )
+
+
+# ==================================================================================================
+# Шестой слой: путь без корневого каталога (`ADR-069`)
+# ==================================================================================================
+
+ADR_069: Final = ROOT / "docs" / "adr" / "ADR-069-partial-path-without-root-catalog-gate.md"
+
+#: Фрагмент пути без корневого каталога (`ADR-069` п. 2.1): **один** каталог и файл с известным
+#: суффиксом, а после имени — двоеточие и номер. Начальное условие и отрицательный осмотр
+#: корневого перечня разграничивают классы: полная ссылка начинается с корня из
+#: `LINE_REF_ROOTS`, голое имя не содержит `/`, и обе эти грамматики читают тот же перечень
+#: суффиксов и ту же границу номера.
+#:
+#: Проверку «не стоять внутри полной ссылки» (приём `bare_overlaps` у пятого слоя) этот слой не
+#: заводил: замер головы — 0 находок внутри полных ссылок, потому что начальное условие уже не
+#: даёт разбору начаться после `/`. Цена названа замером, а не молчанием: без начального условия
+#: грамматика дала бы 46 находок, из них 40 стояли бы внутри полных ссылок (`ADR-069` п. 2.2).
+PARTIAL_RE: Final = re.compile(
+    r"(?<![\w./-])(?!(?:"
+    + "|".join(re.escape(root) for root in LINE_REF_ROOTS)
+    + r")/)(?P<path>(?:[A-Za-z0-9_\-]+/)+[A-Za-z0-9_\-]+\.(?:"
+    + "|".join(LINE_REF_SUFFIXES)
+    + r")):(?P<spec>"
+    + LINE_NUMBER_SPEC
+    + r")"
+)
+
+#: Вердикты частичного пути (`ADR-069` п. 3.2). Три слова унаследованы от слоя голых имён одним
+#: числом и одним словом: `один_файл`, `неоднозначно`, `вне_диапазона` значат здесь ровно то же
+#: свойство дерева. `имени_нет` в этом перечне нет намеренно: у частичного пути отсутствие
+#: разрешения — не «файла с таким именем нет», а «пути, оканчивающегося этим фрагментом, в дереве
+#: нет», и это `пути_нет` того же семейства вердиктов, что у слоёв `ADR-065`…`ADR-068`.
+PARTIAL_VERDICTS: Final[tuple[str, ...]] = (
+    BARE_ONE_FILE,
+    BARE_AMBIGUOUS,
+    OUT_OF_RANGE,
+    NO_PATH,
+)
+
+#: Границы шестого слоя (`ADR-069` п. 5) — по замеру головы среза: 6 форм в одном документе,
+#: 3 разных фрагмента, все шесть разрешаются одним файлом. Четыре вердикта — три из них сегодня
+#: без экземпляров: `неоднозначно` — свойство дерева (общего хвоста из двух и более компонентов у
+#: двух файлов в репозитории нет: замер 0), `вне_диапазона` и `пути_нет` — свойство текста
+#: датированного протокола, и их достижимость держится матрицей и вызовами разбора.
+#:
+#: `MIN_LINE_REF_ROOTS` стоит здесь, а не в первом слое, потому что шестой слой сделал корневой
+#: перечень грамматикой: до него перечень был только началом полной ссылки, а теперь из него
+#: собираются ещё отрицательный осмотр частичного пути и область индекса имён. Замер снятого
+#: корня: `apps` — частичных 29 вместо 6 и полных ссылок 19 вместо 42, `packages` — 15,
+#: `tests` — 10, `scripts` — 9, `deploy` — 7, `docs` — 6 (ссылки с номером на каталог документации в зоне не встречаются).
+MIN_PARTIAL_FORMS: Final = 6
+MIN_PARTIAL_DOCS: Final = 1
+MIN_PARTIAL_FRAGMENTS: Final = 3
+MIN_PARTIAL_RESOLVED: Final = 6
+MIN_LINE_REF_ROOTS: Final = 8
+MAX_PARTIAL_AMBIGUOUS: Final = 1
+
+#: Числовые формы границ шестого слоя — по тому же приёму, что `FLOOR_FORMS` (`ADR-066`),
+#: `FLOOR_FORMS_067` и `FLOOR_FORMS_068`: литералы в кортеже запрещены AST-пробой, а число
+#: обязано стоять в строке таблицы границ раздела 5 оформления.
+FLOOR_FORMS_069: Final[tuple[tuple[str, int], ...]] = (
+    ("MIN_PARTIAL_FORMS", MIN_PARTIAL_FORMS),
+    ("MIN_PARTIAL_DOCS", MIN_PARTIAL_DOCS),
+    ("MIN_PARTIAL_FRAGMENTS", MIN_PARTIAL_FRAGMENTS),
+    ("MIN_PARTIAL_RESOLVED", MIN_PARTIAL_RESOLVED),
+    ("MIN_LINE_REF_ROOTS", MIN_LINE_REF_ROOTS),
+    ("MAX_PARTIAL_AMBIGUOUS", MAX_PARTIAL_AMBIGUOUS),
+)
+
+
+class PartialForm(NamedTuple):
+    """Одна запись закрытого реестра частичных путей (`ADR-069` п. 4)."""
+
+    #: Имя документа зоны, в котором стоит форма.
+    doc: str
+    #: Начертание формы целиком: фрагмент пути, двоеточие и номер.
+    raw: str
+    #: Который по счёту в документе частичный путь с номером — тот же порядок сверху вниз, что у
+    #: ключей `PROSE_FORMS` и `BARE_FORMS`: протокол зовёт один и тот же фрагмент несколько раз.
+    ordinal: int
+    #: Путь, который дало дерево, когда хвост фрагмента однозначен. Пусто во всех остальных
+    #: вердиктах: записать путь в неоднозначном случае — домысел автора, а не разрешение.
+    source: str
+    #: Вердикт — его пересчитывает дерево, а не автор записи.
+    verdict: str
+    #: Чем названо то, что форма не разрешается файлом: обязательно с датой для всех вердиктов,
+    #: кроме `один_файл`.
+    basis: str
+
+
+class FoundPartial(NamedTuple):
+    """Найденный частичный путь: документ, строка, фрагмент и вердикт дерева."""
+
+    doc: str
+    doc_line: int
+    raw: str
+    ordinal: int
+    fragment: str
+    spec: str
+    verdict: str
+    source: str
+
+
+def partial_candidates(fragment: str) -> tuple[str, ...]:
+    """Файлы репозитория, путь которых оканчивается этим фрагментом.
+
+    Индекс — тот же `name_index` пятого слоя: второго обхода каталога носитель не заводит
+    (`FORBIDDEN_SCANS` не ослаблен). Отличие от разрешения голого имени в том, что фильтр читает
+    не только имя файла, но и хвост пути: `sessions.py` носят три файла, а хвост
+    `security/sessions.py` накрывает ровно один.
+    """
+    name = fragment.rsplit("/", 1)[-1]
+    return tuple(
+        path for path in paths_named(name) if path == fragment or path.endswith("/" + fragment)
+    )
+
+
+def partial_verdict(fragment: str, spec: str) -> tuple[str, str]:
+    """Вердикт дерева для частичного пути: один файл / неоднозначно / вне диапазона / пути нет.
+
+    Порядок проверок — часть правила, как у `bare_verdict`: сначала «хвоста нет нигде», затем
+    «номер не покрывается ни одним кандидатом», и только потом «покрывают два». Перестановка
+    второй и третьей ветвей означала бы, что номер, неверный для **обоих** файлов, выбирает один
+    из них наугад.
+    """
+    tails = partial_candidates(fragment)
+    if not tails:
+        return NO_PATH, ""
+    spans = _spans(spec)
+    inside = [path for path in tails if spec_is_inside(spans, target_line_count(path))]
+    if not inside:
+        return OUT_OF_RANGE, ""
+    if len(inside) > 1:
+        return BARE_AMBIGUOUS, ""
+    return BARE_ONE_FILE, inside[0]
+
+
+def scan_partial() -> list[FoundPartial]:
+    """Все частичные пути зоны: документ сверху вниз, порядок внутри документа — сверху вниз."""
+    found: list[FoundPartial] = []
+    for doc in гейт_путей.zone_documents():
+        text = doc.read_text(encoding="utf-8")
+        offset = 0
+        ordinal = 0
+        for paragraph in гейт_путей.PARAGRAPH_SPLIT_RE.split(text):
+            start = text.index(paragraph, offset) if paragraph else offset
+            offset = start + len(paragraph)
+            for match in PARTIAL_RE.finditer(paragraph):
+                ordinal += 1
+                verdict, source = partial_verdict(match.group("path"), match.group("spec"))
+                found.append(
+                    FoundPartial(
+                        doc=doc.name,
+                        doc_line=text.count("\n", 0, start + match.start()) + 1,
+                        raw=match.group(0),
+                        ordinal=ordinal,
+                        fragment=match.group("path"),
+                        spec=match.group("spec"),
+                        verdict=verdict,
+                        source=source,
+                    )
+                )
+    return found
+
+
+#: Закрытый реестр частичных путей зоны (`ADR-069` п. 4). Все шесть форм — в одном протоколе
+#: приёмки, и все шесть разрешаются деревом: путь в запись пишется именно тот, что даёт хвост
+#: фрагмента. Основание у `один_файл` пустое намеренно.
+PARTIAL_FORMS: Final[tuple[PartialForm, ...]] = (
+    PartialForm(
+        doc="prod-accept-t106-auth-half.md",
+        raw="security/sessions.py:355",
+        ordinal=1,
+        source="apps/web/security/sessions.py",
+        verdict=BARE_ONE_FILE,
+        basis="",
+    ),
+    PartialForm(
+        doc="prod-accept-t106-auth-half.md",
+        raw="security/sessions.py:344",
+        ordinal=2,
+        source="apps/web/security/sessions.py",
+        verdict=BARE_ONE_FILE,
+        basis="",
+    ),
+    PartialForm(
+        doc="prod-accept-t106-auth-half.md",
+        raw="routes/sessions.py:326–329",
+        ordinal=3,
+        source="apps/web/routes/sessions.py",
+        verdict=BARE_ONE_FILE,
+        basis="",
+    ),
+    PartialForm(
+        doc="prod-accept-t106-auth-half.md",
+        raw="routes/sessions.py:264",
+        ordinal=4,
+        source="apps/web/routes/sessions.py",
+        verdict=BARE_ONE_FILE,
+        basis="",
+    ),
+    PartialForm(
+        doc="prod-accept-t106-auth-half.md",
+        raw="routes/sessions.py:107",
+        ordinal=5,
+        source="apps/web/routes/sessions.py",
+        verdict=BARE_ONE_FILE,
+        basis="",
+    ),
+    PartialForm(
+        doc="prod-accept-t106-auth-half.md",
+        raw="routes/login.py:235, 256",
+        ordinal=6,
+        source="apps/web/routes/login.py",
+        verdict=BARE_ONE_FILE,
+        basis="",
+    ),
+)
+
+
+def test_путь_без_корневого_каталога_назван_реестром_а_путь_к_нему_даёт_дерево() -> None:
+    """Ни формы без записи, ни записи без формы; путь и вердикт даёт хвост пути в дереве.
+
+    `ADR-065` п. 6.4 и `ADR-068` п. 6.4 называли эти формы числом и словами: «6 находок в одном
+    протоколе, ни одна не читается ни одной грамматикой носителя». Число было открытым: ни
+    появления новой формы, ни пропадания существующей CI не красил. Теперь форма обязана быть
+    записана, а файл-мишень в запись пишет дерево — не автор.
+    """
+    # Достижимость вердиктов: три из четырёх сегодня без экземпляров в зоне, и держатся вызовами
+    # разбора (тот же приём, что четыре вердикта `ADR-067` и `имени_нет` пятого слоя).
+    assert partial_verdict("routes/sessions.py", "107") == (
+        BARE_ONE_FILE,
+        "apps/web/routes/sessions.py",
+    )
+    assert partial_verdict("netakogo/netakogo-file.py", "7") == (NO_PATH, "")
+    # Хвост пути — не то же самое, что имя: три файла носят `sessions.py`, а хвост накрывает один.
+    assert len(paths_named("sessions.py")) >= 3, (
+        "имя `sessions.py` больше не носят три файла: разрешение частичного пути держит "
+        "различие «имя» и «хвост пути» фактом дерева, а не словами оформления"
+    )
+    assert len(partial_candidates("security/sessions.py")) == 1, (
+        "хвост `security/sessions.py` накрывает не один файл: разрешение перестало различать "
+        "каталоги, и запись `один_файл` держится фактом дерева"
+    )
+    # Порядок ветвей — часть правила: номер, неверный для всех кандидатов, обязан быть назван
+    # `вне_диапазона`, а не `неоднозначно`.
+    assert partial_verdict("routes/sessions.py", "99999")[0] == OUT_OF_RANGE, (
+        "номер вне диапазона у всех кандидатов назван не `вне_диапазона`: перестановка ветвей "
+        "разбора означала бы выбор файла наугад"
+    )
+
+    forms = scan_partial()
+    by_key = {(item.doc, item.raw, item.ordinal): item for item in forms}
+    problems: list[str] = []
+    seen_keys: set[tuple[str, str, int]] = set()
+    for entry in PARTIAL_FORMS:
+        if entry.verdict not in PARTIAL_VERDICTS:
+            problems.append(
+                f"{entry.doc} {entry.raw}: вердикт {entry.verdict!r} вне закрытого перечня "
+                f"{list(PARTIAL_VERDICTS)}"
+            )
+        key = (entry.doc, entry.raw, entry.ordinal)
+        if key in seen_keys:
+            problems.append(f"дубль записи реестра частичных путей: {entry.doc} {entry.raw}")
+        seen_keys.add(key)
+        item = by_key.get(key)
+        if item is None:
+            problems.append(
+                f"запись реестра не находит форму в зоне: {entry.doc} {entry.raw} "
+                f"№{entry.ordinal}: документ перестал её звать, а реестр датированный протокол "
+                "не подстраивает — запись снимается осознанно"
+            )
+            continue
+        if item.verdict != entry.verdict:
+            problems.append(
+                f"{entry.doc}:{item.doc_line} {entry.raw}: дерево даёт {item.verdict!r}, реестр "
+                f"заявляет {entry.verdict!r} (кандидаты {list(partial_candidates(item.fragment))})"
+            )
+        if entry.source != item.source:
+            problems.append(
+                f"{entry.doc}:{item.doc_line} {entry.raw}: реестр называет путь "
+                f"{entry.source!r}, дерево даёт {item.source!r}: новый файл с тем же хвостом не "
+                "имеет права молча перенести разрешение на себя"
+            )
+        if entry.verdict == BARE_ONE_FILE:
+            if entry.basis:
+                problems.append(
+                    f"{entry.doc} {entry.raw}: у разрешённого пути основание не нужно, а оно "
+                    "заполнено"
+                )
+            if not (ROOT / entry.source).is_file():
+                problems.append(
+                    f"{entry.doc} {entry.raw}: записанный путь {entry.source!r} не лежит на диске"
+                )
+            if entry.source.split("/")[-2:] != item.fragment.split("/"):
+                problems.append(
+                    f"{entry.doc} {entry.raw}: записанный путь {entry.source!r} не оканчивается "
+                    f"фрагментом {item.fragment!r}, который даёт разбор: разрешение читает хвост "
+                    "пути, а не начало"
+                )
+        elif not entry.basis or not BASIS_DATE_RE.search(entry.basis):
+            problems.append(
+                f"{entry.doc} {entry.raw}: вердикт {entry.verdict!r} обязан быть объяснён "
+                "основанием с датой наблюдения"
+            )
+    missing = sorted(set(by_key) - seen_keys)
+    if missing:
+        problems.append(
+            "частичные пути зоны без записей: "
+            + "; ".join(f"{doc} {raw} №{ordinal}" for doc, raw, ordinal in missing)
+            + " (новая форма требует записи с вердиктом дерева, а не молчания)"
+        )
+    assert not problems, "реестр частичных путей разошёлся с деревом: " + "; ".join(problems)
+
+
+def test_частичный_путь_не_дублирует_полную_ссылку_а_корни_грамматики_замкнуты() -> None:
+    """Корневой перечень один на три грамматики, и ни один класс не читает чужие формы.
+
+    До этого среза перечень корней был только началом полной ссылки. Теперь из него собираются
+    и начало полной ссылки, и отрицательный осмотр частичного пути, и область индекса имён:
+    снятый корень не «сужает грамматику», а переводит ссылки в другой класс — и это красит голову
+    два раза, по полу ссылок первого слоя и по полу корней.
+    """
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    bypass: list[str] = []
+    for node in ast.walk(tree):
+        target: ast.expr | None = None
+        value: ast.expr | None = None
+        if isinstance(node, ast.AnnAssign):
+            target, value = node.target, node.value
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+        if not isinstance(target, ast.Name) or value is None:
+            continue
+        if target.id not in {"LINE_REF_PATTERN", "PARTIAL_RE"}:
+            continue
+        names = {item.id for item in ast.walk(value) if isinstance(item, ast.Name)}
+        for required in ("LINE_REF_ROOTS", "LINE_REF_SUFFIXES"):
+            if required not in names:
+                bypass.append(
+                    f"присваивание {target.id} не ссылается на {required}: список обязан быть "
+                    "единственным источником перечня"
+                )
+        if target.id == "PARTIAL_RE" and "LINE_NUMBER_SPEC" not in names:
+            bypass.append("присваивание PARTIAL_RE не ссылается на LINE_NUMBER_SPEC")
+        constants = [
+            item.value
+            for item in ast.walk(value)
+            if isinstance(item, ast.Constant) and isinstance(item.value, str)
+        ]
+        joint = [item for item in constants if "|" in item and len(item) > 1]
+        members = [
+            item for item in constants if item in LINE_REF_ROOTS or item in LINE_REF_SUFFIXES
+        ]
+        if joint or members:
+            bypass.append(
+                f"в присваивании {target.id} перечень записан литералами: альтернатива {joint} "
+                f"или элементы списков {members} — перечни корней и суффиксов обязаны быть "
+                "единственным источником альтернативы (склеивающий «|» join'а не является "
+                "альтернативой)"
+            )
+        if target.id == "PARTIAL_RE":
+            head = "".join(constants)
+            if "(?<!" not in head:
+                bypass.append(
+                    "у PARTIAL_RE снято начальное условие: без него одна и та же полная ссылка "
+                    "даёт вторую находку (замер: 46 находок, из них 40 внутри полных ссылок)"
+                )
+            if "(?!" not in head:
+                bypass.append(
+                    "у PARTIAL_RE снят отрицательный осмотр корня: ссылки с корневым компонентом "
+                    "перестают быть отличимы от частичных путей (замер снятого корня — в п. 2.1 оформления)"
+                )
+    assert not bypass, "замкнутость перечней грамматики обходится дублированием: " + "; ".join(
+        bypass
+    )
+
+    # Перечень корней закрыт, не пуст и держит своё число; область индекса имён — тот же перечень,
+    # а не копия (копия разошлась бы на первом же новом каталоге).
+    assert len(LINE_REF_ROOTS) >= MIN_LINE_REF_ROOTS, (
+        f"корневых компонентов {len(LINE_REF_ROOTS)}, ожидалось не меньше {MIN_LINE_REF_ROOTS}: "
+        "снять корень — это не «сужение грамматики», а перевод ссылок в класс частичного пути "
+        "(замер: снятый `apps` даёт 29 частичных вместо 6 и 19 полных вместо 42)"
+    )
+    assert len(set(LINE_REF_ROOTS)) == len(LINE_REF_ROOTS), "в перечне корней дубль компонента"
+    assert BARE_SEARCH_ROOTS == LINE_REF_ROOTS, (
+        "область индекса имён разошлась с перечнем корней грамматики: второй перечень обязан "
+        "быть тем же закрытым списком, иначе разрешение имени и разрешение пути смотрят в "
+        "разные части дерева"
+    )
+    for rel in LINE_REF_ROOTS:
+        assert (ROOT / rel).is_dir(), f"перечень корней называет несуществующий каталог {rel!r}"
+    assert (
+        sum(1 for _ in LINE_REF_RE.finditer(section_text())) >= MIN_LIVE_ROWS
+    ), "живой класс ссылок осел ниже пола первого слоя"
+
+    # Классы не читают чужие формы: ни одна находка этого слоя не стоит внутри полной ссылки,
+    # ни одна полная ссылка не читается частичной грамматикой.
+    full_total = 0
+    inside_full = 0
+    problems: list[str] = []
+    for doc in гейт_путей.zone_documents():
+        text = doc.read_text(encoding="utf-8")
+        full_total += len(LINE_REF_RE.findall(text))
+        spans = tuple(match.span() for match in LINE_REF_RE.finditer(text))
+        for match in PARTIAL_RE.finditer(text):
+            if any(begin <= match.start() < stop for begin, stop in spans):
+                inside_full += 1
+                problems.append(
+                    f"{doc.name}: находка {match.group(0)!r} стоит внутри полной ссылки — "
+                    "классы ссылок перестали разграничиваться начальным условием"
+                )
+    assert full_total >= MIN_LINE_REFS, (
+        f"полных ссылок в зоне {full_total}, ожидалось не меньше {MIN_LINE_REFS}: перечень корней "
+        "осел, и ссылки переехали в класс частичного пути молча"
+    )
+    assert inside_full == 0, "; ".join(problems)
+
+    # Живой класс остаётся ровно одним: частичных путей в разделе инвентаризации подавлений нет.
+    in_live = PARTIAL_RE.findall(section_text())
+    assert not in_live, (
+        f"в разделе инвентаризации подавлений найдены частичные пути {in_live}: живой класс "
+        "сверяется построчно `ADR-065`, второй живой слой тех же адресов — решение заказчика"
+    )
+
+
+def test_числа_частичных_путей_не_оседают() -> None:
+    """Числа шестого слоя зафиксированы полами и потолком: пустой реестр не делает слой зелёным."""
+    forms = scan_partial()
+    assert len(forms) >= MIN_PARTIAL_FORMS, (
+        f"частичных путей найдено {len(forms)}, ожидалось не меньше {MIN_PARTIAL_FORMS}: "
+        "грамматика сломалась или документ выпал из зоны — при пустом наборе сверка реестра "
+        "с зоной зелёная сама по себе"
+    )
+    docs = {item.doc for item in forms}
+    assert len(docs) >= MIN_PARTIAL_DOCS, (
+        f"документов с частичными путями {len(docs)}, ожидалось не меньше {MIN_PARTIAL_DOCS}: "
+        "шестой слой держится одним протоколом приёмки, и это названная граница п. 6 оформления, "
+        "а не недосмотр"
+    )
+    fragments = {item.fragment for item in forms}
+    assert len(fragments) >= MIN_PARTIAL_FRAGMENTS, (
+        f"разных фрагментов {len(fragments)} ({sorted(fragments)}), ожидалось не меньше "
+        f"{MIN_PARTIAL_FRAGMENTS}: разрешение перестало различать каталоги"
+    )
+    counts = Counter(item.verdict for item in forms)
+    assert counts[BARE_ONE_FILE] >= MIN_PARTIAL_RESOLVED, (
+        f"разрешённых одним файлом {counts[BARE_ONE_FILE]}, ожидалось не меньше "
+        f"{MIN_PARTIAL_RESOLVED}: индекс имён с фильтром по хвосту перестал находить файлы"
+    )
+    assert counts[BARE_AMBIGUOUS] <= MAX_PARTIAL_AMBIGUOUS, (
+        f"неоднозначных фрагментов {counts[BARE_AMBIGUOUS]}, а потолок {MAX_PARTIAL_AMBIGUOUS}: "
+        "в дереве появился второй файл с тем же хвостом пути — рост обязан быть назван замером, "
+        "а не молчаливым `неоднозначно`"
+    )
+    # Общая база двух классов: индекс имён остаётся общим, и число его корней — то же, что у
+    # грамматики.
+    assert len(name_index()) > 0, "индекс имён пуст: разрешение обоих классов молча отключилось"
+
+
+def test_классы_ссылок_не_читают_формы_друг_друга_а_разрешение_не_выбирает_файл_наугад() -> None:
+    """Частичный путь — отдельный класс: чужих форм он не читает, и его не читают чужие.
+
+    У носителя шесть грамматик одного семейства (полная ссылка, продолжение, прозаическая форма,
+    голое имя, частичный путь и — вне носителя — путь к файлу у гейта `ADR-064`). Если классы
+    начинают перекрываться, одно и то же начертание получает два вердикта, а сумма чисел
+    перестаёт отвечать на вопрос «сколько ссылок в зоне».
+    """
+    # Частичный путь не читает чужие начертания: голое имя, полную ссылку, адрес с портом и
+    # сообщение базы.
+    assert PARTIAL_RE.search("в тексте `csrf.py:191` — голое имя пятого слоя") is None, (
+        "частичная грамматика прочла голое имя без каталога: классы имён и путей слились, и "
+        "разрешение одного и того же начертания дадут два слоя"
+    )
+    assert PARTIAL_RE.search("`apps/web/routes/sessions.py:107`") is None, (
+        "частичная грамматика прочла полную ссылку: отрицательный осмотр корневого перечня снят, "
+        "и одна ссылка получит два вердикта"
+    )
+    assert PARTIAL_RE.search("psql:<stdin>:106: ERROR") is None, (
+        "частичная грамматика прочла сообщение базы: прежний замер `ADR-065` п. 6.1 считал такой "
+        "шум ссылкой на строку"
+    )
+    # Чужие грамматики не читают частичный путь: начертание фрагмента с номером не читается ни
+    # полной ссылкой, ни голой формой, ни продолжением, ни прозой.
+    sample = "охрана маршрута отдаёт исход (`security/sessions.py:355`), а не навигацию"
+    assert LINE_REF_RE.search(sample) is None, (
+        "полная ссылка прочла частичный путь: классы перестали разграничиваться начальным "
+        "условием и корневым перечнем"
+    )
+    assert BARE_RE.search(sample) is None, (
+        "голая форма прочла частичный путь: `BARE_RE` обязана отбрасывать имя, перед которым "
+        "стоит `/`"
+    )
+    assert CONTINUATION_RE.search(sample) is None, (
+        "продолжение прочло частичный путь: у продолжения начертание — только «двоеточие и "
+        "цифры» в обратных кавычках"
+    )
+    # Неразрешённый вердикт не записывает путь: «не нашли» отличается от «выбрали наугад».
+    for fragment, spec in (("netakogo/netakogo-file.py", "7"), ("routes/sessions.py", "99999")):
+        verdict, source = partial_verdict(fragment, spec)
+        assert source == "", (
+            f"вердикт {verdict!r} у {fragment!r} записал путь {source!r}: разрешение обязано "
+            "молчать о файле там, где дерево не дало единственного кандидата"
+        )
+    # Фрагмент глубже одного каталога разрешается тем же правилом хвоста: разрешение не зависит
+    # от числа каталогов и не выбирает файл по началу пути.
+    deep = partial_verdict("web/routes/sessions.py", "107")
+    assert deep == (BARE_ONE_FILE, "apps/web/routes/sessions.py"), (
+        f"фрагмент с двумя каталогами разрешился как {deep!r}: правило хвоста пути перестало "
+        "работать на другой глубине (замер головы: все формы зоны — глубина один каталог)"
+    )
+
+
+def test_оформление_ADR_069_называет_реестр_вердикты_границы_и_поправки() -> None:
+    """Гейт шестого слоя без оформления не принимается, а снятый остаток обязан быть назван."""
+    assert ADR_069.exists(), f"оформление гейта частичных путей не найдено: {ADR_069}"
+    text = ADR_069.read_text(encoding="utf-8")
+    markers = [
+        "PARTIAL_RE",
+        "PARTIAL_FORMS",
+        "PartialForm",
+        "PARTIAL_VERDICTS",
+        "LINE_REF_ROOTS",
+        "BARE_SEARCH_ROOTS",
+        "name_index",
+        "paths_named",
+        "partial_candidates",
+        "partial_verdict",
+        "scan_partial",
+        "LINE_REF_SUFFIXES",
+        "LINE_NUMBER_SPEC",
+        "FLOOR_FORMS_069",
+        "MIN_PARTIAL_FORMS",
+        "MIN_PARTIAL_DOCS",
+        "MIN_PARTIAL_FRAGMENTS",
+        "MIN_PARTIAL_RESOLVED",
+        "MIN_LINE_REF_ROOTS",
+        "MAX_PARTIAL_AMBIGUOUS",
+        "MIN_MARKER_MENTIONS",
+        "один_файл",
+        "неоднозначно",
+        "вне_диапазона",
+        "пути_нет",
+        "zone_documents()",
+        "ADR-064",
+        "ADR-065",
+        "ADR-066",
+        "ADR-067",
+        "ADR-068",
+        "docs/acceptance",
+        "docs/runbook",
+        "docs/HANDOFF.md",
+        "tasks/todo.md",
+        "AGENTS.md",
+        "prod-accept-t106-auth-half.md",
+        "apps/web/routes/sessions.py",
+        "apps/web/security/sessions.py",
+        "apps/web/routes/login.py",
+        "bare_verdict",
+        "PROSE_FORMS",
+        "BARE_FORMS",
+    ]
+    thin = [marker for marker in markers if text.count(marker) < MIN_MARKER_MENTIONS]
+    assert not thin, (
+        "оформление гейта частичных путей называет отметку реже, чем "
+        f"{MIN_MARKER_MENTIONS} раза (таблица границ раздела 5 и перечень отметок — два места): "
+        f"{thin}"
+    )
+
+    no_number = [
+        f"{name} = {value}"
+        for name, value in FLOOR_FORMS_069
+        if text.count(f"{name} = {value}") == 0
+    ]
+    assert not no_number, (
+        "оформление больше не называет границу её числом (таблица раздела 5): имя границы без "
+        f"числа не отвечает на вопрос, где именно граница осела — {no_number}"
+    )
+
+    section = _floor_section(text)
+    rows = [line for line in section.splitlines() if line.startswith("   |")]
+    in_table = [
+        f"{name} = {value}"
+        for name, value in FLOOR_FORMS_069
+        if any(f"{name} = {value}" in row for row in rows)
+    ]
+    assert len(in_table) == len(FLOOR_FORMS_069), (
+        "числа границ этого слоя больше не стоят в строках таблицы границ (раздел 5 оформления "
+        f"`ADR-069`): в таблице найдено {len(in_table)} из {len(FLOOR_FORMS_069)} — {in_table}"
+    )
+
+    carrier_tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    literals: list[int] = []
+    for node in ast.walk(carrier_tree):
+        if not isinstance(node, ast.AnnAssign) or node.value is None:
+            continue
+        if isinstance(node.target, ast.Name) and node.target.id == "FLOOR_FORMS_069":
+            literals.extend(
+                item.value
+                for item in ast.walk(node.value)
+                if isinstance(item, ast.Constant) and isinstance(item.value, int)
+            )
+    assert not literals, (
+        "числовые формы границ шестого слоя переписаны литералами, а не взяты из констант "
+        f"носителя: {literals}"
+    )
+
+    for name, path in (
+        ("`ADR-068`", ADR_068),
+        ("`ADR-065`", ADR_065),
+    ):
+        amended = path.read_text(encoding="utf-8")
+        assert "ADR-069" in amended, (
+            f"поправка к {name} больше не называет срез `ADR-069`: без неё остаётся текст, "
+            "который объявляет путь без корневого каталога «вне грамматики носителя»"
+        )
+
+    agents = AGENTS_MD_067.read_text(encoding="utf-8")
+    assert "`ADR-069` занят гейтом" in agents, (
+        "реестр слотов ADR в `AGENTS.md` не закрыт записью про `ADR-069`: следующий срез "
+        "пришлёт на занятый номер"
+    )
+    assert "ADR-069-partial-path-without-root-catalog-gate.md" in agents, (
+        "запись реестра слотов `AGENTS.md` перестала называть файл оформления шестого "
         "слоя: по записи читатель узнаёт, кем занят номер"
     )
