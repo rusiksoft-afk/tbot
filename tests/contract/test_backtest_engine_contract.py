@@ -161,6 +161,14 @@ ADR_062: Final = (
 ADR_063: Final = (
     ROOT / "docs" / "adr" / "ADR-063-backtest-metrics-forced-exit-side-and-bar-outcome.md"
 )
+ADR_059: Final = ROOT / "docs" / "adr" / "ADR-059-backtest-fill-model-pessimistic-rules.md"
+#: Оформления бэктест-срезов, которые ссылаются на проверки как на существующие артефакты.
+#: Список растёт вместе с каждым новым оформлением бэктест-среза — той же чертой, что и пробы
+#: `test_ADR_0NN_называет_прочтения_и_границы_этого_среЗА`.
+SLICE_ADR_TEXTS: Final = (ADR_057, ADR_059, ADR_060, ADR_061, ADR_062, ADR_063)
+#: Путь к проверке, названный текстом оформления (тот же приём реальности ссылок, что
+#: `tests/contract/test_runbook_procedures.py` для текстов оператора).
+TEST_PATH_IN_ADR: Final = re.compile(r"tests/[A-Za-z0-9_./\-]*\.py")
 TODO: Final = ROOT / "tasks" / "todo.md"
 
 BACKTEST_PACKAGE: Final = ROOT / "packages" / "backtest"
@@ -2339,6 +2347,29 @@ def test_ADR_063_называет_прочтения_и_границы_этог�
         "test_metrics_reference_построитель_состояний_не_ведёт_вторую_книгу",
     ):
         assert probe in text, f"ADR-063 не называет проверку среза: {probe}"
+
+
+def test_проверки_названные_оформлениями_бэктест_срезов_лежат_на_диске() -> None:
+    """Ссылка оформления на несуществующую проверку неотличима от «проверки нет».
+
+    Срез починки слоя метрик нашёл такую ссылку у собственного оформления: пункт 5 `ADR-063`
+    называл файл-носитель отпечатка сетки, которого в репозитории никогда не было, — фактический
+    носитель записанных координат выборки по семени лежит в
+    `tests/unit/test_backtest_optimizer.py` (проверка
+    `test_случайная_выборка_воспроизводима_по_семени_без_повторов_и_иначе_отказывается`).
+    При пропаже такой проверки краснеть нечему: тот же класс дефекта, что мёртвый номер задачи
+    `T-311` (`docs/HANDOFF.md §1.85`) и призрачные имена проверок из карточек (`ADR-061` §12).
+    """
+    missing: list[str] = []
+    for adr in SLICE_ADR_TEXTS:
+        assert adr.exists(), f"оформление бэктест-среза не найдено: {adr.name}"
+        for candidate in sorted(set(TEST_PATH_IN_ADR.findall(body_of(adr)))):
+            if not (ROOT / candidate).exists():
+                missing.append(f"{adr.name} → {candidate}")
+    assert not missing, (
+        "оформления называют проверки, которых нет на диске (несуществующий файл неотличим от "
+        f"снятой проверки): {missing}"
+    )
 
 
 def test_в_файлах_среза_нет_подавлений_проверок() -> None:

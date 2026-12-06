@@ -241,6 +241,46 @@ class CyclePorts:
         return len(self.strategies)
 
 
+def _plan_on_bar(
+    order_bar: int, *, lots: int
+) -> Callable[[StrategyContext], tuple[StrategyDecision, ...]]:
+    """Одна заявка за бар до конца отрезка: исполнение падает на его последний бар.
+
+    Ровно такая геометрия даёт пару «исполнение открывает позицию + принудительный выход» на
+    **одном** баре (`ADR-063` п. 1): строка фазы исполнения на этом баре нулевая, а закрываемая
+    позиция порождена исполнениями этого же бара.
+    """
+
+    def plan(context: StrategyContext) -> tuple[StrategyDecision, ...]:
+        if context.bar_index == order_bar:
+            return (
+                intent_of(
+                    side="buy",
+                    lots=lots,
+                    limit_price=context.market.current_bar.open,
+                    reason="заявка за бар до границы прекращения торгов",
+                ),
+            )
+        return (nothing("намерений нет"),)
+
+    return plan
+
+
+class BoundaryCyclePorts(CyclePorts):
+    """Порты той же формы, что у поиска, но цикл открывается и закрывается одной свечой.
+
+    Модель боевая (`model="real"`): принудительный выход — вердикт модели исполнения, и подмена
+    модели тестовой оболочкой спрята бы ровно тот след, который читает слой метрик.
+    """
+
+    def __init__(self, *, order_bar: int) -> None:
+        super().__init__(model="real")
+        self.order_bar = order_bar
+
+    def strategy_for(self, params: Mapping[str, object]) -> StrategyPort:
+        return ScriptStrategy(plan=_plan_on_bar(self.order_bar, lots=_config_of(params).lots))
+
+
 class CountingPorts(CyclePorts):
     """Порты, которые нельзя вызвать до проверки бюджета: счётчик читает порядок работы слоя."""
 
@@ -1209,6 +1249,66 @@ def test_граница_прекращения_торгов_достаётся_�
             _dataset(PLAIN_CLOSES, boundary=True),
             last_trading_bar_ts=_rows()[1].ts,
         )
+
+
+def test_стресс_прогон_на_границе_рядов_закрывает_позицию_своего_бара() -> None:
+    """Пара «открытие позиции + принудительный выход» на одном баре поиск не рвёт (`ADR-063` п. 1).
+
+    Граница прекращения торгов лежит на последней свече ряда, а окна поиска до неё не доходят:
+    прогон с границей здесь — ровно стресс-период «концовка». Его ряд кончается границей, заявка
+    снята за бар до конца отрезка, поэтому исполнение открывает позицию на том же баре, которым
+    движок её и закрывает пометкой `forced_exit`. Прежний слой метрик выводил сторону закрытия из
+    строки фазы исполнения — то есть из позиции ДО баровых исполнений — и отвергал такой законный
+    прогон как «выход при нулевой позиции». Отказов слой поиска не перехватывает, поэтому обрывался
+    весь поиск: отчёта не было ни на каком числе точек (замер — `docs/HANDOFF.md §1.130`).
+    """
+    report = _search(
+        dataset=_dataset(PLAIN_CLOSES, boundary=True),
+        axes=_lots_axis(2, 3),
+        ports=BoundaryCyclePorts(order_bar=2),
+        search_id="adr063-stress",
+    )
+
+    assert not any(
+        item.boundary_applied for item in report.proposal.windows
+    ), "окно поиска кончается границей прекращения торгов, хотя ряд длиннее окон поиска"
+    tail = report.stress_periods[-1]
+    assert tail.boundary_applied is True, "стресс-период «концовка» не получил границу ряда"
+    closed = next(item for item in tail.report.scalars if item.name == "trades_completed")
+    assert closed.value == Decimal(
+        1
+    ), "принудительный выход на баре открытия позиции не посчитан завершённой сделкой"
+    assert all(
+        item.score is not None for item in report.outcomes
+    ), "точка сетки осталась без значения цели: поиск потерял точку вместо отказа чужого слоя"
+
+
+def test_окно_проверки_кончается_границей_рядов_точка_с_выходом_оценена() -> None:
+    """Тот же след на **окне** поиска: ряд ровно кратен окнам, граница — на последнем баре.
+
+    Ряд из 37 свечей оставляет границе только стресс-прогон; ряд из `окон × блоков` свечей кончается
+    границей вместе с последним окном проверки, и там прежний код обрывал поиск на последнем окне
+    второй точки, не дошедши до предложения и стресс-периодов (`ADR-063` п. 1, `ADR-061` §11).
+    """
+    exact_rows = MIN_WALK_FORWARD_WINDOWS * BLOCK
+    report = _search(
+        dataset=_dataset(PLAIN_CLOSES[:exact_rows], boundary=True),
+        axes=_lots_axis(2, 3),
+        ports=BoundaryCyclePorts(order_bar=1),
+        search_id="adr063-window",
+    )
+
+    flags = [
+        (item.window_index, item.role) for item in report.proposal.windows if item.boundary_applied
+    ]
+    assert flags == [
+        (MIN_WALK_FORWARD_WINDOWS - 1, ROLE_OUT_OF_SAMPLE)
+    ], f"граница прекращения торгов приложена не там, где ряд кончается: {flags}"
+    assert report.grid_points_total == 2, "сетка из двух значений оси — не два прогона поиска"
+    assert report.points_evaluated == 2, "поиск оценил не все точки сетки"
+    assert all(
+        item.score is not None for item in report.outcomes
+    ), "окно проверки с принудительным выходом на баре исполнения осталось без значения цели"
 
 
 # --- форма входа и отказа ----------------------------------------------------------------
