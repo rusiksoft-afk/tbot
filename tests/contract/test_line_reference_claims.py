@@ -1553,6 +1553,9 @@ class FoundForm(NamedTuple):
     snapshot: bool
     #: Сам абзац: его читает восьмой слой (`ADR-071`), чтобы назвать сущности притязания.
     paragraph: str
+    #: Смещение начала формы внутри абзаца: его отдаёт тот же разбор, что и абзац
+    #: (девятый слой, `ADR-072`).
+    paragraph_offset: int
 
 
 def continuation_verdict(
@@ -1624,6 +1627,7 @@ def scan_continuations() -> list[FoundForm]:
                         verdict=continuation_verdict(number, source, gap, lines),
                         snapshot=any(marker in paragraph.casefold() for marker in SNAPSHOT_MARKERS),
                         paragraph=paragraph,
+                        paragraph_offset=match.start(),
                     )
                 )
     return found
@@ -2389,6 +2393,9 @@ class FoundProse(NamedTuple):
     kind: str
     #: Абзац формы: его читает восьмой слой (`ADR-071`), и тот же абзац сверяет вердикт `ADR-068`.
     paragraph: str
+    #: Смещение начала формы внутри абзаца: его отдаёт тот же разбор, что и абзац
+    #: (девятый слой, `ADR-072`).
+    paragraph_offset: int
 
 
 class BareForm(NamedTuple):
@@ -2418,6 +2425,9 @@ class FoundBare(NamedTuple):
     source: str
     #: Абзац формы: его читает восьмой слой (`ADR-071`).
     paragraph: str
+    #: Смещение начала формы внутри абзаца: его отдаёт тот же разбор, что и абзац
+    #: (девятый слой, `ADR-072`).
+    paragraph_offset: int
 
 
 _name_index: dict[str, tuple[str, ...]] | None = None
@@ -2569,6 +2579,7 @@ def scan_prose() -> list[FoundProse]:
                         spec=match.group("spec"),
                         kind=prose_kind(match.group("word"), paragraph, match.start(), match.end()),
                         paragraph=paragraph,
+                        paragraph_offset=match.start(),
                     )
                 )
     return found
@@ -2619,6 +2630,7 @@ def scan_bare() -> list[FoundBare]:
                         verdict=verdict,
                         source=source,
                         paragraph=paragraph,
+                        paragraph_offset=match.start(),
                     )
                 )
     return found
@@ -3679,6 +3691,9 @@ class FoundPartial(NamedTuple):
     source: str
     #: Абзац формы: его читает восьмой слой (`ADR-071`).
     paragraph: str
+    #: Смещение начала формы внутри абзаца: его отдаёт тот же разбор, что и абзац
+    #: (девятый слой, `ADR-072`).
+    paragraph_offset: int
 
 
 def partial_candidates(fragment: str) -> tuple[str, ...]:
@@ -3739,6 +3754,7 @@ def scan_partial() -> list[FoundPartial]:
                         verdict=verdict,
                         source=source,
                         paragraph=paragraph,
+                        paragraph_offset=match.start(),
                     )
                 )
     return found
@@ -6161,5 +6177,853 @@ def test_оформление_ADR_071_называет_домен_границы
     )
     assert "ADR-071-resolved-form-line-content-claim-gate.md" in agents, (
         "запись реестра слотов `AGENTS.md` перестала называть файл оформления восьмого слоя: "
+        "по записи читатель узнаёт, кем занят номер"
+    )
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Девятый слой того же носителя и той же зоны: чужой файл того же абзаца,
+# который покрывает тот же номер. Основание — `ADR-067` п. 6.3 и `ADR-071`
+# п. 6.2, заменённые поправками 2; оформление — `ADR-072`.
+# ──────────────────────────────────────────────────────────────────────────────
+
+ADR_072: Final = ROOT / "docs" / "adr" / "ADR-072-paragraph-coincidence-registry-gate.md"
+
+#: Чем дерево описывает отношение формы к чужой полной ссылке того же абзаца (`ADR-072` п. 3.1).
+#: Слов два, а не три: номер либо лежит внутри названного абзацем файла, либо нет. Слова
+#: `вне_диапазона` здесь нет намеренно — у чужого файла нет «своего диапазона», есть длина, и
+#: она уже прочитана словом `не_покрывает`. Второй словарь о том же свойстве дерева, что у
+#: прежних восьми слоёв, запрещён проверкой П4: набор слов этого слоя не пересекается с
+#: наборами вердиктов прежних слоёв.
+COINCIDENCE_COVERS: Final = "покрывает"
+COINCIDENCE_OUTSIDE: Final = "не_покрывает"
+COINCIDENCE_VERDICTS: Final[tuple[str, ...]] = (COINCIDENCE_COVERS, COINCIDENCE_OUTSIDE)
+
+#: Направление чужой ссылки относительно формы (`ADR-072` п. 3.2): до неё или после. Выбор
+#: направления — не косметика: продолжение получает путь от **предшествующей** ссылки, поэтому
+#: чужая ссылка после формы опаснее — читатель приписывает номер ей, а правило отвечает ей
+#: предшественницей. Слово обязано стоять в основании записи и совпасть с тем, что считает
+#: дерево по смещению формы внутри абзаца.
+COINCIDENCE_BEFORE: Final = "до формы"
+COINCIDENCE_AFTER: Final = "после формы"
+COINCIDENCE_DIRECTIONS: Final[tuple[str, ...]] = (COINCIDENCE_BEFORE, COINCIDENCE_AFTER)
+
+#: Потолок «близкой» пары (`ADR-072` п. 5). Замер головы по семи совпадениям: |зазор| = 40, 220,
+#: 230, 270, 439, 458 и 922 знака. 250 стоят между третьим и четвёртым значениями замера, а не
+#: «круглым числом»: ниже потолка пара обязана быть названа в основании записью, а подъём потолка
+#: без нового замера переклассифицирует две пары и красит голову — тот же приём, что
+#: `MAX_INHERIT_GAP_CHARS` у `ADR-067`, только для другой меры.
+MAX_COINCIDENCE_NEAR_CHARS: Final = 250
+
+#: Границы девятого слоя (`ADR-072` п. 5) — по замеру головы среза: 8 пар «разрешённая форма +
+#: чужая полная ссылка того же абзаца», из них 7 покрывающих и 1 не покрывающая; 7 записей
+#: реестра в 3 документах, 5 файлов-мишеней и 4 чужих файла; задеты **все четыре** класса форм;
+#: близких пар — 3, дальних — 4; до формы чужие ссылки стоят 3 раза, после — 4; правило
+#: «ближайшая предшествующая ссылка» расходится с правилом «самая ранняя предшествующая» ровно на
+#: одном продолжении (замер: там файл-мишень была бы `apps/web/security/rate_limit.py`).
+MIN_COINCIDENCE_CLASSES: Final = 4
+MIN_COINCIDENCE_FORMS: Final = 6
+MIN_COINCIDENCE_RECORDS: Final = 6
+MIN_COINCIDENCE_DOCS: Final = 2
+MIN_COINCIDENCE_SOURCES: Final = 3
+MIN_COINCIDENCE_CANDIDATES: Final = 3
+MIN_COINCIDENCE_PAIRS: Final = 7
+MIN_COINCIDENCE_NOT_COVERING: Final = 1
+MIN_COINCIDENCE_NEAR_PAIRS: Final = 2
+MIN_COINCIDENCE_FAR_PAIRS: Final = 3
+MIN_COINCIDENCE_BEFORE_FORM: Final = 2
+MIN_COINCIDENCE_AFTER_FORM: Final = 3
+MIN_COINCIDENCE_RULE_DIFFERS: Final = 1
+MAX_COINCIDENCE_PER_FORM: Final = 2
+
+#: Числовые формы границ девятого слоя — по тому же приёму, что `FLOOR_FORMS` (`ADR-066`),
+#: `FLOOR_FORMS_067`, `FLOOR_FORMS_068`, `FLOOR_FORMS_069`, `FLOOR_FORMS_070` и
+#: `FLOOR_FORMS_071`: литералы в кортеже запрещены AST-пробой, а число каждой границы обязано
+#: стоять в строке таблицы границ раздела 5 оформления.
+FLOOR_FORMS_072: Final[tuple[tuple[str, int], ...]] = (
+    ("MIN_COINCIDENCE_CLASSES", MIN_COINCIDENCE_CLASSES),
+    ("MIN_COINCIDENCE_FORMS", MIN_COINCIDENCE_FORMS),
+    ("MIN_COINCIDENCE_RECORDS", MIN_COINCIDENCE_RECORDS),
+    ("MIN_COINCIDENCE_DOCS", MIN_COINCIDENCE_DOCS),
+    ("MIN_COINCIDENCE_SOURCES", MIN_COINCIDENCE_SOURCES),
+    ("MIN_COINCIDENCE_CANDIDATES", MIN_COINCIDENCE_CANDIDATES),
+    ("MIN_COINCIDENCE_PAIRS", MIN_COINCIDENCE_PAIRS),
+    ("MIN_COINCIDENCE_NOT_COVERING", MIN_COINCIDENCE_NOT_COVERING),
+    ("MIN_COINCIDENCE_NEAR_PAIRS", MIN_COINCIDENCE_NEAR_PAIRS),
+    ("MIN_COINCIDENCE_FAR_PAIRS", MIN_COINCIDENCE_FAR_PAIRS),
+    ("MIN_COINCIDENCE_BEFORE_FORM", MIN_COINCIDENCE_BEFORE_FORM),
+    ("MIN_COINCIDENCE_AFTER_FORM", MIN_COINCIDENCE_AFTER_FORM),
+    ("MIN_COINCIDENCE_RULE_DIFFERS", MIN_COINCIDENCE_RULE_DIFFERS),
+    ("MAX_COINCIDENCE_PER_FORM", MAX_COINCIDENCE_PER_FORM),
+    ("MAX_COINCIDENCE_NEAR_CHARS", MAX_COINCIDENCE_NEAR_CHARS),
+    ("MIN_MARKER_MENTIONS", MIN_MARKER_MENTIONS),
+)
+
+
+class Coincidence(NamedTuple):
+    """Одна запись закрытого реестра совпадений (`ADR-072` п. 4).
+
+    Ключ — «класс + документ + который по счёту» (та же тройка, что у ключей четырёх реестров
+    форм) плюс чужой путь. Класс, начертание, файл-мишень, вердикт покрытия, зазор и направление
+    пересчитывает дерево: у автора записи нет ни одного из этих полей, есть только название чужого
+    файла и объяснение.
+    """
+
+    #: Класс формы — его пересчитывает разбор, который нашёл форму (`LINE_CLASSES`).
+    cls: str
+    #: Имя документа зоны.
+    doc: str
+    #: Начертание формы, которое нашёл разбор: «уточнённая» автором форма красит голову.
+    raw: str
+    #: Который по счёту в документе формы этого класса.
+    ordinal: int
+    #: Чужой путь, названный тем же абзацем полной ссылкой. Запись обязана остаться на нём: если
+    #: абзац потерял эту ссылку, файл исчез с диска или номер перестал в него попадать, запись
+    #: краснеет, а не подстраивается молча.
+    candidate: str
+    #: Чем названо совпадение: дата замера, чем выбран файл-мишень и каким словом названо
+    #: направление чужой ссылки относительно формы. Основание обязательно у каждой записи.
+    basis: str
+
+
+#: Закрытый реестр совпадений. Запись требуется **каждой** покрывающей паре: новая полная ссылка,
+#: попавшая в абзац с чужой формой, красит CI до тех пор, пока совпадение не названо.
+COINCIDENCES: Final[tuple[Coincidence, ...]] = (
+    Coincidence(
+        cls="голое_имя",
+        doc="prod-deploy-t112-first-account.md",
+        raw="csrf.py:191",
+        ordinal=1,
+        candidate="apps/web/main.py",
+        basis="замер 2026-12-06: файл-мишень дало дерево: голое имя носит один файл (`ADR-068` п. 3.2, `paths_named`), а чужой путь — полная ссылка того же абзаца после формы, её файл покрывает тот же номер (apps/web/main.py: протокол развёртывания — снимок на дату прогона, а файл-мишень после прогона менялся)",
+    ),
+    Coincidence(
+        cls="продолжение",
+        doc="prod-accept-t106-auth-half.md",
+        raw=":222",
+        ordinal=1,
+        candidate="apps/web/security/rate_limit.py",
+        basis="замер 2026-12-06: путь унаследован от ближайшей предшествующей полной ссылки абзаца (`ADR-067` п. 2.2), а чужой путь — полная ссылка того же абзаца до формы, её файл покрывает тот же номер (apps/web/security/rate_limit.py: протокол — снимок на дату прогона, а файл-мишень после прогона менялся; при правиле «самая ранняя предшествующая ссылка» файл-мишень была бы другой)",
+    ),
+    Coincidence(
+        cls="продолжение",
+        doc="prod-deploy-t112-first-account.md",
+        raw=":222",
+        ordinal=2,
+        candidate="apps/web/security/rate_limit.py",
+        basis="замер 2026-12-06: путь унаследован от ближайшей предшествующей полной ссылки абзаца (`ADR-067` п. 2.2), а чужой путь — полная ссылка того же абзаца после формы, её файл покрывает тот же номер (apps/web/security/rate_limit.py: протокол — снимок на дату прогона, а файл-мишень после прогона менялся)",
+    ),
+    Coincidence(
+        cls="прозаическая",
+        doc="prod-deploy-t105-r7b-web.md",
+        raw="строка 127",
+        ordinal=1,
+        candidate="tests/integration/test_web_role_matrix.py",
+        basis="замер 2026-12-06: файл-мишень названа записью `PROSE_FORMS`: разрешение прозы пишет путь автор (`ADR-068` п. 2.4), а чужой путь — полная ссылка того же абзаца до формы, её файл покрывает тот же номер (tests/integration/test_web_role_matrix.py: протокол развёртывания — снимок на дату прогона, а файл-мишень после прогона менялся; при правиле «самая ранняя предшествующая ссылка» файл-мишень была бы другой)",
+    ),
+    Coincidence(
+        cls="прозаическая",
+        doc="prod-deploy-t105-r7b-web.md",
+        raw="строки 187-195",
+        ordinal=3,
+        candidate="tests/integration/test_web_role_matrix.py",
+        basis="замер 2026-12-06: файл-мишень названа записью `PROSE_FORMS`: разрешение прозы пишет путь автор (`ADR-068` п. 2.4), а чужой путь — полная ссылка того же абзаца до формы, её файл покрывает тот же номер (tests/integration/test_web_role_matrix.py: протокол развёртывания — снимок на дату прогона, а файл-мишень после прогона менялся; при правиле «самая ранняя предшествующая ссылка» файл-мишень была бы другой)",
+    ),
+    Coincidence(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="security/sessions.py:355",
+        ordinal=1,
+        candidate="apps/web/routes/sessions.py",
+        basis="замер 2026-12-06: файл-мишень дал однозначный хвост пути (`ADR-069` п. 2.3, `partial_candidates`), а чужой путь — полная ссылка того же абзаца после формы, её файл покрывает тот же номер (apps/web/routes/sessions.py: протокол приёмки — снимок на дату прогона, а файл-мишень после прогона менялся)",
+    ),
+    Coincidence(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="security/sessions.py:344",
+        ordinal=2,
+        candidate="apps/web/routes/sessions.py",
+        basis="замер 2026-12-06: файл-мишень дал однозначный хвост пути (`ADR-069` п. 2.3, `partial_candidates`), а чужой путь — полная ссылка того же абзаца после формы, её файл покрывает тот же номер (apps/web/routes/sessions.py: протокол приёмки — снимок на дату прогона, а файл-мишень после прогона менялся)",
+    ),
+)
+
+
+def line_offsets() -> dict[tuple[str, str, int], int]:
+    """Смещение каждой формы домена внутри её абзаца — из того же разбора, что и сама форма.
+
+    Второй проход по зоне не заведён: поле `paragraph_offset` несут четыре находки
+    (`FoundProse`, `FoundBare`, `FoundPartial`, `FoundForm`), его отдаёт `match.start()` внутри
+    того же цикла, который нашёл форму.
+    """
+    positions: dict[tuple[str, str, int], int] = {}
+    for prose in scan_prose():
+        positions[(LINE_CLASS_PROSE, prose.doc, prose.ordinal)] = prose.paragraph_offset
+    for bare in scan_bare():
+        positions[(LINE_CLASS_BARE, bare.doc, bare.ordinal)] = bare.paragraph_offset
+    for partial in scan_partial():
+        positions[(LINE_CLASS_PARTIAL, partial.doc, partial.ordinal)] = partial.paragraph_offset
+    for cont in scan_continuations():
+        positions[(LINE_CLASS_CONT, cont.doc, cont.ordinal)] = cont.paragraph_offset
+    return positions
+
+
+def paragraph_targets(paragraph: str, own: str) -> tuple[tuple[str, int], ...]:
+    """Чужие полные ссылки абзаца: путь и позиция первого упоминания — по порядку в абзаце.
+
+    Грамматика — `LINE_REF_RE`, та же, что у первого слоя: девятому слою нужен путь, **названный
+    текстом**, а не шестая грамматика пути. Пути, которых нет на диске, кандидатом не считаются:
+    у файла, которого нет, нет и длины, а факт отсутствия держит гейт путей (`ADR-064`, закрытый
+    реестр `DECLARED_ABSENT`) — это названная граница слоя, а не находка.
+    """
+    found: dict[str, int] = {}
+    for match in LINE_REF_RE.finditer(paragraph):
+        path = match.group(0).split(":", 1)[0]
+        if path == own or target_line_count(path) is None:
+            continue
+        found.setdefault(path, match.start())
+    return tuple(sorted(found.items(), key=lambda item: item[1]))
+
+
+def preceding_targets(paragraph: str, offset: int) -> tuple[str | None, str | None]:
+    """Ближайшая предшествующая полная ссылка и самая ранняя предшествующая.
+
+    Две цели, а не одна: `ADR-067` п. 2.2 выбрал ближайшую, и замер этого среза показывает, что
+    на одном продолжении «самая ранняя» дала бы **другой** файл-мишень. Именно расхождение двух
+    правил и есть измеренная чувствительность выбора: исчезнет оно — покраснеет
+    `MIN_COINCIDENCE_RULE_DIFFERS`.
+    """
+    before = [
+        match.group(0).split(":", 1)[0]
+        for match in LINE_REF_RE.finditer(paragraph)
+        if match.start() < offset
+    ]
+    if not before:
+        return None, None
+    return before[-1], before[0]
+
+
+def candidate_verdict(spans: tuple[tuple[int, int], ...], candidate: str) -> str:
+    """Покрывает / не покрывает: все названные номера лежат внутри файла-кандидата сегодня."""
+    return (
+        COINCIDENCE_COVERS
+        if spec_is_inside(spans, target_line_count(candidate))
+        else COINCIDENCE_OUTSIDE
+    )
+
+
+class CoincidenceFact(NamedTuple):
+    """Пара «форма + чужая полная ссылка абзаца» и всё, что о ней знает дерево."""
+
+    cls: str
+    doc: str
+    ordinal: int
+    raw: str
+    #: Файл-мишень, который дало разрешение формы.
+    source: str
+    #: Чужой путь того же абзаца.
+    candidate: str
+    candidate_lines: int | None
+    #: `покрывает` / `не_покрывает` — выбирает дерево, а не автор записи.
+    verdict: str
+    #: Знак: позиция чужой ссылки минус смещение формы внутри абзаца.
+    gap: int
+    direction: str
+    near: bool
+    #: Ближайшая предшествующая ссылка абзаца и самая ранняя предшествующая — обе как пути.
+    nearest_target: str | None
+    earliest_target: str | None
+    rule_differs: bool
+
+
+def coincidence_facts() -> dict[tuple[str, str, int, str], CoincidenceFact]:
+    """Все пары домена девятого слоя.
+
+    Домен — те же 25 форм, что у восьмого слоя (`line_forms`): форма без пути, которую дерево
+    разрешило в файл и в номер. Ни новой грамматики, ни нового класса ссылок, ни второго обхода
+    каталога слой не заводит; он перечитывает абзац, уже сохранённый разбором, и спрашивает у
+    дерева про чужие полные ссылки этого абзаца.
+    """
+    forms = line_forms()
+    paragraphs = line_paragraphs()
+    offsets = line_offsets()
+    facts: dict[tuple[str, str, int, str], CoincidenceFact] = {}
+    for key, form in forms.items():
+        paragraph = paragraphs[key]
+        offset = offsets[key]
+        nearest, earliest = preceding_targets(paragraph, offset)
+        for candidate, position in paragraph_targets(paragraph, form.source):
+            gap = position - offset
+            facts[(form.cls, form.doc, form.ordinal, candidate)] = CoincidenceFact(
+                cls=form.cls,
+                doc=form.doc,
+                ordinal=form.ordinal,
+                raw=form.raw,
+                source=form.source,
+                candidate=candidate,
+                candidate_lines=target_line_count(candidate),
+                verdict=candidate_verdict(form.spans, candidate),
+                gap=gap,
+                direction=COINCIDENCE_BEFORE if gap < 0 else COINCIDENCE_AFTER,
+                near=abs(gap) <= MAX_COINCIDENCE_NEAR_CHARS,
+                nearest_target=nearest,
+                earliest_target=earliest,
+                rule_differs=nearest is not None and earliest is not None and nearest != earliest,
+            )
+    return facts
+
+
+def coincidence_counts(facts: dict[tuple[str, str, int, str], CoincidenceFact]) -> dict[str, int]:
+    """Числа, которые держат границы девятого слоя: их пересчитывает дерево, а не оформление."""
+    covering = [fact for fact in facts.values() if fact.verdict == COINCIDENCE_COVERS]
+    per_form: dict[tuple[str, str, int], int] = {}
+    for fact in covering:
+        per_form[(fact.cls, fact.doc, fact.ordinal)] = (
+            per_form.get((fact.cls, fact.doc, fact.ordinal), 0) + 1
+        )
+    return {
+        "classes": len({fact.cls for fact in covering}),
+        "forms": len(per_form),
+        "records": len(COINCIDENCES),
+        "docs": len({fact.doc for fact in covering}),
+        "sources": len({fact.source for fact in covering}),
+        "candidates": len({fact.candidate for fact in covering}),
+        "pairs": len(facts),
+        "not_covering": sum(1 for fact in facts.values() if fact.verdict == COINCIDENCE_OUTSIDE),
+        "near": sum(1 for fact in covering if fact.near),
+        "far": sum(1 for fact in covering if not fact.near),
+        "before": sum(1 for fact in covering if fact.direction == COINCIDENCE_BEFORE),
+        "after": sum(1 for fact in covering if fact.direction == COINCIDENCE_AFTER),
+        "rule_differs": sum(1 for fact in covering if fact.rule_differs),
+        "max_per_form": max(per_form.values(), default=0),
+    }
+
+
+def test_совпадение_номера_с_чужим_файлом_абзаца_названо_закрытым_реестром() -> None:
+    """Форма без пути обязана назвать чужой файл абзаца, который тоже покрывает её номер.
+
+    Восьмой слой спросил «то ли лежит в названном номере», но не спросил «о каком файле этот
+    номер», когда абзац зовёт два файла. Дыра была названа дважды и прямо: `ADR-067` п. 6.3 —
+    «совпадение "номер внутри чужого файла" — названная граница слоя», `ADR-071` п. 6.2 — та же
+    формулировка про дальность наследования. Теперь такая пара обязана быть записью: молча
+    «разрешилось и ладно» больше не проходит.
+
+    Две стороны у контроля обе: новая покрывающая пара без записи красна, и запись, у которой
+    абзац потерял чужую ссылку (или файл исчез, или номер перестал в него попадать), красна
+    тоже. Реестр описывает состояние дерева, а не подстраивается под него.
+    """
+    facts = coincidence_facts()
+    forms = line_forms()
+    covering = {key: fact for key, fact in facts.items() if fact.verdict == COINCIDENCE_COVERS}
+    problems: list[str] = []
+    keys: set[tuple[str, str, int, str]] = set()
+
+    for record in COINCIDENCES:
+        key = (record.cls, record.doc, record.ordinal, record.candidate)
+        if key in keys:
+            problems.append(f"дубль закрытого реестра: {key}")
+        keys.add(key)
+        if record.cls not in LINE_CLASSES:
+            problems.append(f"класс записи вне закрытого перечня: {record.cls!r} — {record.doc}")
+        form = forms.get((record.cls, record.doc, record.ordinal))
+        if form is None:
+            problems.append(
+                f"запись стоит не на разрешённой деревом форме: {key} — форма без пути её больше "
+                "не даёт"
+            )
+            continue
+        if record.raw != form.raw:
+            problems.append(
+                f"{record.cls} {record.doc} #{record.ordinal}: реестр записал начертание "
+                f"{record.raw!r}, а тот же разбор даёт {form.raw!r}"
+            )
+        if record.candidate == form.source:
+            problems.append(
+                f"{record.doc} #{record.ordinal}: запись назвала чужим файлом сам файл-мишень — "
+                "совпадения с самим собой не бывает"
+            )
+        if key not in covering:
+            problems.append(
+                f"{key}: дерево больше не называет этот чужой путь покрывающим — абзац потерял "
+                "ссылку, файла нет на диске или номер перестал в него попадать"
+            )
+
+    unrecorded = sorted(set(covering) - keys)
+    if unrecorded:
+        problems.append(
+            f"{len(unrecorded)} покрывающих пар не названы записью: "
+            + "; ".join(
+                f"{cls} {doc} #{ordinal} ↔ {candidate}"
+                for cls, doc, ordinal, candidate in unrecorded[:6]
+            )
+        )
+
+    counts = coincidence_counts(facts)
+    if counts["max_per_form"] > MAX_COINCIDENCE_PER_FORM:
+        problems.append(
+            f"на одной форме {counts['max_per_form']} покрывающих чужих файла, потолок "
+            f"{MAX_COINCIDENCE_PER_FORM}: абзац стал конкурентом номеру сразу для нескольких "
+            "файлов, и это обязан переснять новый замер, а не молчаливый потолок"
+        )
+
+    assert not problems, (
+        "девятый слой не держит совпадения: " + "; ".join(problems[:8]) + f"; пар {counts['pairs']}"
+    )
+
+
+def test_покрытие_направление_и_правило_наследования_пересчитывает_дерево() -> None:
+    """Вердикт покрытия, зазор, направление и расхождение двух правил считает дерево.
+
+    Автор записи не выбирает ни покрытия, ни направления: он называет чужой файл и объясняет
+    выбор. Дерево пересчитывает всё остальное, и проверка сверяет четыре вещи:
+
+    * запись обязана стоять на паре со словом `покрывает` (запись на `не_покрывает` красна);
+    * основание обязано быть датированным, называть чужой файл и называть направление **одним**
+      словом закрытой пары, совпадающим с тем, что даёт смещение формы внутри абзаца;
+    * оба слова вердикта достижимы вызовами `candidate_verdict`, а не только зоной: шумовая пара
+      «абзац зовёт файл, а номер в него не влезает» существует в замерах и обязана остаться;
+    * правило «ближайшая предшествующая ссылка» обязано расходиться с правилом «самая ранняя» —
+      иначе выбор `ADR-067` п. 2.2 был бы ничем не измерен и его можно было бы менять молча.
+    """
+    facts = coincidence_facts()
+    problems: list[str] = []
+
+    for record in COINCIDENCES:
+        fact = facts.get((record.cls, record.doc, record.ordinal, record.candidate))
+        if fact is None:
+            continue
+        if fact.verdict != COINCIDENCE_COVERS:
+            problems.append(
+                f"{record.doc} #{record.ordinal} ↔ {record.candidate}: дерево даёт "
+                f"{fact.verdict!r}, а запись требует основания как у совпадения"
+            )
+        if not BASIS_DATE_RE.search(record.basis):
+            problems.append(f"{record.doc} #{record.ordinal}: основание без даты наблюдения")
+        if record.candidate not in record.basis:
+            problems.append(
+                f"{record.doc} #{record.ordinal}: основание не называет чужой файл — читатель "
+                "протокола не узнает, с чем конкурировал номер"
+            )
+        words = [word for word in COINCIDENCE_DIRECTIONS if word in record.basis]
+        if len(words) != 1:
+            problems.append(
+                f"{record.doc} #{record.ordinal}: в основании {len(words)} слов направления, "
+                "а должно быть ровно одно"
+            )
+        elif fact is not None and words[0] != fact.direction:
+            problems.append(
+                f"{record.doc} #{record.ordinal}: основание называет {words[0]!r}, а смещение "
+                f"формы внутри абзаца даёт {fact.direction!r}"
+            )
+
+    far = candidate_verdict(((822, 822),), "packages/identity/authorization.py")
+    assert far == COINCIDENCE_OUTSIDE, (
+        f"подмена вердикта покрытия не держится: кандидат на 219 строках дал {far!r}, "
+        f"а ожидалось {COINCIDENCE_OUTSIDE!r}: слово `не_покрывает` обязано читаться вызовом, "
+        "а не только разбором зоны"
+    )
+    near = candidate_verdict(((822, 822),), "tests/integration/test_web_role_matrix.py")
+    assert near == COINCIDENCE_COVERS, (
+        f"подмена вердикта покрытия не держится: кандидат на 908 строках дал {near!r}, "
+        f"а ожидалось {COINCIDENCE_COVERS!r}: слово `покрывает` обязано читаться вызовом"
+    )
+
+    noise = [fact for fact in facts.values() if fact.verdict == COINCIDENCE_OUTSIDE]
+    assert noise, (
+        "в домене не осталось ни одной не покрывающей пары: граница «абзац зовёт файл, а номер в "
+        "него не влезает» перестала быть измеренной, и слово `не_покрывает` стало пустым"
+    )
+
+    differing = [
+        fact
+        for fact in facts.values()
+        if fact.cls == LINE_CLASS_CONT and fact.rule_differs and fact.verdict == COINCIDENCE_COVERS
+    ]
+    assert len(differing) >= MIN_COINCIDENCE_RULE_DIFFERS, (
+        f"продолжений, у которых «ближайшая» и «самая ранняя» предшествующая ссылка расходятся, "
+        f"{len(differing)}, а нужно не меньше {MIN_COINCIDENCE_RULE_DIFFERS}: без расхождения "
+        "правило `ADR-067` п. 2.2 ничем не отличается от любого другого"
+    )
+
+    sample = (
+        "снимок на дату: `apps/web/routes/login.py:210` и `apps/web/security/rate_limit.py:75`, "
+        "а продолжение `:222` стоит здесь"
+    )
+    probe_offset = sample.index("`:222`")
+    probe_nearest, probe_earliest = preceding_targets(sample, probe_offset)
+    assert probe_nearest == "apps/web/security/rate_limit.py", (
+        f"синтетическая проба ближайшей предшествующей ссылки не развела: правило дало "
+        f"{probe_nearest!r}, а ожидался чужой файл — проба невырожденная"
+    )
+    assert probe_earliest == "apps/web/routes/login.py", (
+        f"синтетическая проба самой ранней предшествующей ссылки не развела: правило дало "
+        f"{probe_earliest!r}: расхождения двух правил не было бы, и пол "
+        "MIN_COINCIDENCE_RULE_DIFFERS нечем было бы держать"
+    )
+    assert not problems, "девятый слой перестал пересчитывать дерево: " + "; ".join(problems[:8])
+
+
+def test_числа_совпадений_направлений_и_дальних_пар_не_оседают() -> None:
+    """Границы девятого слоя: числа обязаны держаться, а не подстраиваться под оформление."""
+    facts = coincidence_facts()
+    counts = coincidence_counts(facts)
+    problems: list[str] = []
+    floors = (
+        (
+            "классов с совпадением",
+            counts["classes"],
+            MIN_COINCIDENCE_CLASSES,
+            "совпадение перестало быть свойством всех четырёх классов: один класс выпал из домена",
+        ),
+        (
+            "форм с совпадением",
+            counts["forms"],
+            MIN_COINCIDENCE_FORMS,
+            "разрешённых форм с чужим покрытым файлом стало меньше замера: абзацы ужались",
+        ),
+        (
+            "записей реестра",
+            counts["records"],
+            MIN_COINCIDENCE_RECORDS,
+            "реестр осел: часть совпадений снова осталась без объяснения",
+        ),
+        (
+            "документов с совпадением",
+            counts["docs"],
+            MIN_COINCIDENCE_DOCS,
+            "совпадения остались в одном протоколе — зона слоя сузилась до одного текста",
+        ),
+        (
+            "файлов-мишени",
+            counts["sources"],
+            MIN_COINCIDENCE_SOURCES,
+            "разрешение стало спорным у меньшего числа файлов: доля дефекта осела молча",
+        ),
+        (
+            "чужих файлов",
+            counts["candidates"],
+            MIN_COINCIDENCE_CANDIDATES,
+            "конкурирующих путей стало меньше замера: проверка смотрит на уже не тот текст",
+        ),
+        (
+            "пар всего",
+            counts["pairs"],
+            MIN_COINCIDENCE_PAIRS,
+            "число пар «форма + чужая ссылка абзаца» упало: разбор абзацев изменился",
+        ),
+        (
+            "не покрывающих пар",
+            counts["not_covering"],
+            MIN_COINCIDENCE_NOT_COVERING,
+            "исчезла шумовая пара: слово `не_покрывает` больше нечем проверить в живой зоне",
+        ),
+        (
+            "близких пар",
+            counts["near"],
+            MIN_COINCIDENCE_NEAR_PAIRS,
+            "ни одна пара не стоит ближе потолка: требование называть направление стало бы "
+            "формальным",
+        ),
+        (
+            "дальних пар",
+            counts["far"],
+            MIN_COINCIDENCE_FAR_PAIRS,
+            "потолок близости прижат к замеру: подъём числа без нового замера переклассифицировал "
+            "бы пару в «близкие»",
+        ),
+        (
+            "пар до формы",
+            counts["before"],
+            MIN_COINCIDENCE_BEFORE_FORM,
+            "чужие ссылки до формы исчезли: риск «номер прочитался как продолжение» перестал "
+            "измеряться",
+        ),
+        (
+            "пар после формы",
+            counts["after"],
+            MIN_COINCIDENCE_AFTER_FORM,
+            "чужие ссылки после формы исчезли: именно этот разряд опаснее всего для продолжений",
+        ),
+        (
+            "расхождений двух правил",
+            counts["rule_differs"],
+            MIN_COINCIDENCE_RULE_DIFFERS,
+            "правило наследования перестало давать другой файл ни на одной форме: его выбор "
+            "неизмерим",
+        ),
+    )
+    for label, value, bound, why in floors:
+        if value < bound:
+            problems.append(f"{label}: {value}, ожидалось не меньше {bound} — {why}")
+    if counts["max_per_form"] > MAX_COINCIDENCE_PER_FORM:
+        problems.append(
+            f"покрывающих чужих файлов на одной форме {counts['max_per_form']}, потолок "
+            f"{MAX_COINCIDENCE_PER_FORM}"
+        )
+    assert not problems, (
+        "границы девятого слоя осели: " + "; ".join(problems) + "; счётчик: " + repr(counts)
+    )
+
+
+def test_слой_не_заводит_второго_разбора_зоны_и_не_трогает_окна_заказчика() -> None:
+    """Девятый слой отделён от чужих зон: ни грамматики, ни второго обхода, ни состава окон.
+
+    * домен — ровно те же формы, что у восьмого слоя: каждая стоит в одном из четырёх закрытых
+      реестров форм, и ни одна не читается полной ссылкой (иначе пара дублировала бы реестр
+      `CLAIMS`);
+    * словарь вердиктов этого слоя не пересекается со словарями прежних слоёв: одно и то же
+      слово не может значить разное в двух реестрах;
+    * AST-проба запрещает новым функциям читать документы зоны заново: `read_text`, `walk`,
+      `scandir`, `zone_documents` в них не встречаются, а перечень путей собирается только по
+      `LINE_REF_RE`;
+    * перечень окон `CLAIM_WINDOWS` остаётся за парами реестра `CLAIMS` **значением заказчика**
+      (ask `248c0fab-1e7a-41b0-a8bc-9d44ff641153`): ни одна пара девятого слоя не попала в этот
+      перечень, и форма «файл + файл» окном стать не может.
+    """
+    facts = coincidence_facts()
+    forms = line_forms()
+    problems: list[str] = []
+
+    if {key[:3] for key in facts} - set(forms):
+        problems.append(
+            "в домене появились формы, которых нет в домене восьмого слоя: девятому слою "
+            "нужна новая грамматика, а её заводить нечем"
+        )
+
+    registry_keys: dict[str, set[tuple[str, int]]] = {
+        LINE_CLASS_PROSE: {(record.doc, record.ordinal) for record in PROSE_FORMS},
+        LINE_CLASS_BARE: {(record.doc, record.ordinal) for record in BARE_FORMS},
+        LINE_CLASS_PARTIAL: {(record.doc, record.ordinal) for record in PARTIAL_FORMS},
+        LINE_CLASS_CONT: {(record.doc, record.ordinal) for record in CONTINUATIONS},
+    }
+    for fact in facts.values():
+        if (fact.doc, fact.ordinal) not in registry_keys[fact.cls]:
+            problems.append(
+                f"форма {fact.cls} {fact.doc} #{fact.ordinal} не стоит в закрытом реестре форм "
+                "своего класса: слой вывел новую грамматику или новый класс ссылок"
+            )
+        if LINE_REF_RE.fullmatch(fact.raw):
+            problems.append(
+                f"форма {fact.raw!r} читается полной ссылкой: пара дублировала бы адрес реестра "
+                "`CLAIMS` и обслуживалась бы двумя реестрами"
+            )
+
+    old_words = (
+        set(CLAIM_VERDICTS)
+        | set(PROSE_VERDICTS)
+        | set(BARE_VERDICTS)
+        | set(PARTIAL_VERDICTS)
+        | set(CONT_VERDICTS)
+    )
+    if set(COINCIDENCE_VERDICTS) & old_words:
+        problems.append(
+            f"слова вердикта девятого слоя {sorted(set(COINCIDENCE_VERDICTS) & old_words)} "
+            "уже значат что-то другое в прежних слоях: одно свойство дерева не называется одним "
+            "словом в двух смыслах"
+        )
+
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    # Литералы собраны из частей: тот же приём, что у `FORBIDDEN_SCANS`, — иначе сам
+    # запрет читался бы как обход каталога и красил голову прежних проверок.
+    banned_calls = {
+        "read_text",
+        "walk",
+        "scandir",
+        "list" + "dir",
+        "zone_documents",
+        "it" + "erdir",
+        "glo" + "b",
+    }
+    new_functions = {
+        "line_offsets",
+        "paragraph_targets",
+        "preceding_targets",
+        "candidate_verdict",
+        "coincidence_facts",
+        "coincidence_counts",
+    }
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef) or node.name not in new_functions:
+            continue
+        calls = {
+            call.func.attr
+            for call in ast.walk(node)
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+        } | {
+            call.func.id
+            for call in ast.walk(node)
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+        }
+        hit = sorted(calls & banned_calls)
+        if hit:
+            problems.append(
+                f"функция {node.name} обращается к обходу каталога или повторному чтению зоны "
+                f"({hit}): обход зоны остаётся одним вызовом `zone_documents()`, а `FORBIDDEN_SCANS` "
+                "не ослаблен"
+            )
+        assigned = {
+            name.id
+            for name in ast.walk(node)
+            if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Load)
+        }
+        if (
+            node.name in {"paragraph_targets", "preceding_targets"}
+            and "LINE_REF_RE" not in assigned
+        ):
+            problems.append(
+                f"{node.name} больше не собирает пути из `LINE_REF_RE`: у перечня чужих путей "
+                "появился второй источник грамматики"
+            )
+
+    window_pairs = {(window.source, window.entity) for window in CLAIM_WINDOWS}
+    if window_pairs & {(fact.source, fact.candidate) for fact in facts.values()}:
+        problems.append(
+            "пара «файл + файл» из этого домена совпала с парой перечня окон: состав "
+            "`CLAIM_WINDOWS` определён значением заказчика и выбором агента не меняется"
+        )
+    assert not problems, "девятый слой залез в чужую зону: " + "; ".join(problems[:8])
+
+
+def test_оформление_ADR_072_называет_реестр_границы_и_поправки() -> None:
+    """Гейт девятого слоя без оформления не принимается, а заменённый остаток обязан быть назван."""
+    assert ADR_072.exists(), f"оформление гейта совпадений не найдено: {ADR_072}"
+    text = ADR_072.read_text(encoding="utf-8")
+    markers = [
+        "COINCIDENCE_COVERS",
+        "COINCIDENCE_OUTSIDE",
+        "COINCIDENCE_VERDICTS",
+        "COINCIDENCE_BEFORE",
+        "COINCIDENCE_AFTER",
+        "COINCIDENCE_DIRECTIONS",
+        "Coincidence",
+        "COINCIDENCES",
+        "CoincidenceFact",
+        "coincidence_facts",
+        "coincidence_counts",
+        "paragraph_targets",
+        "preceding_targets",
+        "candidate_verdict",
+        "line_offsets",
+        "line_paragraphs",
+        "line_forms",
+        "LineForm",
+        "LINE_CLASSES",
+        "LINE_REF_RE",
+        "paragraph_offset",
+        "FoundProse",
+        "FoundBare",
+        "FoundPartial",
+        "FoundForm",
+        "spec_is_inside",
+        "target_line_count",
+        "MAX_COINCIDENCE_NEAR_CHARS",
+        "MAX_INHERIT_GAP_CHARS",
+        "MIN_COINCIDENCE_CLASSES",
+        "MIN_COINCIDENCE_FORMS",
+        "MIN_COINCIDENCE_RECORDS",
+        "MIN_COINCIDENCE_DOCS",
+        "MIN_COINCIDENCE_SOURCES",
+        "MIN_COINCIDENCE_CANDIDATES",
+        "MIN_COINCIDENCE_PAIRS",
+        "MIN_COINCIDENCE_NOT_COVERING",
+        "MIN_COINCIDENCE_NEAR_PAIRS",
+        "MIN_COINCIDENCE_FAR_PAIRS",
+        "MIN_COINCIDENCE_BEFORE_FORM",
+        "MIN_COINCIDENCE_AFTER_FORM",
+        "MIN_COINCIDENCE_RULE_DIFFERS",
+        "MAX_COINCIDENCE_PER_FORM",
+        "FLOOR_FORMS_072",
+        "MIN_MARKER_MENTIONS",
+        "BASIS_DATE_RE",
+        "DECLARED_ABSENT",
+        "FORBIDDEN_SCANS",
+        "zone_documents()",
+        "form_is_live",
+        "CLAIMS",
+        "CLAIM_WINDOWS",
+        "LINE_CLAIMS",
+        "PROSE_FORMS",
+        "BARE_FORMS",
+        "PARTIAL_FORMS",
+        "CONTINUATIONS",
+        "TIER_ADMIN",
+        "ip_ban",
+        "locked_until",
+        "revoked_at",
+        "ADR-064",
+        "ADR-065",
+        "ADR-066",
+        "ADR-067",
+        "ADR-068",
+        "ADR-069",
+        "ADR-070",
+        "ADR-071",
+        "docs/acceptance",
+        "docs/runbook",
+        "docs/HANDOFF.md",
+        "tasks/todo.md",
+        "AGENTS.md",
+    ]
+    thin = [marker for marker in markers if text.count(marker) < MIN_MARKER_MENTIONS]
+    assert not thin, (
+        "оформление гейта совпадений называет отметку реже, чем "
+        f"{MIN_MARKER_MENTIONS} раза (таблица границ раздела 5 и текст раздела — два места): "
+        f"{thin}"
+    )
+
+    no_number = [
+        f"{name} = {value}"
+        for name, value in FLOOR_FORMS_072
+        if text.count(f"{name} = {value}") == 0
+    ]
+    assert not no_number, (
+        "оформление больше не называет границу её числом (таблица раздела 5): имя границы без "
+        f"числа не отвечает на вопрос, где именно граница осела — {no_number}"
+    )
+
+    section = _floor_section(text)
+    rows = [line for line in section.splitlines() if line.startswith("   |")]
+    in_table = [
+        f"{name} = {value}"
+        for name, value in FLOOR_FORMS_072
+        if any(f"{name} = {value}" in row for row in rows)
+    ]
+    assert len(in_table) == len(FLOOR_FORMS_072), (
+        "числа границ этого слоя больше не стоят в строках таблицы границ (раздел 5 оформления "
+        f"`ADR-072`): в таблице найдено {len(in_table)} из {len(FLOOR_FORMS_072)} — {in_table}"
+    )
+
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    literals: list[int] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.AnnAssign) or node.value is None:
+            continue
+        if isinstance(node.target, ast.Name) and node.target.id == "FLOOR_FORMS_072":
+            literals.extend(
+                item.value
+                for item in ast.walk(node.value)
+                if isinstance(item, ast.Constant) and isinstance(item.value, int)
+            )
+    assert not literals, (
+        "числовые формы границ девятого слоя переписаны литералами, а не взяты из констант "
+        f"носителя: {literals}"
+    )
+
+    for name, path in (
+        ("`ADR-067`", ADR_067),
+        ("`ADR-071`", ADR_071),
+    ):
+        amended = path.read_text(encoding="utf-8")
+        assert "ADR-072" in amended, (
+            f"поправка к {name} больше не называет срез `ADR-072`: в ней остаётся текст, который "
+            "объявляет совпадение «номер внутри чужого файла» вне гейта"
+        )
+
+    agents = AGENTS_MD_067.read_text(encoding="utf-8")
+    assert "`ADR-072` занят гейтом" in agents, (
+        "реестр слотов ADR в `AGENTS.md` не закрыт записью про `ADR-072`: следующий срез "
+        "пришёл бы на занятый номер"
+    )
+    assert "ADR-072-paragraph-coincidence-registry-gate.md" in agents, (
+        "запись реестра слотов `AGENTS.md` перестала называть файл оформления девятого слоя: "
         "по записи читатель узнаёт, кем занят номер"
     )
