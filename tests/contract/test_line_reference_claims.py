@@ -68,7 +68,9 @@
 from __future__ import annotations
 
 import ast
+import os
 import re
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
@@ -106,11 +108,18 @@ LINE_REF_SUFFIXES: Final[tuple[str, ...]] = (
 #: `test_грамматика_не_путает_адрес_порт_или_сообщение_базы_со_строкой`. Суффиксы подставляются
 #: из `LINE_REF_SUFFIXES`: прежнее правило держало список только общим числом ссылок зоны, и
 #: снятие неиспользуемого суффикса оставалось зелёным (замер `R3b`, `ADR-065` п. 6.6).
+#: Чем выглядит номер строки — одна константа на обе грамматики носителя (`ADR-068` п. 2.2).
+#: Цена второго источника для суффиксов посчитана в `ADR-067` п. 4 и закрыта пробой; номер —
+#: тот же риск: с двумя литералами одна грамматика начинает читать число, которого другая не
+#: видит, и расхождение не красит голову.
+LINE_NUMBER_SPEC: Final = (
+    r"[0-9]{1,4}(?:\s*[-\u2013\u2014]\s*[0-9]{1,4})?(?:\s*,\s*[0-9]{1,4}"
+    r"(?:\s*[-\u2013\u2014]\s*[0-9]{1,4})*)*"
+)
+
 LINE_REF_PATTERN: Final = (
     r"(?<![\w./-])(?:apps|packages|scripts|tests|deploy|migrations|docs|\.github)"
-    r"/[A-Za-z0-9_./\-]*\.(?:" + "|".join(LINE_REF_SUFFIXES) + r")"
-    r":[0-9]{1,4}(?:\s*[-\u2013\u2014]\s*[0-9]{1,4})?"
-    r"(?:\s*,\s*[0-9]{1,4}(?:\s*[-\u2013\u2014]\s*[0-9]{1,4})*)*"
+    r"/[A-Za-z0-9_./\-]*\.(?:" + "|".join(LINE_REF_SUFFIXES) + r"):" + LINE_NUMBER_SPEC
 )
 LINE_REF_RE: Final = re.compile(LINE_REF_PATTERN)
 
@@ -2134,4 +2143,1403 @@ def test_оформление_ADR_067_называет_реестры_верди
     assert "`ADR-067` занят гейтом" in agents, (
         "реестр слотов ADR в `AGENTS.md` не закрыт записью про `ADR-067`: следующий срез "
         "пришлёт на занятый номер"
+    )
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Пятый слой того же носителя и той же зоны: прозаическая форма номера строки и
+# голые имена файлов с номерами. Основание — `ADR-065` п. 6.3 и п. 6.4, закрытые
+# поправкой 3 к `ADR-065`; оформление — `ADR-068`.
+# ──────────────────────────────────────────────────────────────────────────────
+
+ADR_068: Final = ROOT / "docs" / "adr" / "ADR-068-prose-line-number-and-bare-file-name-gate.md"
+
+#: Closed list of the word forms the prose grammar reads (`ADR-068` п. 2.1). The alternation of
+#: `PROSE_RE` is built from this list: the same reason as `LINE_REF_SUFFIXES` in `ADR-067` п. 4 —
+#: a word quietly dropped from the list does not reject a future form, it makes it invisible.
+#: `строк` is held apart as a named constant: this word form itself decides the verdict
+#: «счётчик строк», so the list and the classifier must not diverge.
+PROSE_ROWCOUNT_WORD: Final = "строк"
+PROSE_WORDS: Final[tuple[str, ...]] = (
+    "строка",
+    "строки",
+    "строку",
+    "строке",
+    "строкой",
+    "строках",
+    PROSE_ROWCOUNT_WORD,
+)
+
+#: Прозаическая форма (`ADR-068` п. 2.1): отдельное слово «строка/…/строк» и число, диапазон или
+#: список. Начальное условие снимает слова внутри других слов («подстрока 5» — это не номер
+#: строки), цены расширения грамматики на «любое слово с числом» не платят: проза не знает
+#: границ, а зона знает только абзацы.
+PROSE_RE: Final = re.compile(
+    r"(?<![\w])(?P<word>" + "|".join(PROSE_WORDS) + r")\s+(?P<spec>" + LINE_NUMBER_SPEC + r")"
+)
+
+#: Литерал альтернативы слов, записанный внутри присваивания `PROSE_RE`, — значит, что список
+#: `PROSE_WORDS` больше не единственный источник грамматики. Та же проба, что у суффиксов
+#: (`ADR-067` п. 4), только для другого набора.
+PROSE_WORD_ALTERNATION_RE: Final = re.compile(r"стр\w{0,6}\|\s*\w*стр")
+
+#: Голые имена файлов с номером (`ADR-068` п. 2.2): имя с известным суффиксом грамматики и
+#: номер, диапазон или список рядом — без пути репозитория. Разделитель — двоеточие или один
+#: пробел, перенос строки не разделитель: «`csrf.py`\n\n44» — две разные мысли, а не ссылка.
+BARE_RE: Final = re.compile(
+    r"(?<![\w./-])(?P<name>[A-Za-z0-9_][A-Za-z0-9_\-]*\.(?:" + "|".join(LINE_REF_SUFFIXES) + r"))"
+    r"(?::[ ]?|[ ])(?P<spec>" + LINE_NUMBER_SPEC + r")"
+)
+
+#: Класс прозаической формы — его считает морфология и соседние знаки, а не автор записи
+#: (`ADR-068` п. 2.3). Пять классов: номер строки и четыре разряда шума, которые `ADR-065`
+#: п. 6.3 перечислил словами («счётчики строк базы», «временá», «строки таблиц») плюс найденный
+#: этим замером пятый — цитата самой формы в оформлениях гейта.
+PROSE_REF: Final = "номер_строки"
+PROSE_CITATION: Final = "цитата_формы"
+PROSE_TIME: Final = "время"
+PROSE_TABLE: Final = "строка_таблицы"
+PROSE_ROWCOUNT: Final = "счётчик_строк"
+PROSE_KINDS: Final[tuple[str, ...]] = (
+    PROSE_REF,
+    PROSE_CITATION,
+    PROSE_TIME,
+    PROSE_TABLE,
+    PROSE_ROWCOUNT,
+)
+
+#: Вердикт прозы. `не_номер` — честное «это не номер строки»; он обязан быть назван датированным
+#: основанием, как и два неразрешённых вердикта ссылки. `вне_диапазона` и `пути_нет` унаследованы
+#: от слоёв `ADR-065`/`ADR-067` одним числом и одним словом: тот же номер в том же носителе не
+#: может называться двумя словами.
+PROSE_RESOLVES: Final = "разрешилась"
+PROSE_NOT_REF: Final = "не_номер"
+OUT_OF_RANGE: Final = "вне_диапазона"
+NO_PATH: Final = "пути_нет"
+PROSE_VERDICTS: Final[tuple[str, ...]] = (
+    PROSE_RESOLVES,
+    OUT_OF_RANGE,
+    NO_PATH,
+    PROSE_NOT_REF,
+)
+
+#: Разрешение прозы (`ADR-068` п. 2.4): файл-мишень **записан** в записи, а не вычислен из
+#: абзаца. Основание — замер головы: в абзаце `AGENTS.md` стоит 128 путей, и «ближайший путь
+#: абзаца» выбрал бы любой из них. Запись проверяется тремя вещами: файл лежит на диске, его
+#: имя называется абзацем, номер лежит внутри файла. Имя, а не путь: абзац зовёт скрипт голым
+#: именем (это и есть дефект п. 6.4), а конфигурацию прокси — словом без суффикса.
+
+#: Что стоит после прозаического числа и решает класс (`ADR-068` п. 2.3). Замеры головы:
+#: «строка 07:45:13» — время (двоеточие и цифра), «строка 6 таблицы §2.2» — строка таблицы,
+#: «строки 187-195» в кавычках цитаты — цитата самой формы в оформлении гейта.
+PROSE_TIME_TAIL_RE: Final = re.compile(r"\s*:\s*[0-9]")
+PROSE_TABLE_TAIL_RE: Final = re.compile(r"\s*таблиц")
+PROSE_CITATION_TAIL_RE: Final = re.compile(r"\s*»")
+
+#: Область индекса имён (`ADR-068` п. 3.2): где искать файлы с названным голым именем. Список
+#: закрытый и совпадает с началом грамматики полной ссылки (`LINE_REF_PATTERN`) плюс файлы
+#: верхнего уровня. Это **не** второй разбор каталога зоны: зона для ссылок читается одним
+#: вызовом `гейт_путей.zone_documents()`, а индекс отвечает на вопрос «в каких файлах лежит это
+#: имя», который грамматика зоны по построению задать не может — ровно тот дефект, который этот
+#: слой и закрывает.
+BARE_SEARCH_ROOTS: Final[tuple[str, ...]] = (
+    ".github",
+    "apps",
+    "deploy",
+    "docs",
+    "migrations",
+    "packages",
+    "scripts",
+    "tests",
+)
+BARE_SEARCH_PRUNE: Final[tuple[str, ...]] = (
+    ".git",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".venv",
+    "__pycache__",
+    "node_modules",
+)
+
+#: Вердикты голых имён (`ADR-068` п. 3.1). Их выбирает дерево: `paths_named()` и длина файлов.
+#: `неоднозначно` — тот самый случай, из-за которого `ADR-065` п. 6.4 назвал остаток: имя
+#: `invitations.py` живёт и в `apps/web/routes/`, и в `packages/identity/`. Разрешить его молча
+#: слоем нельзя: выбор одного из двух был бы домыслом.
+BARE_ONE_FILE: Final = "один_файл"
+BARE_AMBIGUOUS: Final = "неоднозначно"
+BARE_NAME_GONE: Final = "имени_нет"
+BARE_VERDICTS: Final[tuple[str, ...]] = (
+    BARE_ONE_FILE,
+    BARE_AMBIGUOUS,
+    OUT_OF_RANGE,
+    BARE_NAME_GONE,
+)
+
+#: Границы пятого слоя (`ADR-068` п. 5) — по замеру головы среза: 36 прозаических форм в 16
+#: документах, из них 9 называют номер строки (6 разрешаются файлом, 3 остаются `пути_нет`),
+#: остальное — шум четырёх разрядов (11 цитат самой формы, 9 счётчиков строк, 5 строк таблиц,
+#: 2 времени). Голых имён 16 в 7 документах (8 разных имён): 10 разрешаются одним файлом,
+#: 3 неоднозначны, 3 вне диапазона; `имени_нет` сегодня нет — достижимость держится отдельной
+#: пробой, как у `ADR-067` четыре вердикта. Полы равны замеру в обе стороны: и снятая форма, и
+#: починенный абзац обязаны быть пересняты, а не подстроены молча.
+#: Два **потолка** стоят здесь рядом с полами намеренно, как `MAX_INHERIT_GAP_CHARS` у
+#: `ADR-067`: число неназванных прозаических номеров и число неоднозначных имён обязаны расти
+#: только вместе с замером, а не молча.
+MIN_PROSE_FORMS: Final = 36
+MIN_PROSE_DOCS: Final = 16
+MIN_PROSE_REFS: Final = 9
+MIN_PROSE_RESOLVED: Final = 6
+MIN_PROSE_NO_PATH: Final = 3
+MIN_PROSE_CITATIONS: Final = 11
+MIN_PROSE_TIME: Final = 2
+MIN_PROSE_TABLE: Final = 5
+MIN_PROSE_ROWCOUNTS: Final = 9
+MIN_BARE_FORMS: Final = 16
+MIN_BARE_DOCS: Final = 7
+MIN_BARE_NAMES: Final = 8
+MIN_BARE_RESOLVED: Final = 10
+MIN_BARE_AMBIGUOUS: Final = 3
+MIN_BARE_OUT_OF_RANGE: Final = 3
+MAX_PROSE_NO_PATH: Final = 4
+MAX_BARE_AMBIGUOUS: Final = 4
+
+#: Числовые формы границ пятого слоя — по тому же приёму, что `FLOOR_FORMS` (`ADR-066`) и
+#: `FLOOR_FORMS_067` (`ADR-067`): литералы в кортеже запрещены AST-пробой, а число обязано
+#: стоять в строке таблицы границ раздела 5 оформления.
+FLOOR_FORMS_068: Final[tuple[tuple[str, int], ...]] = (
+    ("MIN_PROSE_FORMS", MIN_PROSE_FORMS),
+    ("MIN_PROSE_DOCS", MIN_PROSE_DOCS),
+    ("MIN_PROSE_REFS", MIN_PROSE_REFS),
+    ("MIN_PROSE_RESOLVED", MIN_PROSE_RESOLVED),
+    ("MIN_PROSE_NO_PATH", MIN_PROSE_NO_PATH),
+    ("MIN_PROSE_CITATIONS", MIN_PROSE_CITATIONS),
+    ("MIN_PROSE_TIME", MIN_PROSE_TIME),
+    ("MIN_PROSE_TABLE", MIN_PROSE_TABLE),
+    ("MIN_PROSE_ROWCOUNTS", MIN_PROSE_ROWCOUNTS),
+    ("MIN_BARE_FORMS", MIN_BARE_FORMS),
+    ("MIN_BARE_DOCS", MIN_BARE_DOCS),
+    ("MIN_BARE_NAMES", MIN_BARE_NAMES),
+    ("MIN_BARE_RESOLVED", MIN_BARE_RESOLVED),
+    ("MIN_BARE_AMBIGUOUS", MIN_BARE_AMBIGUOUS),
+    ("MIN_BARE_OUT_OF_RANGE", MIN_BARE_OUT_OF_RANGE),
+    ("MAX_PROSE_NO_PATH", MAX_PROSE_NO_PATH),
+    ("MAX_BARE_AMBIGUOUS", MAX_BARE_AMBIGUOUS),
+)
+
+
+class ProseForm(NamedTuple):
+    """Одна запись закрытого реестра прозаических форм (`ADR-068` п. 4.1)."""
+
+    #: Имя документа зоны, в котором стоит форма.
+    doc: str
+    #: Начертание формы целиком: `строки 187-195`, `строк 0`.
+    raw: str
+    #: Который по счёту в документе прозаическая форма — тот же документ зовёт одну и ту же
+    #: форму несколько раз (`ADR-065` цитирует `строки 187-195` трижды), поэтому начертания не
+    #: хватает. Порядок — сверху вниз, цена закрытого реестра та же, что у `CONTINUATIONS`.
+    ordinal: int
+    #: Класс формы. Его пересчитывает морфология и соседние знаки абзаца, а не автор записи.
+    kind: str
+    #: Файл-мишень, названный записью. Пусто для шума и для `пути_нет`: реестр не вправе
+    #: приписать абзацу файл, которого в абзаце нет.
+    source: str
+    #: Вердикт формы — его пересчитывает дерево, а не автор.
+    verdict: str
+    #: Чем названо то, что форма не разрешается файлом: обязательно с датой для всех вердиктов,
+    #: кроме `разрешилась`.
+    basis: str
+
+
+class FoundProse(NamedTuple):
+    """Найденная прозаическая форма: где стоит, какой класс ей даёт морфология."""
+
+    doc: str
+    doc_line: int
+    raw: str
+    ordinal: int
+    word: str
+    spec: str
+    kind: str
+
+
+class BareForm(NamedTuple):
+    """Одна запись закрытого реестра голых имён (`ADR-068` п. 4.2)."""
+
+    doc: str
+    #: Начертание вместе с номером: `csrf.py:191`.
+    raw: str
+    #: Который по счёту в документе голое имя с номером.
+    ordinal: int
+    #: Путь, который дало дерево, когда имя однозначно. Пусто во всех остальных вердиктах.
+    source: str
+    verdict: str
+    basis: str
+
+
+class FoundBare(NamedTuple):
+    """Найденное голое имя файла с номером и вердикт дерева."""
+
+    doc: str
+    doc_line: int
+    raw: str
+    ordinal: int
+    name: str
+    spec: str
+    verdict: str
+    source: str
+
+
+_name_index: dict[str, tuple[str, ...]] | None = None
+
+
+def name_index() -> dict[str, tuple[str, ...]]:
+    """Индекс «имя файла → пути репозитория» для разрешения голых имён.
+
+    Область — `BARE_SEARCH_ROOTS` плюс файлы верхнего уровня, ветки из
+    `BARE_SEARCH_PRUNE` не обходятся. Каждый корень обязан лежать на диске: молча сузить
+    область поиска значит снять разрешение с частью дерева.
+    """
+    global _name_index
+    if _name_index is None:
+        for rel in BARE_SEARCH_ROOTS:
+            assert (ROOT / rel).is_dir(), (
+                f"область индекса имён называет несуществующий каталог {rel!r}: сузить область "
+                "разрешения голых имён можно только вместе с замером"
+            )
+        index: dict[str, list[str]] = {}
+
+        def walk(top: Path, *, deep: bool) -> None:
+            if deep:
+                for dirpath, dirnames, filenames in os.walk(top):
+                    dirnames[:] = sorted(d for d in dirnames if d not in BARE_SEARCH_PRUNE)
+                    here = Path(dirpath)
+                    for filename in filenames:
+                        index.setdefault(filename, []).append(
+                            str((here / filename).relative_to(ROOT)).replace("\\", "/")
+                        )
+            else:
+                with os.scandir(top) as entries:
+                    for entry in entries:
+                        if entry.is_file():
+                            index.setdefault(entry.name, []).append(entry.name)
+
+        walk(ROOT, deep=False)
+        for rel in BARE_SEARCH_ROOTS:
+            walk(ROOT / rel, deep=True)
+        _name_index = {name: tuple(sorted(paths)) for name, paths in index.items()}
+    return _name_index
+
+
+def paths_named(name: str) -> tuple[str, ...]:
+    """Сколько файлов в репозитории носят это имя и где они лежат."""
+    return name_index().get(name, ())
+
+
+def spec_is_inside(spans: tuple[tuple[int, int], ...], lines: int | None) -> bool:
+    """Все названные номера лежат внутри файла: нижняя граница — единица, нуля не бывает."""
+    return lines is not None and all(lo >= 1 and hi <= lines for lo, hi in spans)
+
+
+def prose_kind(word: str, paragraph: str, start: int, end: int) -> str:
+    """Класс прозаической формы: что стоит слева, справа и каким падежом сказано слово.
+
+    Это не «разбор смысла», о котором писал `ADR-065` п. 6.3: морфология различает счётчик
+    строк (`строк` — родительный падеж множественного числа) и ссылку (`строки`, `строке`,
+    `строках`), а соседние знаки различают время, строку таблицы и цитату самой формы. Что
+    морфология не различает — названо в `ADR-068` п. 6.
+    """
+    tail = paragraph[end : end + 40]
+    if "«" in paragraph[:start] and PROSE_CITATION_TAIL_RE.match(tail):
+        return PROSE_CITATION
+    if PROSE_TIME_TAIL_RE.match(tail):
+        return PROSE_TIME
+    if PROSE_TABLE_TAIL_RE.match(tail):
+        return PROSE_TABLE
+    if word == PROSE_ROWCOUNT_WORD:
+        return PROSE_ROWCOUNT
+    return PROSE_REF
+
+
+def prose_verdict(source: str, spec: str, paragraph: str) -> str:
+    """Вердикт прозы класса `номер_строки`: разрешилась / вне диапазона / пути нет."""
+    if not source:
+        return NO_PATH
+    lines = target_line_count(source)
+    if lines is None:
+        return NO_PATH
+    if Path(source).name not in paragraph:
+        return NO_PATH
+    return PROSE_RESOLVES if spec_is_inside(_spans(spec), lines) else OUT_OF_RANGE
+
+
+def bare_verdict(name: str, spec: str) -> tuple[str, str]:
+    """Вердикт дерева для голого имени: один файл / неоднозначно / вне диапазона / имени нет.
+
+    Порядок проверок — часть правила: если ни один из кандидатов не накрывает номер,
+    `вне_диапазона` точнее, чем `неоднозначно` (номер не прав для **любого** из двух файлов, и
+    выбирать не из чего), а `имени_нет` стоит раньше обеих — файла с таким именем в репозитории
+    нет вообще.
+    """
+    hits = paths_named(name)
+    if not hits:
+        return BARE_NAME_GONE, ""
+    spans = _spans(spec)
+    inside = [hit for hit in hits if spec_is_inside(spans, target_line_count(hit))]
+    if not inside:
+        return OUT_OF_RANGE, ""
+    if len(inside) > 1:
+        return BARE_AMBIGUOUS, ""
+    return BARE_ONE_FILE, inside[0]
+
+
+def bare_overlaps(full_spans: tuple[tuple[int, int], ...], start: int) -> bool:
+    """Голое имя внутри полной ссылки — не отдельная находка: его уже читает `LINE_REF_RE`."""
+    return any(begin <= start < stop for begin, stop in full_spans)
+
+
+def _zone_doc(name: str) -> Path | None:
+    """Документ зоны по имени — тем же каталогом, что и весь разбор (второго обхода дерева нет)."""
+    for doc in гейт_путей.zone_documents():
+        if doc.name == name:
+            return doc
+    return None
+
+
+def classify(sample: str) -> str:
+    """Класс прозы по образцу: тот же разбор, что и в зоне, только на одной строке.
+
+    Нужен затем, чтобы достижимость пяти классов держалась отдельными вызовами, а не словами в
+    оформлении: счётчики позиций в образце считает сама грамматика.
+    """
+    match = PROSE_RE.search(sample)
+    assert match is not None, f"образец не читается грамматикой прозы: {sample!r}"
+    return prose_kind(match.group("word"), sample, match.start(), match.end())
+
+
+def scan_prose() -> list[FoundProse]:
+    """Все прозаические формы зоны: документ сверху вниз, порядок внутри документа — сверху вниз."""
+    found: list[FoundProse] = []
+    for doc in гейт_путей.zone_documents():
+        text = doc.read_text(encoding="utf-8")
+        offset = 0
+        ordinal = 0
+        for paragraph in гейт_путей.PARAGRAPH_SPLIT_RE.split(text):
+            start = text.index(paragraph, offset) if paragraph else offset
+            offset = start + len(paragraph)
+            for match in PROSE_RE.finditer(paragraph):
+                ordinal += 1
+                found.append(
+                    FoundProse(
+                        doc=doc.name,
+                        doc_line=text.count("\n", 0, start + match.start()) + 1,
+                        raw=match.group(0),
+                        ordinal=ordinal,
+                        word=match.group("word"),
+                        spec=match.group("spec"),
+                        kind=prose_kind(match.group("word"), paragraph, match.start(), match.end()),
+                    )
+                )
+    return found
+
+
+def paragraph_of(doc: Path, ordinal: int) -> str:
+    """Абзац, в котором стоит `ordinal`-ная по счёту прозаическая форма документа.
+
+    Порядок отсчёта — тот же, что у `scan_prose` и у ключа реестра: все формы документа сверху
+    вниз, а не только формы с одним начертанием. Разбор каталога зоны — тот же
+    `гейт_путей.zone_documents()`; повторного обхода дерева этот слой не заводил
+    (`FORBIDDEN_SCANS` по-прежнему запрещает носителю собственные обходы каталога).
+    """
+    text = doc.read_text(encoding="utf-8")
+    seen = 0
+    for paragraph in гейт_путей.PARAGRAPH_SPLIT_RE.split(text):
+        for _match in PROSE_RE.finditer(paragraph):
+            seen += 1
+            if seen == ordinal:
+                return paragraph
+    return ""
+
+
+def scan_bare() -> list[FoundBare]:
+    """Все голые имена файлов с номером, кроме тех, что стоят внутри полной ссылки."""
+    found: list[FoundBare] = []
+    for doc in гейт_путей.zone_documents():
+        text = doc.read_text(encoding="utf-8")
+        full_spans = tuple(match.span() for match in LINE_REF_RE.finditer(text))
+        offset = 0
+        ordinal = 0
+        for paragraph in гейт_путей.PARAGRAPH_SPLIT_RE.split(text):
+            start = text.index(paragraph, offset) if paragraph else offset
+            offset = start + len(paragraph)
+            for match in BARE_RE.finditer(paragraph):
+                if bare_overlaps(full_spans, start + match.start()):
+                    continue
+                ordinal += 1
+                verdict, source = bare_verdict(match.group("name"), match.group("spec"))
+                found.append(
+                    FoundBare(
+                        doc=doc.name,
+                        doc_line=text.count("\n", 0, start + match.start()) + 1,
+                        raw=match.group(0),
+                        ordinal=ordinal,
+                        name=match.group("name"),
+                        spec=match.group("spec"),
+                        verdict=verdict,
+                        source=source,
+                    )
+                )
+    return found
+
+
+#: Закрытый реестр прозаических форм зоны (`ADR-068` п. 4.1). Основание у `разрешилась` пустое
+#: намеренно: форма разрешается файлом и номером внутри него. Девять форм класса `номер_строки`
+#: из 36 — и у трёх из них абзац не называет файла-мишени: `ADR-029` говорит «шапка доросла до
+#: строки 66», не называя скрипт, `prod-deploy-t105-r7b-web.md` зовёт строки набора ответов
+#: `ADR-021`, называя оформление только номером ADR, а `tls-edge.md` говорит про Caddyfile, не
+#: называя его в этом абзаце.
+PROSE_FORMS: Final[tuple[ProseForm, ...]] = (
+    ProseForm(
+        doc="ADR-029-backup-dump-carrier.md",
+        raw="строки 66",
+        ordinal=1,
+        kind=PROSE_REF,
+        source="",
+        verdict=NO_PATH,
+        basis="абзац перечисляет находки пробы `R3` и называет пять путей, и ни один из них не тот скрипт справки, чья шапка доросла до названного номера: файл-мишень в абзаце не назван (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="ADR-065-line-reference-reality-and-snapshot-gate.md",
+        raw="строки 187-195",
+        ordinal=1,
+        kind=PROSE_CITATION,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="оформление гейта цитирует саму прозаическую форму, описывая названный остаток `ADR-065` п. 6.3 и п. 6.4; файла-мишени в абзаце нет (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="ADR-065-line-reference-reality-and-snapshot-gate.md",
+        raw="строки 187-195",
+        ordinal=2,
+        kind=PROSE_CITATION,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="оформление гейта цитирует саму прозаическую форму, описывая названный остаток `ADR-065` п. 6.3 и п. 6.4; файла-мишени в абзаце нет (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="ADR-065-line-reference-reality-and-snapshot-gate.md",
+        raw="строк 4",
+        ordinal=3,
+        kind=PROSE_CITATION,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="оформление гейта цитирует саму прозаическую форму, описывая названный остаток `ADR-065` п. 6.3 и п. 6.4; файла-мишени в абзаце нет (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="ADR-065-line-reference-reality-and-snapshot-gate.md",
+        raw="строка 07",
+        ordinal=4,
+        kind=PROSE_TIME,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="сразу за числом стоят двоеточие и цифра: это время суток из цитаты протокола, а не адрес строки (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="ADR-065-line-reference-reality-and-snapshot-gate.md",
+        raw="строка 6",
+        ordinal=5,
+        kind=PROSE_TABLE,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="сразу за числом стоит слово «таблиц…»: это строка таблицы самого документа, а не строка файла (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="ADR-065-line-reference-reality-and-snapshot-gate.md",
+        raw="строки 187-195",
+        ordinal=6,
+        kind=PROSE_CITATION,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="оформление гейта цитирует саму прозаическую форму, описывая названный остаток `ADR-065` п. 6.3 и п. 6.4; файла-мишени в абзаце нет (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="ADR-066-line-content-claim-registry-gate.md",
+        raw="строки 187-195",
+        ordinal=1,
+        kind=PROSE_CITATION,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="оформление гейта цитирует саму прозаическую форму, описывая названный остаток `ADR-065` п. 6.3 и п. 6.4; файла-мишени в абзаце нет (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="ADR-067-line-ref-continuation-and-suffix-registry-gate.md",
+        raw="строки 187-195",
+        ordinal=1,
+        kind=PROSE_CITATION,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="оформление гейта цитирует саму прозаическую форму, описывая названный остаток `ADR-065` п. 6.3 и п. 6.4; файла-мишени в абзаце нет (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="ADR-068-prose-line-number-and-bare-file-name-gate.md",
+        raw="строка 6",
+        ordinal=1,
+        kind=PROSE_TABLE,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="сразу за числом стоит слово «таблиц…»: это строка таблицы самого документа, а не строка файла (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="ADR-068-prose-line-number-and-bare-file-name-gate.md",
+        raw="строк 0",
+        ordinal=2,
+        kind=PROSE_CITATION,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="оформление гейта цитирует саму прозаическую форму, описывая названный остаток `ADR-065` п. 6.3 и п. 6.4; файла-мишени в абзаце нет (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="ADR-068-prose-line-number-and-bare-file-name-gate.md",
+        raw="строк 121",
+        ordinal=3,
+        kind=PROSE_CITATION,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="оформление гейта цитирует саму прозаическую форму, описывая названный остаток `ADR-065` п. 6.3 и п. 6.4; файла-мишени в абзаце нет (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="ADR-068-prose-line-number-and-bare-file-name-gate.md",
+        raw="строку 13",
+        ordinal=4,
+        kind=PROSE_CITATION,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="оформление гейта цитирует саму прозаическую форму, описывая названный остаток `ADR-065` п. 6.3 и п. 6.4; файла-мишени в абзаце нет (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="prod-accept-t106-auth-half.md",
+        raw="строках 822",
+        ordinal=1,
+        kind=PROSE_REF,
+        source="tests/integration/test_web_role_matrix.py",
+        verdict=PROSE_RESOLVES,
+        basis="",
+    ),
+    ProseForm(
+        doc="prod-accept-t106-auth-half.md",
+        raw="строк 9",
+        ordinal=2,
+        kind=PROSE_ROWCOUNT,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="слово сказано в родительном падеже множественного числа: это длина файла или число строк в вердикте прогона, а не адрес строки (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="prod-accept-t106-auth-half.md",
+        raw="строка 07",
+        ordinal=3,
+        kind=PROSE_TIME,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="сразу за числом стоят двоеточие и цифра: это время суток из цитаты протокола, а не адрес строки (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="prod-deploy-0006-notify-outbox.md",
+        raw="строк 4",
+        ordinal=1,
+        kind=PROSE_ROWCOUNT,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="слово сказано в родительном падеже множественного числа: это длина файла или число строк в вердикте прогона, а не адрес строки (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="prod-deploy-jobs-integrity.md",
+        raw="строк 3",
+        ordinal=1,
+        kind=PROSE_ROWCOUNT,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="слово сказано в родительном падеже множественного числа: это длина файла или число строк в вердикте прогона, а не адрес строки (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="prod-deploy-t105-r7b-web.md",
+        raw="строка 127",
+        ordinal=1,
+        kind=PROSE_REF,
+        source="apps/web/security/authorization.py",
+        verdict=PROSE_RESOLVES,
+        basis="",
+    ),
+    ProseForm(
+        doc="prod-deploy-t105-r7b-web.md",
+        raw="строки 124-126",
+        ordinal=2,
+        kind=PROSE_REF,
+        source="",
+        verdict=NO_PATH,
+        basis="абзац зовёт набор ответов адреса приёма только номером оформления (`ADR-021` п. 5), файл оформления абзац не называет (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="prod-deploy-t105-r7b-web.md",
+        raw="строки 187-195",
+        ordinal=3,
+        kind=PROSE_REF,
+        source="apps/web/routes/invitations.py",
+        verdict=PROSE_RESOLVES,
+        basis="",
+    ),
+    ProseForm(
+        doc="t-108-window-2026-12-04-schema-0008.md",
+        raw="строк 0",
+        ordinal=1,
+        kind=PROSE_ROWCOUNT,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="слово сказано в родительном падеже множественного числа: это длина файла или число строк в вердикте прогона, а не адрес строки (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="t-108-window-2026-12-04-schema-0008.md",
+        raw="строк 0",
+        ordinal=2,
+        kind=PROSE_ROWCOUNT,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="слово сказано в родительном падеже множественного числа: это длина файла или число строк в вердикте прогона, а не адрес строки (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="t-111-window-2026-12-04-web-jobs.md",
+        raw="строк 121",
+        ordinal=1,
+        kind=PROSE_ROWCOUNT,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="слово сказано в родительном падеже множественного числа: это длина файла или число строк в вердикте прогона, а не адрес строки (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="t-705-drill-login-attack.md",
+        raw="строк 117",
+        ordinal=1,
+        kind=PROSE_ROWCOUNT,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="слово сказано в родительном падеже множественного числа: это длина файла или число строк в вердикте прогона, а не адрес строки (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="t-705-drill-restore-copy.md",
+        raw="строке 37",
+        ordinal=1,
+        kind=PROSE_REF,
+        source="deploy/vps/secrets-setup.sh",
+        verdict=PROSE_RESOLVES,
+        basis="",
+    ),
+    ProseForm(
+        doc="t-717-rollback-rto-and-deploy.md",
+        raw="строк 0",
+        ordinal=1,
+        kind=PROSE_ROWCOUNT,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="слово сказано в родительном падеже множественного числа: это длина файла или число строк в вердикте прогона, а не адрес строки (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="t-717-rollback-rto-and-deploy.md",
+        raw="строк 17",
+        ordinal=2,
+        kind=PROSE_ROWCOUNT,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="слово сказано в родительном падеже множественного числа: это длина файла или число строк в вердикте прогона, а не адрес строки (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="tls-edge.md",
+        raw="строки 22–23",
+        ordinal=1,
+        kind=PROSE_REF,
+        source="",
+        verdict=NO_PATH,
+        basis="абзац говорит «Caddy объявляет `h3` и поднимает udp-сокет» и не называет конфигурацию прокси по имени: имя файла и есть пропущенная часть ссылки (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="tls-edge.md",
+        raw="строки 22–24",
+        ordinal=2,
+        kind=PROSE_REF,
+        source="deploy/caddy/Caddyfile",
+        verdict=PROSE_RESOLVES,
+        basis="",
+    ),
+    ProseForm(
+        doc="tls-edge.md",
+        raw="строку 13",
+        ordinal=3,
+        kind=PROSE_TABLE,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="сразу за числом стоит слово «таблиц…»: это строка таблицы самого документа, а не строка файла (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="tls-edge.md",
+        raw="строка 6",
+        ordinal=4,
+        kind=PROSE_TABLE,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="сразу за числом стоит слово «таблиц…»: это строка таблицы самого документа, а не строка файла (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="tls-edge.md",
+        raw="строка 10",
+        ordinal=5,
+        kind=PROSE_TABLE,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="сразу за числом стоит слово «таблиц…»: это строка таблицы самого документа, а не строка файла (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="AGENTS.md",
+        raw="строки 187-195",
+        ordinal=1,
+        kind=PROSE_CITATION,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="оформление гейта цитирует саму прозаическую форму, описывая названный остаток `ADR-065` п. 6.3 и п. 6.4; файла-мишени в абзаце нет (замер 2026-12-06)",
+    ),
+    ProseForm(
+        doc="AGENTS.md",
+        raw="строка 72",
+        ordinal=2,
+        kind=PROSE_REF,
+        source="packages/common/ids.py",
+        verdict=PROSE_RESOLVES,
+        basis="",
+    ),
+    ProseForm(
+        doc="AGENTS.md",
+        raw="строки 187-195",
+        ordinal=3,
+        kind=PROSE_CITATION,
+        source="",
+        verdict=PROSE_NOT_REF,
+        basis="оформление гейта цитирует саму прозаическую форму, описывая названный остаток `ADR-065` п. 6.3 и п. 6.4; файла-мишени в абзаце нет (замер 2026-12-06)",
+    ),
+)
+
+
+#: Закрытый реестр голых имён зоны (`ADR-068` п. 4.2). Три записи `неоднозначно` — это
+#: `invitations.py`, и путь в них не записан: дерево даёт два файла, а выбрать один — домысел
+#: автора, а не разрешение. Три записи `вне_диапазона` — номера, которых нет ни у одного файла с
+#: этим именем: `0` (нулевой строки не бывает), `9999` и `122-1260` из таблиц подмен
+#: оформлений; каждая названа основанием с датой.
+BARE_FORMS: Final[tuple[BareForm, ...]] = (
+    BareForm(
+        doc="ADR-048-audit-journal-page-and-export.md",
+        raw="admin_security.py: 0",
+        ordinal=1,
+        source="",
+        verdict=OUT_OF_RANGE,
+        basis="позиция реестра «одна точка на событие» с числом событий ноль, а не с номером строки; нулевой строки не бывает, и `spec_is_inside` отказывает по нижней границе (замер 2026-12-06)",
+    ),
+    BareForm(
+        doc="ADR-064-document-test-path-reality-gate.md",
+        raw="test_web_role_matrix.py:664",
+        ordinal=1,
+        source="tests/integration/test_web_role_matrix.py",
+        verdict=BARE_ONE_FILE,
+        basis="",
+    ),
+    BareForm(
+        doc="ADR-065-line-reference-reality-and-snapshot-gate.md",
+        raw="test_web_role_matrix.py:664",
+        ordinal=1,
+        source="tests/integration/test_web_role_matrix.py",
+        verdict=BARE_ONE_FILE,
+        basis="",
+    ),
+    BareForm(
+        doc="ADR-065-line-reference-reality-and-snapshot-gate.md",
+        raw="invitations.py:122-1260",
+        ordinal=2,
+        source="",
+        verdict=OUT_OF_RANGE,
+        basis="строка `S6` таблицы подмен раздела 10: номер искажён замером до 1260 при 598 строках файла; то же имя живёт в двух каталогах, и `вне_диапазона` стоит раньше `неоднозначно` намеренно — выбирать не из чего (замер 2026-12-06)",
+    ),
+    BareForm(
+        doc="ADR-066-line-content-claim-registry-gate.md",
+        raw="config.py:219,220",
+        ordinal=1,
+        source="packages/common/config.py",
+        verdict=BARE_ONE_FILE,
+        basis="",
+    ),
+    BareForm(
+        doc="ADR-066-line-content-claim-registry-gate.md",
+        raw="rate_limit.py:9999",
+        ordinal=2,
+        source="",
+        verdict=OUT_OF_RANGE,
+        basis="строка `M07` таблицы подмен раздела 7: номер искажён замером до девяти тысяч девятисот девяяти девяти, у файла 328 строк (замер 2026-12-06)",
+    ),
+    BareForm(
+        doc="ADR-066-line-content-claim-registry-gate.md",
+        raw="users.py:430",
+        ordinal=3,
+        source="packages/identity/users.py",
+        verdict=BARE_ONE_FILE,
+        basis="",
+    ),
+    BareForm(
+        doc="ADR-066-line-content-claim-registry-gate.md",
+        raw="invitations.py:67",
+        ordinal=4,
+        source="",
+        verdict=BARE_AMBIGUOUS,
+        basis="имя живёт в `apps/web/routes/invitations.py` и `packages/identity/invitations.py`, и оба файла накрывают названный номер: путь в запись не пишется, потому что выбрать один из двух был бы домысел автора, а не разрешение деревом (замер 2026-12-06)",
+    ),
+    BareForm(
+        doc="ADR-066-line-content-claim-registry-gate.md",
+        raw="users.py:431",
+        ordinal=5,
+        source="packages/identity/users.py",
+        verdict=BARE_ONE_FILE,
+        basis="",
+    ),
+    BareForm(
+        doc="ADR-066-line-content-claim-registry-gate.md",
+        raw="rate_limit.py:75–77",
+        ordinal=6,
+        source="apps/web/security/rate_limit.py",
+        verdict=BARE_ONE_FILE,
+        basis="",
+    ),
+    BareForm(
+        doc="prod-accept-t106-auth-half.md",
+        raw="session_revoke.html:44",
+        ordinal=1,
+        source="apps/web/templates/session_revoke.html",
+        verdict=BARE_ONE_FILE,
+        basis="",
+    ),
+    BareForm(
+        doc="prod-accept-t106-auth-half.md",
+        raw="test_web_role_matrix.py:206",
+        ordinal=2,
+        source="tests/integration/test_web_role_matrix.py",
+        verdict=BARE_ONE_FILE,
+        basis="",
+    ),
+    BareForm(
+        doc="prod-accept-t106-auth-half.md",
+        raw="test_web_role_matrix.py:664",
+        ordinal=3,
+        source="tests/integration/test_web_role_matrix.py",
+        verdict=BARE_ONE_FILE,
+        basis="",
+    ),
+    BareForm(
+        doc="prod-deploy-t105-r7b-web.md",
+        raw="invitations.py:127-139",
+        ordinal=1,
+        source="",
+        verdict=BARE_AMBIGUOUS,
+        basis="имя живёт в `apps/web/routes/invitations.py` и `packages/identity/invitations.py`, и оба файла накрывают названный номер: путь в запись не пишется, потому что выбрать один из двух был бы домысел автора, а не разрешение деревом (замер 2026-12-06)",
+    ),
+    BareForm(
+        doc="prod-deploy-t105-r7b-web.md",
+        raw="invitations.py:196",
+        ordinal=2,
+        source="",
+        verdict=BARE_AMBIGUOUS,
+        basis="имя живёт в `apps/web/routes/invitations.py` и `packages/identity/invitations.py`, и оба файла накрывают названный номер: путь в запись не пишется, потому что выбрать один из двух был бы домысел автора, а не разрешение деревом (замер 2026-12-06)",
+    ),
+    BareForm(
+        doc="prod-deploy-t112-first-account.md",
+        raw="csrf.py:191",
+        ordinal=1,
+        source="apps/web/security/csrf.py",
+        verdict=BARE_ONE_FILE,
+        basis="",
+    ),
+)
+
+
+def test_прозаическая_форма_номера_строки_названа_а_класс_считает_морфология() -> None:
+    """Ни формы без записи, ни записи без формы; класс и вердикт формы выбирает разбор.
+
+    Пока прозаическая форма не читалась, «строки 187-195» в протоколе приёмки не разрешались
+    ничем: файл-мишень стоял в абзаце по соседству, а номер не сверялся ни с длиной файла, ни с
+    тем, номером строки эта форма является вовсе. Морфология различает счётчик строк и ссылку,
+    соседние знаки — время, строку таблицы и цитату самой формы.
+    """
+    # Пять классов обязаны быть достижимы: «набор из пяти», один из которых снят, отличается от
+    # набора из четырёх только словами в оформлении.
+    assert classify("там же, строки 187-195) — текст") == PROSE_REF
+    assert classify("вердикт: intact; строк 4 (id 3..6)") == PROSE_ROWCOUNT
+    assert classify("строка 07:45:13 погашена отзывом") == PROSE_TIME
+    assert classify("строка 6 таблицы §2.2") == PROSE_TABLE
+    assert classify("форма «строки 187-195», голые имена") == PROSE_CITATION
+
+    forms = scan_prose()
+    by_key = {(form.doc, form.raw, form.ordinal): form for form in forms}
+    problems: list[str] = []
+    seen_keys: set[tuple[str, str, int]] = set()
+    for entry in PROSE_FORMS:
+        if entry.kind not in PROSE_KINDS:
+            problems.append(
+                f"{entry.doc} {entry.raw}: класс {entry.kind!r} вне закрытого перечня "
+                f"{list(PROSE_KINDS)}"
+            )
+        if entry.verdict not in PROSE_VERDICTS:
+            problems.append(
+                f"{entry.doc} {entry.raw}: вердикт {entry.verdict!r} вне закрытого перечня "
+                f"{list(PROSE_VERDICTS)}"
+            )
+        key = (entry.doc, entry.raw, entry.ordinal)
+        if key in seen_keys:
+            problems.append(f"дубль записи реестра прозы: {entry.doc} {entry.raw} №{entry.ordinal}")
+        seen_keys.add(key)
+        form = by_key.get(key)
+        if form is None:
+            problems.append(
+                f"запись реестра не находит форму в зоне: {entry.doc} {entry.raw} "
+                f"№{entry.ordinal}: документ перестал её звать, а реестр датированный протокол "
+                "не подстраивает — запись снимается осознанно"
+            )
+            continue
+        if form.kind != entry.kind:
+            problems.append(
+                f"{entry.doc} {entry.raw} №{entry.ordinal}: разбор даёт класс {form.kind!r}, "
+                f"реестр заявляет {entry.kind!r}: класс считает морфология и соседние знаки, "
+                "а не автор записи"
+            )
+            continue
+        document = _zone_doc(form.doc)
+        paragraph = paragraph_of(document, entry.ordinal) if document else ""
+        expected = (
+            prose_verdict(entry.source, form.spec, paragraph)
+            if form.kind == PROSE_REF
+            else PROSE_NOT_REF
+        )
+        if entry.verdict != expected:
+            problems.append(
+                f"{entry.doc} {entry.raw} №{entry.ordinal}: дерево даёт {expected!r}, реестр "
+                f"заявляет {entry.verdict!r} (путь {entry.source!r}, номер {form.spec}, "
+                f"класс {form.kind!r})"
+            )
+        if entry.verdict == PROSE_RESOLVES:
+            if not entry.source:
+                problems.append(
+                    f"{entry.doc} {entry.raw}: вердикт {PROSE_RESOLVES!r} без записанного "
+                    "файла-мишени — разрешать нечем"
+                )
+            if entry.basis:
+                problems.append(
+                    f"{entry.doc} {entry.raw}: у разрешившейся формы основание не нужно, а оно "
+                    "заполнено — основанием нельзя прятать неразрешённую форму"
+                )
+        else:
+            if entry.verdict != PROSE_NOT_REF and entry.source:
+                problems.append(
+                    f"{entry.doc} {entry.raw}: вердикт {entry.verdict!r}, а путь "
+                    f"{entry.source!r} записан: неразрешённая форма не вправе приписать абзацу "
+                    "файл, которого в абзаце нет"
+                )
+            if not entry.basis or not BASIS_DATE_RE.search(entry.basis):
+                problems.append(
+                    f"{entry.doc} {entry.raw}: вердикт {entry.verdict!r} обязан быть объяснён "
+                    "основанием с датой наблюдения"
+                )
+    missing = sorted(set(by_key) - seen_keys)
+    if missing:
+        problems.append(
+            "формы зоны без записей: "
+            + "; ".join(f"{doc} {raw} №{ordinal}" for doc, raw, ordinal in missing)
+            + " (новая форма требует записи с классом и вердиктом, а не молчания)"
+        )
+    assert not problems, "закрытый реестр прозаических форм разошёлся с зоной: " + "; ".join(
+        problems
+    )
+
+
+def test_шум_прозы_не_становится_ссылкой_а_ссылка_разрешается_файлом_из_абзаца() -> None:
+    """Шум остаётся шумом, ссылка разрешается деревом, а живой класс по-прежнему один.
+
+    Разрешение прозы проверяет три вещи: файл-мишень лежит на диске, его имя называется абзацем,
+    номер лежит внутри файла. Граница названа прямо: абзац, который зовёт много файлов, допускает
+    несколько «разрешающих» записей, и выбор между ними этот слой не сверяет — за содержимое
+    строки отвечает реестр притязаний `ADR-066`, а не диапазон (`ADR-068` п. 6).
+    """
+    forms = scan_prose()
+    problems: list[str] = []
+    entries = {(entry.doc, entry.raw, entry.ordinal): entry for entry in PROSE_FORMS}
+    for form in forms:
+        entry = entries.get((form.doc, form.raw, form.ordinal))
+        if entry is None:
+            continue
+        if form.kind != PROSE_REF:
+            if entry.verdict != PROSE_NOT_REF:
+                problems.append(
+                    f"{form.doc}:{form.doc_line} {form.raw}: класс {form.kind!r} — это шум, а "
+                    f"запись назвала вердикт {entry.verdict!r}"
+                )
+            continue
+        if entry.verdict != PROSE_RESOLVES:
+            continue
+        lines = target_line_count(entry.source)
+        if lines is None:
+            problems.append(
+                f"{form.doc}:{form.doc_line} {form.raw}: файл-мишень {entry.source!r} не найден "
+                "на диске, а вердикт `разрешилась`"
+            )
+            continue
+        if not spec_is_inside(_spans(form.spec), lines):
+            problems.append(
+                f"{form.doc}:{form.doc_line} {form.raw}: вердикт `разрешилась`, а номер "
+                f"{form.spec} не лежит в {entry.source!r} (строк {lines})"
+            )
+    for name, grammar in (("прозаические формы", PROSE_RE), ("голые имена", BARE_RE)):
+        inside_live = grammar.findall(section_text())
+        if inside_live:
+            problems.append(
+                f"в разделе инвентаризации подавлений найдены {name} {inside_live}: живой класс "
+                "сверяется построчно `ADR-065`, второй живой слой тех же адресов — решение "
+                "заказчика, а не этого слоя"
+            )
+    assert not problems, "проза разошлась с правилами разрешения: " + "; ".join(problems)
+
+
+def test_голое_имя_файла_с_номером_разрешается_деревом_а_неоднозначность_названа() -> None:
+    """Каждое голое имя обязано быть записано, а путь к нему даёт дерево — или его нет.
+
+    `ADR-065` п. 6.4 назвал остаток числом и словами: «7 находок, две неоднозначны». Замер этого
+    среза переснял находки закрытой грамматикой: 16, из них 3 неоднозначны и 3 вне диапазона.
+    Неоднозначное имя остаётся неоднозначным: путь в такую запись не пишется, а выбор одного из
+    двух файлов был бы домыслом автора, а не разрешением.
+    """
+    # Все четыре вердикта достижимы: отдельными вызовами разбора, как четыре вердикта `ADR-067`.
+    assert bare_verdict("csrf.py", "191")[0] == BARE_ONE_FILE
+    assert bare_verdict("invitations.py", "67")[0] == BARE_AMBIGUOUS
+    assert bare_verdict("rate_limit.py", "9999")[0] == OUT_OF_RANGE
+    assert bare_verdict("netakogo-faila.py", "7") == (BARE_NAME_GONE, "")
+    # Неоднозначность — свойство дерева, а не записи: два файла с одним именем лежат по-разному.
+    ambiguous = paths_named("invitations.py")
+    assert len(ambiguous) >= 2, (
+        f"имя `invitations.py` больше не дают два файла ({ambiguous}): запись `неоднозначно` "
+        "держится фактом дерева, и исчезновение факта обязан назвать замер, а не молчание"
+    )
+
+    found = scan_bare()
+    by_key = {(item.doc, item.raw, item.ordinal): item for item in found}
+    problems: list[str] = []
+    seen_keys: set[tuple[str, str, int]] = set()
+    for entry in BARE_FORMS:
+        if entry.verdict not in BARE_VERDICTS:
+            problems.append(
+                f"{entry.doc} {entry.raw}: вердикт {entry.verdict!r} вне закрытого перечня "
+                f"{list(BARE_VERDICTS)}"
+            )
+        key = (entry.doc, entry.raw, entry.ordinal)
+        if key in seen_keys:
+            problems.append(f"дубль записи реестра голых имён: {entry.doc} {entry.raw}")
+        seen_keys.add(key)
+        item = by_key.get(key)
+        if item is None:
+            problems.append(
+                f"запись реестра не находит голое имя в зоне: {entry.doc} {entry.raw} "
+                f"№{entry.ordinal}: документ перестал его звать"
+            )
+            continue
+        if item.verdict != entry.verdict:
+            problems.append(
+                f"{entry.doc}:{item.doc_line} {entry.raw}: дерево даёт {item.verdict!r}, реестр "
+                f"заявляет {entry.verdict!r} (кандидаты {list(paths_named(item.name))})"
+            )
+        if entry.source != item.source:
+            problems.append(
+                f"{entry.doc}:{item.doc_line} {entry.raw}: реестр называет путь "
+                f"{entry.source!r}, дерево даёт {item.source!r}: новый файл с тем же именем не "
+                "имеет права молча перенести разрешение на себя"
+            )
+        if entry.verdict == BARE_ONE_FILE:
+            if entry.basis:
+                problems.append(
+                    f"{entry.doc} {entry.raw}: у разрешённого имени основание не нужно, а оно "
+                    "заполнено"
+                )
+        elif not entry.basis or not BASIS_DATE_RE.search(entry.basis):
+            problems.append(
+                f"{entry.doc} {entry.raw}: вердикт {entry.verdict!r} обязан быть объяснён "
+                "основанием с датой наблюдения"
+            )
+    missing = sorted(set(by_key) - seen_keys)
+    if missing:
+        problems.append(
+            "голые имена зоны без записей: "
+            + "; ".join(f"{doc} {raw} №{ordinal}" for doc, raw, ordinal in missing)
+            + " (новое имя требует записи с вердиктом дерева, а не молчания)"
+        )
+    for rel in BARE_SEARCH_ROOTS:
+        if not (ROOT / rel).is_dir():
+            problems.append(
+                f"область индекса имён называет несуществующий каталог {rel!r}: сужение области "
+                "сняло бы разрешение с частью дерева"
+            )
+    assert not problems, "реестр голых имён разошёлся с деревом: " + "; ".join(problems)
+
+
+def test_числа_прозы_и_голых_имён_не_оседают() -> None:
+    """Числа пятого слоя зафиксированы полами и потолками: пустой реестр не делает слой зелёным.
+
+    Полы — нижняя граница нахождения, потолки — верхняя граница шума. Потолок `пути_нет` держит
+    то, что новый неназванный прозаический номер обязан быть замечен; потолок `неоднозначно` —
+    то, что новое имя, появившееся в двух каталогах, не разъезжается молча.
+    """
+    prose = scan_prose()
+    assert len(prose) >= MIN_PROSE_FORMS, (
+        f"прозаических форм найдено {len(prose)}, ожидалось не меньше {MIN_PROSE_FORMS}: "
+        "грамматика прозы сломалась или документы выпали из зоны — при пустом наборе сверка "
+        "реестра с зоной зелёная сама по себе"
+    )
+    prose_docs = {form.doc for form in prose}
+    assert (
+        len(prose_docs) >= MIN_PROSE_DOCS
+    ), f"документов с прозой {len(prose_docs)}, ожидалось не меньше {MIN_PROSE_DOCS}"
+    counts = Counter(form.kind for form in prose)
+    assert counts[PROSE_REF] >= MIN_PROSE_REFS, (
+        f"форм класса `номер_строки` {counts[PROSE_REF]}, ожидалось не меньше {MIN_PROSE_REFS}: "
+        "морфология перестала отличать ссылку от счётчика строк — слой свёлся бы к перечню "
+        "записей без разбора"
+    )
+    for kind, floor in (
+        (PROSE_CITATION, MIN_PROSE_CITATIONS),
+        (PROSE_TIME, MIN_PROSE_TIME),
+        (PROSE_TABLE, MIN_PROSE_TABLE),
+        (PROSE_ROWCOUNT, MIN_PROSE_ROWCOUNTS),
+    ):
+        assert counts[kind] >= floor, (
+            f"форм класса {kind!r} {counts[kind]}, ожидалось не меньше {floor}: разряд шума "
+            "перестал называться, а вместе с ним исчезает и ответ на вопрос «что это было»"
+        )
+    resolved = sum(1 for entry in PROSE_FORMS if entry.verdict == PROSE_RESOLVES)
+    assert resolved >= MIN_PROSE_RESOLVED, (
+        f"прозаических форм, разрешённых файлом, {resolved}, ожидалось не меньше "
+        f"{MIN_PROSE_RESOLVED}: разрешение перестало работать (файл, имя абзаца, диапазон)"
+    )
+    no_path = sum(
+        1 for entry in PROSE_FORMS if entry.kind == PROSE_REF and entry.verdict == NO_PATH
+    )
+    assert no_path >= MIN_PROSE_NO_PATH, (
+        f"прозаических номеров `пути_нет` {no_path}, ожидалось не меньше {MIN_PROSE_NO_PATH}: "
+        "абзац перестал называть файл-мишень там, где это измерено, — граница обязана быть "
+        "названа, а не переведена молча в `разрешилась`"
+    )
+    assert no_path <= MAX_PROSE_NO_PATH, (
+        f"прозаических номеров `пути_нет` {no_path}, а потолок {MAX_PROSE_NO_PATH}: абзац "
+        "перестаёт называть файл-мишень чаще, чем это измерено, — рост обязан быть назван "
+        "замером, а не тихим `пути_нет`"
+    )
+
+    bare = scan_bare()
+    assert len(bare) >= MIN_BARE_FORMS, (
+        f"голых имён найдено {len(bare)}, ожидалось не меньше {MIN_BARE_FORMS}: грамматика "
+        "голого имени сломалась (первый слой `ADR-065` считал 7 находок словами, этот переснял "
+        "их закрытой грамматикой)"
+    )
+    bare_docs = {item.doc for item in bare}
+    assert (
+        len(bare_docs) >= MIN_BARE_DOCS
+    ), f"документов с голыми именами {len(bare_docs)}, ожидалось не меньше {MIN_BARE_DOCS}"
+    names = {item.name for item in bare}
+    assert len(names) >= MIN_BARE_NAMES, (
+        f"разных голых имён {len(names)} ({sorted(names)}), ожидалось не меньше "
+        f"{MIN_BARE_NAMES}: имена свалились в одно — разрешение перестало различать файлы"
+    )
+    bare_counts = Counter(item.verdict for item in bare)
+    assert bare_counts[BARE_ONE_FILE] >= MIN_BARE_RESOLVED, (
+        f"имён, разрешённых одним файлом, {bare_counts[BARE_ONE_FILE]}, ожидалось не меньше "
+        f"{MIN_BARE_RESOLVED}: индекс имён перестал находить файлы"
+    )
+    assert bare_counts[OUT_OF_RANGE] >= MIN_BARE_OUT_OF_RANGE, (
+        f"имён вне диапазона {bare_counts[OUT_OF_RANGE]}, ожидалось не меньше "
+        f"{MIN_BARE_OUT_OF_RANGE}: номера таблиц подмен перестали называться вердиктом"
+    )
+    assert bare_counts[BARE_AMBIGUOUS] >= MIN_BARE_AMBIGUOUS, (
+        f"неоднозначных имён {bare_counts[BARE_AMBIGUOUS]}, ожидалось не меньше "
+        f"{MIN_BARE_AMBIGUOUS}: неоднозначность перестала быть названной — это ровно тот дефект, "
+        "ради которого слой заведён"
+    )
+    assert bare_counts[BARE_AMBIGUOUS] <= MAX_BARE_AMBIGUOUS, (
+        f"неоднозначных имён {bare_counts[BARE_AMBIGUOUS]}, а потолок {MAX_BARE_AMBIGUOUS}: "
+        "в дереве появилось ещё одно имя, живущее в двух каталогах, — рост обязан быть назван "
+        "замером, а не молчаливым `неоднозначно`"
+    )
+
+
+def test_оформление_ADR_068_называет_классы_вердикты_границы_и_поправку() -> None:
+    """Гейт пятого слоя без оформления не принимается, а снятый остаток обязан быть назван."""
+    assert ADR_068.exists(), f"оформление гейта прозы и голых имён не найдено: {ADR_068}"
+    text = ADR_068.read_text(encoding="utf-8")
+    markers = [
+        "PROSE_RE",
+        "PROSE_WORDS",
+        "PROSE_KINDS",
+        "PROSE_REF",
+        "PROSE_CITATION",
+        "PROSE_TIME",
+        "PROSE_TABLE",
+        "PROSE_ROWCOUNT",
+        "PROSE_VERDICTS",
+        "PROSE_RESOLVES",
+        "PROSE_NOT_REF",
+        "OUT_OF_RANGE",
+        "NO_PATH",
+        "PROSE_FORMS",
+        "ProseForm",
+        "BARE_RE",
+        "BARE_FORMS",
+        "BareForm",
+        "BARE_VERDICTS",
+        "BARE_ONE_FILE",
+        "BARE_AMBIGUOUS",
+        "BARE_NAME_GONE",
+        "BARE_SEARCH_ROOTS",
+        "name_index",
+        "paths_named",
+        "bare_verdict",
+        "prose_kind",
+        "prose_verdict",
+        "scan_prose",
+        "scan_bare",
+        "paragraph_of",
+        "LINE_NUMBER_SPEC",
+        "FLOOR_FORMS_068",
+        "MIN_PROSE_FORMS",
+        "MIN_PROSE_DOCS",
+        "MIN_PROSE_REFS",
+        "MIN_PROSE_RESOLVED",
+        "MIN_PROSE_NO_PATH",
+        "MIN_PROSE_CITATIONS",
+        "MIN_PROSE_TIME",
+        "MIN_PROSE_TABLE",
+        "MIN_PROSE_ROWCOUNTS",
+        "MIN_BARE_FORMS",
+        "MIN_BARE_DOCS",
+        "MIN_BARE_NAMES",
+        "MIN_BARE_RESOLVED",
+        "MIN_BARE_AMBIGUOUS",
+        "MIN_BARE_OUT_OF_RANGE",
+        "MAX_PROSE_NO_PATH",
+        "MAX_BARE_AMBIGUOUS",
+        "MIN_MARKER_MENTIONS",
+        "номер_строки",
+        "цитата_формы",
+        "время",
+        "строка_таблицы",
+        "счётчик_строк",
+        "разрешилась",
+        "не_номер",
+        "вне_диапазона",
+        "пути_нет",
+        "один_файл",
+        "неоднозначно",
+        "имени_нет",
+        "SNAPSHOT_MARKERS",
+        "zone_documents()",
+        "ADR-064",
+        "ADR-065",
+        "ADR-066",
+        "ADR-067",
+        "docs/acceptance",
+        "docs/runbook",
+        "docs/HANDOFF.md",
+        "tasks/todo.md",
+        "AGENTS.md",
+        "apps/web/routes/invitations.py",
+        "packages/identity/invitations.py",
+        "deploy/caddy/Caddyfile",
+    ]
+    thin = [marker for marker in markers if text.count(marker) < MIN_MARKER_MENTIONS]
+    assert not thin, (
+        "оформление гейта прозы называет отметку реже, чем "
+        f"{MIN_MARKER_MENTIONS} раза (таблица границ раздела 5 и перечень отметок — два места): "
+        f"{thin}"
+    )
+
+    no_number = [
+        f"{name} = {value}"
+        for name, value in FLOOR_FORMS_068
+        if text.count(f"{name} = {value}") == 0
+    ]
+    assert not no_number, (
+        "оформление больше не называет границу её числом (таблица раздела 5): имя границы без "
+        f"числа не отвечает на вопрос, где именно граница осела — {no_number}"
+    )
+
+    section = _floor_section(text)
+    rows = [line for line in section.splitlines() if line.startswith("   |")]
+    in_table = [
+        f"{name} = {value}"
+        for name, value in FLOOR_FORMS_068
+        if any(f"{name} = {value}" in row for row in rows)
+    ]
+    assert len(in_table) == len(FLOOR_FORMS_068), (
+        "числа границ этого слоя больше не стоят в строках таблицы границ (раздел 5 оформления "
+        f"`ADR-068`): в таблице найдено {len(in_table)} из {len(FLOOR_FORMS_068)} — {in_table}"
+    )
+
+    carrier_tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    literals: list[int] = []
+    word_bypass: list[str] = []
+    for node in ast.walk(carrier_tree):
+        target: ast.expr | None = None
+        value: ast.expr | None = None
+        if isinstance(node, ast.AnnAssign):
+            target, value = node.target, node.value
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+        if isinstance(target, ast.Name) and value is not None:
+            if target.id == "FLOOR_FORMS_068":
+                literals.extend(
+                    item.value
+                    for item in ast.walk(value)
+                    if isinstance(item, ast.Constant) and isinstance(item.value, int)
+                )
+            if target.id == "PROSE_RE":
+                names = {item.id for item in ast.walk(value) if isinstance(item, ast.Name)}
+                if "PROSE_WORDS" not in names:
+                    word_bypass.append("присваивание PROSE_RE не ссылается на PROSE_WORDS")
+                if any(
+                    isinstance(item, ast.Constant)
+                    and isinstance(item.value, str)
+                    and PROSE_WORD_ALTERNATION_RE.search(item.value)
+                    for item in ast.walk(value)
+                ):
+                    word_bypass.append(
+                        "в присваивании PROSE_RE слова записаны литералом с альтернативой"
+                    )
+    assert not literals, (
+        "числовые формы границ пятого слоя переписаны литералами, а не взяты из констант "
+        f"носителя: {literals}"
+    )
+    assert not word_bypass, (
+        "замкнутость слов прозы обходится дублированием грамматики: "
+        + "; ".join(word_bypass)
+        + " — список `PROSE_WORDS` обязан быть единственным источником альтернативы"
+    )
+
+    text_065 = ADR_065.read_text(encoding="utf-8")
+    for marker in ("Поправка 3", "ADR-068", "PROSE_FORMS", "BARE_FORMS"):
+        assert marker in text_065, (
+            f"поправка к `ADR-065` больше не называет отметку {marker!r}: без неё остаётся текст, "
+            "который обещает, что прозаическая форма и голые имена «останутся вне грамматики»"
+        )
+
+    agents = AGENTS_MD_067.read_text(encoding="utf-8")
+    assert "`ADR-068` занят гейтом" in agents, (
+        "реестр слотов ADR в `AGENTS.md` не закрыт записью про `ADR-068`: следующий срез "
+        "пришлёт на занятый номер"
+    )
+    assert "ADR-068-prose-line-number-and-bare-file-name-gate.md" in agents, (
+        "запись реестра слотов `AGENTS.md` перестала называть файл оформления пятого "
+        "слоя: по записи читатель узнаёт, кем занят номер"
     )
