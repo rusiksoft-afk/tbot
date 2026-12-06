@@ -4193,3 +4193,661 @@ def test_оформление_ADR_069_называет_реестр_вердик
         "запись реестра слотов `AGENTS.md` перестала называть файл оформления шестого "
         "слоя: по записи читатель узнаёт, кем занят номер"
     )
+
+
+# ────────── слой «куда ушло притязание» (`ADR-070`) ──────────
+
+ADR_070: Final = ROOT / "docs" / "adr" / "ADR-070-claim-occurrence-window-registry-gate.md"
+
+#: Порог «большого числа вхождений» — **значение заказчика**, а не выбор агента. Выбор
+#: `named_occurrence` (ask `b107dedf-cfdb-4496-aaea-3b2636df8df8`, 2026-12-06) задал правило,
+#: а два значения — порог и состав перечня — заказчик назвал тем же днём (ask
+#: `248c0fab-1e7a-41b0-a8bc-9d44ff641153`): **строго больше 6**, и в перечень входят ровно две
+#: пары — с числами 22 и 15. Между 6 и 14 лежит плато: тот же набор из двух пар дают и 7, и 12,
+#: поэтому «число без состава перечня» ничего не определяет (`ADR-070` п. 1).
+NAMED_OCCURRENCE_THRESHOLD: Final = 6
+
+
+def above_threshold(count: int) -> bool:
+    """Одна точка сравнения: в перечень попадает пара со значением **строго больше** порога.
+
+    `>=` вместо `>` добавило бы в перечень две пары с числом ровно 6 (`DENIAL_BODY` и
+    `TIER_INFRA`) — состав вырос бы с двух до четырёх, и проверка П1 покраснела бы на расхождении
+    перечня с зоной. AST-проба проверки П3 запрещает этой функции содержать `>=`, требует ссылки
+    на константу порога и запрещает сравнивать эту константу где-либо ещё: второе сравнение того
+    же числа — ровно та дыра, которую `ADR-067`…`ADR-069` закрыли для суффиксов, корней и слов.
+    """
+    return count > NAMED_OCCURRENCE_THRESHOLD
+
+
+class ClaimWindow(NamedTuple):
+    """Одна запись закрытого перечня «куда ушло притязание» (`ADR-070` п. 3)."""
+
+    #: Сущность файла-мишени — то же имя, что держит запись `CLAIMS`.
+    entity: str
+    #: Путь файла-мишени из разбора зоны, а не придуманный адрес.
+    source: str
+    #: Первая строка окна — её называет заказчик, дерево её проверяет.
+    first: int
+    #: Последняя строка окна — её называет заказчик, дерево её проверяет.
+    last: int
+    #: Число вхождений, названное основанием замера; его пересчитывает дерево.
+    declared: int
+    #: Датированное основание: ответ заказчика с номером ask.
+    basis: str
+
+
+#: Закрытый перечень «куда ушло притязание» — **состав и адрес назвал заказчик** (ask
+#: `248c0fab-1e7a-41b0-a8bc-9d44ff641153`, 2026-12-06). Ключ записи — пара «сущность +
+#: файл-мишень», та же пара, на которой стоит запись `CLAIMS`; окно — диапазон строк того же
+#: файла-мишени, куда уехало содержимое разошедшегося притязания.
+CLAIM_WINDOWS: Final[tuple[ClaimWindow, ...]] = (
+    ClaimWindow(
+        "TIER_ADMIN",
+        "tests/integration/test_web_role_matrix.py",
+        267,
+        373,
+        22,
+        "ответ заказчика 2026-12-06, ask 248c0fab-1e7a-41b0-a8bc-9d44ff641153: окно матрицы "
+        "допущений того же файла-мишени",
+    ),
+    ClaimWindow(
+        "TIER_CEREMONY",
+        "tests/integration/test_web_role_matrix.py",
+        160,
+        210,
+        15,
+        "ответ заказчика 2026-12-06, ask 248c0fab-1e7a-41b0-a8bc-9d44ff641153: окно того же "
+        "файла-мишени, где сущность стоит строка за строкой",
+    ),
+)
+
+#: Границы седьмого слоя — замер головы на дереве `22d02be` (`ADR-070` п. 5). Число каждой
+#: границы сверяется таблицей раздела 5 оформления кортежем `FLOOR_FORMS_070`; литературные числа
+#: в кортеже запрещены той же AST-пробой, что у `FLOOR_FORMS`, `FLOOR_FORMS_067`,
+#: `FLOOR_FORMS_068` и `FLOOR_FORMS_069`.
+MIN_NAMED_PAIRS: Final = 2
+MIN_NAMED_SOURCES: Final = 1
+MIN_NAMED_DRIFT_CLAIMS: Final = 2
+MIN_WINDOW_OCCURRENCES_INSIDE: Final = 11
+MAX_WINDOW_OCCURRENCES_OUTSIDE: Final = 5
+MAX_WINDOW_FOREIGN_OCCURRENCES: Final = 0
+MAX_WINDOW_CLAIM_OVERLAP: Final = 0
+MIN_THRESHOLD_HEADROOM: Final = 1
+
+FLOOR_FORMS_070: Final[tuple[tuple[str, int], ...]] = (
+    ("NAMED_OCCURRENCE_THRESHOLD", NAMED_OCCURRENCE_THRESHOLD),
+    ("MIN_NAMED_PAIRS", MIN_NAMED_PAIRS),
+    ("MIN_NAMED_SOURCES", MIN_NAMED_SOURCES),
+    ("MIN_NAMED_DRIFT_CLAIMS", MIN_NAMED_DRIFT_CLAIMS),
+    ("MIN_WINDOW_OCCURRENCES_INSIDE", MIN_WINDOW_OCCURRENCES_INSIDE),
+    ("MAX_WINDOW_OCCURRENCES_OUTSIDE", MAX_WINDOW_OCCURRENCES_OUTSIDE),
+    ("MAX_WINDOW_FOREIGN_OCCURRENCES", MAX_WINDOW_FOREIGN_OCCURRENCES),
+    ("MAX_WINDOW_CLAIM_OVERLAP", MAX_WINDOW_CLAIM_OVERLAP),
+    ("MIN_THRESHOLD_HEADROOM", MIN_THRESHOLD_HEADROOM),
+)
+
+
+def claim_pairs() -> dict[tuple[str, str], int]:
+    """Пары «сущность + файл-мишень» из реестра притязаний с числом вхождений (пересчёт деревом).
+
+    Домен — записи `CLAIMS`, а не все токены абзацев: именно эти пары уже названы документом, и
+    только про них имеет смысл спрашивать «куда уехало содержимое». Число вхождений считает
+    `claim_occurrences` с границей слова (`ADR-066` п. 5.1): `ip_ban` не накрывает `ip_ban_scaled`.
+    Пара с вердиктом `имени_нет` даёт ноль вхождений и в домене остаётся: порог её не касается, но
+    молча исчезнуть она не должна.
+    """
+    sites = claim_sites()
+    cache: dict[str, str | None] = {}
+    counts: dict[tuple[str, str], int] = {}
+    for claim in CLAIMS:
+        site = sites.get((claim.doc, claim.ref_raw))
+        if site is None:
+            continue
+        key = (claim.entity, site.ref.source)
+        if key in counts:
+            continue
+        text = _target_text(site.ref.source, cache)
+        counts[key] = 0 if text is None else len(claim_occurrences(claim.entity, text))
+    return counts
+
+
+def claimed_lines_by_pair() -> dict[tuple[str, str], set[int]]:
+    """Номера строк, названные самими ссылками притязаний, по парам «сущность + файл-мишень».
+
+    Это «откуда», а не «куда»: окно обязано рассказывать о другом месте файла, иначе запись
+    «куда ушло» описывала бы те же строки, на которые ссылается протокол.
+    """
+    sites = claim_sites()
+    lines: dict[tuple[str, str], set[int]] = {}
+    for claim in CLAIMS:
+        site = sites.get((claim.doc, claim.ref_raw))
+        if site is None:
+            continue
+        bucket = lines.setdefault((claim.entity, site.ref.source), set())
+        for start, end in site.ref.spans:
+            bucket.update(range(start, end + 1))
+    return lines
+
+
+class WindowFacts(NamedTuple):
+    """Что дерево говорит про названное окно; вердикт окна считает дерево, а не автор записи."""
+
+    #: Всего вхождений сущности в файл-мишень.
+    total: int
+    #: Вхождений внутри окна.
+    inside: int
+    #: Вхождений вне окна.
+    outside: int
+    #: Первая и последняя строка, где сущность вообще стоит (0, если не стоит нигде).
+    first_occurrence: int
+    last_occurrence: int
+    #: Обе границы окна сами являются строками вхождения.
+    bounds_are_occurrences: bool
+    #: Сколько строк окна совпало со строками, названными самим протоколом.
+    claim_overlap: int
+    #: Сколько вхождений **других** названных сущностей того же файла лежит внутри окна.
+    foreign: int
+
+
+def window_facts(
+    window: ClaimWindow,
+    pairs: dict[tuple[str, str], int],
+    claimed: dict[tuple[str, str], set[int]],
+) -> WindowFacts | None:
+    """Пересчёт окна по файлу-мишени. `None` — файла-мишени нет на диске.
+
+    Второй обход каталога не заведён: `pairs` — пары из `CLAIMS` и разбора зоны, а список их
+    передаёт вызывающий слой, чтобы каждый замер окна не перечитывал зону заново.
+    """
+    path = ROOT / window.source
+    if not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8")
+    occurrences = claim_occurrences(window.entity, text)
+    inside = [number for number in occurrences if window.first <= number <= window.last]
+    outside = [number for number in occurrences if number < window.first or number > window.last]
+    overlap = len(
+        set(range(window.first, window.last + 1))
+        & claimed.get((window.entity, window.source), set())
+    )
+    foreign = 0
+    for other_entity, other_source in pairs:
+        if other_source != window.source or other_entity == window.entity:
+            continue
+        foreign += sum(
+            1
+            for number in claim_occurrences(other_entity, text)
+            if window.first <= number <= window.last
+        )
+    return WindowFacts(
+        total=len(occurrences),
+        inside=len(inside),
+        outside=len(outside),
+        first_occurrence=occurrences[0] if occurrences else 0,
+        last_occurrence=occurrences[-1] if occurrences else 0,
+        bounds_are_occurrences=bool(occurrences)
+        and window.first in occurrences
+        and window.last in occurrences,
+        claim_overlap=overlap,
+        foreign=foreign,
+    )
+
+
+def test_пара_со_множеством_вхождений_названа_окном_а_окно_названо_парой() -> None:
+    """Ни пары сверх порога без записи, ни записи о паре ниже порога зелёными быть не могут.
+
+    До ответа заказчика запись `CLAIMS` не называла, **куда** уехало содержимое разошедшегося
+    притязания, и гейт не видел переезда содержимого в другое место того же файла (`ADR-066` п. 6).
+    Порог и состав перечня назвал заказчик; этот срез делает перечень закрытым и двусторонним:
+    пара, у которой вхождений больше порога, обязана иметь запись, а запись о паре, которая
+    перестала быть больше порога, красит голову — «уехало» не бывает вечным.
+    """
+    # Граница правила достижима без дерева: ровно порог в перечень не входит.
+    assert not above_threshold(NAMED_OCCURRENCE_THRESHOLD), (
+        "правило сравнения перестало быть строгим: пара с числом, равным порогу "
+        f"{NAMED_OCCURRENCE_THRESHOLD}, вошла в перечень — замер показывает две такие пары "
+        "(`DENIAL_BODY` и `TIER_INFRA`, у обеих ровно 6)"
+    )
+    assert above_threshold(
+        NAMED_OCCURRENCE_THRESHOLD + 1
+    ), "правило сравнения перестало пускать в перечень числа, большие порога"
+
+    counts = claim_pairs()
+    named_pairs = {key for key, count in counts.items() if above_threshold(count)}
+    problems: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for window in CLAIM_WINDOWS:
+        key = (window.entity, window.source)
+        if key in seen:
+            problems.append(
+                f"дубль записи перечня: {window.entity} в {window.source}: запись определяется "
+                "парой «сущность + файл-мишень», вторая запись на той же паре — второй адрес"
+            )
+        seen.add(key)
+        if key not in counts:
+            problems.append(
+                f"запись перечня стоит вне притязаний зоны: {window.entity} в {window.source}: "
+                "окно заводится только на паре, которую уже называет реестр `CLAIMS`"
+            )
+            continue
+        if not above_threshold(counts[key]):
+            problems.append(
+                f"запись перечня потеряла основание: {window.entity} в {window.source} даёт "
+                f"{counts[key]} вхождений, а порог — строго больше {NAMED_OCCURRENCE_THRESHOLD}: "
+                "пара перестала быть «большой», и запись приходится снимать осознанно"
+            )
+        if counts[key] != window.declared:
+            problems.append(
+                f"число вхождений в записи разошлось с деревом: {window.entity} в "
+                f"{window.source} — запись называет {window.declared}, дерево даёт {counts[key]}"
+            )
+        if not window.basis or not BASIS_DATE_RE.search(window.basis):
+            problems.append(
+                f"окно {window.entity} в {window.source} названо без датированного основания: "
+                "порог и состав перечня — значения заказчика, и без ссылки на его ответ запись "
+                "выглядит выбором агента"
+            )
+    missing = sorted(named_pairs - seen)
+    if missing:
+        listing = "; ".join(
+            f"{entity} в {source} — {counts[(entity, source)]} вхождений"
+            for entity, source in missing
+        )
+        problems.append(
+            f"пары сверх порога без записи перечня: {listing} — у такой пары обязан быть "
+            "названный адрес, куда уехало содержимое"
+        )
+    assert not problems, "закрытый перечень окон разошёлся с зоной: " + "; ".join(problems)
+
+
+def test_окно_держится_строк_файла_мишени_а_не_произвольного_диапазона() -> None:
+    """Границы окна обязаны быть строками вхождения, а окно — не «всем разбросом сущности».
+
+    Диапазон от первого вхождения до последнего — это не адрес, а констатация того, что сущность
+    встречается везде: такое «окно» накрывает и объявление константы, и её использование в
+    проверках, и не отвечает на вопрос, куда именно переехало содержимое притязания. Отдельно
+    держится то, что обе границы сами являются строками вхождения: окно, уползающее в пустоту между
+    строками, было бы числом, а не местом.
+    """
+    pairs = claim_pairs()
+    claimed = claimed_lines_by_pair()
+    problems: list[str] = []
+    for window in CLAIM_WINDOWS:
+        facts = window_facts(window, pairs, claimed)
+        if facts is None:
+            problems.append(f"файл-мишень окна не найден: {window.source}")
+            continue
+        line_count = len((ROOT / window.source).read_text(encoding="utf-8").splitlines())
+        if window.first < 1 or window.last > line_count or window.first > window.last:
+            problems.append(
+                f"окно {window.first}–{window.last} у {window.entity} вышло за границы "
+                f"файла-мишени ({line_count} строк) или перевёрнуто"
+            )
+        if not facts.bounds_are_occurrences:
+            problems.append(
+                f"границы окна {window.first}–{window.last} у {window.entity} не являются "
+                "строками вхождения: окно обязано начинаться и кончаться там, где сущность "
+                "правда стоит"
+            )
+        if facts.inside < MIN_WINDOW_OCCURRENCES_INSIDE:
+            problems.append(
+                f"внутри окна {window.first}–{window.last} у {window.entity} всего "
+                f"{facts.inside} вхождений, ожидалось не меньше {MIN_WINDOW_OCCURRENCES_INSIDE}: "
+                "окно перестало быть местом, где живёт содержимое"
+            )
+        if facts.outside > MAX_WINDOW_OCCURRENCES_OUTSIDE:
+            problems.append(
+                f"вне окна {window.first}–{window.last} у {window.entity} осталось "
+                f"{facts.outside} вхождений, потолок {MAX_WINDOW_OCCURRENCES_OUTSIDE}: окно "
+                "обязано быть большинством разброса сущности, а не его фрагментом"
+            )
+        if facts.inside <= facts.outside:
+            problems.append(
+                f"у {window.entity} внутри окна {facts.inside} вхождений, а вне — "
+                f"{facts.outside}: «куда ушло» не может быть меньшинством разброса"
+            )
+        if window.first == facts.first_occurrence and window.last == facts.last_occurrence:
+            problems.append(
+                f"окно {window.first}–{window.last} у {window.entity} совпало с диапазоном от "
+                f"первого вхождения ({facts.first_occurrence}) до последнего "
+                f"({facts.last_occurrence}): это весь разброс сущности, а не названное место"
+            )
+
+    # Достижимость правил держится вызовами, а не только зоной: на том же файле-мишени сдвинутая
+    # на знак граница и «весь разброс» ловятся теми же проверками.
+    base = CLAIM_WINDOWS[0]
+    shifted = window_facts(
+        ClaimWindow(base.entity, base.source, base.first + 1, base.last, base.declared, ""),
+        pairs,
+        claimed,
+    )
+    assert shifted is not None, "сдвинутая граница: окно не посчиталось"
+    assert not shifted.bounds_are_occurrences, (
+        f"правило «границы окна — строки вхождения» не достижимо: сдвинутая на один знак граница "
+        f"{base.first + 1} сошла за настоящую"
+    )
+    whole = window_facts(
+        ClaimWindow(
+            base.entity,
+            base.source,
+            shifted.first_occurrence,
+            shifted.last_occurrence,
+            base.declared,
+            "",
+        ),
+        pairs,
+        claimed,
+    )
+    assert whole is not None, "окно «весь разброс» не посчиталось"
+    assert whole.inside == whole.total, (
+        "правило «окно не равно всему разбросу» не достижимо: диапазон от первого вхождения до "
+        "последнего неотличим от названного окна"
+    )
+    assert not problems, "окна притязаний разошлись с деревом: " + "; ".join(problems)
+
+
+def test_порог_заказчика_держит_состав_перечня_а_числа_не_оседают() -> None:
+    """Порог — одно число в одной точке, он меньше максимума, а состав перечня с ним совпадает.
+
+    Между порогом и максимумом лежит измеренное плато: с 7 по 14 состав перечня не меняется,
+    поэтому «выбрать число» без «выбрать состав» — не решение, и именно поэтому заказчику ставились
+    оба значения сразу.
+    """
+    counts = claim_pairs()
+    assert counts, "домен притязаний пуст: пары «сущность + файл-мишень» перестали считаться"
+    named = {key: count for key, count in counts.items() if above_threshold(count)}
+    assert len(CLAIM_WINDOWS) >= MIN_NAMED_PAIRS, (
+        f"записей перечня окон {len(CLAIM_WINDOWS)}, ожидалось не меньше {MIN_NAMED_PAIRS}: при "
+        "пустом перечне двусторонняя сверка зелёная сама по себе"
+    )
+    assert len({window.source for window in CLAIM_WINDOWS}) >= MIN_NAMED_SOURCES, (
+        "файлов-мишеней у перечня меньше измеренного числа: все окна стоят в одном файле, и это "
+        f"названная граница замера ({MIN_NAMED_SOURCES})"
+    )
+    assert len(named) == len(CLAIM_WINDOWS), (
+        f"пар сверх порога {len(named)}, а записей перечня {len(CLAIM_WINDOWS)}: порог и состав "
+        "перечня обязаны быть названными одним ответом заказчика, а не подстраиваться друг под "
+        "друга молча"
+    )
+    highest = max(counts.values())
+    assert highest - NAMED_OCCURRENCE_THRESHOLD >= MIN_THRESHOLD_HEADROOM, (
+        f"порог {NAMED_OCCURRENCE_THRESHOLD} отстоял от максимума {highest} меньше чем на "
+        f"{MIN_THRESHOLD_HEADROOM}: при пороге не меньше максимума перечень пустел бы, а пустой "
+        "закрытый перечень выглядит зелёным"
+    )
+
+    # Состав перечня монотонен по порогу, а между порогом и плато число пар не меняется: рост
+    # между ними обязан быть назван новым ответом заказчика (`ADR-070` п. 1 и п. 2.2).
+    ladder = [
+        len({key for key, value in counts.items() if value > edge}) for edge in (1, 3, 5, 14, 21)
+    ]
+    assert ladder == sorted(ladder, reverse=True), (
+        f"состав перечня перестал быть монотонным по порогу: {ladder} по срезам 1 / 3 / 5 / 14 / "
+        "21 — больший порог не может давать больше пар, чем меньший"
+    )
+    plateau = len({key for key, value in counts.items() if value > 14})
+    assert len(named) >= plateau, (
+        f"плато разошлось: сверх 14 — {plateau} пар, а сверх порога "
+        f"{NAMED_OCCURRENCE_THRESHOLD} — {len(named)}"
+    )
+
+    # Названное окно относится к разошедшемуся притязанию: у совпавшего уходить нечему.
+    sites = claim_sites()
+    problems: list[str] = []
+    drift = 0
+    for window in CLAIM_WINDOWS:
+        verdicts = {
+            claim.verdict
+            for claim in CLAIMS
+            if claim.entity == window.entity
+            and (claim.doc, claim.ref_raw) in sites
+            and sites[(claim.doc, claim.ref_raw)].ref.source == window.source
+        }
+        if verdicts == {CLAIM_DRIFTED}:
+            drift += 1
+        elif not verdicts:
+            problems.append(
+                f"окно {window.entity} в {window.source} не стоит ни на одном притязании этого "
+                "файла: адрес заведен, а притязание снято"
+            )
+        else:
+            problems.append(
+                f"окно {window.entity} стоит на паре с вердиктами {sorted(verdicts)}: у "
+                "совпавшего притязания содержимое никуда не уходило, а у `имени_нет` его нет"
+            )
+    assert drift >= MIN_NAMED_DRIFT_CLAIMS, (
+        f"окон, стоящих на разошедшихся притязаниях, {drift}, ожидалось не меньше "
+        f"{MIN_NAMED_DRIFT_CLAIMS}: адрес «куда ушло» заводится только для расхождения"
+    )
+    assert not problems, "окна стоят не на разошедшихся притязаниях: " + "; ".join(problems)
+
+    # Порог сравнивается в одной точке: `>` внутри `above_threshold` и больше нигде.
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    gate = next(
+        (
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "above_threshold"
+        ),
+        None,
+    )
+    assert (
+        gate is not None
+    ), "`above_threshold` не найден в носителе: сравнение порога вынесено из единственной точки"
+    inside_ids = {id(node) for node in ast.walk(gate) if isinstance(node, ast.Compare)}
+    comparisons = [
+        type(op) for node in ast.walk(gate) if isinstance(node, ast.Compare) for op in node.ops
+    ]
+    assert comparisons, (
+        "`above_threshold` не содержит сравнения: правило «строго больше» исчезло из "
+        "единственной точки сравнения"
+    )
+    assert all(
+        op is ast.Gt for op in comparisons
+    ), f"сравнение порога перестало быть единственным «строго больше»: {comparisons}"
+    assert any(
+        isinstance(node, ast.Name) and node.id == "NAMED_OCCURRENCE_THRESHOLD"
+        for node in ast.walk(gate)
+    ), (
+        "`above_threshold` больше не ссылается на `NAMED_OCCURRENCE_THRESHOLD`: порог получил бы "
+        "второй источник, и правка числа в одном месте не красила бы перечень"
+    )
+    elsewhere = [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Compare)
+        and id(node) not in inside_ids
+        and any(
+            isinstance(value, ast.Name) and value.id == "NAMED_OCCURRENCE_THRESHOLD"
+            for value in (node.left, *node.comparators)
+        )
+    ]
+    assert not elsewhere, (
+        f"голый порог сравнивается вне `above_threshold` (строки {elsewhere}): второе сравнение "
+        "того же числа расходится с перечнем молча"
+    )
+
+
+def test_окно_говорит_только_о_своей_сущности_и_не_накрывает_чужих_вхождений() -> None:
+    """Окно не пересекается с чужими окнами, с названными протоколом строками и с чужими сущностями.
+
+    Оба потолка сегодня стоят на нуле, и именно поэтому их достижимость держится вызовами, а не
+    зоной: без проб на подставных окнах нулевой потолок неотличим от снятой проверки.
+    """
+    pairs = claim_pairs()
+    claimed = claimed_lines_by_pair()
+    problems: list[str] = []
+    for window in CLAIM_WINDOWS:
+        facts = window_facts(window, pairs, claimed)
+        if facts is None:
+            continue
+        if facts.claim_overlap > MAX_WINDOW_CLAIM_OVERLAP:
+            problems.append(
+                f"окно {window.first}–{window.last} у {window.entity} накрывает "
+                f"{facts.claim_overlap} строк, названных самим протоколом: «куда ушло» не может "
+                "совпадать с «откуда»"
+            )
+        if facts.foreign > MAX_WINDOW_FOREIGN_OCCURRENCES:
+            problems.append(
+                f"окно {window.first}–{window.last} у {window.entity} накрывает "
+                f"{facts.foreign} вхождений других названных сущностей того же файла: окно обязано "
+                "говорить об одной сущности"
+            )
+    for left in CLAIM_WINDOWS:
+        for right in CLAIM_WINDOWS:
+            if left.source != right.source or left.entity >= right.entity:
+                continue
+            if left.first <= right.last and right.first <= left.last:
+                problems.append(
+                    f"окна {left.entity} ({left.first}–{left.last}) и {right.entity} "
+                    f"({right.first}–{right.last}) пересекаются в {left.source}: у одного "
+                    "разошедшегося притязания не может быть два названных окна"
+                )
+
+    # Достижимость обоих нулей — на том же файле-мишени: расширенное окно ловит и чужие вхождения,
+    # и строки, названные протоколом.
+    base = CLAIM_WINDOWS[0]
+    wide = window_facts(
+        ClaimWindow(base.entity, base.source, 140, 620, base.declared, ""), pairs, claimed
+    )
+    assert wide is not None, "расширенное окно не посчиталось"
+    assert wide.foreign > MAX_WINDOW_FOREIGN_OCCURRENCES, (
+        "потолок чужих вхождений не достижим: окно 140–620 того же файла не накрыло ни одного "
+        "вхождения другой названной сущности"
+    )
+    own = window_facts(
+        ClaimWindow(base.entity, base.source, 251, 255, base.declared, ""), pairs, claimed
+    )
+    assert own is not None, "окно на строках, названных протоколом, не посчиталось"
+    assert own.claim_overlap > MAX_WINDOW_CLAIM_OVERLAP, (
+        "потолок пересечения с названными строками не достижим: окно на строках, названных "
+        "протоколом, голову не красит"
+    )
+    assert not problems, "окна притязаний говорят не о своей сущности: " + "; ".join(problems)
+
+    # Второго обхода дерева слой не заводил: пары берутся из `CLAIMS` и разбора зоны.
+    assert len(pairs) >= MIN_CLAIM_KEYS, (
+        f"пар «сущность + файл-мишень» {len(pairs)}, ожидалось не меньше {MIN_CLAIM_KEYS}: домен "
+        "окон сузился бы вместе с доменом притязаний"
+    )
+    for token in FORBIDDEN_SCANS:
+        assert token not in Path(__file__).read_text(
+            encoding="utf-8"
+        ), f"носитель гейта снова использует {token!r}"
+
+
+def test_оформление_ADR_070_называет_порог_окна_границы_и_поправки() -> None:
+    """Гейт седьмого слоя без оформления не принимается, а снятый остаток обязан быть назван."""
+    assert ADR_070.exists(), f"оформление гейта окон притязаний не найдено: {ADR_070}"
+    text = ADR_070.read_text(encoding="utf-8")
+    markers = [
+        "NAMED_OCCURRENCE_THRESHOLD",
+        "above_threshold",
+        "CLAIM_WINDOWS",
+        "ClaimWindow",
+        "claim_pairs",
+        "claimed_lines_by_pair",
+        "window_facts",
+        "WindowFacts",
+        "named_occurrence",
+        "248c0fab",
+        "b107dedf",
+        "MIN_NAMED_PAIRS",
+        "MIN_NAMED_SOURCES",
+        "MIN_NAMED_DRIFT_CLAIMS",
+        "MIN_WINDOW_OCCURRENCES_INSIDE",
+        "MAX_WINDOW_OCCURRENCES_OUTSIDE",
+        "MAX_WINDOW_FOREIGN_OCCURRENCES",
+        "MAX_WINDOW_CLAIM_OVERLAP",
+        "MIN_THRESHOLD_HEADROOM",
+        "MIN_MARKER_MENTIONS",
+        "FLOOR_FORMS_070",
+        "CLAIMS",
+        "claim_occurrences",
+        "entity_pattern",
+        "CLAIM_DRIFTED",
+        "zone_documents()",
+        "FORBIDDEN_SCANS",
+        "TIER_ADMIN",
+        "TIER_CEREMONY",
+        "DENIAL_BODY",
+        "TIER_INFRA",
+        "267–373",
+        "160–210",
+        "ADR-064",
+        "ADR-065",
+        "ADR-066",
+        "ADR-067",
+        "ADR-068",
+        "ADR-069",
+        "docs/acceptance",
+        "docs/runbook",
+        "docs/HANDOFF.md",
+        "tasks/todo.md",
+        "AGENTS.md",
+    ]
+    thin = [marker for marker in markers if text.count(marker) < MIN_MARKER_MENTIONS]
+    assert not thin, (
+        "оформление гейта окон притязаний называет отметку реже, чем "
+        f"{MIN_MARKER_MENTIONS} раза (таблица границ раздела 5 и перечень отметок — два места): "
+        f"{thin}"
+    )
+
+    no_number = [
+        f"{name} = {value}"
+        for name, value in FLOOR_FORMS_070
+        if text.count(f"{name} = {value}") == 0
+    ]
+    assert not no_number, (
+        "оформление больше не называет границу её числом (таблица раздела 5): имя границы без "
+        f"числа не отвечает на вопрос, где именно граница осела — {no_number}"
+    )
+
+    section = _floor_section(text)
+    rows = [line for line in section.splitlines() if line.startswith("   |")]
+    in_table = [
+        f"{name} = {value}"
+        for name, value in FLOOR_FORMS_070
+        if any(f"{name} = {value}" in row for row in rows)
+    ]
+    assert len(in_table) == len(FLOOR_FORMS_070), (
+        "числа границ этого слоя больше не стоят в строках таблицы границ (раздел 5 оформления "
+        f"`ADR-070`): в таблице найдено {len(in_table)} из {len(FLOOR_FORMS_070)} — {in_table}"
+    )
+
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    literals: list[int] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.AnnAssign) or node.value is None:
+            continue
+        if isinstance(node.target, ast.Name) and node.target.id == "FLOOR_FORMS_070":
+            literals.extend(
+                item.value
+                for item in ast.walk(node.value)
+                if isinstance(item, ast.Constant) and isinstance(item.value, int)
+            )
+    assert not literals, (
+        "числовые формы границ седьмого слоя переписаны литералами, а не взяты из констант "
+        f"носителя: {literals}"
+    )
+
+    for name, path in (
+        ("`ADR-066`", ADR_066),
+        ("`ADR-069`", ADR_069),
+    ):
+        amended = path.read_text(encoding="utf-8")
+        assert "ADR-070" in amended, (
+            f"поправка к {name} больше не называет срез `ADR-070`: в ней остаётся текст, "
+            "который объявляет адрес сущности «вне гейта» и ждёт решения заказчика"
+        )
+
+    agents = AGENTS_MD_067.read_text(encoding="utf-8")
+    assert "`ADR-070` занят гейтом" in agents, (
+        "реестр слотов ADR в `AGENTS.md` не закрыт записью про `ADR-070`: следующий срез "
+        "пришлёт на занятый номер"
+    )
+    assert "ADR-070-claim-occurrence-window-registry-gate.md" in agents, (
+        "запись реестра слотов `AGENTS.md` перестала называть файл оформления седьмого "
+        "слоя: по записи читатель узнаёт, кем занят номер"
+    )
