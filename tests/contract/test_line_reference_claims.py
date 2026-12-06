@@ -1551,6 +1551,8 @@ class FoundForm(NamedTuple):
     verdict: str
     #: Абзац формы назван снимком на дату словами из `SNAPSHOT_MARKERS`.
     snapshot: bool
+    #: Сам абзац: его читает восьмой слой (`ADR-071`), чтобы назвать сущности притязания.
+    paragraph: str
 
 
 def continuation_verdict(
@@ -1621,6 +1623,7 @@ def scan_continuations() -> list[FoundForm]:
                         gap=gap,
                         verdict=continuation_verdict(number, source, gap, lines),
                         snapshot=any(marker in paragraph.casefold() for marker in SNAPSHOT_MARKERS),
+                        paragraph=paragraph,
                     )
                 )
     return found
@@ -2384,6 +2387,8 @@ class FoundProse(NamedTuple):
     word: str
     spec: str
     kind: str
+    #: Абзац формы: его читает восьмой слой (`ADR-071`), и тот же абзац сверяет вердикт `ADR-068`.
+    paragraph: str
 
 
 class BareForm(NamedTuple):
@@ -2411,6 +2416,8 @@ class FoundBare(NamedTuple):
     spec: str
     verdict: str
     source: str
+    #: Абзац формы: его читает восьмой слой (`ADR-071`).
+    paragraph: str
 
 
 _name_index: dict[str, tuple[str, ...]] | None = None
@@ -2561,6 +2568,7 @@ def scan_prose() -> list[FoundProse]:
                         word=match.group("word"),
                         spec=match.group("spec"),
                         kind=prose_kind(match.group("word"), paragraph, match.start(), match.end()),
+                        paragraph=paragraph,
                     )
                 )
     return found
@@ -2610,6 +2618,7 @@ def scan_bare() -> list[FoundBare]:
                         spec=match.group("spec"),
                         verdict=verdict,
                         source=source,
+                        paragraph=paragraph,
                     )
                 )
     return found
@@ -3668,6 +3677,8 @@ class FoundPartial(NamedTuple):
     spec: str
     verdict: str
     source: str
+    #: Абзац формы: его читает восьмой слой (`ADR-071`).
+    paragraph: str
 
 
 def partial_candidates(fragment: str) -> tuple[str, ...]:
@@ -3727,6 +3738,7 @@ def scan_partial() -> list[FoundPartial]:
                         spec=match.group("spec"),
                         verdict=verdict,
                         source=source,
+                        paragraph=paragraph,
                     )
                 )
     return found
@@ -4850,4 +4862,1304 @@ def test_оформление_ADR_070_называет_порог_окна_гр�
     assert "ADR-070-claim-occurrence-window-registry-gate.md" in agents, (
         "запись реестра слотов `AGENTS.md` перестала называть файл оформления седьмого "
         "слоя: по записи читатель узнаёт, кем занят номер"
+    )
+
+
+# ────────── слой «содержимое названной строки» (`ADR-071`) ──────────
+
+ADR_071: Final = ROOT / "docs" / "adr" / "ADR-071-resolved-form-line-content-claim-gate.md"
+
+#: Классы форм, которые дерево разрешает в файл и в номер. Восьмой слой забирает **все** четыре
+#: класса сразу: притязание «в названном номере лежит названная сущность» одинаково не
+#: проверялось ни у прозаической формы (`ADR-068` п. 6.1), ни у голого имени (тот же пункт), ни у
+#: частичного пути (`ADR-069` п. 6.4), ни у продолжения (`ADR-067` п. 6.4). Класс — свойство
+#: дерева (его даёт тот разбор, который нашёл форму), а не мнение автора записи: запись о
+#: прозаической форме, помеченная классом «голое имя», красит голову.
+LINE_CLASS_PROSE: Final = "прозаическая"
+LINE_CLASS_BARE: Final = "голое_имя"
+LINE_CLASS_PARTIAL: Final = "частичный_путь"
+LINE_CLASS_CONT: Final = "продолжение"
+LINE_CLASSES: Final[tuple[str, ...]] = (
+    LINE_CLASS_PROSE,
+    LINE_CLASS_BARE,
+    LINE_CLASS_PARTIAL,
+    LINE_CLASS_CONT,
+)
+
+#: Вердикты притязания о содержимом — **те же три слова**, что у реестра полных ссылок
+#: (`ADR-066`): `совпало` / `разошлось` / `имени_нет`. Второй набор слов о том же свойстве дерева
+#: означал бы, что одно расхождение в одном носителе называется двумя словами; проверка П4 держит
+#: равенство `LINE_CLAIM_VERDICTS` и `CLAIM_VERDICTS` и запрещает записям восьмого слоя вердикты
+#: четырёх других слоёв (`разрешилась`, `один_файл`, `наследует`, `не_номер`).
+LINE_CLAIM_VERDICTS: Final[tuple[str, ...]] = CLAIM_VERDICTS
+
+#: Шумовые токены закрытой грамматики сущности (`is_entity_token`: в токене есть подчёркивание).
+#: Одиночное подчёркивание — законный токен по грамматике, и в абзацах оформлений оно стоит как
+#: имя заглушки. Как целое имя (`entity_pattern` с границей слова) его в файлах-мишенях нет,
+#: поэтому вердикт у таких записей — `имени_нет` или `разошлось`. Это названный шум общего
+#: определения сущности, а не новый класс: число записей держится потолком, а **определение
+#: сущности остаётся одно** (`ADR-066` п. 5.1) — второго не заводится.
+LINE_CLAIM_NOISE_TOKENS: Final[tuple[str, ...]] = ("_",)
+
+#: Границы восьмого слоя — замер головы на дереве `71c62df` (`ADR-071` п. 2 и п. 3): 25
+#: разрешённых форм, 20 из них называют хотя бы одну живущую в файле-мишени сущность, 41 запись
+#: «форма + сущность», 38 расхождений, одно совпадение и два `имени_нет` (оба — шум `_`).
+#: Число каждой границы сверяется таблицей раздела 5 оформления кортежем `FLOOR_FORMS_071`;
+#: литературные числа в кортеже запрещены той же AST-пробой, что у `FLOOR_FORMS`,
+#: `FLOOR_FORMS_067`, `FLOOR_FORMS_068`, `FLOOR_FORMS_069` и `FLOOR_FORMS_070`.
+MIN_LINE_CLAIM_CLASSES: Final = 4
+MIN_LINE_CLAIM_FORMS: Final = 24
+MIN_LINE_CLAIM_SITES: Final = 19
+MIN_LINE_CLAIM_RECORDS: Final = 40
+MIN_LINE_CLAIM_DOCS: Final = 5
+MIN_LINE_CLAIM_SOURCES: Final = 10
+MIN_LINE_CLAIM_ENTITIES: Final = 26
+MIN_LINE_CLAIM_CLASS_FORMS: Final = 3
+MIN_LINE_CLAIM_CLASS_RECORDS: Final = 4
+MIN_LINE_CLAIM_HOLDS: Final = 1
+MIN_LINE_CLAIM_DRIFT: Final = 35
+MIN_LINE_CLAIM_GONE: Final = 1
+MIN_LINE_CLAIM_NEAR_MISS: Final = 2
+MIN_LINE_CLAIM_NO_CLAIM_FORMS: Final = 4
+MIN_LINE_CLAIM_NOISE_RECORDS: Final = 2
+MAX_LINE_CLAIM_NOISE_TOKENS: Final = 4
+MIN_LINE_CLAIM_PAIRS_ABOVE_THRESHOLD: Final = 3
+
+FLOOR_FORMS_071: Final[tuple[tuple[str, int], ...]] = (
+    ("MIN_LINE_CLAIM_CLASSES", MIN_LINE_CLAIM_CLASSES),
+    ("MIN_LINE_CLAIM_FORMS", MIN_LINE_CLAIM_FORMS),
+    ("MIN_LINE_CLAIM_SITES", MIN_LINE_CLAIM_SITES),
+    ("MIN_LINE_CLAIM_RECORDS", MIN_LINE_CLAIM_RECORDS),
+    ("MIN_LINE_CLAIM_DOCS", MIN_LINE_CLAIM_DOCS),
+    ("MIN_LINE_CLAIM_SOURCES", MIN_LINE_CLAIM_SOURCES),
+    ("MIN_LINE_CLAIM_ENTITIES", MIN_LINE_CLAIM_ENTITIES),
+    ("MIN_LINE_CLAIM_CLASS_FORMS", MIN_LINE_CLAIM_CLASS_FORMS),
+    ("MIN_LINE_CLAIM_CLASS_RECORDS", MIN_LINE_CLAIM_CLASS_RECORDS),
+    ("MIN_LINE_CLAIM_HOLDS", MIN_LINE_CLAIM_HOLDS),
+    ("MIN_LINE_CLAIM_DRIFT", MIN_LINE_CLAIM_DRIFT),
+    ("MIN_LINE_CLAIM_GONE", MIN_LINE_CLAIM_GONE),
+    ("MIN_LINE_CLAIM_NEAR_MISS", MIN_LINE_CLAIM_NEAR_MISS),
+    ("MIN_LINE_CLAIM_NO_CLAIM_FORMS", MIN_LINE_CLAIM_NO_CLAIM_FORMS),
+    ("MIN_LINE_CLAIM_NOISE_RECORDS", MIN_LINE_CLAIM_NOISE_RECORDS),
+    ("MAX_LINE_CLAIM_NOISE_TOKENS", MAX_LINE_CLAIM_NOISE_TOKENS),
+    ("MIN_LINE_CLAIM_PAIRS_ABOVE_THRESHOLD", MIN_LINE_CLAIM_PAIRS_ABOVE_THRESHOLD),
+)
+
+
+class LineForm(NamedTuple):
+    """Одна форма домена восьмого слоя: класс, место, начертание и разрешение дерева."""
+
+    #: Класс формы — его даёт разбор, который нашёл форму (`LINE_CLASSES`).
+    cls: str
+    #: Имя документа зоны.
+    doc: str
+    #: Который по счёту в документе формы этого класса — тот же порядок сверху вниз, что у ключей
+    #: `PROSE_FORMS`, `BARE_FORMS`, `PARTIAL_FORMS` и `CONTINUATIONS`.
+    ordinal: int
+    #: Начертание, которое нашёл разбор: `строки 187-195`, `users.py:430`, `:222`,
+    #: `security/sessions.py:355`.
+    raw: str
+    #: Файл-мишень: у трёх классов его даёт дерево, у прозы — запись `PROSE_FORMS`, потому что
+    #: путь абзацу не принадлежит: о каком файле говорит абзац, пишет автор.
+    source: str
+    #: Названные номера, диапазон или список — так, как их разобрал `_spans`.
+    spans: tuple[tuple[int, int], ...]
+
+
+def line_forms() -> dict[tuple[str, str, int], LineForm]:
+    """Домен: формы четырёх классов, которые дерево разрешило в файл и в номер.
+
+    Разрешение **пересчитывается**, а не переписывается из реестров: у прозы вердикт считает
+    `prose_verdict`, у трёх остальных классов вердикт и путь несут сами разборы `scan_bare`,
+    `scan_partial` и `scan_continuations`. Абзац форма получает от того же разбора, поэтому
+    восьмой слой не заводит ни второго прохода по зоне, ни второго разбора абзацев, ни второго
+    разрешения номера (`FORBIDDEN_SCANS` не ослаблен).
+    """
+    forms: dict[tuple[str, str, int], LineForm] = {}
+    prose_sources = {(record.doc, record.ordinal): record for record in PROSE_FORMS}
+
+    for prose in scan_prose():
+        if prose.kind != PROSE_REF:
+            continue
+        record = prose_sources.get((prose.doc, prose.ordinal))
+        if record is None or not record.source:
+            continue
+        if prose_verdict(record.source, prose.spec, prose.paragraph) != PROSE_RESOLVES:
+            continue
+        forms[(LINE_CLASS_PROSE, prose.doc, prose.ordinal)] = LineForm(
+            cls=LINE_CLASS_PROSE,
+            doc=prose.doc,
+            ordinal=prose.ordinal,
+            raw=prose.raw,
+            source=record.source,
+            spans=_spans(prose.spec),
+        )
+
+    for bare in scan_bare():
+        if bare.verdict != BARE_ONE_FILE or not bare.source:
+            continue
+        forms[(LINE_CLASS_BARE, bare.doc, bare.ordinal)] = LineForm(
+            cls=LINE_CLASS_BARE,
+            doc=bare.doc,
+            ordinal=bare.ordinal,
+            raw=bare.raw,
+            source=bare.source,
+            spans=_spans(bare.spec),
+        )
+
+    for partial in scan_partial():
+        if partial.verdict != BARE_ONE_FILE or not partial.source:
+            continue
+        forms[(LINE_CLASS_PARTIAL, partial.doc, partial.ordinal)] = LineForm(
+            cls=LINE_CLASS_PARTIAL,
+            doc=partial.doc,
+            ordinal=partial.ordinal,
+            raw=partial.raw,
+            source=partial.source,
+            spans=_spans(partial.spec),
+        )
+
+    for cont in scan_continuations():
+        if cont.verdict != CONT_INHERITS or not cont.source:
+            continue
+        forms[(LINE_CLASS_CONT, cont.doc, cont.ordinal)] = LineForm(
+            cls=LINE_CLASS_CONT,
+            doc=cont.doc,
+            ordinal=cont.ordinal,
+            raw=cont.token,
+            source=cont.source,
+            spans=_spans(cont.token[1:]),
+        )
+
+    return forms
+
+
+def occurrence_gap(entity: str, text: str, spans: tuple[tuple[int, int], ...]) -> int | None:
+    """Насколько далеко ближайшее вхождение сущности от названных номеров.
+
+    `0` — сущность стоит внутри названного диапазона, `None` — как целое имени её в файле нет,
+    `n > 0` — ближайшее вхождение отделено от диапазона `n` номерами. Считает тот же
+    `claim_occurrences` с границей слова, что и вердикт (`ADR-066` п. 5.1): второй грамматики
+    вхождения в носителе нет.
+
+    Расстояние меряет только **чувствительность** слоя: вердикт выбирает `claim_verdict`, а
+    `occurrence_gap` ничего не решает. Проверка П2 держит их согласие на всём домене, иначе два
+    счёта разъехались бы молча, и граница «один номер» перестала бы держаться.
+    """
+    claimed = {number for start, end in spans for number in range(start, end + 1)}
+    if not claimed:
+        raise ValueError("у формы домена обязан быть хотя бы один названный номер")
+    occurrences = claim_occurrences(entity, text)
+    if not occurrences:
+        return None
+    if any(number in claimed for number in occurrences):
+        return 0
+    return min(min(abs(occurrence - number) for number in claimed) for occurrence in occurrences)
+
+
+class LineClaim(NamedTuple):
+    """Одна запись закрытого реестра притязаний четырёх разрешённых классов (`ADR-071` п. 3)."""
+
+    #: Класс формы — его пересчитывает дерево (разбор, нашедший форму), а не автор записи.
+    cls: str
+    #: Имя документа зоны.
+    doc: str
+    #: Начертание формы, которое нашёл разбор. Запись обязана совпасть с ним целиком:
+    #: «уточнённая» автором форма красит голову.
+    raw: str
+    #: Который по счёту в документе формы этого класса.
+    ordinal: int
+    #: Сущность файла-мишени, названная тем же абзацем, — по закрытой грамматике `ADR-066`.
+    entity: str
+    #: `совпало` / `разошлось` / `имени_нет` — его пересчитывает дерево.
+    verdict: str
+    #: Чем названо расхождение: обязательно с датой для `разошлось` и `имени_нет` и запрещено у
+    #: `совпало` (тот же приём, что у `ADR-067` и `ADR-069`).
+    basis: str
+
+
+#: Закрытый реестр притязаний о содержимом названного номера. Ключ — «класс + документ + который
+#: по счёту» (та же тройка, что у ключей четырёх реестров форм), плюс сущность: абзац называет
+#: несколько сущностей, и у каждой свой вердикт (`ADR-066` п. 5.1).
+LINE_CLAIMS: Final[tuple[LineClaim, ...]] = (
+    LineClaim(
+        cls="прозаическая",
+        doc="prod-accept-t106-auth-half.md",
+        raw="строках 822",
+        ordinal=1,
+        entity="ADMIN_TIER == ROLE_ADMIN",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 72; протокол приёмки — снимок на дату прогона, а файл-мишень после него "
+        "менялся",
+    ),
+    LineClaim(
+        cls="прозаическая",
+        doc="prod-accept-t106-auth-half.md",
+        raw="строках 822",
+        ordinal=1,
+        entity="ROUTE_POLICY",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 217; протокол приёмки — снимок на дату прогона, а файл-мишень после него "
+        "менялся",
+    ),
+    LineClaim(
+        cls="прозаическая",
+        doc="prod-accept-t106-auth-half.md",
+        raw="строках 822",
+        ordinal=1,
+        entity="TIER_ADMIN",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 202; протокол приёмки — снимок на дату прогона, а файл-мишень после него "
+        "менялся",
+    ),
+    LineClaim(
+        cls="прозаическая",
+        doc="prod-accept-t106-auth-half.md",
+        raw="строках 822",
+        ordinal=1,
+        entity="assert CONSOLE_TIER == ROLE_VIEWER",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 68; протокол приёмки — снимок на дату прогона, а файл-мишень после него "
+        "менялся",
+    ),
+    LineClaim(
+        cls="прозаическая",
+        doc="prod-deploy-t105-r7b-web.md",
+        raw="строка 127",
+        ordinal=1,
+        entity="DENIAL_BODY",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 7; протокол развёртывания — снимок на дату прогона, а файл-мишень после него "
+        "вырос",
+    ),
+    LineClaim(
+        cls="прозаическая",
+        doc="prod-deploy-t105-r7b-web.md",
+        raw="строки 187-195",
+        ordinal=3,
+        entity="UNUSABLE_EXPLANATIONS",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 39; протокол развёртывания — снимок на дату прогона, а файл-мишень после "
+        "него вырос",
+    ),
+    LineClaim(
+        cls="прозаическая",
+        doc="prod-deploy-t105-r7b-web.md",
+        raw="строки 187-195",
+        ordinal=3,
+        entity="_resolve_link",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 47; протокол развёртывания — снимок на дату прогона, а файл-мишень после "
+        "него вырос",
+    ),
+    LineClaim(
+        cls="прозаическая",
+        doc="prod-deploy-t105-r7b-web.md",
+        raw="строки 187-195",
+        ordinal=3,
+        entity="ensure_invitation_secret",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 56; протокол развёртывания — снимок на дату прогона, а файл-мишень после "
+        "него вырос",
+    ),
+    LineClaim(
+        cls="прозаическая",
+        doc="tls-edge.md",
+        raw="строки 22–24",
+        ordinal=2,
+        entity="log_credentials",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 112; протокол TLS-периметра цитирует конфигурацию на дату прогона, набор "
+        "директив после него правилась",
+    ),
+    LineClaim(
+        cls="прозаическая",
+        doc="tls-edge.md",
+        raw="строки 22–24",
+        ordinal=2,
+        entity="max_header_size",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 1; протокол TLS-периметра цитирует конфигурацию на дату прогона, набор "
+        "директив после него правилась",
+    ),
+    LineClaim(
+        cls="прозаическая",
+        doc="tls-edge.md",
+        raw="строки 22–24",
+        ordinal=2,
+        entity="rate_limit",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 5; протокол TLS-периметра цитирует конфигурацию на дату прогона, набор "
+        "директив после него правилась",
+    ),
+    LineClaim(
+        cls="прозаическая",
+        doc="tls-edge.md",
+        raw="строки 22–24",
+        ordinal=2,
+        entity="read_header 10s",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 3; протокол TLS-периметра цитирует конфигурацию на дату прогона, набор "
+        "директив после него правилась",
+    ),
+    LineClaim(
+        cls="голое_имя",
+        doc="ADR-064-document-test-path-reality-gate.md",
+        raw="test_web_role_matrix.py:664",
+        ordinal=1,
+        entity="web_audit_outbox",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 389; оформление гейта путей цитирует замер своего среза, а тест допусков с "
+        "той даты рос",
+    ),
+    LineClaim(
+        cls="голое_имя",
+        doc="ADR-066-line-content-claim-registry-gate.md",
+        raw="config.py:219,220",
+        ordinal=1,
+        entity="_",
+        verdict=CLAIM_NAME_GONE,
+        basis="замер 2026-12-06: абзац называет токен `_`, как целое имя его в файле-мишени "
+        "нет — шум широкой границы «абзац» при одном определении сущности",
+    ),
+    LineClaim(
+        cls="голое_имя",
+        doc="ADR-066-line-content-claim-registry-gate.md",
+        raw="rate_limit.py:75–77",
+        ordinal=6,
+        entity="_",
+        verdict=CLAIM_NAME_GONE,
+        basis="замер 2026-12-06: абзац называет токен `_`, как целое имя его в файле-мишени "
+        "нет — шум широкой границы «абзац» при одном определении сущности",
+    ),
+    LineClaim(
+        cls="голое_имя",
+        doc="ADR-066-line-content-claim-registry-gate.md",
+        raw="rate_limit.py:75–77",
+        ordinal=6,
+        entity="ip_ban",
+        verdict=CLAIM_HOLDS,
+        basis="",
+    ),
+    LineClaim(
+        cls="голое_имя",
+        doc="ADR-066-line-content-claim-registry-gate.md",
+        raw="users.py:430",
+        ordinal=3,
+        entity="_",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 295; оформление реестра притязаний цитирует замер своего среза, а "
+        "файл-мишень после него менялся",
+    ),
+    LineClaim(
+        cls="голое_имя",
+        doc="ADR-066-line-content-claim-registry-gate.md",
+        raw="users.py:430",
+        ordinal=3,
+        entity="archive_account",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 1; оформление реестра притязаний цитирует замер своего среза, а файл-мишень "
+        "после него менялся",
+    ),
+    LineClaim(
+        cls="голое_имя",
+        doc="ADR-066-line-content-claim-registry-gate.md",
+        raw="users.py:431",
+        ordinal=5,
+        entity="_",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 296; оформление реестра притязаний цитирует замер своего среза, а "
+        "файл-мишень после него менялся",
+    ),
+    LineClaim(
+        cls="голое_имя",
+        doc="ADR-066-line-content-claim-registry-gate.md",
+        raw="users.py:431",
+        ordinal=5,
+        entity="archive_account",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 2; оформление реестра притязаний цитирует замер своего среза, а файл-мишень "
+        "после него менялся",
+    ),
+    LineClaim(
+        cls="голое_имя",
+        doc="prod-accept-t106-auth-half.md",
+        raw="test_web_role_matrix.py:206",
+        ordinal=2,
+        entity="TIER_SESSION",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 9; протокол приёмки — снимок на дату прогона, а файл-мишень после него "
+        "менялся",
+    ),
+    LineClaim(
+        cls="голое_имя",
+        doc="prod-accept-t106-auth-half.md",
+        raw="test_web_role_matrix.py:206",
+        ordinal=2,
+        entity="revoked_at",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 542; протокол приёмки — снимок на дату прогона, а файл-мишень после него "
+        "менялся",
+    ),
+    LineClaim(
+        cls="голое_имя",
+        doc="prod-accept-t106-auth-half.md",
+        raw="test_web_role_matrix.py:664",
+        ordinal=3,
+        entity="test_чужой_объект_и_несуществующий_отвечают_одинаково",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 68; протокол приёмки — снимок на дату прогона, а файл-мишень после него "
+        "менялся",
+    ),
+    LineClaim(
+        cls="голое_имя",
+        doc="prod-deploy-t112-first-account.md",
+        raw="csrf.py:191",
+        ordinal=1,
+        entity="_request_origin",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 9; протокол первой учётной записи — снимок на дату прогона, код входа после "
+        "него правилась",
+    ),
+    LineClaim(
+        cls="голое_имя",
+        doc="prod-deploy-t112-first-account.md",
+        raw="csrf.py:191",
+        ordinal=1,
+        entity="forwarded_allow_ips",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 37; протокол первой учётной записи — снимок на дату прогона, код входа после "
+        "него правилась",
+    ),
+    LineClaim(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="routes/login.py:235, 256",
+        ordinal=6,
+        entity="audit_log",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 211; протокол приёмки — снимок на дату прогона, а файл-мишень после него "
+        "менялся",
+    ),
+    LineClaim(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="routes/login.py:235, 256",
+        ordinal=6,
+        entity="ip_ban",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 3; протокол приёмки — снимок на дату прогона, а файл-мишень после него "
+        "менялся",
+    ),
+    LineClaim(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="routes/login.py:235, 256",
+        ordinal=6,
+        entity="locked_until",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 50; протокол приёмки — снимок на дату прогона, а файл-мишень после него "
+        "менялся",
+    ),
+    LineClaim(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="routes/login.py:235, 256",
+        ordinal=6,
+        entity="register_address_failure",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 6; протокол приёмки — снимок на дату прогона, а файл-мишень после него "
+        "менялся",
+    ),
+    LineClaim(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="routes/sessions.py:264",
+        ordinal=4,
+        entity="revoked_at",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 25; протокол приёмки — снимок на дату прогона, а файл-мишень после него "
+        "менялся",
+    ),
+    LineClaim(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="routes/sessions.py:326–329",
+        ordinal=3,
+        entity="revoked_at",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 27; протокол приёмки — снимок на дату прогона, а файл-мишень после него "
+        "менялся",
+    ),
+    LineClaim(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="security/sessions.py:344",
+        ordinal=2,
+        entity="expires_at",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 334; протокол приёмки — снимок на дату прогона, а файл-мишень после него "
+        "менялся",
+    ),
+    LineClaim(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="security/sessions.py:344",
+        ordinal=2,
+        entity="last_seen_at",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 92; протокол приёмки — снимок на дату прогона, а файл-мишень после него "
+        "менялся",
+    ),
+    LineClaim(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="security/sessions.py:344",
+        ordinal=2,
+        entity="token_hash",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 329; протокол приёмки — снимок на дату прогона, а файл-мишень после него "
+        "менялся",
+    ),
+    LineClaim(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="security/sessions.py:355",
+        ordinal=1,
+        entity="expires_at",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 345; протокол приёмки — снимок на дату прогона, а файл-мишень после него "
+        "менялся",
+    ),
+    LineClaim(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="security/sessions.py:355",
+        ordinal=1,
+        entity="last_seen_at",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 81; протокол приёмки — снимок на дату прогона, а файл-мишень после него "
+        "менялся",
+    ),
+    LineClaim(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="security/sessions.py:355",
+        ordinal=1,
+        entity="token_hash",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 340; протокол приёмки — снимок на дату прогона, а файл-мишень после него "
+        "менялся",
+    ),
+    LineClaim(
+        cls="продолжение",
+        doc="prod-accept-t106-auth-half.md",
+        raw=":222",
+        ordinal=1,
+        entity="ensure_same_origin",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 30; протокол приёмки — снимок на дату прогона, а файл-мишень после него "
+        "менялся",
+    ),
+    LineClaim(
+        cls="продолжение",
+        doc="prod-deploy-t112-first-account.md",
+        raw=":222",
+        ordinal=1,
+        entity="ensure_same_origin",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 30; протокол первой учётной записи — снимок на дату прогона, код входа после "
+        "него правилась",
+    ),
+    LineClaim(
+        cls="продолжение",
+        doc="prod-deploy-t112-first-account.md",
+        raw=":222",
+        ordinal=2,
+        entity="ensure_same_origin",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 30; протокол первой учётной записи — снимок на дату прогона, код входа после "
+        "него правилась",
+    ),
+    LineClaim(
+        cls="продолжение",
+        doc="prod-deploy-t112-first-account.md",
+        raw=":222",
+        ordinal=2,
+        entity="ip_ban",
+        verdict=CLAIM_DRIFTED,
+        basis="замер 2026-12-06: ближайшее вхождение смещено относительно названного диапазона "
+        "на 10; протокол первой учётной записи — снимок на дату прогона, код входа после "
+        "него правилась",
+    ),
+)
+
+
+def line_paragraphs() -> dict[tuple[str, str, int], str]:
+    """Абзац каждой формы домена — из того же разбора, что и сама форма.
+
+    Второй проход по зоне не заведён: абзац приходит вместе с формой из `scan_prose`,
+    `scan_bare`, `scan_partial` и `scan_continuations` (поле `paragraph` добавлено тем же срезом,
+    что и этот слой, и прежние проверки читают те же разборы).
+    """
+    paragraphs: dict[tuple[str, str, int], str] = {}
+    for prose in scan_prose():
+        paragraphs[(LINE_CLASS_PROSE, prose.doc, prose.ordinal)] = prose.paragraph
+    for bare in scan_bare():
+        paragraphs[(LINE_CLASS_BARE, bare.doc, bare.ordinal)] = bare.paragraph
+    for partial in scan_partial():
+        paragraphs[(LINE_CLASS_PARTIAL, partial.doc, partial.ordinal)] = partial.paragraph
+    for cont in scan_continuations():
+        paragraphs[(LINE_CLASS_CONT, cont.doc, cont.ordinal)] = cont.paragraph
+    return paragraphs
+
+
+def line_claim_sites() -> dict[tuple[str, str, int], tuple[LineForm, tuple[str, ...]]]:
+    """Формы домена, абзац которых называет хотя бы одну живущую в файле-мишени сущность.
+
+    Притязанием считается форма, у которой хотя бы один грамматический токен абзаца
+    (`paragraph_entities` с закрытой `is_entity_token`) встречается в файле-мишени — та же
+    граница, что у `ADR-066` п. 6.9. Форма без такого токена записи не требует, и её число держит
+    нижняя граница `MIN_LINE_CLAIM_NO_CLAIM_FORMS` (`line_claim_noise`).
+    """
+    cache: dict[str, str | None] = {}
+    paragraphs = line_paragraphs()
+    sites: dict[tuple[str, str, int], tuple[LineForm, tuple[str, ...]]] = {}
+    for key, form in line_forms().items():
+        text = _target_text(form.source, cache)
+        if text is None:
+            continue
+        entities = tuple(entity for entity in paragraph_entities(paragraphs[key]) if entity in text)
+        if entities:
+            sites[key] = (form, entities)
+    return sites
+
+
+def line_claim_noise() -> list[LineForm]:
+    """Формы домена без притязания: абзац называет только мёртвые токены или не называет ничего.
+
+    Это названная граница слоя, а не находка: записи с такой формы не требуется, и новый абзац,
+    который зовёт по имени, которого в файле нет, остался бы без записи. Число держится полом
+    `MIN_LINE_CLAIM_NO_CLAIM_FORMS` — та же дыра, названная в `ADR-066` п. 6.9.
+    """
+    cache: dict[str, str | None] = {}
+    sites = set(line_claim_sites())
+    noise: list[LineForm] = []
+    for key, form in line_forms().items():
+        if key in sites or _target_text(form.source, cache) is None:
+            continue
+        noise.append(form)
+    return noise
+
+
+def line_claim_pairs() -> dict[tuple[str, str], int]:
+    """Пары «сущность + файл-мишень» этого реестра с числом вхождений (пересчёт деревом).
+
+    Домен заведён не ради окон, а ради названной границы: `ADR-070` закрепил перечень окон
+    `CLAIM_WINDOWS` за парами реестра `CLAIMS` **значением заказчика** (ask
+    `248c0fab-1e7a-41b0-a8bc-9d44ff641153`), и расширять состав перечня на второй домен агент не
+    вправе. Число пар этого реестра, которые уже стоят сверх порога, печатает проверка П4 и
+    держит нижняя граница `MIN_LINE_CLAIM_PAIRS_ABOVE_THRESHOLD`, а сам вопрос живёт в
+    `docs/HANDOFF.md §4`.
+    """
+    forms = line_forms()
+    cache: dict[str, str | None] = {}
+    counts: dict[tuple[str, str], int] = {}
+    for record in LINE_CLAIMS:
+        form = forms.get((record.cls, record.doc, record.ordinal))
+        if form is None:
+            continue
+        key = (record.entity, form.source)
+        if key in counts:
+            continue
+        text = _target_text(form.source, cache)
+        counts[key] = 0 if text is None else len(claim_occurrences(record.entity, text))
+    return counts
+
+
+def form_is_live(form: LineForm) -> bool:
+    """Стоит ли форма домена на адресе **живого** класса ссылок зоны.
+
+    Живой класс — таблица «Инвентаризация подавлений проверок» (`ADR-065` п. 3): единственный
+    класс ссылок, чьё содержимое строки сверяется с кодом в обе стороны. Восьмой слой не имеет
+    права заводить второй живой класс без решения заказчика, поэтому ни одна форма его домена не
+    обязана стоять на адресе таблицы, а достижимость этого отношения держится отдельной пробой.
+    """
+    return (form.doc, form.raw) in _live_keys(suppression_rows())
+
+
+def test_разрешённая_в_файл_форма_названа_притязанием_о_содержимом_строки() -> None:
+    """Форма, которую дерево разрешило в файл и в номер, обязана быть притязанием о строке.
+
+    Прежние семь слоёв отвечали на вопрос «куда указывает форма»: файл существует, номер внутри
+    него, путь не двусмысленен, абзац объявлен снимком. На вопрос «а то ли в этом номере лежит»
+    они не отвечали ни для одного из четырёх классов (`ADR-067` п. 6.4, `ADR-068` п. 6.1,
+    `ADR-069` п. 6.4). Домен — все четыре класса сразу: выбор «один класс, остальные потом»
+    оставил бы ровно ту же дыру у трёх классов, только с новым номером ADR.
+
+    Класс формы **пересчитывает дерево**: его даёт тот разбор, который нашёл форму. Запись,
+    помеченная классом чужого разбора, красит голову — иначе «уточнение» автора превращает
+    прозаическую форму в голое имя и снимает с неё требование названной сущности.
+    """
+    forms = line_forms()
+    sites = line_claim_sites()
+    paragraphs = line_paragraphs()
+    claimed: set[tuple[str, str, int, str]] = set()
+    problems: list[str] = []
+
+    for record in LINE_CLAIMS:
+        key = (record.cls, record.doc, record.ordinal)
+        if record.cls not in LINE_CLASSES:
+            problems.append(f"класс записи вне закрытого перечня: {record.cls!r} — {record.doc}")
+        form = forms.get(key)
+        if form is None:
+            problems.append(
+                f"запись стоит не на разрешённой деревом форме: {key} → {record.entity}"
+            )
+        elif record.raw != form.raw:
+            problems.append(
+                f"{key}: реестр записал начертание {record.raw!r}, а разбор того же класса даёт "
+                f"{form.raw!r} — «уточнённая» автором форма перестала быть найденной"
+            )
+        if record.verdict not in LINE_CLAIM_VERDICTS:
+            problems.append(
+                f"{key} → {record.entity}: вердикт {record.verdict!r} вне набора этого слоя"
+            )
+        if not is_entity_token(record.entity):
+            problems.append(
+                f"{key} → {record.entity}: сущность вне закрытой грамматики (`ADR-066` п. 5.1): "
+                "второго определения сущности в носителе быть не может"
+            )
+        elif record.entity not in paragraph_entities(paragraphs[key]):
+            problems.append(
+                f"{key} → {record.entity}: сущность не названа абзацем этой формы — приписать "
+                "файлу-мишени имя, которого в абзаце нет, автор записи не вправе"
+            )
+        dedup = (record.cls, record.doc, record.ordinal, record.entity)
+        if dedup in claimed:
+            problems.append(f"дубль записи: {key} → {record.entity}")
+        claimed.add(dedup)
+
+    missing = [
+        f"{form.cls} {form.doc} {form.raw} ({form.ordinal}-я форма) → {entity}"
+        for key, (form, entities) in sites.items()
+        for entity in entities
+        if (form.cls, form.doc, form.ordinal, entity) not in claimed
+    ]
+
+    classes = {form.cls for form in forms.values()}
+    assert len(classes) >= MIN_LINE_CLAIM_CLASSES, (
+        f"классов разрешённых форм {len(classes)} ({sorted(classes)}), ожидалось не меньше "
+        f"{MIN_LINE_CLAIM_CLASSES}: домен восьмого слоя сузился до одного класса, а дыра "
+        "«номера есть, содержимое не названо» остаётся у остальных"
+    )
+    assert len(forms) >= MIN_LINE_CLAIM_FORMS, (
+        f"разрешённых в файл и в номер форм {len(forms)}, ожидалось не меньше "
+        f"{MIN_LINE_CLAIM_FORMS}: классы форм пропали из зоны или перестали разрешаться — "
+        "пустой реестр притязаний выглядел бы зелёным"
+    )
+    assert len(sites) >= MIN_LINE_CLAIM_SITES, (
+        f"форм, абзац которых называет живущую в файле-мишени сущность, {len(sites)}, ожидалось "
+        f"не меньше {MIN_LINE_CLAIM_SITES}: граница «что считать притязанием» осела молча"
+    )
+    assert (
+        len(LINE_CLAIMS) >= MIN_LINE_CLAIM_RECORDS
+    ), f"записей реестра {len(LINE_CLAIMS)}, ожидалось не меньше {MIN_LINE_CLAIM_RECORDS}"
+    assert not problems, (
+        "притязания о содержимом названной строки разошлись с деревом: " + "; ".join(problems[:12])
+    )
+    assert not missing, (
+        "разрешённая в файл и в номер форма не названа притязанием о содержимом строки "
+        f"({len(missing)} записей не хватает): " + "; ".join(missing[:12])
+    )
+
+
+def test_вердикт_притязания_о_строке_пересчитан_а_основание_названо_датой() -> None:
+    """Вердикт и расстояние до вхождения считает дерево, и они не имеют права разъехаться.
+
+    Второй счёт одного и того же свойства — дыра: `claim_verdict` отвечает за вердикт записи, а
+    `occurrence_gap` измеряет **чувствительность** (насколько номеров промахнулся документ).
+    Пока две функции стоят в носителе, проверка держит их согласие на всём домене:
+    `None` ⟺ `имени_нет`, `0` ⟺ `совпало`.
+
+    Достижимость границы «один номер» держится отдельными вызовами: расхождение, отделённое одним
+    номером, обязано чиниться расширением названного диапазона ровно на один номер с каждой
+    стороны, а совпавшая форма обязана расходиться от сдвига диапазона на несколько номеров. Без
+    этого числа расстояния могли бы разойтись с разбором номеров, и запись осталась бы зелёной.
+
+    Пустой набор названных номеров отвергается: без отказа форма без номера давала бы вердикт
+    `разошлось` молча, и «дерево не нашло» неотличимо от «дерево не смотрело».
+    """
+    forms = line_forms()
+    cache: dict[str, str | None] = {}
+    problems: list[str] = []
+    near_miss: list[str] = []
+    shifted: list[str] = []
+
+    for record in LINE_CLAIMS:
+        key = (record.cls, record.doc, record.ordinal)
+        form = forms.get(key)
+        if form is None:
+            continue  # лишняя запись уже названа первой проверкой
+        text = _target_text(form.source, cache)
+        if text is None:
+            problems.append(f"{key} → {record.entity}: файл-мишень {form.source} не читается")
+            continue
+        actual = claim_verdict(record.entity, form.spans, text)
+        gap = occurrence_gap(record.entity, text, form.spans)
+        if actual != record.verdict:
+            occurrences = ", ".join(
+                str(number) for number in claim_occurrences(record.entity, text)[:12]
+            )
+            problems.append(
+                f"{key} → {record.entity}: дерево даёт {actual!r}, реестр заявляет "
+                f"{record.verdict!r}; вхождения сегодня: {occurrences}"
+            )
+        if (gap is None) != (record.verdict == CLAIM_NAME_GONE):
+            problems.append(
+                f"{key} → {record.entity}: расстояние {gap!r} и вердикт "
+                f"{record.verdict!r} противоречат друг другу — два счёта разъехались"
+            )
+        if (gap == 0) != (record.verdict == CLAIM_HOLDS):
+            problems.append(
+                f"{key} → {record.entity}: расстояние {gap!r} и вердикт "
+                f"{record.verdict!r} противоречат друг другу"
+            )
+        if record.verdict == CLAIM_HOLDS:
+            if record.basis:
+                problems.append(
+                    f"{key} → {record.entity}: у совпавшей формы основание не нужно, а оно "
+                    "заполнено — текст-заполнитель выглядит объяснением"
+                )
+            for shift in range(1, 5):
+                moved = tuple((start + shift, end + shift) for start, end in form.spans)
+                if claim_verdict(record.entity, moved, text) != CLAIM_HOLDS:
+                    shifted.append(f"{key} → {record.entity} при сдвиге на {shift}")
+                    break
+            else:
+                problems.append(
+                    f"{key} → {record.entity}: сдвиг названного диапазона на один…четыре номера "
+                    "не меняет вердикт — проверка не читает номер"
+                )
+        elif not record.basis or not BASIS_DATE_RE.search(record.basis):
+            problems.append(
+                f"{key} → {record.entity}: вердикт {record.verdict!r} обязан быть объяснён "
+                "основанием с датой наблюдения"
+            )
+        if gap == 1:
+            widened = tuple((start - 1, end + 1) for start, end in form.spans)
+            if claim_verdict(record.entity, widened, text) != CLAIM_HOLDS:
+                problems.append(
+                    f"{key} → {record.entity}: расхождение в один номер не чинится расширением "
+                    "диапазона на один номер — счёт расстояния не совпадает с разбором номеров"
+                )
+            near_miss.append(f"{key} → {record.entity}")
+
+    try:
+        occurrence_gap("ip_ban", "ip_ban стоит в тексте", ())
+    except ValueError:
+        pass
+    else:
+        problems.append(
+            "пустой набор названных номеров не отвергнут: у формы без номера вердикт был бы "
+            "«разошлось» молча, и «дерево не смотрело» неотлично от «дерево не нашло»"
+        )
+
+    assert len(near_miss) >= MIN_LINE_CLAIM_NEAR_MISS, (
+        f"записей, отделённых от вхождения ровно одним номером, {len(near_miss)}, ожидалось не "
+        f"меньше {MIN_LINE_CLAIM_NEAR_MISS}: граница чувствительности осела молча — без таких "
+        "записей слой не различает «промах на один номер» и «промах на сотню»"
+    )
+    assert not problems, "притязания о содержимом строки не пересчитаны деревом: " + "; ".join(
+        problems[:12]
+    )
+
+
+def test_числа_классов_и_граница_без_притязания_не_оседают_а_шум_назван_потолком() -> None:
+    """Числа домена зафиксированы, а шум грамматики сущности назван, а не спрятан.
+
+    Одиночное подчёркивание — законный токен закрытой грамматики (`is_entity_token` требует
+    подчёркивание или латинскую связку), и в абзацах оформлений оно стоит как имя заглушки. Как
+    целое имени (`entity_pattern` с границей слова) его в файлах-мишенях нет, поэтому вердикт
+    такой записи — `имени_нет`. Записывать отдельную «грамматику шума» нельзя: определение
+    сущности в носителе остаётся одно, а его шум держится потолком числа записей.
+
+    Отдельно держится граница «притязания нет»: у форм, абзац которых называет только мёртвые
+    токены, записи не требуется, и их число — нижняя граница. Без неё абзац, который зовёт по
+    имени, которого в файле нет, проваливался бы в молчание (та же дыра, названная `ADR-066`
+    п. 6.9).
+    """
+    forms = line_forms()
+    noise_forms = line_claim_noise()
+    by_class_forms: dict[str, int] = {}
+    for form in forms.values():
+        by_class_forms[form.cls] = by_class_forms.get(form.cls, 0) + 1
+    by_class_records: dict[str, int] = {}
+    for record in LINE_CLAIMS:
+        by_class_records[record.cls] = by_class_records.get(record.cls, 0) + 1
+
+    for cls in LINE_CLASSES:
+        assert by_class_forms.get(cls, 0) >= MIN_LINE_CLAIM_CLASS_FORMS, (
+            f"форм класса {cls!r} {by_class_forms.get(cls, 0)}, ожидалось не меньше "
+            f"{MIN_LINE_CLAIM_CLASS_FORMS}: класс выпал из домена — при одном классе остальной "
+            "остаток прежних оформлений пришлось бы снимать"
+        )
+        assert by_class_records.get(cls, 0) >= MIN_LINE_CLAIM_CLASS_RECORDS, (
+            f"записей класса {cls!r} {by_class_records.get(cls, 0)}, ожидалось не меньше "
+            f"{MIN_LINE_CLAIM_CLASS_RECORDS}"
+        )
+
+    documents = {record.doc for record in LINE_CLAIMS}
+    sources = {form.source for form in forms.values()}
+    entities = {record.entity for record in LINE_CLAIMS}
+    verdicts = {record.verdict for record in LINE_CLAIMS}
+    holds = [record for record in LINE_CLAIMS if record.verdict == CLAIM_HOLDS]
+    drift = [record for record in LINE_CLAIMS if record.verdict == CLAIM_DRIFTED]
+    gone = [record for record in LINE_CLAIMS if record.verdict == CLAIM_NAME_GONE]
+    noise_records = [record for record in LINE_CLAIMS if record.entity in LINE_CLAIM_NOISE_TOKENS]
+
+    assert len(documents) >= MIN_LINE_CLAIM_DOCS, (
+        f"документов с притязаниями о строке {len(documents)}, ожидалось не меньше "
+        f"{MIN_LINE_CLAIM_DOCS}: слой завис от одного оформления"
+    )
+    assert len(sources) >= MIN_LINE_CLAIM_SOURCES, (
+        f"файлов-мишеней {len(sources)}, ожидалось не меньше {MIN_LINE_CLAIM_SOURCES}: множество "
+        "мишеней сжалось — сверка одного файла не доказывает слой"
+    )
+    assert len(entities) >= MIN_LINE_CLAIM_ENTITIES, (
+        f"разных сущностей в притязаниях {len(entities)}, ожидалось не меньше "
+        f"{MIN_LINE_CLAIM_ENTITIES}"
+    )
+    assert len(verdicts) == len(LINE_CLAIM_VERDICTS), (
+        f"на домене достижимы {len(verdicts)} вердикта из {len(LINE_CLAIM_VERDICTS)}: набор из "
+        "трёх слов, один вердикт из которых невозможен, отличается от набора из двух словами в "
+        "оформлении"
+    )
+    assert len(holds) >= MIN_LINE_CLAIM_HOLDS, (
+        f"совпавших притязаний {len(holds)}, ожидалось не меньше {MIN_LINE_CLAIM_HOLDS}: без "
+        "совпавшей записи слой не отличает «содержимое названо и совпало» от тотального расхождения"
+    )
+    assert (
+        len(drift) >= MIN_LINE_CLAIM_DRIFT
+    ), f"разошедшихся притязаний {len(drift)}, ожидалось не меньше {MIN_LINE_CLAIM_DRIFT}"
+    assert len(gone) >= MIN_LINE_CLAIM_GONE, (
+        f"притязаний с вердиктом «имени нет» {len(gone)}, ожидалось не меньше "
+        f"{MIN_LINE_CLAIM_GONE}: вердикт обязан переживать переименование кода"
+    )
+    assert len(noise_forms) >= MIN_LINE_CLAIM_NO_CLAIM_FORMS, (
+        f"форм домена без притязания {len(noise_forms)}, ожидалось не меньше "
+        f"{MIN_LINE_CLAIM_NO_CLAIM_FORMS}: граница «что не является притязанием» осела молча"
+    )
+    assert len(noise_records) >= MIN_LINE_CLAIM_NOISE_RECORDS, (
+        f"записей на шумовых токенах {len(noise_records)}, ожидалось не меньше "
+        f"{MIN_LINE_CLAIM_NOISE_RECORDS}: шум закрытой грамматики исчез из реестра, и следующий "
+        "токен-заглушка провалится в молчание"
+    )
+    assert len(noise_records) <= MAX_LINE_CLAIM_NOISE_TOKENS, (
+        f"записей на шумовых токенах {len(noise_records)}, потолка {MAX_LINE_CLAIM_NOISE_TOKENS}: "
+        f"шум закрытого перечня {list(LINE_CLAIM_NOISE_TOKENS)} обязан оставаться названным — "
+        "второй грамматики сущности слой не заводит"
+    )
+    for token in LINE_CLAIM_NOISE_TOKENS:
+        assert any(record.entity == token for record in LINE_CLAIMS), (
+            f"шумовой токен {token!r} больше не стоит ни на одной записи: перечень шума стал бы "
+            "декорацией, и записи шумового токена остались бы неназванными"
+        )
+        assert is_entity_token(token), (
+            f"шумовой токен {token!r} не проходит закрытую грамматику сущности: перечень "
+            "шума стал бы вторым определением сущности"
+        )
+    for record in noise_records:
+        assert record.verdict != CLAIM_HOLDS, (
+            f"запись на шумовом токене {record.entity!r} названа совпавшей: как целое имени его "
+            "в файле-мишени нет"
+        )
+
+
+def test_притязание_о_строке_не_попадает_в_реестр_полных_ссылок_и_не_трогает_окна() -> None:
+    """Восьмой слой не заводит ни второй грамматики, ни второго живого класса, ни второго порога.
+
+    Контроли разделения:
+
+    * ни одна форма домена не является полной ссылкой — иначе запись дублировала бы реестр
+      `CLAIMS` (`ADR-066`) и один и тот же адрес обслуживали бы два реестра;
+    * каждая форма домена уже стоит в одном из четырёх закрытых реестров форм
+        (`PROSE_FORMS`, `BARE_FORMS`, `PARTIAL_FORMS`, `CONTINUATIONS`): новый слой не выводит
+        новую грамматику и не заводит новый класс ссылок;
+    * набор вердиктов этого слоя **равен** набору `ADR-066` — второго словаря о том же свойстве
+        дерева в носителе нет;
+    * живой класс ссылок (таблица подавлений) остаётся единственным: ни одна форма домена не
+        стоит на его адресе, и это отношение проверяется отдельной пробой;
+    * перечень окон `CLAIM_WINDOWS` остаётся за парами реестра `CLAIMS` по **значению заказчика**
+        (ask `248c0fab-1e7a-41b0-a8bc-9d44ff641153`): восемь слой ничего в него не добавляет, а
+        число пар этого домена, которые уже стоят сверх порога, печатается и держится нижней
+        границей — вопрос остаётся в `docs/HANDOFF.md §4`, а не решается выбором агента.
+    """
+    forms = line_forms()
+    live = _live_keys(suppression_rows())
+    problems: list[str] = []
+
+    problems.extend(
+        f"форма {record.raw!r} читается полной ссылкой: запись дублирует адрес реестра `CLAIMS`"
+        for record in LINE_CLAIMS
+        if LINE_REF_RE.fullmatch(record.raw)
+    )
+    live_probe = next(iter(sorted(live)), None)
+    assert live_probe is not None, "живой класс ссылок пуст: проба его адреса невозможна"
+    probe_doc, probe_raw = live_probe
+    assert LINE_REF_RE.fullmatch(probe_raw), (
+        f"адрес живого класса {probe_raw!r} не читается полной ссылкой: проба разделения "
+        "невыполнима"
+    )
+
+    registry_keys: dict[str, set[tuple[str, int]]] = {
+        LINE_CLASS_PROSE: {(record.doc, record.ordinal) for record in PROSE_FORMS},
+        LINE_CLASS_BARE: {(record.doc, record.ordinal) for record in BARE_FORMS},
+        LINE_CLASS_PARTIAL: {(record.doc, record.ordinal) for record in PARTIAL_FORMS},
+        LINE_CLASS_CONT: {(record.doc, record.ordinal) for record in CONTINUATIONS},
+    }
+    for form in forms.values():
+        named = registry_keys[form.cls]
+        key = (form.doc, form.ordinal)
+        if key not in named:
+            problems.append(
+                f"форма {form.cls} {form.doc} #{form.ordinal} не стоит в закрытом реестре форм "
+                "своего класса: восьмой слой вывел новую грамматику или новый класс ссылок"
+            )
+
+    overlap = {(claim.doc, claim.ref_raw, claim.entity) for claim in CLAIMS} & {
+        (record.doc, record.raw, record.entity) for record in LINE_CLAIMS
+    }
+    if overlap:
+        problems.append(
+            "притязания восьмого слоя совпали с адресами реестра полных ссылок: "
+            + "; ".join(f"{doc} {raw} → {entity}" for doc, raw, entity in sorted(overlap)[:6])
+        )
+
+    on_live = [form for form in forms.values() if form_is_live(form)]
+    if on_live:
+        problems.append(
+            f"формы домена стоят на адресах живого класса ({len(on_live)}): второй живой класс "
+            "ссылок заведён без решения заказчика"
+        )
+    probe_form = LineForm(
+        cls=LINE_CLASS_BARE,
+        doc=probe_doc,
+        ordinal=1,
+        raw=probe_raw,
+        source="packages/common/ids.py",
+        spans=((1, 1),),
+    )
+    assert form_is_live(probe_form), (
+        "подставная форма на адресе живого класса не опознана как живая: контроль живого класса "
+        "не держится"
+    )
+
+    if LINE_CLAIM_VERDICTS != CLAIM_VERDICTS:
+        problems.append(
+            f"набор вердиктов этого слоя {list(LINE_CLAIM_VERDICTS)} не равен набору `ADR-066` "
+            f"{list(CLAIM_VERDICTS)}: одно свойство дерева называется двумя словарями"
+        )
+
+    window_keys = {(window.entity, window.source) for window in CLAIM_WINDOWS}
+    if not window_keys <= set(claim_pairs()):
+        problems.append(
+            "перечень окон `CLAIM_WINDOWS` стоит вне пар реестра `CLAIMS`: состав перечня "
+            "определён значением заказчика и расширяться выбором агента не может"
+        )
+    above = {pair: count for pair, count in line_claim_pairs().items() if above_threshold(count)}
+    assert len(above) >= MIN_LINE_CLAIM_PAIRS_ABOVE_THRESHOLD, (
+        f"пар этого домена сверх порога {len(above)}, ожидалось не меньше "
+        f"{MIN_LINE_CLAIM_PAIRS_ABOVE_THRESHOLD}: вопрос о перечне окон для восьмого слоя обязан "
+        "оставаться измеренным"
+    )
+    uncovered = sorted(pair for pair in above if pair not in window_keys)
+    assert not problems, (
+        "восьмой слой залез в чужую зону или перестал быть отделённым: "
+        + "; ".join(problems[:10])
+        + f"; пары этого домена сверх порога без окна: {uncovered}"
+    )
+
+
+def test_оформление_ADR_071_называет_домен_границы_и_поправки() -> None:
+    """Гейт восьмого слоя без оформления не принимается, а снятый остаток обязан быть назван."""
+    assert ADR_071.exists(), f"оформление гейта притязаний о строке не найдено: {ADR_071}"
+    text = ADR_071.read_text(encoding="utf-8")
+    markers = [
+        "LINE_CLASSES",
+        "LINE_CLASS_PROSE",
+        "LINE_CLASS_BARE",
+        "LINE_CLASS_PARTIAL",
+        "LINE_CLASS_CONT",
+        "LineForm",
+        "line_forms",
+        "LineClaim",
+        "LINE_CLAIMS",
+        "line_claim_sites",
+        "line_claim_noise",
+        "line_claim_pairs",
+        "occurrence_gap",
+        "paragraph_entities",
+        "is_entity_token",
+        "entity_pattern",
+        "claim_verdict",
+        "claim_occurrences",
+        "LINE_CLAIM_VERDICTS",
+        "LINE_CLAIM_NOISE_TOKENS",
+        "CLAIM_HOLDS",
+        "CLAIM_DRIFTED",
+        "CLAIM_NAME_GONE",
+        "PROSE_RESOLVES",
+        "BARE_ONE_FILE",
+        "CONT_INHERITS",
+        "PROSE_FORMS",
+        "BARE_FORMS",
+        "PARTIAL_FORMS",
+        "CONTINUATIONS",
+        "line_paragraphs",
+        "form_is_live",
+        "248c0fab",
+        "FLOOR_FORMS_071",
+        "MIN_MARKER_MENTIONS",
+        "MIN_LINE_CLAIM_CLASSES",
+        "MIN_LINE_CLAIM_FORMS",
+        "MIN_LINE_CLAIM_SITES",
+        "MIN_LINE_CLAIM_RECORDS",
+        "MIN_LINE_CLAIM_DOCS",
+        "MIN_LINE_CLAIM_SOURCES",
+        "MIN_LINE_CLAIM_ENTITIES",
+        "MIN_LINE_CLAIM_CLASS_FORMS",
+        "MIN_LINE_CLAIM_CLASS_RECORDS",
+        "MIN_LINE_CLAIM_HOLDS",
+        "MIN_LINE_CLAIM_DRIFT",
+        "MIN_LINE_CLAIM_GONE",
+        "MIN_LINE_CLAIM_NEAR_MISS",
+        "MIN_LINE_CLAIM_NO_CLAIM_FORMS",
+        "MIN_LINE_CLAIM_NOISE_RECORDS",
+        "MAX_LINE_CLAIM_NOISE_TOKENS",
+        "MIN_LINE_CLAIM_PAIRS_ABOVE_THRESHOLD",
+        "CLAIMS",
+        "CLAIM_WINDOWS",
+        "above_threshold",
+        "zone_documents()",
+        "FORBIDDEN_SCANS",
+        "BASIS_DATE_RE",
+        "ip_ban",
+        "TIER_ADMIN",
+        "locked_until",
+        "revoked_at",
+        "ADR-064",
+        "ADR-065",
+        "ADR-066",
+        "ADR-067",
+        "ADR-068",
+        "ADR-069",
+        "ADR-070",
+        "docs/acceptance",
+        "docs/runbook",
+        "docs/HANDOFF.md",
+        "tasks/todo.md",
+        "AGENTS.md",
+    ]
+    thin = [marker for marker in markers if text.count(marker) < MIN_MARKER_MENTIONS]
+    assert not thin, (
+        "оформление гейта притязаний о строке называет отметку реже, чем "
+        f"{MIN_MARKER_MENTIONS} раза (таблица границ раздела 5 и текст раздела — два места): "
+        f"{thin}"
+    )
+
+    no_number = [
+        f"{name} = {value}"
+        for name, value in FLOOR_FORMS_071
+        if text.count(f"{name} = {value}") == 0
+    ]
+    assert not no_number, (
+        "оформление больше не называет границу её числом (таблица раздела 5): имя границы без "
+        f"числа не отвечает на вопрос, где именно граница осела — {no_number}"
+    )
+
+    section = _floor_section(text)
+    rows = [line for line in section.splitlines() if line.startswith("   |")]
+    in_table = [
+        f"{name} = {value}"
+        for name, value in FLOOR_FORMS_071
+        if any(f"{name} = {value}" in row for row in rows)
+    ]
+    assert len(in_table) == len(FLOOR_FORMS_071), (
+        "числа границ этого слоя больше не стоят в строках таблицы границ (раздел 5 оформления "
+        f"`ADR-071`): в таблице найдено {len(in_table)} из {len(FLOOR_FORMS_071)} — {in_table}"
+    )
+
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    literals: list[int] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.AnnAssign) or node.value is None:
+            continue
+        if isinstance(node.target, ast.Name) and node.target.id == "FLOOR_FORMS_071":
+            literals.extend(
+                item.value
+                for item in ast.walk(node.value)
+                if isinstance(item, ast.Constant) and isinstance(item.value, int)
+            )
+    assert not literals, (
+        "числовые формы границ восьмого слоя переписаны литералами, а не взяты из констант "
+        f"носителя: {literals}"
+    )
+
+    for name, path in (
+        ("`ADR-067`", ADR_067),
+        ("`ADR-068`", ADR_068),
+        ("`ADR-069`", ADR_069),
+    ):
+        amended = path.read_text(encoding="utf-8")
+        assert "ADR-071" in amended, (
+            f"поправка к {name} больше не называет срез `ADR-071`: в ней остаётся текст, "
+            "который объявляет содержимое названной строки «вне гейта»"
+        )
+
+    agents = AGENTS_MD_067.read_text(encoding="utf-8")
+    assert "`ADR-071` занят гейтом" in agents, (
+        "реестр слотов ADR в `AGENTS.md` не закрыт записью про `ADR-071`: следующий срез "
+        "пришлёт на занятый номер"
+    )
+    assert "ADR-071-resolved-form-line-content-claim-gate.md" in agents, (
+        "запись реестра слотов `AGENTS.md` перестала называть файл оформления восьмого слоя: "
+        "по записи читатель узнаёт, кем занят номер"
     )
