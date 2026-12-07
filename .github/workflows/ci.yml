@@ -3948,10 +3948,10 @@ jobs:
                   text=True,
                   check=False,
               )
-              if result.returncode not in (3, 4):
+              if result.returncode not in (0, 1):
                   raise SystemExit(
-                      f"гейт вернулся кодом {result.returncode}, ожидался 3 (есть блокирующие) "
-                      f"или 4 (отказ замера): {result.stderr[:400]}"
+                      f"гейт вернулся кодом {result.returncode}, ожидался 0 (блокирующих нет) "
+                      f"или 1 (есть блокирующие): {result.stderr[:400]}"
                   )
               return result.returncode, json.loads(result.stdout)
 
@@ -3965,7 +3965,10 @@ jobs:
           probe = bc.newest_dump_control(CARRIER)
           if not probe.ok or probe.control is None:
               raise SystemExit(f"эталонный носитель копий не читается: {probe.reasons}")
-          meta_path = CARRIER / bc.CARRIER_DUMPS / bc.CopyName.parse(probe.control.copy).meta_file
+          parsed_newest = bc.parse_dump_name(probe.control.copy)
+          if parsed_newest is None:
+              raise SystemExit(f"имя самой свежей копии не разбирается: {probe.control.copy}")
+          meta_path = CARRIER / bc.CARRIER_DUMPS / parsed_newest.meta_file
           intact = json.loads(meta_path.read_text(encoding="utf-8"))
           if intact.get("control", {}).get(bc.CONTROL_HEAD_KEY) != clone_head:
               raise SystemExit(
