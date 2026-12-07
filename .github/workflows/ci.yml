@@ -56,26 +56,24 @@ jobs:
         run: |
           set -euo pipefail
           # Правка `pyproject.toml` без пересъёмки состава — тот класс дефекта, который замок и
-          # заводит. `uv` ставится из `requirements-dev.lock` (он же dev-зависимость), поэтому
-          # версии инструмента в workflow второй копией нет; шаг сверяет вывод `uv --version` с
-          # пином из того же файла. Пересъёмка идёт во временный каталог ИЗ уже записанного замка:
-          # `uv pip compile` держит уже записанные пины, поэтому проверка не зависит от того, что
-          # покажет PyPI завтра, и не красит голову из-за чужого релиза.
+          # заводит. Решатель ставится из того же dev-замка (`uv==<пин>`), поэтому второй копии
+          # числа в workflow нет, а версия совпадает с пином по построению: сравнение строки
+          # вывода `uv --version` с пином на первом же прогоне дало ложный отказ (значение
+          # совпало, а шаблон — нет), и он же зависел бы от того, какая версия решателя
+          # предустановлена в образе раннера. Пересъёмка идёт во временный каталог ИЗ уже
+          # записанного замка: `pip compile` держит уже записанные пины, поэтому шаг не зависит от
+          # того, что покажет PyPI завтра, и не красит голову из-за чужого релиза.
           work="$(mktemp -d)"
           uv_pin="$(grep -E '^uv==' requirements-dev.lock | cut -d= -f3)"
-          echo "uv: $(uv --version); пин замка: ${uv_pin}"
-          case "$(uv --version)" in
-            *" ${uv_pin} ") ;;
-            *)
-              echo "версия uv в окружении не совпадает с пином из requirements-dev.lock"
-              exit 1
-              ;;
-          esac
+          python -m venv "$work/uvtool"
+          "$work/uvtool/bin/pip" install --no-deps "uv==${uv_pin}" > /dev/null
+          uv_bin="$work/uvtool/bin/uv"
+          echo "решатель из замка: $("$uv_bin" --version); пин: ${uv_pin}"
           check_lock() {
             lock="$1"
             shift
             cp "$lock" "$work/$lock"
-            uv pip compile --universal --python-version 3.12 "$@" --output-file "$work/$lock" pyproject.toml > /dev/null
+            "$uv_bin" pip compile --universal --python-version 3.12 "$@" --output-file "$work/$lock" pyproject.toml > /dev/null
             if ! diff -u <(tail -n +3 "$lock") <(tail -n +3 "$work/$lock"); then
               echo "$lock не переснят: прогнать команду из его шапки и закоммитить результат"
               exit 1
@@ -580,9 +578,12 @@ jobs:
           from pathlib import Path
 
           PIN = re.compile(r"^([a-z0-9][a-z0-9._-]*)==([A-Za-z0-9_.+!-]+)( ; (.+))?$")
-          # Инструменты слоя-строителя и сам пакет: они не входят в рантайм-замок намеренно
-          # (`deploy/Dockerfile`: пинуются отдельно и не являются составом приложения).
-          BUILD_TOOLS = {"pip", "setuptools", "wheel", "tbot"}
+          # Инструмент сборки и сам пакет: большего в рантайм-дереве быть не должно. В venv
+          # слоя-строителя ставится только `pip`, а сборочный backend из `[build-system]` живёт в
+          # изолированном окружении сборки и в образ не попадает. Это не экономия: первый же
+          # прогон шага нашёл утечку — `wheel` тянет `packaging`, и образ нёс 44 дистрибутива
+          # при 43 ожидаемых.
+          BUILD_TOOLS = {"pip", "tbot"}
           lock: dict[str, str] = {}
           windows_only: set[str] = set()
           for line in Path("requirements.lock").read_text(encoding="utf-8").splitlines():

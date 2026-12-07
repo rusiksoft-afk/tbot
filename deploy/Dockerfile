@@ -38,11 +38,13 @@ COPY packages ./packages
 # `pip check` в слое-строителе — проба полноты замыкания под эту платформу: если из файла
 # блокировки выпал обязательный для Linux транзитивный пакет, сборка отказывает здесь, а не
 # `ModuleNotFoundError` в контейнере на площадке.
-# Плавающим остаётся только инструмент сборки (`pip`/`setuptools`/`wheel` здесь и
-# `setuptools>=75` из `[build-system]` внутри изолированной сборки): рантайм-дерево заперто,
-# а инструментарий сборки — названная граница этого среза.
+# Плавающим остаётся только инструмент сборки: подъём `pip` здесь и `setuptools>=75` из
+# `[build-system]` внутри изолированной сборки. Рантайм-дерево при этом заперто полностью:
+# `setuptools`/`wheel` в venv не ставятся, потому что сборка пакета идёт в изолированном
+# окружении и инструменты не попали бы в образ. Первый прогон шага сверки состава это и нашёл:
+# `wheel` тянет `packaging`, и образ нёс 44 дистрибутива при 43 ожидаемых из замка.
 RUN python -m venv /opt/venv \
-    && /opt/venv/bin/pip install --upgrade pip setuptools wheel \
+    && /opt/venv/bin/pip install --upgrade pip \
     && /opt/venv/bin/pip install --no-deps -r requirements.lock \
     && /opt/venv/bin/pip install --no-deps . \
     && /opt/venv/bin/python -m pip check
