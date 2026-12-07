@@ -126,6 +126,7 @@ from tests.integration.web_support import (
     TEST_PASSWORD,
     MemoryStore,
     build_client,
+    page_main,
     session_cookie,
 )
 
@@ -738,8 +739,11 @@ def test_на_странице_одна_форма_одна_кнопка_и_не
     _пачка_кодов(store, _владелец(store).id)
     _войти(client, store)
     html = _страница(client)
-    assert len(_FORM_RE.findall(html)) == 1
-    assert len(_BUTTON_RE.findall(html)) == 1
+    # Граница содержимого: форма выхода принадлежит каркасу и напечатана в шапке
+    # (`ADR-079`); раздел «Безопасность» обязан остаться со своей единственной формой.
+    содержимое = page_main(html)
+    assert len(_FORM_RE.findall(содержимое)) == 1
+    assert len(_BUTTON_RE.findall(содержимое)) == 1
     assert 'type="checkbox"' not in html
     assert 'name="telegram' not in html
 

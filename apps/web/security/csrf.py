@@ -37,6 +37,15 @@ HTML — и любой XSS получил бы вместе с токеном м
 Чего здесь нет: счётчика частоты запросов — он в `security/rate_limit.py` (срез `R3d`, `ADR-007`),
 и заголовков CSP/HSTS — они в `security/headers.py` (срез `R3c`). Порядок для мутаций: отказ CSRF
 наступает **до** счётчика частоты (`ADR-008`), иначе подделка запроса расходовала бы лимит жертвы.
+
+Роль, заведённая срезом `logout_frame` (`docs/adr/ADR-079`). `csrf_context` — единственная
+точка, которой каждый шаблон страницы отдаёт значение токена, и единственная точка, которая уже
+знает ответ на вопрос «есть ли у запроса живой сеанс». Поэтому она же приносит в контекст и
+действия каркаса — элемент управления мутацией, которому нужен тот же токен. Сами действия
+держит `apps/web/console_actions.py`, а здесь значение переносится: второго носителя признака
+«напечатать действие или нет», кроме того же `Principal`, у веб-слоя нет. То, что сеанс жив,
+решает слой доступа (`apps/web/security/*`), и маршрут охраняется независимо от того,
+напечатан элемент управления.
 """
 
 from __future__ import annotations
@@ -50,6 +59,7 @@ from uuid import UUID
 
 from fastapi import Request
 
+from apps.web.console_actions import CONSOLE_ACTIONS_KEY, console_actions
 from apps.web.forms import form_fields
 from apps.web.security.clients import forwarded_scheme
 from apps.web.security.sessions import Principal, SessionRedirect, StoreDep, authenticate
@@ -133,14 +143,26 @@ def token_matches(candidate: str, expected: str) -> bool:
     return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
 
 
-def csrf_context(principal: Principal | None) -> dict[str, str]:
-    """Значение для шаблонов: скрытое поле `csrf_token` и `<meta name="csrf-token">`.
+def csrf_context(principal: Principal | None) -> dict[str, object]:
+    """Значение для шаблонов: токен мутаций и действия каркаса этого запроса.
 
-    `Principal` отсутствует — пустая строка. Форма входа её не заполняет (токен выводится из
-    сессии, которой до входа нет), и шаблоны обязаны отличать «токена нет» от «токена не передали»,
-    а не падать на `StrictUndefined`.
+    `Principal` отсутствует — пустая строка токена и пустой набор действий. Форма входа токен
+    не заполняет (значение выводится из сессии, которой до входа нет), и шаблоны обязаны отличать
+    «токена нет» от «токена не передали», а не падать на `StrictUndefined`.
+
+    Ключ `CONSOLE_ACTIONS_KEY` (срез `logout_frame`, `docs/adr/ADR-079`) едет рядом с токеном
+    намеренно: элемент управления мутацией без токена печатать нельзя, а ответ на вопрос «есть ли
+    у запроса живой сеанс» имеет ровно один носитель — этот же `principal`. Второй носитель того
+    же признака разошёлся бы с первым при первой правке. Какое действие напечатать, решает не
+    этот модуль, а `apps/web/console_actions.py`; здесь значение только переносится в контекст.
+    Пустой набор — то же обстоятельство, что пустой токен: ни формы, ни кнопки. Страницы
+    состояния (`/session-expired`, `/locked`, `/invite`, `account_state`) получают его тем же
+    вызовом с `None` — поэтому они и не предлагают выйти там, где выходить нечему.
     """
-    return {"csrf_token": "" if principal is None else expected_token(principal)}
+    return {
+        "csrf_token": "" if principal is None else expected_token(principal),
+        CONSOLE_ACTIONS_KEY: console_actions(principal),
+    }
 
 
 # ─── проверка на маршруте ─────────────────────────────────────────────────────────────────────

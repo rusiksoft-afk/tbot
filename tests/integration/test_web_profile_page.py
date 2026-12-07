@@ -122,6 +122,7 @@ from tests.integration.web_support import (
     TEST_PASSWORD,
     MemoryStore,
     build_client,
+    page_main,
     session_cookie,
     sessions_table,
 )
@@ -691,9 +692,10 @@ def test_просроченный_сеанс_в_таблицу_не_попада
     assert DEVICE_LATER in table
     assert f'href="{SESSIONS_REVOKE_ALL_PATH}"' in page.text
     assert SESSIONS_NOTE in page.text
-    assert not re.search(r"<form\b[^>]*method=[\"']?post", page.text, re.IGNORECASE), (
+    assert not re.search(r"<form\b[^>]*method=[\"']?post", page_main(page.text), re.IGNORECASE), (
         "страница профиля не имеет права содержать форму разрушающего действия: отзыв "
-        "подтверждается отдельной страницей (§9.1, `ADR-010`)"
+        "подтверждается отдельной страницей (§9.1, `ADR-010`); действие каркаса печатается в шапке, вне "
+        "содержимого страницы (`ADR-079`)"
     )
 
 
@@ -843,7 +845,11 @@ def test_на_странице_нет_формы_и_обещания_прави�
     _enter(client, store)
     page = client.get(PROFILE_PATH)
     assert page.status_code == 200, page.text
-    assert "<form" not in page.text
+    assert "<form" not in page_main(page.text), (
+        "на странице профиля форм нет: правку учётной записи делает раздел "
+        "администратора, а форма выхода каркаса печатается в шапке и к содержимому "
+        "страницы не относится (`ADR-079`)"
+    )
     assert "С этой страницы поля не меняются" in page.text
     assert "Смена пароля" in page.text
     assert f'href="{SESSIONS_PATH}"' not in page.text, (

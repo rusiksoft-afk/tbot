@@ -81,6 +81,7 @@ from tests.integration.web_support import (
     MemoryStore,
     build_client,
     login,
+    page_main,
     set_kek_file,
 )
 
@@ -490,7 +491,10 @@ def test_страница_не_предлагает_действие_если_п
 
     assert _клетка_фактора(страница) == MFA_STATE_LABELS["none"]
     assert admin_routes.TOTP_NOT_BOUND_HINT in страница
-    assert "<button" not in страница, "страница предлагает действие, которое сервер отвергнет"
+    # Кнопка выхода напечатана каркасом в шапке и принадлежит не разделу (`ADR-079`).
+    assert "<button" not in page_main(
+        страница
+    ), "страница предлагает действие, которое сервер отвергнет"
 
 
 def test_чужой_сеанс_страницу_не_получает_и_привязку_не_трогает(
@@ -767,7 +771,8 @@ def test_архивированной_записи_формы_нет_а_POST_о�
     ответ = _сброс(client, target.id, "123456")
 
     assert admin_routes.TOTP_ARCHIVED_HINT in страница
-    assert "<button" not in страница, "архивной записи предложено действие"
+    # Кнопка выхода напечатана каркасом в шапке и принадлежит не разделу (`ADR-079`).
+    assert "<button" not in page_main(страница), "архивной записи предложено действие"
     assert _статус(ответ) in (302, 303)
     assert _заметка(ответ) == "refused_totp_state"
     assert _привязка(store, target.id).revoked_at is None
