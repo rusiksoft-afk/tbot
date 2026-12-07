@@ -215,6 +215,8 @@ _ADR_079: Final = _ROOT / "docs" / "adr" / "ADR-079-console-frame-logout-action-
 CONSOLE_ACTION_ADDRESSES: Final[frozenset[str]] = frozenset({LOGOUT_PATH})
 _CONSOLE_ACTIONS_LIMIT: Final = 1
 _CONSOLE_ACTION_LABEL_MAX_CHARS: Final = 24
+#: Подписи действий замкнуты списком: длина держит потолок, а слово держит перечень.
+_CONSOLE_ACTION_LABELS: Final[tuple[str, ...]] = ("Выйти",)
 _ROUTE_METHODS_MIN: Final = 36
 _TEMPLATE_RESPONSES_MIN: Final = 17
 
@@ -1038,6 +1040,11 @@ def test_реестр_действий_каркаса_закрыт_и_не_пе�
         assert (
             len(действие.label) <= _CONSOLE_ACTION_LABEL_MAX_CHARS
         ), f"подпись действия длиннее {_CONSOLE_ACTION_LABEL_MAX_CHARS} знаков"
+    assert tuple(действие.label for действие in CONSOLE_ACTIONS) == _CONSOLE_ACTION_LABELS, (
+        f"подписи действий каркаса разошлись с закрытым перечнем {list(_CONSOLE_ACTION_LABELS)}: "
+        f"{[действие.label for действие in CONSOLE_ACTIONS]}: потолок длины держит длину, а слово "
+        "держит этот перечень (поправка 1 к `ADR-053` называет подпись элемента)"
+    )
     подписи_разделов = {секция.label for секция in CONSOLE_SECTIONS}
     assert not {действие.label for действие in CONSOLE_ACTIONS} & подписи_разделов, (
         "подпись действия совпала с подписью раздела: в одной строке шапки два разных объекта "
@@ -1365,6 +1372,15 @@ def test_действие_каркаса_не_становится_ссылко�
             assert (
                 адрес not in разметка
             ), f"{имя}: адрес действия {адрес} назван литералом — вторая копия адреса маршрута"
+        assert 'href="{{ action' not in разметка, (
+            f"{имя}: переход ведёт переменной обхода действий: элементом управления стала ссылка, "
+            "а не форма пост-метода с токеном (`ADR-008`)"
+        )
+    разметка_каркаса = _template_code("base.html")
+    assert разметка_каркаса.count('action="{{ action.address }}"') == 1, (
+        "разметка каркаса использует `{{ action.address }}` не один раз в атрибуте `action` "
+        "формы: вторая копия адреса — это переход или вторая форма"
+    )
 
 
 def test_каждая_точка_рендера_страницы_несёт_контекст_токена() -> None:
@@ -1450,22 +1466,37 @@ def test_числа_и_имена_действия_каркаса_зафикси
         "выглядеть выбором агента"
     )
     assert (
-        "`_CONSOLE_ACTIONS_LIMIT`" in документ
-    ), "`ADR-079` не называет границу числа действий каркаса"
-    assert str(_CONSOLE_ACTIONS_LIMIT) in документ, "`ADR-079` не закрепляет число действий каркаса"
+        "`_CONSOLE_ACTION_LABELS`" in документ
+    ), "`ADR-079` не называет закрытый перечень подписей действия каркаса"
     assert (
-        "`_CONSOLE_ACTION_LABEL_MAX_CHARS`" in документ
-    ), "`ADR-079` не называет границу длины подписи действия"
-    assert (
-        str(_CONSOLE_ACTION_LABEL_MAX_CHARS) in документ
-    ), "`ADR-079` не закрепляет потолок длины подписи"
+        "apps/web/console_actions.py" in документ
+    ), "`ADR-079` не называет путь слоя действий: документ обязан указывать, где живёт реестр"
+    for имя, значение in (
+        ("`_CONSOLE_ACTIONS_LIMIT`", _CONSOLE_ACTIONS_LIMIT),
+        ("`_CONSOLE_ACTION_LABEL_MAX_CHARS`", _CONSOLE_ACTION_LABEL_MAX_CHARS),
+        ("`_ROUTE_METHODS_MIN`", _ROUTE_METHODS_MIN),
+        ("`_TEMPLATE_RESPONSES_MIN`", _TEMPLATE_RESPONSES_MIN),
+    ):
+        assert f"{имя} | {значение} |" in документ, (
+            f"`ADR-079` не закрепляет границу {имя} числом {значение} строкой таблицы границ "
+            "раздела 5: граница вне таблицы перестаёт быть названной, а снятие пола без правки "
+            "оформления красит CI"
+        )
 
     поправка = _ADR_053.read_text(encoding="utf-8")
     assert "Поправка 1" in поправка, "`ADR-053` не содержит поправки 1 — закрытие находки не видно"
     assert (
         "frame_form" in поправка
     ), "`ADR-053` поправка 1 не называет форму решения заказчика (`frame_form`)"
-    assert "Выйти" in поправка, "`ADR-053` поправка 1 не называет подпись элемента"
+    for подпись in _CONSOLE_ACTION_LABELS:
+        assert подпись in документ, (
+            f"`ADR-079` не называет подпись действия {подпись!r}: слово элемента управления живёт "
+            "в реестре, а документ решения обязан его называть"
+        )
+        assert подпись in поправка, (
+            f"`ADR-053` поправка 1 не называет подпись элемента {подпись!r} — закрытие находки "
+            "осталось бы словами без слова человека"
+        )
 
 
 def _tz_page_map_addresses() -> tuple[set[str], set[str]]:
