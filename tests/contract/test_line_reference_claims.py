@@ -8450,3 +8450,1178 @@ def test_оформление_ADR_073_называет_реестр_границ
         "собственное оформление гейта содержит формы грамматик зоны (тот же урок, что у `ADR-068`, "
         f"`ADR-071` и `ADR-072`): формы называются словами, а не цитатами — {found[:6]}"
     )
+
+
+# ==================================================================================================
+# Одиннадцатый слой: граница строки внутри абзаца (`ADR-074`)
+#
+# Все десять прежних слоёв измеряли дальность **знаками**: `MAX_INHERIT_GAP_CHARS` (120) у
+# продолжения и `MAX_COINCIDENCE_NEAR_CHARS` (250) у совпадения. Знаковая мера не видит
+# границы строк: абзацем разбор считает блок до пустой строки, поэтому markdown-таблица —
+# один абзац, а 120 знаков в ней накрывают несколько строк таблицы. Этот слой меряет ту же
+# дальность **строками** и заводит над парами закрытый реестр.
+# ==================================================================================================
+
+ADR_074: Final = ROOT / "docs" / "adr" / "ADR-074-line-boundary-inside-paragraph-gate.md"
+
+#: Два слова о том, на одной ли строке стоят форма и полная ссылка её абзаца.
+RELATION_SAME_LINE: Final = "одна_строка"
+RELATION_CROSS_LINE: Final = "разные_строки"
+RELATION_LINE_VERDICTS: Final[tuple[str, ...]] = (RELATION_SAME_LINE, RELATION_CROSS_LINE)
+
+#: Три слова о стороне: где лежит строка ссылки относительно строки формы.
+RELATION_ABOVE: Final = "строка выше"
+RELATION_SAME_SIDE: Final = "строка та же"
+RELATION_BELOW: Final = "строка ниже"
+RELATION_SIDES: Final[tuple[str, ...]] = (RELATION_ABOVE, RELATION_SAME_SIDE, RELATION_BELOW)
+
+#: Два слова о том, чей путь у полной ссылки: тот же файл, в который разрешилась форма, или
+#: другой. Чужие пары — ровно домен девятого слоя, и проверка П3 сверяет два числа.
+RELATION_OWN_LINK: Final = "своя_ссылка"
+RELATION_FOREIGN_LINK: Final = "чужая_ссылка"
+RELATION_LINK_KINDS: Final[tuple[str, ...]] = (RELATION_OWN_LINK, RELATION_FOREIGN_LINK)
+
+#: Строка markdown-таблицы. Таблица — один абзац, и именно поэтому знаковый потолок не видит
+#: её строк: это и есть остаток `ADR-067` п. 6.3 в редакции поправки 2 («большие таблицы»).
+TABLE_ROW_RE: Final = re.compile(r"^\s*\|")
+
+# --- границы слоя (число каждой сверяется таблицей раздела 5 оформления `ADR-074`) --------------
+
+MIN_RELATION_PAIRS: Final = 13
+MIN_RELATION_RECORDS: Final = 13
+MIN_RELATION_DOCS: Final = 3
+MIN_RELATION_CLASSES: Final = 4
+MIN_RELATION_FORMS: Final = 9
+MIN_RELATION_LINKS: Final = 8
+MIN_RELATION_OWN: Final = 5
+MIN_RELATION_FOREIGN: Final = 8
+MIN_RELATION_SAME_LINE: Final = 3
+MIN_RELATION_CROSS_LINE: Final = 10
+MIN_RELATION_ABOVE: Final = 6
+MIN_RELATION_BELOW: Final = 4
+MIN_RELATION_SAME_SIDE: Final = 3
+MIN_RELATION_PARAGRAPH_SPAN: Final = 7
+MIN_RELATION_TABLE_PARAGRAPHS: Final = 2
+MIN_RELATION_CAP_TABLE_ROWS: Final = 5
+MIN_RELATION_NEAR_CAP_TABLE_ROWS: Final = 11
+MIN_RELATION_PROBE_FORMS: Final = 5
+
+#: Самый большой переход через строку среди пар зоны (замер — 10), потолок стоит **на замере**.
+MAX_RELATION_LINE_GAP: Final = 10
+#: Для ссылки, которая даёт форме путь (своя ссылка), переход через строку не больше одной:
+#: та же дальность, что `MAX_INHERIT_GAP_CHARS`, но измеренная строками.
+MAX_RELATION_INHERIT_LINE_GAP: Final = 1
+#: Полных ссылок на одну форму — не больше двух (замер — 2; у девятого слоя свой потолок).
+MAX_RELATION_LINKS_PER_FORM: Final = 2
+#: Чужая полная ссылка на **той же строке**, что и форма, — самая сильная привязка, и в зоне её
+#: нет ни у одной пары: граница названа и держится пробой `RELATION_PROBES`.
+MAX_RELATION_FOREIGN_SAME_LINE: Final = 0
+#: Пар внутри таблицы в зоне пока нет; ноль держится отдельной пробой, а не молчанием.
+MAX_TABLE_RELATIONS: Final = 0
+
+#: Числовые формы границ одиннадцатого слоя — тот же приём, что `FLOOR_FORMS`, `FLOOR_FORMS_067`
+#: … `FLOOR_FORMS_073`: литералы в кортеже запрещены AST-пробой, а число каждой границы обязано
+#: стоять в строке таблицы границ раздела 5 оформления.
+FLOOR_FORMS_074: Final[tuple[tuple[str, int], ...]] = (
+    ("MIN_RELATION_PAIRS", MIN_RELATION_PAIRS),
+    ("MIN_RELATION_RECORDS", MIN_RELATION_RECORDS),
+    ("MIN_RELATION_DOCS", MIN_RELATION_DOCS),
+    ("MIN_RELATION_CLASSES", MIN_RELATION_CLASSES),
+    ("MIN_RELATION_FORMS", MIN_RELATION_FORMS),
+    ("MIN_RELATION_LINKS", MIN_RELATION_LINKS),
+    ("MIN_RELATION_OWN", MIN_RELATION_OWN),
+    ("MIN_RELATION_FOREIGN", MIN_RELATION_FOREIGN),
+    ("MIN_RELATION_SAME_LINE", MIN_RELATION_SAME_LINE),
+    ("MIN_RELATION_CROSS_LINE", MIN_RELATION_CROSS_LINE),
+    ("MIN_RELATION_ABOVE", MIN_RELATION_ABOVE),
+    ("MIN_RELATION_BELOW", MIN_RELATION_BELOW),
+    ("MIN_RELATION_SAME_SIDE", MIN_RELATION_SAME_SIDE),
+    ("MIN_RELATION_PARAGRAPH_SPAN", MIN_RELATION_PARAGRAPH_SPAN),
+    ("MIN_RELATION_TABLE_PARAGRAPHS", MIN_RELATION_TABLE_PARAGRAPHS),
+    ("MIN_RELATION_CAP_TABLE_ROWS", MIN_RELATION_CAP_TABLE_ROWS),
+    ("MIN_RELATION_NEAR_CAP_TABLE_ROWS", MIN_RELATION_NEAR_CAP_TABLE_ROWS),
+    ("MIN_RELATION_PROBE_FORMS", MIN_RELATION_PROBE_FORMS),
+    ("MAX_RELATION_LINE_GAP", MAX_RELATION_LINE_GAP),
+    ("MAX_RELATION_INHERIT_LINE_GAP", MAX_RELATION_INHERIT_LINE_GAP),
+    ("MAX_RELATION_LINKS_PER_FORM", MAX_RELATION_LINKS_PER_FORM),
+    ("MAX_RELATION_FOREIGN_SAME_LINE", MAX_RELATION_FOREIGN_SAME_LINE),
+    ("MAX_TABLE_RELATIONS", MAX_TABLE_RELATIONS),
+)
+
+
+class LineRelation(NamedTuple):
+    """Одна запись закрытого реестра пар «форма + полная ссылка её абзаца» (`ADR-074` п. 3)."""
+
+    #: Класс формы — его пересчитывает дерево (`line_forms`).
+    cls: str
+    #: Документ зоны, в котором стоит форма.
+    doc: str
+    #: Начертание формы — для читаемости отказа; его тоже пересчитывает дерево.
+    raw: str
+    #: Который по счёту в документе среди форм этого класса — общий ключ всех реестров носителя.
+    ordinal: int
+    #: Путь полной ссылки, которую называет запись. Автор называет путь, а дерево проверяет,
+    #: что такая ссылка в абзаце действительно стоит.
+    link: str
+    #: Датированное основание: почему переход через строку именно такой. Слово стороны обязано
+    #: стоять в нём ровно один раз и совпасть с пересчётом дерева.
+    basis: str
+
+
+class RelationFact(NamedTuple):
+    #: Пара и всё, что о ней знает дерево: обе позиции, обе дистанции и оба слова.
+    cls: str
+    doc: str
+    ordinal: int
+    raw: str
+    #: Файл-мишень формы — тот, что дало разрешение (`line_forms`).
+    source: str
+    #: Путь полной ссылки абзаца.
+    link: str
+    own: bool
+    link_kind: str
+    #: Строка документа зоны: у формы и у ссылки.
+    form_line: int
+    link_line: int
+    #: Строки формы и ссылки внутри абзаца (нумерация с нуля) — нужно пробе таблицы.
+    form_row: int
+    link_row: int
+    #: Две дистанции: знаковая (унаследована от девятого слоя) и строковая (этот слой).
+    char_gap: int
+    line_gap: int
+    verdict: str
+    side: str
+    #: Абзац занимает столько строк.
+    paragraph_lines: int
+    #: Хотя бы одна из двух строк — строка markdown-таблицы.
+    table: bool
+
+
+#: Закрытый реестр пар «форма + полная ссылка её абзаца» (`ADR-074` п. 3). Ключ — общий для всех
+#: реестров носителя: «класс + документ + который по счёту в документе» плюс путь ссылки. Класс,
+#: начертание, обе позиции, обе дистанции, вердикт и сторона — пересчитывает дерево; у автора
+#: записи остаётся название чужого файла и датированное основание, в котором слово стороны стоит
+#: ровно один раз и обязано совпасть с пересчётом.
+LINE_RELATIONS: Final[tuple[LineRelation, ...]] = (
+    LineRelation(
+        cls="продолжение",
+        doc="prod-accept-t106-auth-half.md",
+        raw=":222",
+        ordinal=1,
+        link="apps/web/routes/login.py",
+        basis="замер 2026-12-07: это ссылка, давшая продолжению путь (`ADR-067` п. 2.2); абзац "
+        "протокола приёмки набран переносом, и ссылка на apps/web/routes/login.py попала на "
+        "предыдущую строку того же абзаца (строка выше)",
+    ),
+    LineRelation(
+        cls="продолжение",
+        doc="prod-accept-t106-auth-half.md",
+        raw=":222",
+        ordinal=1,
+        link="apps/web/security/rate_limit.py",
+        basis="замер 2026-12-07: чужая полная ссылка того же абзаца, её файл покрывает тот же "
+        "номер — пара записана и в `COINCIDENCES` (`ADR-072`); apps/web/security/rate_limit.py "
+        "назван абзацем на две строки раньше (строка выше)",
+    ),
+    LineRelation(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="security/sessions.py:355",
+        ordinal=1,
+        link="apps/web/routes/sessions.py",
+        basis="замер 2026-12-07: абзац протокола — перечень на 47 строк, и единственная полная "
+        "ссылка на apps/web/routes/sessions.py стоит в нём через десять строк после формы; "
+        "знаковый потолок девятого слоя её не отсекает (строка ниже)",
+    ),
+    LineRelation(
+        cls="прозаическая",
+        doc="prod-accept-t106-auth-half.md",
+        raw="строках 822",
+        ordinal=1,
+        link="packages/identity/authorization.py",
+        basis="замер 2026-12-07: пара из `COINCIDENCES` с вердиктом `не_покрывает` "
+        "(`ADR-072` п. 6.5): packages/identity/authorization.py назван абзацем протокола раньше "
+        "формы, номер в него не влезает (строка выше)",
+    ),
+    LineRelation(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="security/sessions.py:344",
+        ordinal=2,
+        link="apps/web/routes/sessions.py",
+        basis="замер 2026-12-07: тот же перечень и та же ссылка на apps/web/routes/sessions.py, "
+        "что и у предыдущей формы: одна строка таблицы перечня не разделяет их, но между "
+        "позициями лежит пять строк абзаца (строка ниже)",
+    ),
+    LineRelation(
+        cls="прозаическая",
+        doc="prod-deploy-t105-r7b-web.md",
+        raw="строка 127",
+        ordinal=1,
+        link="apps/web/security/authorization.py",
+        basis="замер 2026-12-07: форма прозы и полная ссылка на apps/web/security/"
+        "authorization.py написаны в одном предложении, то есть на одной строке: самая сильная "
+        "привязка из возможных (строка та же)",
+    ),
+    LineRelation(
+        cls="прозаическая",
+        doc="prod-deploy-t105-r7b-web.md",
+        raw="строка 127",
+        ordinal=1,
+        link="tests/integration/test_web_role_matrix.py",
+        basis="замер 2026-12-07: чужая полная ссылка абзаца из `COINCIDENCES` — файл покрывает "
+        "тот же номер; tests/integration/test_web_role_matrix.py назван абзацем протокола "
+        "развёртывания раньше формы (строка выше)",
+    ),
+    LineRelation(
+        cls="прозаическая",
+        doc="prod-deploy-t105-r7b-web.md",
+        raw="строки 187-195",
+        ordinal=3,
+        link="apps/web/routes/invitations.py",
+        basis="замер 2026-12-07: форма прозы говорит «там же», а путь ей называет полная ссылка "
+        "на apps/web/routes/invitations.py в том же абзаце протокола — на одну строку раньше "
+        "формы (строка выше)",
+    ),
+    LineRelation(
+        cls="прозаическая",
+        doc="prod-deploy-t105-r7b-web.md",
+        raw="строки 187-195",
+        ordinal=3,
+        link="tests/integration/test_web_role_matrix.py",
+        basis="замер 2026-12-07: вторая чужая ссылка того же абзаца (пара `COINCIDENCES`): "
+        "tests/integration/test_web_role_matrix.py назван на пять строк раньше формы, номер "
+        "покрывается и там (строка выше)",
+    ),
+    LineRelation(
+        cls="голое_имя",
+        doc="prod-deploy-t112-first-account.md",
+        raw="csrf.py:191",
+        ordinal=1,
+        link="apps/web/main.py",
+        basis="замер 2026-12-07: голое имя разрешилось индексом имён (`ADR-068` п. 3.2), а "
+        "полная ссылка абзаца на apps/web/main.py стоит в том же абзаце через две строки после "
+        "формы; совпадение записано в `COINCIDENCES` (строка ниже)",
+    ),
+    LineRelation(
+        cls="продолжение",
+        doc="prod-deploy-t112-first-account.md",
+        raw=":222",
+        ordinal=1,
+        link="apps/web/routes/login.py",
+        basis="замер 2026-12-07: продолжение и полная ссылка на apps/web/routes/login.py "
+        "написаны в одном предложении протокола развёртывания, то есть на одной строке "
+        "(строка та же)",
+    ),
+    LineRelation(
+        cls="продолжение",
+        doc="prod-deploy-t112-first-account.md",
+        raw=":222",
+        ordinal=2,
+        link="apps/web/routes/login.py",
+        basis="замер 2026-12-07: второе продолжение того же протокола — тоже одно предложение с "
+        "полной ссылкой на apps/web/routes/login.py (строка та же)",
+    ),
+    LineRelation(
+        cls="продолжение",
+        doc="prod-deploy-t112-first-account.md",
+        raw=":222",
+        ordinal=2,
+        link="apps/web/security/rate_limit.py",
+        basis="замер 2026-12-07: чужая ссылка абзаца на apps/web/security/rate_limit.py "
+        "отделена от продолжения знаком и одной строкой: это самая близкая чужая пара зоны "
+        "по знаковой мере и по строковой (строка ниже)",
+    ),
+)
+
+#: Пять проб, которыми держатся нулевые и предельные потолки слоя. Зона их не даёт, а молчать
+#: эти границы не должны: у пробы тот же пересчёт `relation_between`, что у зоны. Поле
+#: `over_cap` называет, какой именно потолок проба переходит, и каждый из пяти назван ровно
+#: один раз (проверка П2).
+FORM_MARKER: Final = "@@форма@@"
+LINK_MARKER: Final = "@@ссылка@@"
+
+
+class RelationProbe(NamedTuple):
+    """Подставной абзац с двумя отмеченными позициями и ожидаемым пересчётом."""
+
+    name: str
+    own: bool
+    paragraph: str
+    expect_verdict: str
+    expect_side: str
+    expect_gap: int
+    expect_table: bool
+    expect_links: int
+    over_cap: str
+
+
+PROBE_TABLE_ROW: Final = "table"
+PROBE_FOREIGN_SAME_LINE: Final = "foreign_same_line"
+PROBE_LINE_GAP: Final = "line_gap"
+PROBE_INHERIT_GAP: Final = "inherit_gap"
+PROBE_LINKS_PER_FORM: Final = "links_per_form"
+
+RELATION_PROBES: Final[tuple[RelationProbe, ...]] = (
+    RelationProbe(
+        name="таблица_разные_строки",
+        own=False,
+        paragraph=(
+            "| Класс | Что стоит в строке |\n"
+            "| @@форма@@ `sessions.py:326–329` | клетка таблицы | \n"
+            "| ссылка @@ссылка@@ `apps/web/routes/sessions.py:322` | другая клетка |"
+        ),
+        expect_verdict=RELATION_CROSS_LINE,
+        expect_side=RELATION_BELOW,
+        expect_gap=1,
+        expect_table=True,
+        expect_links=1,
+        over_cap=PROBE_TABLE_ROW,
+    ),
+    RelationProbe(
+        name="чужая_ссылка_на_одной_строке",
+        own=False,
+        paragraph=(
+            "@@форма@@ `sessions.py:326` и полная ссылка @@ссылка@@ "
+            "`apps/web/routes/sessions.py:322` в одном предложении"
+        ),
+        expect_verdict=RELATION_SAME_LINE,
+        expect_side=RELATION_SAME_SIDE,
+        expect_gap=0,
+        expect_table=False,
+        expect_links=1,
+        over_cap=PROBE_FOREIGN_SAME_LINE,
+    ),
+    RelationProbe(
+        name="зазор_больше_потолка_строк",
+        own=False,
+        paragraph=(
+            "@@форма@@ `sessions.py:326` — форма в первой строке абзаца\n"
+            "строка перечня один\n"
+            "строка перечня два\n"
+            "строка перечня три\n"
+            "строка перечня четыре\n"
+            "строка перечня пять\n"
+            "строка перечня шесть\n"
+            "строка перечня семь\n"
+            "строка перечня восемь\n"
+            "строка перечня девять\n"
+            "строка перечня десять\n"
+            "строка перечня одиннадцать\n"
+            "ссылка @@ссылка@@ `apps/web/routes/sessions.py:322` — тринадцатая строка"
+        ),
+        expect_verdict=RELATION_CROSS_LINE,
+        expect_side=RELATION_BELOW,
+        expect_gap=12,
+        expect_table=False,
+        expect_links=1,
+        over_cap=PROBE_LINE_GAP,
+    ),
+    RelationProbe(
+        name="унаследованный_зазор_больше_одной_строки",
+        own=True,
+        paragraph=(
+            "@@форма@@ `:322` — продолжение в первой строке\n"
+            "строка перечня один\n"
+            "строка перечня два\n"
+            "ссылка @@ссылка@@ `apps/web/routes/sessions.py:322` — четвёртая строка"
+        ),
+        expect_verdict=RELATION_CROSS_LINE,
+        expect_side=RELATION_BELOW,
+        expect_gap=3,
+        expect_table=False,
+        expect_links=1,
+        over_cap=PROBE_INHERIT_GAP,
+    ),
+    RelationProbe(
+        name="три_ссылки_на_одну_форму",
+        own=False,
+        paragraph=(
+            "@@форма@@ `sessions.py:326` — одна форма\n"
+            "ссылка @@ссылка@@ `apps/web/routes/sessions.py:322` — первая\n"
+            "ссылка `apps/web/security/sessions.py:355` — вторая\n"
+            "ссылка `apps/web/main.py:210` — третья"
+        ),
+        expect_verdict=RELATION_CROSS_LINE,
+        expect_side=RELATION_BELOW,
+        expect_gap=1,
+        expect_table=False,
+        expect_links=3,
+        over_cap=PROBE_LINKS_PER_FORM,
+    ),
+)
+
+
+def relation_side(line_gap: int) -> str:
+    """Слово стороны по строковой дистанции: выше / та же / ниже."""
+    if line_gap < 0:
+        return RELATION_ABOVE
+    if line_gap > 0:
+        return RELATION_BELOW
+    return RELATION_SAME_SIDE
+
+
+def relation_between(
+    paragraph: str, form_offset: int, link_offset: int
+) -> tuple[int, int, str, str, int, int, bool]:
+    """Одна точка пересчёта пары: обе дистанции, вердикт, сторона, обе строки абзаца, таблица.
+
+    Её же вызывают пробы (`RELATION_PROBE_FORMS`): у пробы и у зоны один и тот же пересчёт,
+    иначе достижимость нулевых потолков проверялась бы по другому правилу.
+    """
+    form_row = paragraph.count("\n", 0, form_offset)
+    link_row = paragraph.count("\n", 0, link_offset)
+    lines = paragraph.split("\n")
+    char_gap = link_offset - form_offset
+    line_gap = link_row - form_row
+    table = bool(TABLE_ROW_RE.match(lines[form_row]) or TABLE_ROW_RE.match(lines[link_row]))
+    return (
+        char_gap,
+        line_gap,
+        RELATION_SAME_LINE if line_gap == 0 else RELATION_CROSS_LINE,
+        relation_side(line_gap),
+        form_row,
+        link_row,
+        table,
+    )
+
+
+def paragraph_links(paragraph: str) -> tuple[tuple[str, int], ...]:
+    """Все полные ссылки абзаца: путь и позиция **первого** упоминания — по порядку в абзаце.
+
+    Отличие от `paragraph_targets` девятого слоя только одно: оттуда исключён собственный путь
+    формы, а здесь он остаётся — слою нужны и ссылки, которые дают форме путь. Грамматика та же
+    (`LINE_REF_RE`), второго чтения путей срез не заводил, и проверка П5 сверяет два разбора
+    на всём домене.
+    """
+    found: dict[str, int] = {}
+    for match in LINE_REF_RE.finditer(paragraph):
+        found.setdefault(match.group(0).split(":", 1)[0], match.start())
+    return tuple(sorted(found.items(), key=lambda item: item[1]))
+
+
+def line_doc_lines() -> dict[tuple[str, str, int], int]:
+    """Строка документа зоны для каждой формы домена — из того же разбора, что и сама форма.
+
+    Второго прохода по зоне не заводилось: поле `doc_line` несут все четыре находки
+    (`FoundProse`, `FoundBare`, `FoundPartial`, `FoundForm`) с первого и пятого слоёв, и новый
+    слой только переключает ключ — как `line_offsets` девятого слоя делал со смещением.
+    """
+    positions: dict[tuple[str, str, int], int] = {}
+    for prose in scan_prose():
+        positions[(LINE_CLASS_PROSE, prose.doc, prose.ordinal)] = prose.doc_line
+    for bare in scan_bare():
+        positions[(LINE_CLASS_BARE, bare.doc, bare.ordinal)] = bare.doc_line
+    for partial in scan_partial():
+        positions[(LINE_CLASS_PARTIAL, partial.doc, partial.ordinal)] = partial.doc_line
+    for cont in scan_continuations():
+        positions[(LINE_CLASS_CONT, cont.doc, cont.ordinal)] = cont.doc_line
+    return positions
+
+
+def line_relations() -> dict[tuple[str, str, int, str], RelationFact]:
+    """Все пары домена: форма четырёх классов, которую дерево разрешило в файл и в номер, и
+    каждая полная ссылка её абзаца — своя или чужая.
+
+    Домен формы — тот же, что у восьмого и девятого слоёв (`line_forms`): ни новой грамматики,
+    ни нового класса ссылок, ни второго обхода каталога (`FORBIDDEN_SCANS`, один вызов
+    `гейт_путей.zone_documents()`). Абзац и обе позиции приходят из уже сохранённого разбора.
+    """
+    forms = line_forms()
+    paragraphs = line_paragraphs()
+    offsets = line_offsets()
+    doc_lines = line_doc_lines()
+    facts: dict[tuple[str, str, int, str], RelationFact] = {}
+    for key, form in forms.items():
+        paragraph = paragraphs[key]
+        form_line = doc_lines[key]
+        for link, position in paragraph_links(paragraph):
+            char_gap, line_gap, verdict, side, form_row, link_row, table = relation_between(
+                paragraph, offsets[key], position
+            )
+            own = link == form.source
+            facts[(form.cls, form.doc, form.ordinal, link)] = RelationFact(
+                cls=form.cls,
+                doc=form.doc,
+                ordinal=form.ordinal,
+                raw=form.raw,
+                source=form.source,
+                link=link,
+                own=own,
+                link_kind=RELATION_OWN_LINK if own else RELATION_FOREIGN_LINK,
+                form_line=form_line,
+                link_line=form_line + line_gap,
+                form_row=form_row,
+                link_row=link_row,
+                char_gap=char_gap,
+                line_gap=line_gap,
+                verdict=verdict,
+                side=side,
+                paragraph_lines=paragraph.count("\n") + 1,
+                table=table,
+            )
+    return facts
+
+
+def table_row_reach(paragraph: str, cap: int) -> int:
+    """Сколько строк таблицы накрывает потолок в `cap` знаков при самой короткой строке.
+
+    Это и есть «мера, не читающая путь текстом»: она считает строки абзаца, а не сравнивает
+    пути. Отказ — не находка, а нарушение предпосылки: мера определяется только таблицей.
+    """
+    rows = [row for row in paragraph.split("\n") if TABLE_ROW_RE.match(row)]
+    if not rows:
+        raise ValueError("мера строк таблицы определяется только по таблице абзаца")
+    shortest = min(len(row) for row in rows)
+    return cap // shortest
+
+
+def relation_table_reach(cap: int) -> int:
+    """Худший случай по домену: наибольшее число строк таблицы под одним знаковым потолком."""
+    return max(
+        (
+            table_row_reach(paragraph, cap)
+            for paragraph in set(line_paragraphs().values())
+            if any(TABLE_ROW_RE.match(row) for row in paragraph.split("\n"))
+        ),
+        default=0,
+    )
+
+
+def relation_counts(facts: dict[tuple[str, str, int, str], RelationFact]) -> dict[str, int]:
+    """Числа, которые держат границы одиннадцатого слоя: их пересчитывает дерево."""
+    per_form: dict[tuple[str, str, int], int] = {}
+    for fact in facts.values():
+        per_form[(fact.cls, fact.doc, fact.ordinal)] = (
+            per_form.get((fact.cls, fact.doc, fact.ordinal), 0) + 1
+        )
+    return {
+        "pairs": len(facts),
+        "records": len(LINE_RELATIONS),
+        "docs": len({fact.doc for fact in facts.values()}),
+        "classes": len({fact.cls for fact in facts.values()}),
+        "forms": len(per_form),
+        "links": len({fact.link for fact in facts.values()}),
+        "own": sum(1 for fact in facts.values() if fact.own),
+        "foreign": sum(1 for fact in facts.values() if not fact.own),
+        "same_line": sum(1 for fact in facts.values() if fact.verdict == RELATION_SAME_LINE),
+        "cross_line": sum(1 for fact in facts.values() if fact.verdict == RELATION_CROSS_LINE),
+        "above": sum(1 for fact in facts.values() if fact.side == RELATION_ABOVE),
+        "below": sum(1 for fact in facts.values() if fact.side == RELATION_BELOW),
+        "same_side": sum(1 for fact in facts.values() if fact.side == RELATION_SAME_SIDE),
+        "min_span": min(fact.paragraph_lines for fact in facts.values()),
+        "table_paragraphs": sum(
+            1
+            for paragraph in set(line_paragraphs().values())
+            if any(TABLE_ROW_RE.match(row) for row in paragraph.split("\n"))
+        ),
+        "max_line_gap": max(abs(fact.line_gap) for fact in facts.values()),
+        "max_inherit_gap": max(
+            (abs(fact.line_gap) for fact in facts.values() if fact.own), default=0
+        ),
+        "max_per_form": max(per_form.values(), default=0),
+        "foreign_same_line": sum(
+            1 for fact in facts.values() if not fact.own and fact.verdict == RELATION_SAME_LINE
+        ),
+        "table_relations": sum(1 for fact in facts.values() if fact.table),
+    }
+
+
+def test_положение_формы_и_полной_ссылки_в_строке_названо_закрытым_реестром() -> None:
+    """Каждая пара «форма + полная ссылка её абзаца» обязана быть записью, и наоборот.
+
+    Девятый слой записывал только **чужие** ссылки абзаца и только там, где номер попадает в
+    чужой файл. Слою нужна полная картина: у формы может быть и своя ссылка (та, что даёт путь),
+    и чужая, которая номер не покрывает. Молча «разрешилась и ладно» больше не проходит: новая
+    пара без записи красна, запись на исчезнувшей паре красна, дубль красен.
+    """
+    facts = line_relations()
+    problems: list[str] = []
+    keys: set[tuple[str, str, int, str]] = set()
+
+    for record in LINE_RELATIONS:
+        key = (record.cls, record.doc, record.ordinal, record.link)
+        if key in keys:
+            problems.append(
+                f"запись {record.cls} {record.doc} #{record.ordinal} {record.link} повторяется: "
+                "две записи на одну пару позволяют спрятать вторую ссылку абзаца"
+            )
+            continue
+        keys.add(key)
+        fact = facts.get(key)
+        if fact is None:
+            problems.append(
+                f"запись {record.cls} {record.doc} #{record.ordinal} ({record.raw!r}, "
+                f"{record.link}) стоит на паре, которой дерево больше не находит: абзац потерял "
+                "полную ссылку, форма перестала разрешаться или ссылка стала другой"
+            )
+            continue
+        if record.raw != fact.raw or record.cls != fact.cls:
+            problems.append(
+                f"{record.doc} #{record.ordinal}: запись называет начертание {record.raw!r}, а "
+                f"разбор даёт {fact.raw!r}: класс и начертание пересчитывает дерево"
+            )
+
+    missing = sorted(set(facts) - keys)
+    if missing:
+        problems.append(
+            f"дерево находит {len(missing)} пар без записи: "
+            + "; ".join(f"{cls} {doc} #{ordinal} {link}" for cls, doc, ordinal, link in missing[:5])
+        )
+
+    if len(facts) < MIN_RELATION_PAIRS:
+        problems.append(
+            f"пар «форма + полная ссылка абзаца» {len(facts)}, ожидалось не меньше "
+            f"{MIN_RELATION_PAIRS}: домен слоя сузился бы вместе с доменом восьмого слоя"
+        )
+    if len(LINE_RELATIONS) < MIN_RELATION_RECORDS:
+        problems.append(
+            f"записей в реестре {len(LINE_RELATIONS)}, ожидалось не меньше {MIN_RELATION_RECORDS}"
+        )
+
+    per_form: dict[tuple[str, str, int], list[str]] = {}
+    for fact in facts.values():
+        per_form.setdefault((fact.cls, fact.doc, fact.ordinal), []).append(fact.link)
+    for form_key, links in sorted(per_form.items()):
+        if len(links) > MAX_RELATION_LINKS_PER_FORM:
+            problems.append(
+                f"у формы {form_key[0]} {form_key[1]} #{form_key[2]} {len(links)} полных ссылок абзаца при "
+                f"потолке {MAX_RELATION_LINKS_PER_FORM}: {sorted(links)} — абзац стал слишком "
+                "большим, чтобы ссылка отвечала на вопрос «о каком файле номер»"
+            )
+
+    assert not problems, "реестр пар «форма и ссылка абзаца» разошёлся с деревом: " + "; ".join(
+        problems
+    )
+
+
+def test_границу_строки_сторону_и_принадлежность_ссылки_пересчитывает_дерево() -> None:
+    """Автор записи называет путь и дату; всё остальное — строки, дистанции и слова — дерево.
+
+    Отдельно сверяются два независимых вывода одной величины: строка ссылки вычисляется из
+    `link_line` (форма плюс строковая дистанция) и независимо — из начала абзаца, найденного по
+    строке формы. Разойдутся — краснеет, хотя ни один из двух счётчиков сам по себе не выглядит
+    сломанным.
+    """
+    facts = line_relations()
+    paragraphs = line_paragraphs()
+    offsets = line_offsets()
+    doc_lines = line_doc_lines()
+    problems: list[str] = []
+    words: tuple[str, ...] = RELATION_SIDES
+
+    for record in LINE_RELATIONS:
+        key = (record.cls, record.doc, record.ordinal, record.link)
+        fact = facts.get(key)
+        if fact is None:
+            continue
+        if not record.basis or not BASIS_DATE_RE.search(record.basis):
+            problems.append(f"{key}: основание записи не датировано")
+        if record.link not in record.basis:
+            problems.append(
+                f"{key}: основание не называет путь ссылки {record.link}: без пути запись "
+                "не отвечает, о какой ссылке абзаца речь"
+            )
+        named = [word for word in words if word in record.basis]
+        if len(named) != 1:
+            problems.append(
+                f"{key}: в основании слов стороны {named}, а нужно ровно одно из "
+                f"{list(words)}: два слова описывают пару, которой нет"
+            )
+        elif named[0] != fact.side:
+            problems.append(
+                f"{key}: основание называет {named[0]!r}, а дерево пересчитало {fact.side!r} "
+                f"(строковая дистанция {fact.line_gap})"
+            )
+        if fact.verdict not in RELATION_LINE_VERDICTS or fact.side not in words:
+            problems.append(f"{key}: пересчёт выдал слово вне закрытого перечня")
+        if fact.link_kind not in RELATION_LINK_KINDS:
+            problems.append(f"{key}: принадлежность ссылки вне закрытого перечня")
+
+        if abs(fact.line_gap) > MAX_RELATION_LINE_GAP:
+            problems.append(
+                f"{key}: пара переходила бы {abs(fact.line_gap)} строк при потолке "
+                f"{MAX_RELATION_LINE_GAP}: абзац вырос, и знаковая дальность больше не отвечает "
+                "на вопрос о дальности строковой"
+            )
+        if fact.own and abs(fact.line_gap) > MAX_RELATION_INHERIT_LINE_GAP:
+            problems.append(
+                f"{key}: ссылка, дающая форме путь, отделена {abs(fact.line_gap)} строками при "
+                f"потолке {MAX_RELATION_INHERIT_LINE_GAP}: унаследованный адрес ушёл через "
+                "строку абзаца, и это обязан назвать новый замер"
+            )
+
+        paragraph = paragraphs[key[:3]]
+        start_line = doc_lines[key[:3]] - paragraph.count("\n", 0, offsets[key[:3]])
+        position = next(pos for path, pos in paragraph_links(paragraph) if path == record.link)
+        derived = start_line + paragraph.count("\n", 0, position)
+        if derived != fact.link_line:
+            problems.append(
+                f"{key}: строка ссылки выведена из формы как {fact.link_line}, а из начала "
+                f"абзаца — как {derived}: два счёта разъехались"
+            )
+        if derived != fact.form_line + fact.line_gap:
+            problems.append(
+                f"{key}: строковая дистанция {fact.line_gap} не согласована со строками"
+            )
+
+    # Две дистанции обязаны совпадать по знаку: у линейного текста не бывает, чтобы ссылка стояла
+    # позже знаком и раньше строками. Отдельно сверяется и чужая половина: знаковый зазор обязан
+    # совпасть с замером девятого слоя.
+    coincidence = coincidence_facts()
+    for key, fact in facts.items():
+        if (fact.char_gap > 0) != (fact.line_gap > 0):
+            problems.append(f"{key}: знаки знаковой и строковой дистанций разошлись")
+        if not fact.own:
+            other = coincidence.get(key)
+            if other is None:
+                problems.append(
+                    f"{key}: чужая ссылка абзаца есть, а пары в `COINCIDENCES` нет: домены "
+                    "девятого и одиннадцатого слоёв разошлись"
+                )
+            elif other.gap != fact.char_gap:
+                problems.append(
+                    f"{key}: знаковой зазор {fact.char_gap} не равен замеру девятого слоя "
+                    f"{other.gap}"
+                )
+
+    assert not problems, "пересчёт границы строки не совпадает с записями: " + "; ".join(problems)
+
+
+def test_числа_отношений_сторон_и_проб_не_оседают_а_нулевые_потолки_достижимы() -> None:
+    """Границы слоя держат числа, а пять пустых на первый взгляд потолков reachable пробами.
+
+    Ни одна проба не читает репозиторий: у неё тот же `relation_between`, что у зоны, поэтому
+    «в зоне таких пар нет» нельзя получить молчанием грамматики.
+    """
+    facts = line_relations()
+    counts = relation_counts(facts)
+    floors = {
+        "pairs": MIN_RELATION_PAIRS,
+        "records": MIN_RELATION_RECORDS,
+        "docs": MIN_RELATION_DOCS,
+        "classes": MIN_RELATION_CLASSES,
+        "forms": MIN_RELATION_FORMS,
+        "links": MIN_RELATION_LINKS,
+        "own": MIN_RELATION_OWN,
+        "foreign": MIN_RELATION_FOREIGN,
+        "same_line": MIN_RELATION_SAME_LINE,
+        "cross_line": MIN_RELATION_CROSS_LINE,
+        "above": MIN_RELATION_ABOVE,
+        "below": MIN_RELATION_BELOW,
+        "same_side": MIN_RELATION_SAME_SIDE,
+        "min_span": MIN_RELATION_PARAGRAPH_SPAN,
+    }
+    low = [
+        f"{name}: {counts[name]} < {floor}"
+        for name, floor in floors.items()
+        if counts[name] < floor
+    ]
+    assert not low, "домен одиннадцатого слоя осел ниже границы: " + "; ".join(low)
+
+    ceilings = {
+        "max_line_gap": MAX_RELATION_LINE_GAP,
+        "max_inherit_gap": MAX_RELATION_INHERIT_LINE_GAP,
+        "max_per_form": MAX_RELATION_LINKS_PER_FORM,
+        "foreign_same_line": MAX_RELATION_FOREIGN_SAME_LINE,
+        "table_relations": MAX_TABLE_RELATIONS,
+    }
+    over = [
+        f"{name}: {counts[name]} > {cap}" for name, cap in ceilings.items() if counts[name] > cap
+    ]
+    assert not over, "одиннадцатый слой перешёл потолок: " + "; ".join(over)
+
+    # Чужая половина домена обязанана совпадать с доменом девятого слоя числом.
+    assert counts["foreign"] == len(coincidence_facts()), (
+        f"чужих ссылок абзаца {counts['foreign']}, а пар девятого слоя {len(coincidence_facts())}: "
+        "один и тот же абзац два слоя посчитали по-разному"
+    )
+
+    assert len(RELATION_PROBES) >= MIN_RELATION_PROBE_FORMS, (
+        f"проб слоя {len(RELATION_PROBES)}, ожидалось не меньше {MIN_RELATION_PROBE_FORMS}: "
+        "нулевой потолок без достижимости неотличим от молчания"
+    )
+    crossed: list[str] = []
+    for probe in RELATION_PROBES:
+        form_offset = probe.paragraph.index(FORM_MARKER)
+        link_offset = probe.paragraph.index(LINK_MARKER)
+        char_gap, line_gap, verdict, side, _, _, table = relation_between(
+            probe.paragraph, form_offset, link_offset
+        )
+        links = len(paragraph_links(probe.paragraph))
+        assert (
+            verdict == probe.expect_verdict
+        ), f"проба {probe.name}: вердикт {verdict!r}, ожидалось {probe.expect_verdict!r}"
+        assert (
+            side == probe.expect_side
+        ), f"проба {probe.name}: сторона {side!r}, ожидалось {probe.expect_side!r}"
+        assert (
+            abs(line_gap) == probe.expect_gap
+        ), f"проба {probe.name}: строковая дистанция {line_gap}, ожидалось {probe.expect_gap}"
+        assert table == probe.expect_table, f"проба {probe.name}: признак таблицы разошёлся"
+        assert (
+            links == probe.expect_links
+        ), f"проба {probe.name}: ссылок в абзаце {links}, ожидалось {probe.expect_links}"
+        assert char_gap != 0, f"проба {probe.name}: позиции совпали, пара вырождена"
+
+        if probe.over_cap == PROBE_TABLE_ROW:
+            assert table, "проба таблицы не показывает таблицу"
+            assert (
+                counts["table_relations"] <= MAX_TABLE_RELATIONS
+            ), "проба показывает таблицу в зоне — потолок нулю быть не может"
+        elif probe.over_cap == PROBE_FOREIGN_SAME_LINE:
+            if verdict != RELATION_SAME_LINE or probe.own:
+                raise AssertionError("проба чужой ссылки на одной строке описывает не ту пару")
+        elif probe.over_cap == PROBE_LINE_GAP:
+            assert (
+                abs(line_gap) > MAX_RELATION_LINE_GAP
+            ), f"проба не переходит потолок {MAX_RELATION_LINE_GAP}: потолок нельзя поднять"
+        elif probe.over_cap == PROBE_INHERIT_GAP:
+            if not probe.own or abs(line_gap) <= MAX_RELATION_INHERIT_LINE_GAP:
+                raise AssertionError(
+                    f"проба не переходит потолок наследования {MAX_RELATION_INHERIT_LINE_GAP}"
+                )
+        elif probe.over_cap == PROBE_LINKS_PER_FORM:
+            assert (
+                links > MAX_RELATION_LINKS_PER_FORM
+            ), f"проба не переходит потолок ссылок на форму {MAX_RELATION_LINKS_PER_FORM}"
+        else:
+            raise AssertionError(f"проба {probe.name} называет потолок вне закрытого перечня")
+        crossed.append(probe.over_cap)
+    assert len(set(crossed)) == len(crossed) == len(RELATION_PROBES), (
+        "каждый потолок слоя обязан быть перейдён своей пробой, а названо: " + ", ".join(crossed)
+    )
+
+    # Слова слоя не имеют права пересекаться со словами прежних слоёв.
+    old_words = (
+        set(CLAIM_VERDICTS)
+        | set(PROSE_VERDICTS)
+        | set(BARE_VERDICTS)
+        | set(PARTIAL_VERDICTS)
+        | set(CONT_VERDICTS)
+        | set(COINCIDENCE_VERDICTS)
+        | set(COINCIDENCE_DIRECTIONS)
+        | set(LONG_VERDICTS)
+    )
+    mine = set(RELATION_LINE_VERDICTS) | set(RELATION_SIDES) | set(RELATION_LINK_KINDS)
+    clash = mine & old_words
+    assert not clash, (
+        f"слова одиннадцатого слоя пересекаются со словами прежних слоёв: {sorted(clash)} — "
+        "одно свойство дерева не должно называться одним словом в двух значениях"
+    )
+    # Домен — те же четыре класса форм без пути, что у восьмого и девятого слоёв. Полная ссылка
+    # в свой реестр не переезжает, и второй живой класс ссылок срез не заводил.
+    classes = {fact.cls for fact in facts.values()}
+    assert classes == set(LINE_CLASSES), (
+        f"домен одиннадцатого слоя описывает классы {sorted(classes)}, ожидался закрытый перечень "
+        f"{sorted(LINE_CLASSES)}: полная ссылка уже стоит в реестре `CLAIMS`"
+    )
+    assert LINE_FULL_CLASS not in classes, (
+        "полная ссылка вошла в домен слоя: её адрес получил бы два реестра, а живой класс "
+        "ссылок остаётся ровно один"
+    )
+
+    # Окна притязаний остаются значением заказчика (ask
+    # `248c0fab-1e7a-41b0-a8bc-9d44ff641153`): ни одна пара слоя в перечень не попала.
+    assert (
+        len({(window.source, window.entity) for window in CLAIM_WINDOWS}) == 2
+    ), "перечень окон `CLAIM_WINDOWS` больше не состоит из двух пар значения заказчика"
+
+
+def test_знаковый_потолок_накрывает_строки_таблицы_и_это_меряется_без_чтения_путей() -> None:
+    """Смысл слоя: 120 и 250 знаков в таблице накрывают несколько её строк.
+
+    Мера считает строки абзаца, а не сравнивает пути: «дальность наследования в больших
+    таблицах» (`ADR-067` п. 6.3 в редакции поправки 2) до этого среза не была измерена ничем.
+    Мера определяется только абзацами домена: второго обхода каталога слой не заводил.
+    """
+    spans = relation_table_reach(MAX_INHERIT_GAP_CHARS)
+    near = relation_table_reach(MAX_COINCIDENCE_NEAR_CHARS)
+    assert spans >= MIN_RELATION_CAP_TABLE_ROWS, (
+        f"потолок {MAX_INHERIT_GAP_CHARS} знаков накрывает в худшем случае {spans} строк "
+        f"таблицы абзацев домена, ожидалось не меньше {MIN_RELATION_CAP_TABLE_ROWS}: если это "
+        "число станет единицей, знаковой меры хватило бы и строковый замер не нужен"
+    )
+    assert near >= MIN_RELATION_NEAR_CAP_TABLE_ROWS, (
+        f"потолок {MAX_COINCIDENCE_NEAR_CHARS} знаков накрывает в худшем случае {near} строк "
+        f"таблицы, ожидалось не меньше {MIN_RELATION_NEAR_CAP_TABLE_ROWS}"
+    )
+    assert (
+        near > spans
+    ), "два потолка знаков дают одну и ту же длину в строках: один из двух замеров бессмыслен"
+
+    paragraphs = set(line_paragraphs().values())
+    tables = [
+        paragraph
+        for paragraph in paragraphs
+        if any(TABLE_ROW_RE.match(row) for row in paragraph.split("\n"))
+    ]
+    assert len(tables) >= MIN_RELATION_TABLE_PARAGRAPHS, (
+        f"таблиц среди абзацев домена {len(tables)}, ожидалось не меньше "
+        f"{MIN_RELATION_TABLE_PARAGRAPHS}: мера строк таблицы повисла бы без объекта измерения"
+    )
+
+    facts = line_relations()
+    spans_by_pair = {fact.paragraph_lines for fact in facts.values()}
+    assert min(spans_by_pair) >= MIN_RELATION_PARAGRAPH_SPAN, (
+        f"самый короткий абзац с парой занимает {min(spans_by_pair)} строк при полу "
+        f"{MIN_RELATION_PARAGRAPH_SPAN}: абзацы домена стали короткими, и строковая граница "
+        "перестала что-то измерять"
+    )
+
+    # Отказ меры — предпосылка, а не находка: без таблицы она не определяется.
+    try:
+        table_row_reach("обычный абзац без таблицы", MAX_INHERIT_GAP_CHARS)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(
+            "мера строк таблицы определилась на абзаце без таблицы: отказ обязан быть, иначе "
+            "пустой замер выглядел бы как «таблиц в зоне нет»"
+        )
+
+    # Подставная таблица из пробы показывает то же самое: потолок знаков накрывает её строки.
+    probe = next(p for p in RELATION_PROBES if p.over_cap == PROBE_TABLE_ROW)
+    assert (
+        table_row_reach(probe.paragraph, MAX_INHERIT_GAP_CHARS) >= 1
+    ), "подставная таблица не измерилась: проба нулевого потолка не держит"
+
+
+def test_одиннадцатый_слой_не_заводит_второго_обхода_второй_грамматики_и_не_трогает_окна() -> None:
+    """Слой отделён от чужих зон: один разбор абзацев, одна грамматика ссылки, одно чтение путей.
+
+    * строки формы приходят из `doc_line` четырёх находок — нового прохода по зоне нет;
+    * `paragraph_links` читает ссылки той же `LINE_REF_RE`, что и первый слой, и обязана
+      сходиться с `paragraph_targets` девятого слоя на всём домене;
+    * аналитическим функциям слоя запрещены чтение файлов и обход каталога (`FORBIDDEN_SCANS`);
+    * новый регулярный класс один — строка таблицы: второй грамматики пути срез не заводил.
+    """
+    paragraphs = line_paragraphs()
+    for key, form in line_forms().items():
+        paragraph = paragraphs[key]
+        own = form.source
+        foreign = dict(paragraph_targets(paragraph, own))
+        links = {path: pos for path, pos in paragraph_links(paragraph) if path != own}
+        assert links == foreign, (
+            f"{key[:3]}: `paragraph_links` и `paragraph_targets` разошлись на наборах чужих "
+            f"ссылок: {sorted(links)} против {sorted(foreign)} — два чтения путей обязаны "
+            "сходиться, иначе домен девятого и одиннадцатого слоёв разъедется молча"
+        )
+
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    banned_calls = {"read_text", "walk", "scandir", "list" + "dir", "it" + "erdir", "glo" + "b"}
+    analytic = {
+        "relation_side",
+        "relation_between",
+        "paragraph_links",
+        "line_doc_lines",
+        "line_relations",
+        "table_row_reach",
+        "relation_table_reach",
+        "relation_counts",
+    }
+    by_name: dict[str, ast.FunctionDef] = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in analytic
+    }
+    assert (
+        set(by_name) == analytic
+    ), f"в носителе не найдены функции одиннадцатого слоя: {sorted(analytic - set(by_name))}"
+    for name, definition in by_name.items():
+        banned = {
+            inner.func.attr
+            for inner in ast.walk(definition)
+            if isinstance(inner, ast.Call)
+            and isinstance(inner.func, ast.Attribute)
+            and inner.func.attr in banned_calls
+        }
+        assert not banned, (
+            f"функция {name} снова читает каталог или файл зоны напрямую: {sorted(banned)} — "
+            "один обход `гейт_путей.zone_documents()` остаётся единственным"
+        )
+
+    # Единственная новая грамматика — строка таблицы; ссылок она не читает.
+    assert TABLE_ROW_RE.pattern == r"^\s*\|", (
+        "грамматика строки таблицы перестала быть описанием строки: читать пути ей нельзя, "
+        "для ссылок есть `LINE_REF_RE`"
+    )
+    called = {
+        inner.func.id
+        for inner in ast.walk(by_name["line_relations"])
+        if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name)
+    }
+    assert "paragraph_links" in called, (
+        "`line_relations` больше не берёт ссылки абзаца у " + "`paragraph_links`: "
+        "второго чтения путей срез не заводил, и расхождение двух перечней стало бы невидимым"
+    )
+    assigned = [
+        inner
+        for inner in ast.walk(by_name["paragraph_links"])
+        if isinstance(inner, ast.Call)
+        and isinstance(inner.func, ast.Attribute)
+        and inner.func.attr == "finditer"
+    ]
+    assert assigned, (
+        "`paragraph_links` больше не читает абзац грамматикой " + "`LINE_REF_RE`: "
+        "проверять замкнутость ссылок нечем"
+    )
+    for name in ("paragraph_links", "line_relations"):
+        assert not [
+            node
+            for node in ast.walk(by_name[name])
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "compile"
+        ], f"{name} завела собственный шаблон пути: второй грамматики срез не заводил"
+
+    for token in FORBIDDEN_SCANS:
+        assert token not in Path(__file__).read_text(
+            encoding="utf-8"
+        ), f"носитель гейта снова использует {token!r}"
+
+    # Ни одна ревизия Alembic и ни одна зависимость в срезе не заводились, окна не тронуты.
+    assert len(CLAIM_WINDOWS) == 2, "перечень окон притязаний изменился: это значение заказчика"
+
+
+def test_оформление_ADR_074_называет_реестр_границы_пробы_и_поправки() -> None:
+    """Гейт одиннадцатого слоя без оформления не принимается, а поправки обязаны остаться."""
+    assert ADR_074.exists(), f"оформление гейта границы строки не найдено: {ADR_074}"
+    text = ADR_074.read_text(encoding="utf-8")
+    markers = [
+        "TABLE_ROW_RE",
+        "relation_between",
+        "paragraph_links",
+        "line_relations",
+        "line_doc_lines",
+        "RelationFact",
+        "LineRelation",
+        "LINE_RELATIONS",
+        "relation_counts",
+        "table_row_reach",
+        "relation_table_reach",
+        "RELATION_PROBES",
+        "RelationProbe",
+        "RELATION_LINE_VERDICTS",
+        "RELATION_SIDES",
+        "RELATION_LINK_KINDS",
+        "RELATION_SAME_LINE",
+        "RELATION_CROSS_LINE",
+        "RELATION_ABOVE",
+        "RELATION_BELOW",
+        "RELATION_SAME_SIDE",
+        "RELATION_OWN_LINK",
+        "RELATION_FOREIGN_LINK",
+        "MAX_RELATION_LINE_GAP",
+        "MAX_RELATION_INHERIT_LINE_GAP",
+        "MAX_RELATION_LINKS_PER_FORM",
+        "MAX_RELATION_FOREIGN_SAME_LINE",
+        "MAX_TABLE_RELATIONS",
+        "FLOOR_FORMS_074",
+        "MIN_RELATION_PAIRS",
+        "MIN_RELATION_FOREIGN",
+        "MIN_RELATION_CAP_TABLE_ROWS",
+        "MIN_RELATION_NEAR_CAP_TABLE_ROWS",
+        "MIN_RELATION_PROBE_FORMS",
+        "MIN_RELATION_PARAGRAPH_SPAN",
+        "MIN_MARKER_MENTIONS",
+        "line_paragraphs",
+        "line_offsets",
+        "paragraph_targets",
+        "COINCIDENCES",
+        "MAX_INHERIT_GAP_CHARS",
+        "MAX_COINCIDENCE_NEAR_CHARS",
+        "LINE_REF_RE",
+        "zone_documents()",
+        "FORBIDDEN_SCANS",
+        "ADR-064",
+        "ADR-065",
+        "ADR-066",
+        "ADR-067",
+        "ADR-068",
+        "ADR-069",
+        "ADR-070",
+        "ADR-071",
+        "ADR-072",
+        "ADR-073",
+        "docs/acceptance",
+        "docs/runbook",
+        "docs/HANDOFF.md",
+        "tasks/todo.md",
+        "AGENTS.md",
+        "prod-accept-t106-auth-half.md",
+        "prod-deploy-t105-r7b-web.md",
+        "prod-deploy-t112-first-account.md",
+    ]
+    thin = [marker for marker in markers if text.count(marker) < MIN_MARKER_MENTIONS]
+    assert not thin, (
+        "оформление гейта границы строки называет отметку реже, чем "
+        f"{MIN_MARKER_MENTIONS} раза (таблица границ раздела 5 и перечень отметок — два места): "
+        f"{thin}"
+    )
+
+    no_number = [
+        f"{name} = {value}"
+        for name, value in FLOOR_FORMS_074
+        if text.count(f"{name} = {value}") == 0
+    ]
+    assert not no_number, (
+        "оформление больше не называет границу её числом (таблица раздела 5): имя границы без "
+        f"числа не отвечает на вопрос, где именно граница осела — {no_number}"
+    )
+
+    section = _floor_section(text)
+    rows = [line for line in section.splitlines() if line.startswith("   |")]
+    in_table = [
+        f"{name} = {value}"
+        for name, value in FLOOR_FORMS_074
+        if any(f"{name} = {value}" in row for row in rows)
+    ]
+    assert len(in_table) == len(FLOOR_FORMS_074), (
+        "числа границ этого слоя больше не стоят в строках таблицы границ (раздел 5 оформления "
+        f"`ADR-074`): в таблице найдено {len(in_table)} из {len(FLOOR_FORMS_074)} — {in_table}"
+    )
+
+    carrier_tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    literals: list[int] = []
+    for node in ast.walk(carrier_tree):
+        if not isinstance(node, ast.AnnAssign) or node.value is None:
+            continue
+        if isinstance(node.target, ast.Name) and node.target.id == "FLOOR_FORMS_074":
+            literals.extend(
+                item.value
+                for item in ast.walk(node.value)
+                if isinstance(item, ast.Constant) and isinstance(item.value, int)
+            )
+    assert not literals, (
+        "числовые формы границ одиннадцатого слоя переписаны литералами, а не взяты из констант "
+        f"носителя: {literals}"
+    )
+
+    for name, path in (("`ADR-067`", ADR_067), ("`ADR-072`", ADR_072)):
+        amended = path.read_text(encoding="utf-8")
+        assert "ADR-074" in amended, (
+            f"поправка к {name} больше не называет срез `ADR-074`: в ней остаётся текст, который "
+            "объявляет дальность наследования в таблицах измеренной только знаками"
+        )
+
+    agents = AGENTS_MD_067.read_text(encoding="utf-8")
+    assert "`ADR-074` занят гейтом" in agents, (
+        "реестр слотов ADR в `AGENTS.md` не закрыт записью про `ADR-074`: следующий срез пришёл "
+        "бы на занятый номер"
+    )
+    assert "ADR-074-line-boundary-inside-paragraph-gate.md" in agents, (
+        "запись реестра слотов `AGENTS.md` перестала называть файл оформления одиннадцатого "
+        "слоя: по записи читатель узнаёт, кем занят номер"
+    )
+
+    own = ADR_074.read_text(encoding="utf-8")
+    found = [
+        f"{cls}:{match.group(0)}"
+        for cls, grammar in list(NORMAL_GRAMMARS.items()) + list(LONG_GRAMMARS.items())
+        for match in grammar.finditer(own)
+    ]
+    assert not found, (
+        "собственное оформление гейта содержит формы грамматик зоны (тот же урок, что у `ADR-068`, "
+        f"`ADR-071`, `ADR-072` и `ADR-073`): формы называются словами, а не цитатами — {found[:6]}"
+    )
