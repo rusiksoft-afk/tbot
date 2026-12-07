@@ -42,6 +42,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.metadata
 import re
 import tomllib
@@ -264,6 +265,23 @@ def _ceiling() -> SpecifierSet:
     return SpecifierSet(declared[0].split(";")[0].partition(NAME)[2].strip())
 
 
+def _resolver_bounds(pinned: str) -> tuple[str, str]:
+    """Ветка пина решателя и её следующий минор: пин `0.12.24` даёт `>=0.12` и `<0.13`.
+
+    Один источник числа для обоих концов: декларация обязана описывать ровно ту ветку, которая
+    заперта замком, иначе шаг пересъёмки начинает разрешать следующий минор, а вывод
+    инструмента попадает в diff этого шага.
+    """
+    parts = pinned.split(".")
+    well_formed = len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit()
+    assert (
+        well_formed
+    ), f"пин решателя {pinned!r} разобран не был: ветка читается из первых двух чисел"
+    branch = f"{parts[0]}.{parts[1]}"
+    ceiling = f"{parts[0]}.{int(parts[1]) + 1}"
+    return branch, ceiling
+
+
 def _looks_like_composition(path: Path) -> bool:
     """Похож ли файл на носитель состава: имя из закрытого перечня или суффикс `.lock`."""
     return (
@@ -423,6 +441,22 @@ def test_продакшн_замок_замыкает_декларацию() -> 
         f"из замка выпал свидетель замыкания: {dropped_witnesses}: набор перестаёт быть полным "
         "замыканием декларации, и оффлайн это видно без пересъёмки"
     )
+    # Проба самого носителя: отказ по выпавшему свидетелю обязан оставаться отказом, а не
+    # становиться условием «или» (`ADR-077` п. 7, замер `Z46`). Форма проверки читается
+    # деревом: отрицание имени `dropped_witnesses`, а не составное выражение с ним.
+    guards = [
+        node.test
+        for node in ast.walk(ast.parse(Path(__file__).read_text(encoding="utf-8")))
+        if isinstance(node, ast.Assert)
+        and isinstance(node.test, ast.UnaryOp)
+        and isinstance(node.test.op, ast.Not)
+        and isinstance(node.test.operand, ast.Name)
+        and node.test.operand.id == "dropped_witnesses"
+    ]
+    assert len(guards) == 1, (
+        "контроль выпавшего свидетеля замыкания больше не отрицание множества: "
+        f"найдено форма вида `assert not dropped_witnesses`, найдётся {len(guards)}"
+    )
 
 
 def test_потолок_доживает_до_образа_через_замок() -> None:
@@ -474,6 +508,16 @@ def test_dev_замок_согласован_с_продакшн_замком() 
     assert declared_dev["uv"].contains(
         dev["uv"][0]
     ), f"uv заперт версией {dev['uv'][0]}, декларация ждёт {declared_dev['uv']}"
+    # Верхняя граница решателя выводится из ветки его пина, а не переписывается руками:
+    # расширение `<0.13` до `<0.14` молча отдаёт следующий минор шагу пересъёмки, а вывод
+    # инструмента попадает в diff этого шага (`ADR-077` п. 7, замер `Z57`).
+    branch, ceiling = _resolver_bounds(dev["uv"][0])
+    expected = sorted((f">={branch}", f"<{ceiling}"))
+    actual = sorted(str(specifier) for specifier in declared_dev["uv"])
+    assert actual == expected, (
+        f"граница решателя не выводится из ветки его пина: пин {dev['uv'][0]}, декларация "
+        f"{actual}, ожидается {expected}"
+    )
 
 
 def test_замок_универсален_а_не_снимок_одной_платформы() -> None:
@@ -636,6 +680,22 @@ def test_ci_и_образ_ставят_состав_из_замка() -> None:
     assert "comm -23 env-set.txt lock-set.txt" in ci_text, (
         "в CI нет сверки состава окружения аудита с замком: «аудировали одно, в образ уехало "
         "другое» остаётся неназванным"
+    )
+    assert "python -m venv .venv-audit" in ci_text, (
+        "окружение аудита больше не изолировано: состав из замка смешивается с окружением "
+        "раннера, и сверка подмножества перестаёт описывать то, что аудитировалось"
+    )
+    assert ".venv-audit/bin/pip check" in ci_text, (
+        "в изолированном окружении аудита не сверяется полнота графа: рваный состав аудитится "
+        "как установленный"
+    )
+    assert "pip-audit --strict -r deps-audit.txt" in ci_text, (
+        "аудит больше не отказывает на найденной уязвимости: находка только печатается, "
+        "а job остаётся зелёным"
+    )
+    assert "s/_/-/g" in ci_text, (
+        "нормализация имён в сверке аудита снята: `psycopg_binary` и `psycopg-binary` "
+        "перестают быть одним именем, и состав окружения перестаёт сходиться с замком"
     )
     assert (
         "COPY pyproject.toml requirements.lock ./" in docker_text
