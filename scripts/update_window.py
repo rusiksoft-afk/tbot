@@ -66,7 +66,7 @@ import ast
 import json
 import re
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -485,6 +485,170 @@ def migration_verdict(revisions: Iterable[tuple[str, str]]) -> tuple[list[str], 
         for note in classes.get(CLASS_DATA, []):
             warnings.append(f"{name}: переписывает данные ({note}) — статически не проверяется")
     return violations, warnings
+
+
+#: Разбор привязок ревизий — здесь, а не в том, кто их спрашивает. `ADR-022` держит состав
+#: цепочки и пары «ревизия → родитель» контрактом, и второе место, где цепочка разбирается
+#: заново своим шаблоном, дало бы расхождение вида «у инструмента одна голова, у гейта другая».
+#: Разбор — AST верхнего уровня файла, а не строковый шаблон: файл ревизии определяет
+#: `revision` и `down_revision` присваиваниями модуля, и аннотация вида
+#: `down_revision: str | Sequence[str] | None = "0007"` содержит `|`, которую регистр по
+#: подстроке прочитал бы как часть значения.
+@dataclass(frozen=True)
+class RevisionChain:
+    """Цепочка ревизий по исходникам клона: голова, набор идентификаторов и родители.
+
+    `problems` — то, что разбор увидел, но разрешить не вправе: развилок, повторяющийся
+    идентификатор, ссылка на отсутствующего родителя. Голова при этом `None`: выдумывать её из
+    порядка имён файлов значит дать вызывающему слою зелёное значение, которого в наборе нет.
+    """
+
+    head: str | None
+    revisions: tuple[str, ...]
+    parents: Mapping[str, str]
+    problems: tuple[str, ...]
+
+    @property
+    def ok(self) -> bool:
+        return self.head is not None and not self.problems
+
+
+def _revision_binds(tree: ast.Module) -> tuple[str | None, str | None, list[str]]:
+    """(идентификатор ревизии, её родитель, отказы) по присваиваниям верхнего уровня."""
+
+    def value_of(node: ast.expr | None) -> tuple[str | None, bool]:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value, True
+        return None, False
+
+    found: dict[str, tuple[str | None, bool]] = {}
+    problems: list[str] = []
+    for statement in tree.body:
+        target: ast.expr | None = None
+        value: ast.expr | None = None
+        if isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name):
+            target, value = statement.target, statement.value
+        elif isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            target, value = statement.targets[0], statement.value
+        if not isinstance(target, ast.Name) or target.id not in ("revision", "down_revision"):
+            continue
+        if value is None:
+            problems.append(f"{target.id}: присваивание без значения")
+            continue
+        read, is_string = value_of(value)
+        if is_string:
+            found[target.id] = (read, True)
+        elif isinstance(value, ast.Constant) and value.value is None:
+            # `down_revision = None` — это корень цепочки, а не отсутствие значения.
+            found[target.id] = (None, False)
+        else:
+            problems.append(f"{target.id}: значение не читается (не строка и не None)")
+    if "revision" not in found:
+        problems.append("файл не объявляет `revision`")
+    return (
+        found.get("revision", (None, False))[0],
+        found.get("down_revision", (None, None))[0],
+        problems,
+    )
+
+
+def revision_chain(sources: Iterable[tuple[str, str]]) -> RevisionChain:
+    """Голова цепочки по парам (имя файла, исходник): ровно один конец без собственных детей.
+
+    Правило линейности здесь повторяет правило контракта (`test_identity_schema.py`,
+    `test_цепочка_ревизий_линейна_и_без_развилок`), но не подменяет его: инструмент обязан
+    отказаться отвечать, если набор не линеен, а не выбрать голову по максимуму имени. Пустой
+    набор — отдельный отказ: у пустого каталога ревизий «головы нет» неотлично от «голову не
+    смотрели» (`ADR-040` п. 3).
+    """
+    ids: dict[str, str] = {}
+    parents: dict[str, str] = {}
+    roots: list[str] = []
+    problems: list[str] = []
+    total = 0
+    for path, source in sources:
+        total += 1
+        try:
+            tree = ast.parse(source, filename=path)
+        except SyntaxError as error:
+            problems.append(f"{Path(path).name}: файл не разбирается ({error.msg})")
+            continue
+        identifier, parent, file_problems = _revision_binds(tree)
+        problems.extend(f"{Path(path).name}: {problem}" for problem in file_problems)
+        if identifier is None:
+            continue
+        if identifier in ids:
+            problems.append(
+                f"{Path(path).name}: идентификатор {identifier!r} уже объявлен в "
+                f"{ids[identifier]!r} — слоты Alembic не пересобираются (`ADR-022`)"
+            )
+            continue
+        ids[identifier] = Path(path).name
+        if parent is None:
+            roots.append(identifier)
+        else:
+            parents[identifier] = parent
+    if total == 0:
+        problems.append("каталог ревизий пуст — головы цепочки не существует")
+    for identifier, parent in parents.items():
+        if parent not in ids:
+            problems.append(
+                f"{ids[identifier]!r}: родитель {parent!r} нет среди файлов клона — "
+                "родословная клона неполная (`ADR-022`)"
+            )
+    children: dict[str, int] = {}
+    for parent in parents.values():
+        children[parent] = children.get(parent, 0) + 1
+    forks = sorted(child for child, count in children.items() if count > 1)
+    if forks:
+        problems.append(
+            "развилка цепочки: "
+            + ", ".join(repr(item) for item in forks)
+            + " — голова не единственна"
+        )
+    if len(roots) != 1 and ids:
+        problems.append(f"корней цепочки {len(roots)}, ожидался один")
+    referenced = set(parents.values())
+    heads = sorted(item for item in ids if item not in referenced)
+    if len(heads) != 1:
+        problems.append(f"концов цепочки {len(heads)}, ожидался один")
+        return RevisionChain(
+            head=None,
+            revisions=tuple(sorted(ids)),
+            parents=dict(parents),
+            problems=tuple(problems),
+        )
+    return RevisionChain(
+        head=heads[0],
+        revisions=tuple(sorted(ids)),
+        parents=dict(parents),
+        problems=tuple(problems),
+    )
+
+
+def read_revision_chain(directory: Path) -> tuple[RevisionChain, tuple[str, ...]]:
+    """Цепочка по файлам каталога ревизий: (разбор, отказы чтения).
+
+    Каталог читается целиком, потому что голова — свойство всего набора, а не одного файла.
+    Файл, который не читается, — отдельный отказ: молча исключить его значит посчитать голову
+    по неполному набору.
+    """
+    pairs: list[tuple[str, str]] = []
+    unreadable: list[str] = []
+    if not directory.is_dir():
+        return (
+            RevisionChain(head=None, revisions=(), parents={}, problems=()),
+            (f"каталог ревизий {directory} не найден",),
+        )
+    for path in sorted(directory.glob("*.py")):
+        try:
+            pairs.append((path.name, path.read_text(encoding="utf-8")))
+        except OSError as error:
+            unreadable.append(
+                f"{path.name}: не читается ({error.strerror or type(error).__name__})"
+            )
+    chain = revision_chain(pairs)
+    return chain, tuple(unreadable)
 
 
 def added_revisions(facts: Facts, target: PinFact) -> tuple[list[tuple[str, str]], list[str]]:

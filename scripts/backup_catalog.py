@@ -2061,6 +2061,147 @@ def _label_of(moment: datetime | None) -> str:
     return moment.strftime(_UTC_FMT) if moment is not None else "—"
 
 
+#: Голова схемы в манифесте копии названа тем же именем, что и запись реестра
+#: `deploy/backup/control_queries.toml`. Второго имени у этой величины быть не может: манифест
+#: хранит ровно те значения, которые снял реестр, и разопись расхождения «реестр ↔ схема» держится
+#: на том, что оба места зовут одну и ту же величину одинаково.
+CONTROL_HEAD_KEY: Final = "alembic_head"
+
+
+@dataclass(frozen=True)
+class CopyControl:
+    """Снимок контрольных значений копии дампа: имя копии, её метка и перечень величин."""
+
+    copy: str
+    moment: str
+    values: Mapping[str, str]
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return tuple(sorted(self.values))
+
+    @property
+    def head(self) -> str | None:
+        value = self.values.get(CONTROL_HEAD_KEY)
+        return value or None
+
+
+@dataclass(frozen=True)
+class ControlProbe:
+    """Что удалось снять с последней копии, и почему не удалось — если не удалось."""
+
+    control: CopyControl | None
+    reasons: tuple[str, ...]
+
+    @property
+    def ok(self) -> bool:
+        return self.control is not None and self.control.head is not None
+
+
+def newest_dump_control(carrier_dir: Path) -> ControlProbe:
+    """Контрольные значения самой свежей копии дампа на носителе (`ADR-078`).
+
+    Значения берутся из манифеста `*.dump.meta` — того же файла, который пишет `backup.sh` и по
+    которому сверяет копию `restore-verify.sh` (`ADR-029` п. 26). Содержимое самой копии не
+    читается: чтобы назвать голову схемы и перечень снятых величин, манифеста достаточно, а
+    расшифровка — отдельная церемония с ключом (`ADR-029` п. 13). Метка времени — из имени
+    копии, а не из `mtime` (`ADR-029` п. 4).
+
+    Каждый отказ назван словами, а не сведён к пустому значению: «копий нет», «копий нет, но
+    файлы с чужими именами лежат», «у копии нет манифеста», «манифест не читается», «раздела
+    контрольных значений нет», «перечень пуст», «в манифесте нет головы» — семь разных положений
+    площадки, и ни одно из них не равно «значения совпали».
+    """
+    if not carrier_dir.exists():
+        raise CatalogError(
+            EXIT_USAGE,
+            f"каталог носителя {carrier_dir} не существует: контрольные значения спрашивать "
+            "не о чём (каталог заводит хозяйский порядок, ADR-002 п. 1)",
+        )
+    if carrier_dir.is_symlink() or not carrier_dir.is_dir():
+        raise CatalogError(
+            EXIT_USAGE,
+            f"{carrier_dir} — симлинк или не каталог: каталог резервных копий не должен вести "
+            "наружу (ADR-005)",
+        )
+    dumps = carrier_dir / CARRIER_DUMPS
+    if dumps.is_symlink() or not dumps.is_dir():
+        return ControlProbe(
+            control=None,
+            reasons=(f"каталога {CARRIER_DUMPS} на носителе нет — копий дампов не видно",),
+        )
+    try:
+        snapshot = scan_catalog(dumps)
+    except CatalogError as error:
+        return ControlProbe(control=None, reasons=(error.detail,))
+    if not snapshot.entries:
+        hint = ""
+        if snapshot.unknown:
+            shown = ", ".join(sorted(snapshot.unknown)[:5])
+            tail = "…" if len(snapshot.unknown) > 5 else ""
+            hint = (
+                f" — при этом в {CARRIER_DUMPS} лежат файлы с именами вне грамматики целости: "
+                f"{shown}{tail}"
+            )
+        return ControlProbe(
+            control=None,
+            reasons=(f"в {CARRIER_DUMPS} нет ни одной копии дампа{hint}",),
+        )
+    newest = snapshot.entries[0]
+    parsed = parse_dump_name(newest.name)
+    if parsed is None:
+        return ControlProbe(control=None, reasons=(f"имя копии {newest.name} не разбирается",))
+    meta_path = dumps / parsed.meta_file
+    if not meta_path.is_file():
+        return ControlProbe(
+            control=None,
+            reasons=(f"у копии {newest.name} нет манифеста {parsed.meta_file}",),
+        )
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return ControlProbe(
+            control=None,
+            reasons=(f"манифест {parsed.meta_file} копии {newest.name} не читается: {error}",),
+        )
+    if not isinstance(raw, dict):
+        return ControlProbe(
+            control=None,
+            reasons=(f"манифест {parsed.meta_file} обязан быть объектом JSON",),
+        )
+    section = raw.get("control")
+    if "control" not in raw:
+        return ControlProbe(
+            control=None,
+            reasons=(
+                f"манифест копии {newest.name} не содержит раздела control — контрольные "
+                "значения этой копией не измерялись",
+            ),
+        )
+    if not isinstance(section, dict) or not section:
+        return ControlProbe(
+            control=None,
+            reasons=(
+                f"раздел control манифеста копии {newest.name} пуст или не является объектом — "
+                "копия снята без перечня величин (реестр читается до снятия дампа)",
+            ),
+        )
+    values = {
+        str(key): str(value)
+        for key, value in section.items()
+        if isinstance(value, str | int | float | bool)
+    }
+    control = CopyControl(
+        copy=newest.name,
+        moment=newest.when.strftime(_UTC_FMT),
+        values=values,
+    )
+    reasons: tuple[str, ...] = ()
+    if control.head is None:
+        reasons = (f"в манифесте копии {newest.name} нет значения {CONTROL_HEAD_KEY}",)
+    return ControlProbe(control=control, reasons=reasons)
+
+
 def copy_census(
     carrier_dir: Path,
     *,

@@ -31,6 +31,10 @@ git вызывает вызывающий слой (`scripts/dev.py`, шаг CI,
 8. порядок окна называет решение заказчика о репетиции версии: снятую границу
    «нужны допуски», исполнителя репетиции в CI и разворот на площадке — уже исполненный,
    с живым числом переключения и ссылкой на существующий протокол приёмки.
+10. цепочка ревизий клона, которую читает строка `control_registry` гейта готовности
+    (`ADR-078`), совпадает с головой `alembic`, отказывается на нелинейном наборе четырьмя
+    разными словами, не зовёт процессов и зависимостей приложения и не держит идентификаторов
+    ревизий в своём тексте.
 9. репетиция учебного отката версии (`T-704`) держится job'ом CI, а не обещанием: job читает
    полную историю пинов, берёт digest из истории, а не из текста workflow, не поднимает прокси
    (ACME боевого домена), не имеет доступа к площадке и к чужим секретам, и сверяет переключение
@@ -49,6 +53,8 @@ from typing import Final, cast
 
 import pytest
 import yaml
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 
 from tests.paths import ROOT, SCRIPTS, load_script
 
@@ -810,4 +816,164 @@ def test_repetsiya_otpochena_v_politike_ranbuke_i_ci_odnim_imenem() -> None:
     assert f'REHEARSAL_CI_JOB: Final = "{WINDOW.REHEARSAL_CI_JOB}"' in tool, (
         "имя job'а репетиции обязано жить в политике одним значением: план окна, `--rollback-plan` "
         "и этот контракт берут его оттуда"
+    )
+
+
+# ─── цепочка ревизий клона: тот же разбор читает гейт готовности (`ADR-078`) ────────────────
+#
+# Строка `control_registry` хозяйского входа сверяет реестр контрольных значений клона с головой
+# схемы, записанной последней копией. Голову цепочки ревизий в репозитории считают три места:
+# `alembic` (job `миграции`, приёмки `T-009`), инструмент окна (этот раздел) и гейт готовности.
+# Здесь держатся три вещи: разбор обязан совпасть с alembic на реальном клоне, он обязан
+# отказаться отвечать на нелинейном наборе (а не выбрать голову по максимуму имени) и он не имеет
+# права звать процессов, `alembic` или приложение — иначе хозяйский вход перестанет исполняться на
+# хосте без зависимостей приложения (`ADR-033`).
+
+
+def test_цепочка_ревизий_клона_совпадает_с_тем_что_видит_alembic() -> None:
+    """Одно и то же положение прочитано двумя независимыми способами (`ADR-078`).
+
+    Расхождение двух разборов не красит ничего: гейт докладывал бы одну голову, plan окна —
+    другую, а `upgrade head` на площадке — третью. Проверка сверяет разбор инструмента с
+    `ScriptDirectory` — носителя правила, который исполняется в job`е `миграции`.
+    """
+    script = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
+    alembic_heads = script.get_heads()
+    walked = {revision.revision for revision in script.walk_revisions()}
+
+    chain, unreadable = WINDOW.read_revision_chain(MIGRATIONS)
+    assert not unreadable, unreadable
+    assert chain.ok, chain.problems
+    assert len(alembic_heads) == 1, f"у клона несколько голов: {alembic_heads}"
+    assert (
+        chain.head == alembic_heads[0]
+    ), f"разбор инструмента даёт голову {chain.head!r}, alembic — {alembic_heads[0]!r}"
+    assert set(chain.revisions) == walked, (
+        f"набор ревизий расходится: инструмент — {sorted(chain.revisions)}, "
+        f"alembic — {sorted(walked)}"
+    )
+    assert (
+        chain.parents[chain.head or ""] == "0007"
+    ), f"родитель головы прочитан неверно: {dict(chain.parents)}"
+
+
+def test_развилка_дубль_слота_осиротевший_родитель_и_пустота_отказывают_разными_словами() -> None:
+    """Ни одно нелинейное положение не превращается в голову по максимуму имени (`ADR-022`).
+
+    Проверка идёт на синтетических наборах: в клоте такой ошибки нет, и если разбор её не
+    замечает, её принести может следующая же сессия, заведшая соседнюю ревизию. Пустой каталог —
+    отдельный отказ: у пустого перечня «головы нет» неотлично от «голову не смотрели» (тот же
+    приём, что у пустого перечня названных номеров в `ADR-071`).
+    """
+
+    def source(identifier: str, parent: str | None) -> str:
+        quoted = f'"{parent}"' if parent else "None"
+        return f'revision: str = "{identifier}"\ndown_revision: str | None = {quoted}\n'
+
+    linear = [
+        (f"000{i}_x.py", source(f"000{i}", None if i == 1 else f"000{i - 1}")) for i in range(1, 5)
+    ]
+
+    forked = WINDOW.revision_chain(
+        [
+            ("0001_x.py", source("0001", None)),
+            ("0002_a.py", source("0002", "0001")),
+            ("0002_b.py", source("0003", "0001")),
+        ]
+    )
+    assert not forked.ok, "развилка разрешена в голову"
+    assert forked.head is None, f"у развилки названа голова: {forked.head}"
+    assert any("развилка" in problem for problem in forked.problems), forked.problems
+
+    doubled = WINDOW.revision_chain(linear[:2] + [("0002_dup.py", source("0002", "0001"))])
+    assert not doubled.ok, "повтор идентификатора принят как одна ревизия"
+    assert any("уже объявлен" in problem for problem in doubled.problems), doubled.problems
+
+    orphaned = WINDOW.revision_chain([("0009_x.py", source("0009", "0010"))])
+    assert not orphaned.ok, "ссылка на отсутствующего родителя принята"
+    assert any("родитель" in problem for problem in orphaned.problems), orphaned.problems
+
+    empty = WINDOW.revision_chain([])
+    assert not empty.ok, empty.problems
+    assert empty.head is None, empty.head
+    assert any("пуст" in problem for problem in empty.problems), empty.problems
+
+    broken = WINDOW.revision_chain([("0009_x.py", "revision = \n")])
+    assert not broken.ok, broken.problems
+    assert any("не разбирается" in problem for problem in broken.problems), broken.problems
+
+    unannotated = WINDOW.revision_chain([("0009_x.py", "x = 1\n")])
+    assert not unannotated.ok, unannotated.problems
+    assert any("revision" in problem for problem in unannotated.problems), unannotated.problems
+
+    missing_dir = WINDOW.read_revision_chain(MIGRATIONS.parent / "no-such-versions")
+    assert missing_dir[1], "нечитаемый каталог ревизий вернулся без отказа"
+    assert any("не найден" in problem for problem in missing_dir[1]), missing_dir[1]
+
+
+def test_разбор_цепочки_не_зовёт_ни_процессов_ни_alembic_ни_приложения() -> None:
+    """Инструмент остаётся политикой: только stdlib, только чтение файлов клона (`ADR-033`, `ADR-040`).
+
+    Хозяйский вход гейта импортирует этот модуль на машине без зависимостей приложения; импорт
+    `alembic` или `subprocess` здесь означал бы, что строка `control_registry` краснеет отказом
+    импорта, а не расхождением, и весь контроль превращается в бумагу (ровно та причина, по которой
+    `ADR-033` заводит второй вход).
+    """
+    source = (SCRIPTS / "update_window.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            imported.add(node.module.split(".")[0])
+    assert (
+        "subprocess" not in imported
+    ), "политика окна снова вызывает процессы: `ADR-040` передаёт сбор фактов вызывающему слою"
+    assert (
+        not {"alembic", "packages", "sqlalchemy"} & imported
+    ), f"разбор цепочки зовёт зависимости приложения: {sorted(imported)}"
+    forbidden_calls = {"exec", "eval", "compile", "__import__", "runpy"}
+    called = {
+        node.func.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert not forbidden_calls & called, (
+        f"файлы ревизий исполняются вместо разбора: {sorted(forbidden_calls & called)}. "
+        "Миграции клона не имеют права исполняться на хозяйской машине гейта"
+    )
+
+
+def test_идентификаторы_ревизий_не_вписаны_в_инструмент() -> None:
+    """Ни одной головы в тексте инструмента (`ADR-078`).
+
+    Голова `0008` закреплена контрактом схемы (`test_identity_schema.py`) и ранбуками; если то же
+    число появится в политике, строка гейта докладывала бы про застывшую голову, пока клон уехал
+    вперёд, — и расхождение стало бы невидимым ровно в тот момент, ради которого строка заведена.
+    """
+    source = (SCRIPTS / "update_window.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    docstring_nodes: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Module | ast.FunctionDef | ast.ClassDef):
+            body = list(node.body)
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                docstring_nodes.add(id(body[0].value))
+    written = [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and id(node) not in docstring_nodes
+    ]
+    hits = sorted({value for value in written if re.search(r"00\d{2}", value)})
+    assert not hits, (
+        f"в коде инструмента вписан идентификатор ревизии: {hits}. Комментарии и документы их "
+        "не выдают: значение обязано приходить из разбора файлов клона"
     )

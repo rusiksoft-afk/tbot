@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -1911,3 +1912,200 @@ def test_кривая_глубина_копий_основ_отказывает�
     with pytest.raises(module.CatalogError) as caught:
         module.copy_census(carrier, keep=0, now=CENSUS_NOW)
     assert caught.value.code == module.EXIT_USAGE
+
+
+# ─── контрольные значения последней копии: манифест как единственный след головы схемы (`ADR-078`) ─
+#
+# Хозяйский вход гейта не видит живую базу (`ADR-033`: нет драйвера, нет опубликованного порта,
+# дочерних процессов), и единственным следом схемы на хосте остаётся манифест копии — тот же
+# файл, по которому сверяет копию `restore-verify.sh` (`ADR-029` п. 26). Разбор обязан: (а) брать
+# самую свежую копию по метке в имени, а не по `mtime` (`ADR-029` п. 4); (б) не читать и не
+# расшифровывать саму копию; (в) называть каждый отказ отдельно — «копий нет», «манифеста нет»,
+# «манифест не читается», «раздела контрольных значений нет», «перечень пуст», «головы схемы нет»
+# — это шесть разных положений площадки, и ни одно из них не равно «значения совпали».
+# Содержимое самой копии при этом не трогается: расшифровка — отдельная церемония с ключом
+# (`ADR-029` п. 13).
+
+
+def test_манифест_копии_называет_значения_голову_и_метку_имени(tmp_path: Path) -> None:
+    """Зелёный разбор: имена величин из реестра, голова схемы и момент — из имени копии.
+
+    `alembic_head` — существующее имя реестра контрольных запросов (`hard`-страховка структуры),
+    а не новое поле: второго имени у этой величины быть не может, и проверка держит именно это
+    совпадение.
+    """
+    copy = _valid_copy(tmp_path / "dumps", "daily", 10)
+    probe = module.newest_dump_control(tmp_path)
+    assert probe.ok, probe.reasons
+    assert probe.control is not None
+    assert probe.control.copy == copy, probe.control.copy
+    registry_names = {query.name for query in module.load_registry(REGISTRY)}
+    assert registry_names <= set(
+        probe.control.names
+    ), "манифест копии называет не тот перечень величин, что читает `backup.sh`"
+    assert module.CONTROL_HEAD_KEY in probe.control.names, probe.control.names
+    assert probe.control.head == "1", probe.control.head
+    assert probe.control.moment == MOMENT.replace(day=10).strftime(
+        "%Y%m%dT%H%M%SZ"
+    ), probe.control.moment
+    assert module.CONTROL_HEAD_KEY in {
+        query.name for query in module.load_registry(REGISTRY)
+    }, "поле головы схемы названо новым именем: у величины уже есть имя в реестре"
+
+
+def test_свежей_считается_копия_с_самой_свежей_меткой_в_имени_а_не_mtime(tmp_path: Path) -> None:
+    """Голова схемы берётся из последней копии, иначе «пара согласована» зависит от обхода каталога.
+
+    Тот же порядок, что у ретенции и у сводки состава: возраст копии — из метки в имени (`ADR-029`
+    п. 4). `mtime` сюда брать нельзя: прогон ретенции и перенос файлов меняют его, не меняя того,
+    какая копия действительно последняя.
+    """
+    older = _valid_copy(tmp_path / "dumps", "daily", 5)
+    newer = _valid_copy(tmp_path / "dumps", "pre-deploy", 20)
+    dumps = tmp_path / "dumps"
+    for name in (older, f"{older.removesuffix('.dump.gpg')}.dump.sha256"):
+        os.utime(dumps / name, (4_000_000_000, 4_000_000_000))
+    probe = module.newest_dump_control(tmp_path)
+    assert probe.ok, probe.reasons
+    assert probe.control is not None
+    assert (
+        probe.control.copy == newer
+    ), f"разбор взял не самую свежую по метке копию: {probe.control.copy} против {newer}"
+
+
+def test_восемь_отказов_разбора_названы_разными_причинами(tmp_path: Path) -> None:
+    """Ни один отказ не сводится к пустому значению (`ADR-034`, `ADR-035`, `ADR-078`).
+
+    Проверка держит и то, что причины попарно различны: оператор читает одну строку гейта и по
+    ней решает, что делать — «перечитать манифест», «снять копию», «применить миграции».
+    """
+    reasons: list[str] = []
+
+    def note(carrier: Path) -> str:
+        detail = str(module.newest_dump_control(carrier).reasons[0])
+        reasons.append(detail)
+        return detail
+
+    carrier = tmp_path / "no-manifest"
+    copy = _valid_copy(carrier / "dumps", "daily", 10)
+    (carrier / "dumps" / f"{copy.removesuffix('.dump.gpg')}.dump.meta").unlink()
+    assert "манифеста" in note(carrier), "отказ про манифест не назван"
+
+    carrier = tmp_path / "no-control"
+    _valid_copy(carrier / "dumps", "daily", 10)
+    metas = list((carrier / "dumps").glob("*.dump.meta"))
+    payload = json.loads(metas[0].read_text(encoding="utf-8"))
+    payload.pop("control")
+    metas[0].write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    assert "не содержит раздела control" in note(carrier), "отказ про отсутствие раздела не назван"
+
+    carrier = tmp_path / "empty-control"
+    _valid_copy(carrier / "dumps", "daily", 10, control_names=[])
+    metas = list((carrier / "dumps").glob("*.dump.meta"))
+    payload = json.loads(metas[0].read_text(encoding="utf-8"))
+    payload["control"] = {}
+    metas[0].write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    assert "пуст" in note(carrier), "отказ про пустой перечень не назван"
+
+    carrier = tmp_path / "broken-meta"
+    copy = _valid_copy(carrier / "dumps", "daily", 10)
+    (carrier / "dumps" / f"{copy.removesuffix('.dump.gpg')}.dump.meta").write_text(
+        "{not json", encoding="utf-8"
+    )
+    assert "не читается" in note(carrier), "отказ про читаемость не назван"
+
+    carrier = tmp_path / "no-head"
+    _valid_copy(carrier / "dumps", "daily", 10)
+    metas = list((carrier / "dumps").glob("*.dump.meta"))
+    payload = json.loads(metas[0].read_text(encoding="utf-8"))
+    payload["control"].pop(module.CONTROL_HEAD_KEY)
+    metas[0].write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    assert module.CONTROL_HEAD_KEY in note(carrier), "отказ про голову схемы не назван её именем"
+
+    carrier = tmp_path / "no-dumps-dir"
+    (carrier / "bases").mkdir(parents=True)
+    assert "dumps" in note(carrier), "отказ про каталог дампов не назван"
+
+    empty = tmp_path / "empty-dumps"
+    (empty / "dumps").mkdir(parents=True)
+    assert "нет ни одной копии" in note(
+        empty
+    ), "пустой каталог дампов назван так же, как отсутствующий"
+
+    unknown = tmp_path / "unknown-name"
+    (unknown / "dumps").mkdir(parents=True)
+    (unknown / "dumps" / "archive-2026.dump.gpg").write_bytes(b"x" * 8)
+    unknown_detail = note(unknown)
+    assert "нет ни одной копии" in unknown_detail, unknown_detail
+    assert "вне грамматики" in unknown_detail, (
+        "каталог с файлами чужих имён докладывает «копий нет» без пояснения: оператор решит, "
+        f"что носитель пуст, хотя на нём лежат файлы: {unknown_detail}"
+    )
+    assert (
+        "archive-2026.dump.gpg" in unknown_detail
+    ), f"в отказе не названо имя, которое разбором не принято: {unknown_detail}"
+
+    assert len(set(reasons)) == len(reasons), f"отказы различаются не все: {sorted(reasons)}"
+
+
+def test_носителя_нет_или_он_не_каталог_это_отказ_по_аргументам(tmp_path: Path) -> None:
+    """«Каталога нет» — код аргументов, а не вердикт: носитель задаёт хозяйский порядок (`ADR-002`).
+
+    Смешать «некуда смотреть» и «копий нет» означало бы сводку, которая на отсутствующем томе
+    докладывает то же, что на пустом, — и заказчик теряет ровно тот сигнал, ради которого
+    `ADR-034` держит отдельный код замера.
+    """
+    missing = tmp_path / "absent"
+    with pytest.raises(module.CatalogError) as first:
+        module.newest_dump_control(missing)
+    assert first.value.code == module.EXIT_USAGE, first.value.detail
+    assert "не существует" in first.value.detail, first.value.detail
+
+    a_file = tmp_path / "carrier.file"
+    a_file.write_text("не каталог", encoding="utf-8")
+    with pytest.raises(module.CatalogError) as second:
+        module.newest_dump_control(a_file)
+    assert second.value.code == module.EXIT_USAGE, second.value.detail
+    assert "не каталог" in second.value.detail, second.value.detail
+
+
+def test_разбор_копии_не_читает_её_содержимое(tmp_path: Path) -> None:
+    """Манифеста достаточно: содержимое дампа не читается и не расшифровывается (`ADR-029` п. 13).
+
+    Две пробы. Байтами: копия заполнена значением, которое разбор не мог бы вернуть, и проверено,
+    что файл копии остался в тех же байтах. Деревом разбора: у функции нет ни одного обращения
+    к чтению (`read_bytes`/`read_text`/`open`) — иначе строка гейта оказалась бы попыткой
+    расшифровки без ключа на публичной машине (`ADR-033`: у хозяйского входа нет ни `gpg`,
+    ни ключа от `backup_key`).
+    """
+    carrier = tmp_path / "carrier"
+    body = b"\x00\xff" * 32
+    copy = _valid_copy(carrier / "dumps", "daily", 10, body=body)
+    before = (carrier / "dumps" / copy).read_bytes()
+    probe = module.newest_dump_control(carrier)
+    assert probe.ok, probe.reasons
+    assert probe.control is not None
+    assert body not in "".join(probe.control.values).encode(
+        "utf-8", "replace"
+    ), "значение копии попало в разбор: контрольные значения берутся из манифеста, а не из дампа"
+    assert (carrier / "dumps" / copy).read_bytes() == before, "разбор изменил файл копии"
+
+    tree = ast.parse(Path(str(module.__file__)).read_text(encoding="utf-8"))
+    fn = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "newest_dump_control"
+    )
+    source = Path(str(module.__file__)).read_text(encoding="utf-8")
+    readers = [
+        ast.get_source_segment(source, node.func) or "?"
+        for node in ast.walk(fn)
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "attr", getattr(node.func, "id", ""))
+        in {"read_bytes", "read_text", "open"}
+    ]
+    body_reads = [call for call in readers if "meta" not in call.lower()]
+    assert body_reads == [], (
+        f"разбор копии читает не манифест, а файл копии ({body_reads}): строка гейта обязана "
+        "измерять только `*.dump.meta` — ключа шифрования у хозяйского входа нет"
+    )
