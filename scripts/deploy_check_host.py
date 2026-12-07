@@ -118,6 +118,14 @@ OUT_OF_SCOPE: tuple[tuple[str, str], ...] = (
         "называет возраст старейшей копии-основы числом (глубина отката), но на возраст не "
         "жалуется и расписания не имеет (`ADR-035`)",
     ),
+    (
+        "control_registry_live_schema",
+        "какие отношения живого дампа видит база в эту секунду: у хостового входа нет драйвера "
+        "базы и нет опубликованного порта, поэтому прямого запроса здесь быть не может. Строка "
+        "`control_registry` сверяет реестр и ревизии клона с головой схемы, записанной в "
+        "манифесте последней копии (`ADR-078`), а отношение за отношением спрашивает `backup.sh` "
+        "в момент копии и job `миграции` в CI",
+    ),
 )
 
 # Порядок строк вывода: сначала то, что определяет строгость остальных проверок (контура), затем
@@ -360,6 +368,48 @@ def check_backup_copies(context: deploy_policy.GateContext) -> CheckResult:
     return CheckResult("backup_copies", False, verdict.detail, verdict.failure_severity)
 
 
+def check_control_registry(
+    context: deploy_policy.GateContext,
+    registry_file: Path,
+    migrations_dir: Path,
+) -> CheckResult:
+    """Реестр контрольных значений против головы схемы, записанной последней копией (`ADR-078`).
+
+    Строка отвечает на вопрос, который оператор иначе узнаёт только из отказа копии: согласован
+    ли реестр клона со схемой площадки. Между «клон обновлён до головы» и «миграции применены»
+    `backup.sh` читает реестр новой головы против старой базы и отказывает
+    (`relation "credentials" does not exist`, код `1`; замер 2026-12-04,
+    `docs/acceptance/t-108-window-2026-12-04-schema-0008.md §4`). Порядок, который это запрещает,
+    записан в `docs/runbook/deploy.md §2` п. 3, но машинного контроля не было, и отсутствие
+    строки в чек-листе выглядело как «пара согласована».
+
+    Уровень — `warn` и на бою, и вне его: так решил заказчик (ответ 2026-12-07, ask
+    `1f659ffe-0968-44bd-8193-b119a51c03b3`, выбор `gate_row` в уровне `warn`), потому что строка
+    появляется в клоне раньше, чем обкатана на реальных окнах. Перевод в `fatal` — отдельное
+    решение и одна константа в политике (`CONTROL_REGISTRY_SEVERITY`), а не уровень по месту.
+    Флага пропуска у строки нет: «мы не смотрели на реестр» обязано отличаться от «реестр
+    согласован» (тот же приём, что у `perimeter_cert` и `backup_copies`).
+    """
+    verdict = deploy_policy.evaluate_control_registry(
+        context,
+        registry_file=registry_file,
+        migrations_dir=migrations_dir,
+    )
+    if verdict.ok:
+        return CheckResult(
+            deploy_policy.CONTROL_REGISTRY_ROW,
+            True,
+            verdict.detail,
+            verdict.note_severity or FATAL,
+        )
+    return CheckResult(
+        deploy_policy.CONTROL_REGISTRY_ROW,
+        False,
+        verdict.detail,
+        verdict.failure_severity,
+    )
+
+
 def collect_checks(arguments: argparse.Namespace) -> tuple[list[CheckResult], str, bool]:
     """Собрать вердикты. Возвращает строки, контур и признак «контур подтверждён»."""
     contour, confirmed = contour_from_environment(arguments.contour)
@@ -433,6 +483,11 @@ def collect_checks(arguments: argparse.Namespace) -> tuple[list[CheckResult], st
     # Состав копий — в конце: он не меняет строгости остальных проверок, но обязан быть виден
     # строкой. Зелёный список этого входа без него читался бы как «про копий тоже спрашивали».
     results.append(check_backup_copies(context))
+    # Реестр контрольных значений — сразу за составом копий: у строк общий носитель (манифесты
+    # копий) и общий смысл — «копия, которую вы сейчас снимете, измерима».
+    results.append(
+        check_control_registry(context, arguments.registry_file, arguments.migrations_dir)
+    )
     results.append(check_database_out_of_scope())
     return results, contour, confirmed
 
@@ -467,6 +522,20 @@ def main(argv: list[str] | None = None) -> int:
         help="файл ключей KEK (тот же путь, что у `Settings.kek_file` и у "
         "deploy/vps/keys_setup.py; каталог ключей берётся из него, а строка `kek_file` сверяет "
         "права файла, режим каталога и лишние имена — ADR-041)",
+    )
+    parser.add_argument(
+        "--registry-file",
+        type=Path,
+        default=deploy_policy.CONTROL_REGISTRY_FILE,
+        help="реестр контрольных запросов клона (тот же файл, который читает `backup.sh`; "
+        "строка `control_registry` сверяет его с головой схемы по последней копии — ADR-078)",
+    )
+    parser.add_argument(
+        "--migrations-dir",
+        type=Path,
+        default=deploy_policy.CONTROL_MIGRATIONS_DIR,
+        help="каталог файлов ревизий клона: из него считается голова цепочки для строки "
+        "`control_registry` (ADR-078); разбор — общий с инструментом окна (`update_window`)",
     )
     parser.add_argument(
         "--socks-host",

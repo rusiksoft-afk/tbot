@@ -32,6 +32,13 @@ ADR = ROOT / "docs" / "adr" / "ADR-033-host-gate-without-app-dependencies.md"
 # `kek.json` лежит вне каталога секретов, и `ADR-033` держит его отдельным пунктом вне зоны.
 ADR_KEK = ROOT / "docs" / "adr" / "ADR-041-kek-file-permissions-at-the-gates.md"
 KEK_RUNBOOK = ROOT / "docs" / "runbook" / "kek-keys.md"
+# Реестр контрольных значений против схемы (`§2` позиция 1, `ADR-078`): заказчик завёл
+# машинный контроль уровнем `warn`, поэтому у строки свой файл оформления, свой ранбук
+# и свой реестр носителей правила.
+ADR_REGISTRY = ROOT / "docs/adr/ADR-078-control-registry-schema-gate-row.md"
+REGISTRY_RUNBOOK = ROOT / "docs/runbook/deploy.md"
+REGISTRY_FILE = ROOT / "deploy/backup/control_queries.toml"
+MIGRATIONS_DIR = ROOT / "migrations/versions"
 
 NEW_SCRIPTS = (
     "deploy_policy.py",
@@ -52,6 +59,11 @@ LOCAL_MODULES = frozenset(
         "ca_policy",
         "deploy_policy",
         "prod_bootstrap_check",
+        # `update_window` внесён `ADR-078`: голова цепочки ревизий клона обязана читаться
+        # тем же разбор, что у плана окна (`ADR-040`). Второй грамматики ревизий у гейта
+        # быть не может: план окна и чек-лист площадки начали бы отвечать на вопрос о голове
+        # по-разному. Модуль — беззависимостный (stdlib) и без дочерних процессов.
+        "update_window",
         "tls_trust_probe",
     }
 )
@@ -750,3 +762,419 @@ def test_adr_и_ранбук_называют_строку_гейта_права
         "не названо, кто разбирает форму документа ключей: строка гейта меряет "
         "права, а не формат и не копию"
     )
+
+
+# ─── Реестр контрольных значений против схемы: строка `control_registry` (`ADR-078`) ────────
+#
+# Повод конкретный и измеренный: между «клон обновлён до головы» и «миграции применены»
+# pre-deploy-копия отказывает, потому что `backup.sh` читает реестр контрольных значений новой
+# головы против живой базы старой (замер 2026-12-04, окно ревизии `0008`: код `1`,
+# `relation "credentials" does not exist`; протокол
+# `docs/acceptance/t-108-window-2026-12-04-schema-0008.md §4`). Порядок, который это запрещает,
+# записан в `docs/runbook/deploy.md §2` п. 3 словами, а машинного контроля не было: отсутствующую
+# строку в чек-листе оператор читал как «пара согласована`. Заказчик завёл контроль уровнем
+# `warn` (ответ 2026-12-07, ask `1f659ffe-0968-44bd-8193-b119a51c03b3`, выбор `gate_row`), и этот
+# раздел держит ровно то, что делает уровень и предмет строки незаменяемыми по ходу дела.
+
+
+def _call_ancestors(tree: ast.Module, caller: str, callee: str) -> list[list[str]]:
+    """Цепочки типов узлов для каждого вызова `callee` внутри `caller` (пусто = не найдено)."""
+    func = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == caller:
+            func = node
+            break
+    assert func is not None, f"нет функции {caller}"
+    paths: list[list[str]] = []
+
+    def walk(node: ast.AST, chain: tuple[str, ...]) -> None:
+        for child in ast.iter_child_nodes(node):
+            child_chain = (*chain, type(child).__name__)
+            if (
+                isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Name)
+                and child.func.id == callee
+            ):
+                paths.append(list(child_chain))
+            walk(child, child_chain)
+
+    walk(func, ("FunctionDef",))
+    return paths
+
+
+def _row_severity_arguments(source: str, function: str) -> list[str]:
+    """Форма аргумента уровня у строк хозяйского входа: вердикт политики, а не вывод на месте.
+
+    Уровень `warn` — значение заказчика (`ADR-078`). Если бы строка печатала ярус сама,
+    перевод в блокирующий не отличался бы от случайной правки в скрипте входа.
+    """
+    tree = ast.parse(source)
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef) or node.name != function:
+            continue
+        for inner in ast.walk(node):
+            if not (
+                isinstance(inner, ast.Call)
+                and getattr(inner.func, "id", getattr(inner.func, "attr", "")) == "CheckResult"
+            ):
+                continue
+            if len(inner.args) < 4:
+                continue
+            severity = inner.args[3]
+            parts: list[str] = []
+            for leaf in ast.walk(severity):
+                if isinstance(leaf, ast.Attribute):
+                    base = leaf.value
+                    while isinstance(base, ast.Attribute):
+                        base = base.value
+                    parts.append(getattr(base, "id", type(base).__name__))
+                elif isinstance(leaf, ast.Constant):
+                    parts.append(f"литерал:{leaf.value!r}")
+            found.append("+".join(sorted(set(parts))) if parts else "пусто")
+    return found
+
+
+def _severity_arguments(policy_source: str, func_name: str) -> list[str]:
+    """Как записан уровень у каждого отказа разбора: ссылкой на константу или по месту."""
+    tree = ast.parse(policy_source)
+    func = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == func_name:
+            func = node
+            break
+    assert func is not None, f"нет функции {func_name}"
+    written: list[str] = []
+    for node in ast.walk(func):
+        if not isinstance(node, ast.Call):
+            continue
+        for keyword in node.keywords:
+            if keyword.arg == "failure_severity":
+                written.append(ast.get_source_segment(policy_source, keyword.value) or "?")
+    return written
+
+
+def test_разбор_цепочки_ревизий_один_и_он_не_у_гейта() -> None:
+    """Голову схемы сверяют три места, и читать её обязаны одними руками (`ADR-078`).
+
+    Alembic (job `миграции`, приёмки `T-009`), инструмент окна (`ADR-040`) и новая строка гейта
+    отвечают на один вопрос. Если бы строка завела собственный разбор `revision`/`down_revision`,
+    расхождение двух разборов не красило бы ничего: «пара согласована» зависело бы от того,
+    какой разбор спросили. Тот же смысл, из-за которого `ADR-033` запретил второй каталог
+    секретов, а `ADR-035` — третий пересчёт границ ретенции.
+    """
+    assert "update_window" in LOCAL_MODULES, (
+        "политике нужен разбор цепочки из инструмента окна; если его нет в закрытом перечне, "
+        "значит у гейта появился второй разбор ревизий"
+    )
+    trees = _module_tree("deploy_check_host.py")
+    assert "update_window.py" in trees, (
+        "дерево импортов хозяйского входа не дотянуло до разбора ревизий: строка берёт голову "
+        "цепочки неоткуда"
+    )
+
+    policy_source = (SCRIPTS / "deploy_policy.py").read_text(encoding="utf-8")
+    for needed in (
+        "update_window.read_revision_chain",
+        "backup_catalog.newest_dump_control",
+        "backup_catalog.load_registry",
+    ):
+        assert (
+            needed in policy_source
+        ), f"разбор строки не зовёт {needed}: значение берётся не у носителя правила"
+
+    holders = sorted(
+        path.name
+        for path in SCRIPTS.glob("*.py")
+        if "down_revision" in path.read_text(encoding="utf-8")
+    )
+    assert holders == ["update_window.py"], (
+        "разбор пары `revision`/`down_revision` появился вне инструмента окна: "
+        f"{holders}. У плана окна и у строки гейта голова читается одним разбором"
+    )
+
+
+def test_уровень_строки_одна_константа_и_она_равна_warn() -> None:
+    """Уровень — значение заказчика, и уехать молча он не вправе (`ADR-078`).
+
+    Выбран `warn` (ответ 2026-12-07, ask `1f659ffe-0968-44bd-8193-b119a51c03b3`, выбор
+    `gate_row`): расхождение докладывается, окно не красится — строка приезжает в клон раньше,
+    чем обкатана на реальных окнах. Перевод в `fatal` — отдельное решение заказчика, оформляемое
+    правкой одной константы; поэтому проверка держит и само значение, и то, что в разборе нет
+    ни одного уровня по месту.
+    """
+    policy_source = (SCRIPTS / "deploy_policy.py").read_text(encoding="utf-8")
+    written = _severity_arguments(policy_source, "evaluate_control_registry")
+    assert len(written) >= 4, (
+        f"отказов с уровнем в разборе {len(written)}, а вердиктов пять: ветвь без уровня "
+        "неотличима от зелёной строки"
+    )
+    for value in written:
+        assert value == "CONTROL_REGISTRY_SEVERITY", (
+            f"у отказа записан уровень по месту ({value}): константа перестаёт быть носителем "
+            "решения заказчика, и её правка перестаёт быть оформлением перевода в fatal"
+        )
+
+    declared = [
+        line.strip()
+        for line in policy_source.splitlines()
+        if line.strip().startswith("CONTROL_REGISTRY_SEVERITY:")
+    ]
+    assert declared == [
+        "CONTROL_REGISTRY_SEVERITY: Final = WARN"
+    ], f"уровень объявлен не ссылкой на ярус политики: {declared}"
+
+    policy = load_script("deploy_policy")
+    assert policy.CONTROL_REGISTRY_SEVERITY == policy.WARN, (
+        f"уровень строки — {policy.CONTROL_REGISTRY_SEVERITY!r}, ожидался {policy.WARN!r}: "
+        "это значение заказчика от 2026-12-07, перевод в fatal оформляется отдельным решением"
+    )
+
+    host_source = (SCRIPTS / "deploy_check_host.py").read_text(encoding="utf-8")
+    assert "verdict.failure_severity" in host_source, (
+        "хозяйский вход заводит свой уровень вместо уровня политики: строку можно перевести "
+        "в блокирующую, не трогая носитель правила"
+    )
+
+    severities = _row_severity_arguments(host_source, "check_control_registry")
+    assert len(severities) == 2, (
+        f"у строки {len(severities)} места уровня вместо пары «зелёная строка / отказ»: уровень "
+        "нельзя прочитать из вывода, не зная ветви"
+    )
+    for shape in severities:
+        assert shape == "verdict", (
+            f"уровень строки задан не вердиктом политики ({shape}): перевод в блокирующий "
+            "перестаёт быть правкой одной константы"
+        )
+    assert "TBOT_CONFIRM_PRODUCTION" in host_source, (
+        "боевой контур не подтверждается входом: именно на нём расхождение реестра не должно "
+        "красить окно, и именно там строка появляется первым делом"
+    )
+
+
+def test_строка_выводится_всегда_и_флага_пропуска_у_неё_нет() -> None:
+    """Ни одного способа промолчать (`ADR-035`, `ADR-036`, `ADR-078`).
+
+    Соблазн завести пропуск именно у этой строки велик: на площадке её красит окно обновления,
+    и «не смотреть на реестр» выглядит как починка. Проверка держит три вещи: вызов стоит не
+    под условием, флагов пропуска ровно два (`broker`, `telegram` — те же, что у `ADR-035`), и у
+    пути есть пара в списке вне зоны, потому что живую базу этот вход не видит.
+    """
+    host = load_script("deploy_check_host")
+    names = [name for name, _reason in host.OUT_OF_SCOPE]
+    assert len(names) == len(set(names)), "в списке вне зоны повтор имён"
+    assert "control_registry_live_schema" in names, (
+        "граница новой строки не названа вне зоны видимости: зелёный чек-лист входа читается "
+        "как «реестр сверен с живой базой»"
+    )
+    reason = dict(host.OUT_OF_SCOPE)["control_registry_live_schema"]
+    for marker in ("control_registry", "backup.sh", "миграции", "драйвера", "ADR-078"):
+        assert marker in reason, f"в причине «вне зоны» нет ссылки на {marker}"
+
+    host_source = (SCRIPTS / "deploy_check_host.py").read_text(encoding="utf-8")
+    tree = ast.parse(host_source)
+    chains = _call_ancestors(tree, "collect_checks", "check_control_registry")
+    assert chains, "вход не вызывает разбор строки control_registry"
+    for chain in chains:
+        assert "If" not in chain, (
+            f"вызов строки стоит под условием ({' > '.join(chain)}): строка исчезает из вывода, "
+            "а это неотличимо от «проверено и хорошо»"
+        )
+
+    skipped = set(re.findall(r"arguments\.skip_([a-z_]+)", host_source))
+    assert skipped == {
+        "broker",
+        "telegram",
+    }, f"у новой строки появился флаг пропуска: {skipped}"
+    for flag in ("--skip-registry", "--skip-control", "--control-registry"):
+        assert flag not in host_source, f"в разбор вошёл флаг пропуска {flag}"
+
+    for needed in (
+        "default=deploy_policy.CONTROL_REGISTRY_FILE",
+        "default=deploy_policy.CONTROL_MIGRATIONS_DIR",
+    ):
+        assert needed in host_source, (
+            f"значение по умолчанию аргумента не берётся из политики ({needed}): путь, "
+            "повторённый в скрипте, разойдётся с положением клона"
+        )
+
+
+def test_реестр_ревизии_и_вердикты_живут_у_носителей_правил() -> None:
+    """Предмет строки — три существующих носителя, а не четвёртая копия (`ADR-029`, `ADR-078`).
+
+    Реестр контрольных значений, файлы ревизий и манифест копии уже имеют владельцев; строка
+    только сравнивает их значения. Отсюда требования: пути выводятся из корня клона (на площадке
+    клон в `/opt/tbot`, вписанный абсолютный путь разошёлся бы при переносе и строка докладывала
+    бы про чужой реестр), поле головы схемы — существующее имя реестра (`alembic_head`,
+    `hard`-страховка), а вердиктов ровно пять и каждый назван.
+    """
+    policy = load_script("deploy_policy")
+    policy_source = (SCRIPTS / "deploy_policy.py").read_text(encoding="utf-8")
+
+    clone_root = [
+        line.strip()
+        for line in policy_source.splitlines()
+        if line.strip().startswith("CLONE_ROOT:")
+    ]
+    assert clone_root == ["CLONE_ROOT: Final = Path(__file__).resolve().parents[1]"], (
+        f"корень клона объявлен не из положения скрипта: {clone_root}. На площадке клон лежит "
+        "в `/opt/tbot` — абсолютный путь, вписанный руками, разойдётся с ним молча"
+    )
+    for name in ("CONTROL_REGISTRY_FILE", "CONTROL_MIGRATIONS_DIR"):
+        line = [
+            line.strip()
+            for line in policy_source.splitlines()
+            if line.strip().startswith(f"{name}:")
+        ]
+        assert len(line) == 1, f"{name} объявлен не одной строкой: {line}"
+        assert "CLONE_ROOT" in line[0], f"{name} не выводится из CLONE_ROOT: {line}"
+    assert policy.CONTROL_REGISTRY_FILE == REGISTRY_FILE, (
+        f"реестр контрольных значений читается не оттуда, откуда его читает `backup.sh`: "
+        f"{policy.CONTROL_REGISTRY_FILE}"
+    )
+    assert (
+        policy.CONTROL_REGISTRY_FILE.is_file()
+    ), f"реестра контрольных значений нет по пути политики: {policy.CONTROL_REGISTRY_FILE}"
+    assert policy.CONTROL_MIGRATIONS_DIR == MIGRATIONS_DIR, (
+        f"файлы ревизий читаются не в том каталоге, что у репозитория: "
+        f"{policy.CONTROL_MIGRATIONS_DIR}"
+    )
+    assert (
+        policy.CONTROL_MIGRATIONS_DIR.is_dir()
+    ), f"каталога ревизий нет по пути политики: {policy.CONTROL_MIGRATIONS_DIR}"
+
+    verdicts = tuple(policy.CONTROL_REGISTRY_VERDICTS)
+    assert len(verdicts) == 5, f"набор вердиктов строки не замкнут пятью: {verdicts}"
+    assert len(set(verdicts)) == 5, f"в наборе вердиктов повтор: {verdicts}"
+    for token in verdicts:
+        assert token in policy_source, f"вердикт {token} не назван в политике"
+    boundary = [
+        line.strip()
+        for line in policy_source.splitlines()
+        if line.strip().startswith("CONTROL_REGISTRY_BOUNDARY:")
+    ]
+    assert boundary == [
+        "CONTROL_REGISTRY_BOUNDARY: Final = ("
+    ], f"граница строки объявлена не сборкой строк: {boundary}"
+    assert "живую схему" in policy.CONTROL_REGISTRY_BOUNDARY, (
+        "граница не называет, что живую схему этот вход не видит: её зелёная строка читается "
+        "как сверка с живой базой"
+    )
+    func = policy_source.split("def evaluate_control_registry(", 1)[1].split(
+        "def evaluate_perimeter_cert", 1
+    )[0]
+    assert (
+        func.count("CONTROL_REGISTRY_BOUNDARY") >= 5
+    ), "граница вставлена не во все исходы: у части вердиктов она молчит"
+
+    # Поле головы схемы — существующее имя реестра, а не новое: `backup.sh` пишет `alembic_head`
+    # как `hard`-страховку структуры, и второго имени у этой величины быть не может (`ADR-029`).
+    catalog = load_script("backup_catalog")
+    names = {query.name for query in catalog.load_registry(REGISTRY_FILE)}
+    assert catalog.CONTROL_HEAD_KEY == "alembic_head", (
+        f"поле головы схемы названо новым именем ({catalog.CONTROL_HEAD_KEY}): у величины уже "
+        "есть имя в реестре контрольных запросов"
+    )
+    assert catalog.CONTROL_HEAD_KEY in names, (
+        "реестр контрольных значений не содержит поля головы схемы: строка сравнивала бы "
+        "то, чего копия не измеряет"
+    )
+
+
+def test_ci_репетирует_каждый_вердикт_строки_её_уровень_и_неизменность_окна() -> None:
+    """Краснота отрепетирована, а не заявлена; уровень не меняет блокирующий набор (`ADR-078`).
+
+    Без шага подмен строка переехала бы в `fatal` молча: на CI она зелёная, а краснота пришла бы
+    в окно обновления без предупреждения. Отдельно держится сравнение блокирующего набора и кода
+    прогона: замечание обязано оставаться замечанием. И держится восстановлением манифеста
+    копии в `finally` — испорченный эталонный носитель обманул бы соседние шаги (`ADR-029` п. 35:
+    неполный доклад хуже отказа).
+    """
+    model = yaml.safe_load(CI_FILE.read_text(encoding="utf-8"))
+    bodies = [str(step.get("run", "")) for step in model["jobs"]["deploy-check"]["steps"]]
+    steps = [body for body in bodies if "PYREG" in body]
+    assert len(steps) == 1, (
+        f"шаг репетиций вердиктов строки control_registry найден в {len(steps)} местах job'а "
+        "deploy-check: контракту нужен один шаг, иначе утверждения читаются не про тот прогон"
+    )
+    step = steps[0]
+    policy = load_script("deploy_policy")
+    for token in policy.CONTROL_REGISTRY_VERDICTS:
+        assert token in step, f"вердикт {token} не репетируется и не сверяется с выводом гейта"
+    for marker in (
+        '!= "warn"',
+        "base_blocking",
+        "finally",
+        '"sudo",',
+        '"--contour",',
+        '"--skip-broker",',
+    ):
+        assert marker in step, (
+            f"в репетициях нет {marker}: уровень строки, сравнение блокирующего набора, "
+            "восстановление манифеста копии или запуск под `sudo` остаются незащищёнными"
+        )
+    assert (
+        "previous_revision" in step
+    ), "отстающая схема копии не задана отдельной подменой: её не отличить от чужой головы"
+    assert '"9999"' in step, (
+        "чужая голова копии не задана отдельной подменой: два разных расхождения свалились "
+        "бы в один вердикт"
+    )
+
+    joined = "\n".join(bodies)
+    assert "CONTROL_HEAD_KEY" in joined, (
+        "эталонный носитель не несёт голову схемы в манифестах копий: на CI строка не измерялась, "
+        "а её зелёный вердикт ничего не стоит"
+    )
+    assert policy.REGISTRY_MATCHED in joined, (
+        "эталонный прогон не требует зелёного REGISTRY_MATCHED: краснота четырёх подмен "
+        "неотличима от вечной красноты строки"
+    )
+    assert (
+        "control_registry_live_schema" in joined
+    ), "список вне зоны прогона не сверяется с новой границей: позиция исчезает молча"
+    assert (
+        "exit 1" in step or "SystemExit(1)" in step
+    ), "красный вердикт репетиции обязан красить шаг, а не печататься в журнал"
+
+
+def test_adr_ранбук_и_agents_называют_строку_её_уровень_её_ask_и_её_границу() -> None:
+    """Оформление держит то, что уровень и предмет — решения человека, а не вывод из удобства.
+
+    Тот же контроль, что у `ADR-041` (`kek_file`) и у `ADR-038` (отложенное не должно
+    изображать готовность): без ADR с ask-идентификатором и без строк в ранбуке «реестр
+    сверяется гейтом» прочитают как «сверяется с живой базой», а `warn` — как временную уступку,
+    которую можно снять на месте. Правка закрытого перечня контрольных значений — правка политики
+    приёмки дампа (`TZ` §15.5), и это обязано быть названо в оформлении.
+    """
+    assert ADR_REGISTRY.is_file(), f"нет оформления решения: {ADR_REGISTRY}"
+    adr = ADR_REGISTRY.read_text(encoding="utf-8")
+    policy = load_script("deploy_policy")
+    for token in policy.CONTROL_REGISTRY_VERDICTS:
+        assert token in adr, f"в оформлении нет токена {token}: набор неразличим из документов"
+    for marker in (
+        "1f659ffe-0968-44bd-8193-b119a51c03b3",
+        "gate_row",
+        "warn",
+        "fatal",
+        "ADR-029",
+        "ADR-033",
+        "ADR-035",
+        "ADR-040",
+        "ADR-022",
+        "ADR-051",
+        "ADR-077",
+        "живую схему",
+        "2026-12-04",
+        "relation",
+        "tasks/todo.md",
+    ):
+        assert marker in adr, f"в оформлении нет ссылки на {marker}"
+
+    runbook = REGISTRY_RUNBOOK.read_text(encoding="utf-8")
+    for marker in ("control_registry", "ADR-078", "warn", "relation", "не отменяет"):
+        assert marker in runbook, f"в ранбуке `{REGISTRY_RUNBOOK.name}` нет упоминания {marker}"
+
+    agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    for marker in ("control_registry", "ADR-078", "warn"):
+        assert marker in agents, f"в AGENTS.md нет строки про {marker}"

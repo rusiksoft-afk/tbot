@@ -16,12 +16,15 @@ import socket
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from tempfile import mkdtemp
+from typing import Protocol
 
 import pytest
 
-from tests.paths import load_script
+from tests.paths import ROOT, load_script
 
 backup_catalog = load_script("backup_catalog")
+update_window = load_script("update_window")
 ca_policy = load_script("ca_policy")
 deploy_check_host = load_script("deploy_check_host")
 deploy_policy = load_script("deploy_policy")
@@ -127,6 +130,9 @@ def test_список_вне_зоны_покрывает_известные_ра
     жалуется (`ADR-035`). `perimeter_external_path` — вторая половина того же разговора после
     `ADR-036`: срок листа, который раздаёт этой машине её же прокси, вход мерит строкой
     `perimeter_cert`, а DNS, группу безопасности и `ufw` — нет, и обязан назвать это списком.
+    `control_registry_live_schema` — граница строки `control_registry` (`ADR-078`): у входа нет
+    драйвера базы и нет опубликованного порта, поэтому отношение за отношением он спросить не
+    может, а сверяет реестр клона с головой схемы, записанной последней копией.
     """
     names = {name for name, _reason in deploy_check_host.OUT_OF_SCOPE}
     assert names == {
@@ -137,6 +143,7 @@ def test_список_вне_зоны_покрывает_известные_ра
         "perimeter_external_path",
         "container_states",
         "copy_schedule",
+        "control_registry_live_schema",
     }, (
         "список вне зоны закрыт: `kek_file` из него убран вместе с правом сверять права файла "
         "ключей (ADR-041), а вместо него назван разрыв, который остался, — формат документа"
@@ -866,3 +873,342 @@ def test_замечание_о_сроке_не_красит_набор_блок�
         "набор блокирующих строк изменился от остатка срока листа: "
         + ", ".join(sorted(healthy ^ expiring))
     )
+
+
+# ─── строка `control_registry`: реестр контрольных значений против схемы копии (`ADR-078`) ───
+#
+# Причина у этих тестов измеренная: между «клон обновлён до головы» и «миграции применены»
+# pre-deploy-копия отказывает, потому что `backup.sh` читает реестр контрольных значений новой
+# головы против живой базы старой (замер 2026-12-04, окно ревизии `0008`: код `1`,
+# `relation "credentials" does not exist`, протокол
+# `docs/acceptance/t-108-window-2026-12-04-schema-0008.md §4`). Порядок «миграции → копия»
+# записан словами в `docs/runbook/deploy.md §2` п. 3, и без машинного контроля оператор узнавал
+# о расхождении из отказа копии. Проверяются четыре вещи: предмет строки (реестр против головы
+# схемы, записанной копией), неразличимость всех пяти исходов, уровень `warn` на боевом контуре
+# (значение заказчика от 2026-12-07, ask `1f659ffe-0968-44bd-8193-b119a51c03b3`, выбор `gate_row`)
+# и то, что граница «живую схему этот вход не видит» стоит в каждом исходе.
+
+REGISTRY_FILE = ROOT / "deploy" / "backup" / "control_queries.toml"
+REVISIONS_DIR = ROOT / "migrations" / "versions"
+
+
+def _registry_values() -> dict[str, str]:
+    """Контрольные значения так, как их пишет `backup.sh`: имена из реестра, значения-заглушки."""
+    return {query.name: "1" for query in backup_catalog.load_registry(REGISTRY_FILE)}
+
+
+def _registry_carrier(
+    root: Path,
+    *,
+    head: str | None,
+    names: dict[str, str] | None = None,
+    kinds: tuple[str, ...] = ("daily",),
+) -> Path:
+    """Носитель с манифестом копии, который называет контрольные значения (`ADR-029`, `ADR-078`).
+
+    Манифест строится `build_meta`/`write_meta` самого инструмента целости: тест, написавший
+    собственный JSON, проверял бы удобную ему форму, а не ту, что у копии с площадки.
+    """
+    values = dict(_registry_values() if names is None else names)
+    # `alembic_head` — имя из самого реестра (`hard`-страховка структуры), поэтому копия без
+    # головы схемы обязана не дописывать поле, а терять его: иначе подмена подделывает копию,
+    # которой `backup.sh` снять нечем.
+    values.pop(backup_catalog.CONTROL_HEAD_KEY, None)
+    if head is not None:
+        values[backup_catalog.CONTROL_HEAD_KEY] = head
+    for label in backup_catalog.CARRIER_DIRS:
+        (root / label).mkdir(parents=True, exist_ok=True)
+    for index, kind in enumerate(kinds):
+        name = backup_catalog.new_name(kind, CARRIER_MOMENT - timedelta(days=index + 1))
+        cipher = root / "dumps" / name.dump_file
+        cipher.write_bytes(b"c" * 64)
+        digest = backup_catalog.sha256_of_file(cipher)
+        (root / "dumps" / name.sha_file).write_text(
+            f"{digest}  *{name.dump_file}\n", encoding="utf-8"
+        )
+        bc = backup_catalog
+        bc.write_meta(
+            root / "dumps" / name.meta_file,
+            bc.build_meta(
+                name=name,
+                plain_bytes=64,
+                cipher_bytes=64,
+                cipher_sha256=digest,
+                plain_sha256=digest,
+                pg_version="unit",
+                gpg_version="unit",
+                control=values,
+                notes="unit carrier",
+            ),
+        )
+    return root
+
+
+class _Row(Protocol):
+    """Форма записи вывода хозяйского входа: `deploy_check_host.CheckResult`."""
+
+    name: str
+    ok: bool
+    severity: str
+    detail: str
+
+
+def _registry_context(carrier: Path, contour: str = "production") -> object:
+    return deploy_policy.GateContext(
+        contour=contour,
+        secrets_dir=carrier.parent / "secrets",
+        backup_carrier_dir=carrier,
+    )
+
+
+def _clone_head() -> str:
+    chain, problems = update_window.read_revision_chain(REVISIONS_DIR)
+    assert not problems, problems
+    head = chain.head
+    assert isinstance(head, str), head
+    return head
+
+
+def _registry_row(carrier: Path, *, contour: str = "production") -> _Row:
+    row: _Row = deploy_check_host.check_control_registry(
+        _registry_context(carrier, contour),
+        REGISTRY_FILE,
+        REVISIONS_DIR,
+    )
+    return row
+
+
+def test_пара_клон_и_копия_сходится_и_строка_называет_свою_границу() -> None:
+    """Зелёный исход обязан называть обе головы и то, что живую схему вход не видит.
+
+    Без второй фразы зелёная строка читается как «реестр сверен с живой базой», а это обещание
+    другого контроля: у хозяйского входа нет драйвера базы, и прямого запроса здесь быть не может
+    (`ADR-033`).
+    """
+    carrier = _registry_carrier(Path(mkdtemp(prefix="registry-")), head=_clone_head())
+    result = _registry_row(carrier)
+    assert result.name == "control_registry"
+    assert result.ok, result.detail
+    assert result.detail.startswith(deploy_policy.REGISTRY_MATCHED), result.detail
+    assert _clone_head() in result.detail, f"голова цепочки клона не названа: {result.detail}"
+    assert "живую схему" in result.detail, result.detail
+    assert "backup.sh" in result.detail, result.detail
+
+
+def test_схема_по_копии_отстаёт_и_это_названо_причиной_отказа_копии() -> None:
+    """Ровно тот дефект, из-за которого окно обновления теряло копию (`ADR-029`, `ADR-078`).
+
+    Реестр клона знает отношение, которого в базе ещё нет, и `backup.sh` поднимет
+    `relation … does not exist` с кодом `1` (замер 2026-12-04). Строка обязана назвать обе головы,
+    порядок «миграции → копия» и возможность снять копию клоном версии пина.
+    """
+    head = _clone_head()
+    previous = next(
+        rev for rev in update_window.read_revision_chain(REVISIONS_DIR)[0].revisions if rev != head
+    )
+    carrier = _registry_carrier(Path(mkdtemp(prefix="registry-")), head=previous)
+    result = _registry_row(carrier)
+    assert not result.ok
+    assert result.detail.startswith(deploy_policy.REGISTRY_SCHEMA_BEHIND), result.detail
+    assert f"клон: {head}" in result.detail, result.detail
+    assert f"копии: {previous}" in result.detail, result.detail
+    for marker in ("relation", "docs/runbook/deploy.md §2", "версии пина", "живую схему"):
+        assert marker in result.detail, f"в отказе нет {marker}: причина нечитаема\n{result.detail}"
+
+
+def test_голова_копии_вне_набора_ревизий_клона_это_отдельный_вердикт() -> None:
+    """Откат клона назад или чужой набор на носителе — другое лечение, чем отстающая схема.
+
+    Проверяемую пару держит `ADR-035`: такую копию нельзя проверить из головы, и
+    `restore-verify.sh` даёт `COPY_UNUSABLE` с кодом `3`. Смешать её с отстающей схемой
+    означало бы совет «примените миграции» там, где их применять нечем.
+    """
+    carrier = _registry_carrier(Path(mkdtemp(prefix="registry-")), head="9999")
+    result = _registry_row(carrier)
+    assert not result.ok
+    assert result.detail.startswith(deploy_policy.REGISTRY_SCHEMA_FOREIGN), result.detail
+    assert "COPY_UNUSABLE" in result.detail, result.detail
+    assert "9999" in result.detail, result.detail
+
+
+def test_перечень_величин_разошёлся_при_совпавшей_голове() -> None:
+    """Совпадение голов не закрывает вопрос: реестр правился и без новой ревизии.
+
+    Правка закрытого перечня контрольных значений — правка политики приёмки дампа (`TZ` §15.5),
+    она оформляется записью в `tasks/todo.md` (правило держит
+    `tests/contract/test_backup_artifacts.py`), поэтому отказ обязан называть расхождение
+    поимённо и оба множества.
+    """
+    values = _registry_values()
+    values.pop("users_count", None)
+    values["rehearsal_value_outside_registry"] = "1"
+    carrier = _registry_carrier(Path(mkdtemp(prefix="registry-")), head=_clone_head(), names=values)
+    result = _registry_row(carrier)
+    assert not result.ok
+    assert result.detail.startswith(deploy_policy.REGISTRY_NAMES_DIFFER), result.detail
+    assert "rehearsal_value_outside_registry" in result.detail, result.detail
+    assert "tasks/todo.md" in result.detail, result.detail
+
+
+def test_копия_без_головы_и_копия_без_control_отказывают_разными_причинами() -> None:
+    """«Не измерялось» обязано называть причину: отказа без причины достаточно, чтобы потерять строку.
+
+    Тот же смысл, что у `COPIES_UNMEASURED` (`ADR-035`) и `ARCHIVE_PARTIAL` (`ADR-034`).
+    Разбор обязан различать манифест без раздела контрольных значений и манифест, где нет
+    конкретно головы схемы: первое означает копию старее грамма реестра, второе — копию, снятую
+    без поля, и лечить их нужно по-разному.
+    """
+    no_head = _registry_carrier(Path(mkdtemp(prefix="registry-")), head=None)
+    row_head = _registry_row(no_head)
+    assert not row_head.ok
+    assert row_head.detail.startswith(deploy_policy.REGISTRY_UNMEASURED), row_head.detail
+    assert backup_catalog.CONTROL_HEAD_KEY in row_head.detail, row_head.detail
+
+    carrier = _registry_carrier(Path(mkdtemp(prefix="registry-")), head=_clone_head())
+    newest = backup_catalog.newest_dump_control(carrier)
+    assert newest.ok, newest.reasons
+    assert newest.control is not None
+    meta = carrier / "dumps" / backup_catalog.parse_dump_name(newest.control.copy).meta_file
+    payload = json.loads(meta.read_text(encoding="utf-8"))
+    payload.pop("control")
+    meta.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    row_control = _registry_row(carrier)
+    assert not row_control.ok
+    assert row_control.detail.startswith(deploy_policy.REGISTRY_UNMEASURED), row_control.detail
+    assert (
+        row_control.detail != row_head.detail
+    ), "две разные причины свалились в один текст: оператор не поймёт, какую копию перечитать"
+    for detail in (row_head.detail, row_control.detail):
+        assert "живую схему" in detail, detail
+
+
+def test_носитель_без_дампов_и_носитель_без_копий_отказывают_разными_причинами() -> None:
+    """Отказ «носителя нет» обязан отличаться от замечания «копий мало» (`ADR-029` п. 35)."""
+    empty = Path(mkdtemp(prefix="carrier-empty-"))
+    row_missing = _registry_row(empty)
+    assert not row_missing.ok
+    assert row_missing.detail.startswith(deploy_policy.REGISTRY_UNMEASURED), row_missing.detail
+    assert "dumps" in row_missing.detail, row_missing.detail
+
+    empty.mkdir(parents=True, exist_ok=True)
+    (empty / "dumps").mkdir()
+    (empty / "bases").mkdir()
+    (empty / "wal").mkdir()
+    row_none = _registry_row(empty)
+    assert not row_none.ok
+    assert (
+        row_none.detail != row_missing.detail
+    ), f"«каталога нет» и «копий нет» доложены одним текстом: {row_none.detail}"
+
+
+def test_расхождение_реестра_не_красит_бой_а_зелёная_строка_остаётся_фатальной_по_умолчанию() -> (
+    None
+):
+    """Уровень расхождения — замечание и на боевом контуре: так решил заказчик (`ADR-078`).
+
+    Остальные строки входа на бою красят окно, и это их право. Новая строка приехала в клон
+    раньше, чем обкатана на реальных окнах, поэтому её расхождение не имеет права менять код
+    прогона. Проверка держит оба уровня: `warn` у расхождения и неизменность уровня остальных
+    строк при том же носителе.
+    """
+    carrier = _registry_carrier(Path(mkdtemp(prefix="registry-")), head="0007")
+    behind = _registry_row(carrier, contour="production")
+    assert behind.severity == deploy_policy.WARN, behind.detail
+    assert behind.severity == deploy_check_host.WARN, (
+        "уровень расхождения пришёл не из политики: её правка перестанет быть оформлением "
+        "решения заказчика"
+    )
+    sandbox = _registry_row(carrier, contour="sandbox")
+    assert sandbox.severity == deploy_policy.WARN, sandbox.detail
+
+
+def test_строка_не_исчезает_при_обоих_пропусках_и_без_флага(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Отсутствие строки неотличимо от «проверено и хорошо» (`ADR-035`, `ADR-036`, `ADR-078`)."""
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    _fill(
+        secrets, {"db_password": "p" * 24, "db_url": "postgresql+psycopg://a:b@127.0.0.1:5432/tbot"}
+    )
+    carrier = _registry_carrier(tmp_path / "carrier", head=_clone_head())
+    code = deploy_check_host.main(
+        [
+            "--json",
+            "--skip-broker",
+            "--skip-telegram",
+            "--contour",
+            "sandbox",
+            "--secrets-dir",
+            str(secrets),
+            "--carrier-dir",
+            str(carrier),
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    rows = {item["name"]: item for item in payload["checks"]}
+    assert "control_registry" in rows, "строка пропала из вывода при пропусках"
+    assert rows["control_registry"]["ok"] is True, rows["control_registry"]
+    # Уровень у зелёной строки — тот же, что у остальных строк входа (`ADR-035`): он описывает
+    # силу отказа, а не исход. Расхождение той же строки на том же носителе докладывается `warn`
+    # — это проверяет предыдущий тест.
+    assert rows["control_registry"]["severity"] == deploy_check_host.FATAL
+    listed = {item["name"] for item in payload["out_of_scope"]}
+    assert "control_registry_live_schema" in listed, "граница строки пропала из списка вне зоны"
+    assert code in (1, 3, 4), code
+
+
+def test_свежей_копией_считается_копия_с_самой_свежей_меткой_в_имени() -> None:
+    """Голова схемы берётся из последней копии, а не из любой (`ADR-029`: возраст — по метке имени).
+
+    Иначе прогон ретенции, который переставил копии, или копия, снятая в другом окне, дали бы
+    строке голову не той схемы, против которой снята текущая копия: «пара согласована» зависела бы
+    от порядка обхода каталога.
+    """
+    carrier = _registry_carrier(
+        Path(mkdtemp(prefix="registry-")),
+        head=_clone_head(),
+        kinds=("daily", "weekly", "pre-deploy"),
+    )
+    assert _registry_row(carrier).ok, _registry_row(carrier).detail
+
+    newest = backup_catalog.newest_dump_control(carrier)
+    assert newest.ok, newest.reasons
+    assert newest.control is not None
+    meta = carrier / "dumps" / backup_catalog.parse_dump_name(newest.control.copy).meta_file
+    payload = json.loads(meta.read_text(encoding="utf-8"))
+    payload["control"][backup_catalog.CONTROL_HEAD_KEY] = "0007"
+    meta.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    row = _registry_row(carrier)
+    assert not row.ok, row.detail
+    assert row.detail.startswith(deploy_policy.REGISTRY_SCHEMA_BEHIND), row.detail
+
+
+def test_развилка_или_осиротевшая_ревизия_в_клоне_отдельный_отказ_замера() -> None:
+    """Без головы цепочки сравнивать нечем: молчание было бы зелёной строкой (`ADR-078`).
+
+    Тот же класс контроля, что у пустого перечня названных номеров в `ADR-071` и у пустой головы
+    в `ADR-040`: «дерево не смотрело» обязано отличаться от «дерево не нашло».
+    """
+    broken = Path(mkdtemp(prefix="revisions-"))
+    for name, parent in (("0001", None), ("0002", "0001"), ("0003", "0001")):
+        (broken / f"{name}_x.py").write_text(
+            f'revision = "{name}"\n'
+            + (f'down_revision = "{parent}"\n' if parent else "down_revision = None\n"),
+            encoding="utf-8",
+        )
+    carrier = _registry_carrier(Path(mkdtemp(prefix="registry-")), head="0003")
+    row = deploy_check_host.check_control_registry(
+        _registry_context(carrier), REGISTRY_FILE, broken
+    )
+    assert not row.ok
+    assert row.detail.startswith(deploy_policy.REGISTRY_UNMEASURED), row.detail
+    assert "развилка" in row.detail, row.detail
+    assert "живую схему" in row.detail, row.detail
+
+    missing = broken.parent / "no-such-revisions"
+    row_missing = deploy_check_host.check_control_registry(
+        _registry_context(carrier), REGISTRY_FILE, missing
+    )
+    assert not row_missing.ok, row_missing.detail
+    assert "не найден" in row_missing.detail, row_missing.detail

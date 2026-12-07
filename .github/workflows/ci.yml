@@ -3572,6 +3572,22 @@ jobs:
           sys.modules["bc"] = bc
           spec.loader.exec_module(bc)
 
+          spec_uw = importlib.util.spec_from_file_location("uw", "scripts/update_window.py")
+          assert spec_uw and spec_uw.loader
+          uw = importlib.util.module_from_spec(spec_uw)
+          sys.modules["uw"] = uw
+          spec_uw.loader.exec_module(uw)
+
+          # Манифесты копий этого носителя обязаны нести контрольные значения клона: строка
+          # `control_registry` (`ADR-078`) берёт голову схемы из манифеста последней копии, а
+          # `backup.sh` пишет её тем же полем (`CONTROL_HEAD_KEY`). Носитель без этого поля —
+          # это носитель, на котором новая строка не проверялась.
+          registry_queries = bc.load_registry(Path("deploy/backup/control_queries.toml"))
+          rev_chain, rev_problems = uw.read_revision_chain(Path("migrations/versions"))
+          if rev_problems or rev_chain.head is None:
+              raise SystemExit(f"голова цепочки ревизий клона не читается: {rev_problems}")
+          clone_head = rev_chain.head
+
           root = Path(sys.argv[1])
           for label in bc.CARRIER_DIRS:
               root.joinpath(label).mkdir(parents=True, exist_ok=True)
@@ -3588,8 +3604,22 @@ jobs:
               for age in range(depth):
                   name = bc.new_name(kind, moment - timedelta(days=age + 1))
                   sides(root / "dumps", name.dump_file, name.sha_file, b"cipher" * 512)
-                  root.joinpath("dumps", name.meta_file).write_text(
-                      '{"meta_version": 1}\n', encoding="utf-8"
+                  control = {query.name: "1" for query in registry_queries}
+                  control[bc.CONTROL_HEAD_KEY] = clone_head
+                  digest = hashlib.sha256(b"cipher" * 512).hexdigest()
+                  bc.write_meta(
+                      root.joinpath("dumps", name.meta_file),
+                      bc.build_meta(
+                          name=name,
+                          plain_bytes=512,
+                          cipher_bytes=512,
+                          cipher_sha256=digest,
+                          plain_sha256=digest,
+                          pg_version="rehearsal",
+                          gpg_version="rehearsal",
+                          control=control,
+                          notes="rehearsal carrier: registry names of the clone, values are 1",
+                      ),
                   )
           for age in range(bc.BASE_KEEP_DEFAULT):
               name = bc.BaseName.new(moment - timedelta(days=age + 1))
@@ -3749,6 +3779,33 @@ jobs:
               if "pg_isready" not in detail:
                   problems.append("database: в строке нет указателя, где эта проверка исполняется")
 
+          # Реестр контрольных значений против головы схемы (`ADR-078`): на эталонном носителе
+          # строка обязана быть зелёной и назвать вердикт словом, иначе «реестр согласован»
+          # неотличимо от «мы на реестр и на манифест копии не смотрели». Четыре расхождения
+          # той же строки репетируются отдельным шагом ниже: уровень `warn` держится именно ими.
+          reg = checks.get("control_registry", {})
+          reg_detail = str(reg.get("detail", ""))
+          if not reg:
+              problems.append(
+                  "в выводе хозяйского гейта нет строки control_registry — реестр контрольных "
+                  "значений клона против схемы никто не докладывает (ADR-078)"
+              )
+          else:
+              if reg.get("ok") is not True:
+                  problems.append("control_registry: эталонный носитель не принят — " + reg_detail[:200])
+              if "REGISTRY_MATCHED" not in reg_detail:
+                  problems.append(
+                      "control_registry: в строке нет машинного вердикта REGISTRY_MATCHED — "
+                      + reg_detail[:200]
+                  )
+              if "живую схему этот вход не видит" not in reg_detail:
+                  problems.append(
+                      "control_registry: зелёная строка не называет своей границы (живую схему "
+                      "хост не видит) — её можно прочесть как сверку с живой базой: "
+                      + reg_detail[:200]
+                  )
+
+
           # Состав копий — строка того входа, который видит носитель (`ADR-035`). На CI это
           # репетиционный носитель контрактного набора: строка обязана быть зелёной и называть
           # машинный токен, иначе «мы посмотрели на копии» и «мы на копии не смотрели» в выводе
@@ -3811,6 +3868,7 @@ jobs:
               "secret_readability_in_container",
               "perimeter_external_path",
               "copy_schedule",
+              "control_registry_live_schema",
           } - listed
           if missing:
               problems.append(
@@ -3829,6 +3887,206 @@ jobs:
               raise SystemExit(1)
           print("OK: хозяйский гейт принял эталонный каталог и честно назвал, что не проверяет")
           PY
+
+      # ── Реестр контрольных значений против схемы: репетиции строки `control_registry` (`ADR-078`) ──
+      #
+      # Эталонный носитель выше несёт в манифестах голову цепочки ревизий клона, и прогон выше
+      # докладывает `REGISTRY_MATCHED`. Здесь тот же носитель портится намеренно — по одной
+      # правке манифеста копии на вердикт — и восстанавливается в конце: каждое расхождение
+      # обязано быть названо своим токеном и уровнем `warn` (значение заказчика от 2026-12-07,
+      # ask `1f659ffe-0968-44bd-8193-b119a51c03b3`, выбор `gate_row` в уровне `warn`), и ни одно
+      # не имеет права менять блокирующий набор прогона. Без этого шага уровень новой строки
+      # можно было бы поднять до `fatal` молча, а «реестр согласован» и «манифест копии без
+      # контрольных значений» в выводе не различались бы.
+      #
+      # Живой базы у шага нет по той же причине, что у всего хозяйского входа (`ADR-033`):
+      # опубликованного порта у базы нет, драйвера у входа нет. Проверяется разбор, а не база.
+      - name: 'хозяйский гейт: репетиции вердиктов строки control_registry и её уровня (ADR-078)'
+        run: |
+          set -euo pipefail
+          python3 - <<'PYREG'
+          """Пять подмен манифеста последней копии против одного и того же эталонного носителя."""
+          import importlib.util
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+
+
+          def load_script(name: str):
+              spec = importlib.util.spec_from_file_location(name, f"scripts/{name}.py")
+              assert spec and spec.loader
+              module = importlib.util.module_from_spec(spec)
+              sys.modules[name] = module
+              spec.loader.exec_module(module)
+              return module
+
+
+          bc = load_script("backup_catalog")
+          uw = load_script("update_window")
+
+          CARRIER = Path("/tmp/tbot-hostgate-carrier")
+          GATE = str(Path("scripts/deploy_check_host.py").resolve())
+
+
+          def gate_report() -> tuple[int, dict]:
+              result = subprocess.run(
+                  [
+                      "sudo",
+                      "env",
+                      "TBOT_CONFIRM_PRODUCTION=true",
+                      "python3",
+                      GATE,
+                      "--json",
+                      "--contour",
+                      "production",
+                      "--skip-broker",
+                      "--carrier-dir",
+                      str(CARRIER),
+                  ],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if result.returncode not in (3, 4):
+                  raise SystemExit(
+                      f"гейт вернулся кодом {result.returncode}, ожидался 3 (есть блокирующие) "
+                      f"или 4 (отказ замера): {result.stderr[:400]}"
+                  )
+              return result.returncode, json.loads(result.stdout)
+
+
+          rev_chain, chain_problems = uw.read_revision_chain(Path("migrations/versions"))
+          if chain_problems or rev_chain.head is None:
+              raise SystemExit(f"цепочка ревизий клона не читается: {chain_problems}")
+          clone_head = rev_chain.head
+          registry_names = sorted(q.name for q in bc.load_registry(Path("deploy/backup/control_queries.toml")))
+
+          probe = bc.newest_dump_control(CARRIER)
+          if not probe.ok or probe.control is None:
+              raise SystemExit(f"эталонный носитель копий не читается: {probe.reasons}")
+          meta_path = CARRIER / bc.CARRIER_DUMPS / bc.CopyName.parse(probe.control.copy).meta_file
+          intact = json.loads(meta_path.read_text(encoding="utf-8"))
+          if intact.get("control", {}).get(bc.CONTROL_HEAD_KEY) != clone_head:
+              raise SystemExit(
+                  "эталонный носитель построен не реестром клона: копия называет "
+                  f"{intact.get('control', {}).get(bc.CONTROL_HEAD_KEY)}, клон — {clone_head}"
+              )
+
+          def previous_revision() -> str:
+              return next(rev for rev in rev_chain.revisions if rev != clone_head)
+
+
+          def case_behind(meta: dict) -> None:
+              meta["control"][bc.CONTROL_HEAD_KEY] = previous_revision()
+
+
+          def case_foreign(meta: dict) -> None:
+              meta["control"][bc.CONTROL_HEAD_KEY] = "9999"
+
+
+          def case_names(meta: dict) -> None:
+              meta["control"]["rehearsal_value_outside_registry"] = "1"
+
+
+          def case_no_head(meta: dict) -> None:
+              meta["control"].pop(bc.CONTROL_HEAD_KEY)
+
+
+          def case_no_control(meta: dict) -> None:
+              meta.pop("control")
+
+
+          cases = [
+              ("схема по копии отстаёт от реестра клона", case_behind, "REGISTRY_SCHEMA_BEHIND"),
+              ("голова копии вне набора ревизий клона", case_foreign, "REGISTRY_SCHEMA_FOREIGN"),
+              ("перечень величин разошёлся при совпавшей голове", case_names, "REGISTRY_NAMES_DIFFER"),
+              ("копия не называет голову схемы", case_no_head, "REGISTRY_UNMEASURED"),
+              ("манифест копии вовсе без контрольных значений", case_no_control, "REGISTRY_UNMEASURED"),
+          ]
+
+          problems: list[str] = []
+          try:
+              base_rc, base_report = gate_report()
+              base_checks = {item["name"]: item for item in base_report["checks"]}
+              base_blocking = {
+                  item["name"]
+                  for item in base_report["checks"]
+                  if item["severity"] == "fatal" and not item["ok"]
+              }
+              base_row = base_checks.get("control_registry", {})
+              if base_row.get("ok") is not True:
+                  problems.append(
+                      "control_registry: согласованная пара клон/копия доложена красной строкой — "
+                      "четыре красных вердикта ниже неотличимы от вечной красноты: "
+                      + str(base_row.get("detail", ""))[:200]
+                  )
+
+              for label, mutate, token in cases:
+                  meta = json.loads(json.dumps(intact))
+                  mutate(meta)
+                  meta_path.write_text(
+                      json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                  )
+                  code, report = gate_report()
+                  row = {item["name"]: item for item in report["checks"]}.get("control_registry", {})
+                  detail = str(row.get("detail", ""))
+                  if not row:
+                      problems.append(f"{label}: в докладе нет строки control_registry")
+                      continue
+                  if not detail.startswith(token):
+                      problems.append(f"{label}: строка не называет вердикт {token}: {detail[:200]}")
+                  if row.get("ok") is not False:
+                      problems.append(f"{label}: расхождение доложено зелёной строкой")
+                  if row.get("severity") != "warn":
+                      problems.append(
+                          f"{label}: уровень строки {row.get('severity')}, ожидался warn — "
+                          "боевое окно красит только решение заказчика (ADR-078)"
+                      )
+                  blocking = {
+                      item["name"]
+                      for item in report["checks"]
+                      if item["severity"] == "fatal" and not item["ok"]
+                  }
+                  if blocking != base_blocking:
+                      problems.append(
+                          f"{label}: блокирующий набор прогона изменился: было "
+                          f"{sorted(base_blocking)}, стало {sorted(blocking)}"
+                      )
+                  if code != base_rc:
+                      problems.append(f"{label}: код возврата {code}, базовый {base_rc}")
+
+              meta_path.write_text(
+                  json.dumps(intact, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+              )
+              _, report = gate_report()
+              row = {item["name"]: item for item in report["checks"]}.get("control_registry", {})
+              detail = str(row.get("detail", ""))
+              if row.get("ok") is not True or not detail.startswith("REGISTRY_MATCHED"):
+                  problems.append(
+                      "восстановленный эталонный манифест не вернул REGISTRY_MATCHED: "
+                      + detail[:200]
+                  )
+              if clone_head not in detail:
+                  problems.append(
+                      f"зелёная строка не называет голову цепочки клона {clone_head}: {detail[:200]}"
+                  )
+              if len(registry_names) < len(bc.load_registry(Path("deploy/backup/control_queries.toml"))):
+                  problems.append("реестр читается дважды по-разному")
+          finally:
+              meta_path.write_text(
+                  json.dumps(intact, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+              )
+
+          if problems:
+              print("; ".join(problems), file=sys.stderr)
+              raise SystemExit(1)
+          print(
+              "OK: пять подмен манифеста копии названы вердиктом и уровнем warn, "
+              "блокирующий набор и код прогона не изменились"
+          )
+          PYREG
+
 
       # Контроль чувствительности: ровно то состояние каталога, которое было на площадке
       # 2026-11-20 и из-за которого контейнер получал `Permission denied` (`ADR-005`). Без

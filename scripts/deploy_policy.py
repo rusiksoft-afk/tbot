@@ -56,10 +56,12 @@ import stat
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Final
 
 import backup_catalog
 import ca_policy
 import tls_trust_probe
+import update_window
 
 # Уровни вердикта: `fatal` блокирует вывод «готово», `warn` требует решения заказчика.
 FATAL = "fatal"
@@ -751,6 +753,195 @@ def evaluate_backup_copies(
     if census.verdict in (backup_catalog.COPIES_MISSING, backup_catalog.COPIES_INCOMPLETE):
         return GateVerdict(ok=False, detail=census.verdict_line, failure_severity=WARN)
     return GateVerdict(ok=True, detail=census.verdict_line)
+
+
+# ─── Реестр контрольных значений против схемы: строка гейта (`ADR-078`) ─────────────────
+#
+# Между «клон обновлён до головы» и «миграции применены» pre-deploy-копия отказывает, потому что
+# `backup.sh` читает реестр головы против живой базы (замер 2026-12-04, окно `0008`, протокол
+# `docs/acceptance/t-108-window-2026-12-04-schema-0008.md §4`: код `1`,
+# `relation "credentials" does not exist`). Правило порядка записано в
+# `docs/runbook/deploy.md §2` п. 3, но машинного контроля не было: его отсутствующую строку
+# оператор читал как «всё в порядке». Заказчик завёл контроль уровнем `warn` (ответ 2026-12-07,
+# ask `1f659ffe-0968-44bd-8193-b119a51c03b3`, выбор `gate_row` в уровне `warn`): расхождение
+# докладывается строкой и окно не красит.
+
+CONTROL_REGISTRY_ROW: Final = "control_registry"
+
+#: Корень клона, из которого хозяйский вход берёт и реестр, и файлы ревизий. Оба пути выводятся
+#: из положения скрипта: на площадке клон лежит в `/opt/tbot`, а абсолютный путь, вписанный
+#: вручную, разошёлся бы с положением клона при первом же переносе — ровно тот класс расхождения,
+#: из-за которого `ADR-031` запретил копии политик.
+CLONE_ROOT: Final = Path(__file__).resolve().parents[1]
+CONTROL_REGISTRY_FILE: Final = CLONE_ROOT / "deploy" / "backup" / "control_queries.toml"
+CONTROL_MIGRATIONS_DIR: Final = CLONE_ROOT / "migrations" / "versions"
+
+#: Уровень расхождения строки. `warn` — значение заказчика; перевод в `fatal` оформляется
+#: правкой этой одной константы, а не уровнем по месту, и контракт `ADR-078` краснеет, если
+#: уровень поедёт молча.
+CONTROL_REGISTRY_SEVERITY: Final = WARN
+
+REGISTRY_MATCHED: Final = "REGISTRY_MATCHED"
+REGISTRY_SCHEMA_BEHIND: Final = "REGISTRY_SCHEMA_BEHIND"
+REGISTRY_SCHEMA_FOREIGN: Final = "REGISTRY_SCHEMA_FOREIGN"
+REGISTRY_NAMES_DIFFER: Final = "REGISTRY_NAMES_DIFFER"
+REGISTRY_UNMEASURED: Final = "REGISTRY_UNMEASURED"
+
+#: Закрытый набор вердиктов строки. Пятого вердикта нет: четвёртый — «не измерялось», и он
+#: обязан называть причину (тот же приём, что у `COPIES_UNMEASURED` и `ARCHIVE_PARTIAL`).
+CONTROL_REGISTRY_VERDICTS: Final[tuple[str, ...]] = (
+    REGISTRY_MATCHED,
+    REGISTRY_SCHEMA_BEHIND,
+    REGISTRY_SCHEMA_FOREIGN,
+    REGISTRY_NAMES_DIFFER,
+    REGISTRY_UNMEASURED,
+)
+
+#: Граница, которую обязан произнести каждый вердикт, включая зелёный: хост не видит живую
+#: схему, он видит голову схемы, снятую в момент копии. Без этой фразы зелёная строка читалась
+#: бы как «реестр сверен с живой базой», а это обещание другого контроля.
+CONTROL_REGISTRY_BOUNDARY: Final = (
+    "; голова схемы взята из манифеста копии, живую схему этот вход не видит "
+    "(прямая сверка реестра с отношениями базы — `backup.sh` и job `миграции`)"
+)
+
+
+def _names_difference(left: tuple[str, ...], right: tuple[str, ...]) -> str:
+    """Одна строка про два перечня: сколько и чего не хватает с каждой стороны."""
+    only_left = sorted(set(left) - set(right))
+    only_right = sorted(set(right) - set(left))
+    parts = [f"в клоне {len(left)} имён, в копии {len(right)}"]
+    if only_left:
+        shown = ", ".join(only_left[:8])
+        tail = "…" if len(only_left) > 8 else ""
+        parts.append(f"только в клоне: {shown}{tail}")
+    if only_right:
+        shown = ", ".join(only_right[:8])
+        tail = "…" if len(only_right) > 8 else ""
+        parts.append(f"только в копии: {shown}{tail}")
+    return "; ".join(parts)
+
+
+def evaluate_control_registry(
+    context: GateContext,
+    *,
+    registry_file: Path | None = None,
+    migrations_dir: Path | None = None,
+    carrier_dir: Path | None = None,
+) -> GateVerdict:
+    """Реестр контрольных значений клона против головы схемы, зафиксированной последней копией.
+
+    Что сравнивается. Реестр `deploy/backup/control_queries.toml` и файлы ревизий — это то, чем
+    `backup.sh` будет измерять базу в следующем окне; манифест `*.dump.meta` самой свежей копии
+    дампа — это то, какой была схема в момент последней успешной копии. Пока обе головы равны,
+    реестр клона с этой схемой согласован, и pre-deploy-копия этим же реестром проходит. Равенство
+    голов перестаёт отвечать на вопрос, как только клон уехал вперёд: реестр головы `0008` знает
+    отношение `credentials`, а схема площадки — `0007`, и копия падает (`ADR-029`,
+    `docs/runbook/deploy.md §2` п. 3).
+
+    Почему ровно так, а не «живая схема глазами хоста». У хостового входа нет драйвера базы,
+    опубликованного порта у базы нет намеренно, и дочерних процессов этот вход не заводит
+    (`ADR-033`), поэтому «спросить у базы» здесь построиться не может. Единственный честный
+    след схемы на хосте — манифест копии, и строка называет это сама: она отвечает на вопрос
+    «согласован ли реестр клона со схемой по состоянию последней копии», а не «что база скажет
+    сейчас».
+
+    Уровни. Все расхождения и весь отказ замера — `CONTROL_REGISTRY_SEVERITY` (сейчас `warn`,
+    значение заказчика от 2026-12-07), и на боевом контуре тоже: строка не имеет права красить
+    окно до обкатки на реальных окнах. Зелёным бывает только полное совпадение.
+    """
+    registry_path = registry_file or CONTROL_REGISTRY_FILE
+    revisions_dir = migrations_dir or CONTROL_MIGRATIONS_DIR
+    carrier = carrier_dir or context.backup_carrier_dir
+
+    problems: list[str] = []
+    clone_names: tuple[str, ...] = ()
+    try:
+        queries = backup_catalog.load_registry(registry_path)
+    except backup_catalog.CatalogError as error:
+        problems.append(f"реестр: {error.detail}")
+    else:
+        clone_names = tuple(sorted(query.name for query in queries))
+
+    chain, unreadable = update_window.read_revision_chain(revisions_dir)
+    problems.extend(unreadable)
+    problems.extend(chain.problems)
+
+    try:
+        probe = backup_catalog.newest_dump_control(carrier)
+    except backup_catalog.CatalogError as error:
+        problems.append(f"носитель: {error.detail}")
+        probe = backup_catalog.ControlProbe(control=None, reasons=())
+    problems.extend(probe.reasons)
+
+    if problems:
+        return GateVerdict(
+            ok=False,
+            detail=f"{REGISTRY_UNMEASURED}: " + "; ".join(problems) + CONTROL_REGISTRY_BOUNDARY,
+            failure_severity=CONTROL_REGISTRY_SEVERITY,
+        )
+
+    control = probe.control
+    copy_head = control.head if control is not None else None
+    if control is None or copy_head is None:
+        # Достичь этой ветви при пустых отказах не должно: отказ «нет головы» возвращается выше.
+        # Оставить её молча невозможно, иначе молчание стало бы зелёной строкой.
+        return GateVerdict(
+            ok=False,
+            detail=f"{REGISTRY_UNMEASURED}: манифест копии не назвал контрольные значения"
+            + CONTROL_REGISTRY_BOUNDARY,
+            failure_severity=CONTROL_REGISTRY_SEVERITY,
+        )
+
+    if chain.head is None:
+        # Разбор без головы при пустых отказах невозможен, но молчать нельзя: без головы
+        # сравнивать нечем, и это отдельный вердикт с причиной.
+        return GateVerdict(
+            ok=False,
+            detail=f"{REGISTRY_UNMEASURED}: голова цепочки ревизий клона не определена"
+            + CONTROL_REGISTRY_BOUNDARY,
+            failure_severity=CONTROL_REGISTRY_SEVERITY,
+        )
+
+    where = f"копия {control.copy} от {control.moment}"
+    heads = f"клон: {chain.head}, схема по последней копии: {copy_head}"
+
+    if chain.head != copy_head:
+        if copy_head in chain.revisions:
+            return GateVerdict(
+                ok=False,
+                detail=f"{REGISTRY_SCHEMA_BEHIND}: {heads}; {where}. Реестр клона знает ревизию, "
+                "которую ещё не применяли: pre-deploy-копия этим клоном против этой схемы, "
+                "скорее всего, откажет (`relation … does not exist`, код `1`). Порядок "
+                "docs/runbook/deploy.md §2 п. 3: сначала миграции, либо копия снимается клоном "
+                "версии пина, чей реестр совпадает со схемой площадки" + CONTROL_REGISTRY_BOUNDARY,
+                failure_severity=CONTROL_REGISTRY_SEVERITY,
+            )
+        return GateVerdict(
+            ok=False,
+            detail=f"{REGISTRY_SCHEMA_FOREIGN}: {heads}; {where}. Голова последней копии не "
+            "входит в набор ревизий клона — копия снята реестром, которого в клоне нет "
+            "(откат клона назад или чужой набор на носителе). Проверить такую копию из головы "
+            "нельзя: `restore-verify.sh` даёт `COPY_UNUSABLE`, код `3`" + CONTROL_REGISTRY_BOUNDARY,
+            failure_severity=CONTROL_REGISTRY_SEVERITY,
+        )
+
+    if clone_names != control.names:
+        return GateVerdict(
+            ok=False,
+            detail=f"{REGISTRY_NAMES_DIFFER}: {heads}; {where}; "
+            + _names_difference(clone_names, control.names)
+            + ". Головы совпали, а перечень величин разный: реестр правился без новой ревизии "
+            "или копия снята другим перечнем. Расхождение перечня — правка политики приёмки "
+            "дампа (TZ §15.5), она оформляется записью в tasks/todo.md" + CONTROL_REGISTRY_BOUNDARY,
+            failure_severity=CONTROL_REGISTRY_SEVERITY,
+        )
+
+    return GateVerdict(
+        ok=True,
+        detail=f"{REGISTRY_MATCHED}: {heads}; {where}; {_names_difference(clone_names, control.names)} "
+        f"— расхождений нет; ревизий в клоне {len(chain.revisions)}" + CONTROL_REGISTRY_BOUNDARY,
+    )
 
 
 def evaluate_perimeter_cert(
