@@ -21,12 +21,31 @@ WORKDIR /src
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends build-essential \
     && rm -rf -- /var/lib/apt/lists/*
-COPY pyproject.toml ./
+# `requirements.lock` — файл блокировки состава (`ADR-077`, решение заказчика 2026-12-07 ask
+# `1f659ffe-0968-44bd-8193-b119a51c03b3`): он же ставится в job'ах CI, поэтому «состав прогона» и
+# «состав образа» описываются одним набором чисел. Причина — замер §1.116: два прогона с
+# одинаковыми диапазонами в `pyproject.toml` собрали разные наборы (зелёный `CI 47378856420` и
+# красный `CI 47390719395` с `opentelemetry-api 1.46.0`), и краснота приехала без правки кода.
+# `--universal`: в файле есть пины под обе платформы с маркерами, поэтому Linux-слой получает
+# `uvloop`, а не получает `tzdata`/`colorama` — оффлайн-контракт держит закрытый реестр таких пинов.
+COPY pyproject.toml requirements.lock ./
 COPY apps ./apps
 COPY packages ./packages
+# `--no-deps` у обеих установок — обязательная форма, а не экономия: без неё `pip install .`
+# разрешает диапазоны из `pyproject.toml` заново, и замок перестаёт быть составом (образ получил
+# бы другую версию транзитивной зависимости, чем прогон CI). Порядок тот же: сначала замыкание,
+# затем сам пакет.
+# `pip check` в слое-строителе — проба полноты замыкания под эту платформу: если из файла
+# блокировки выпал обязательный для Linux транзитивный пакет, сборка отказывает здесь, а не
+# `ModuleNotFoundError` в контейнере на площадке.
+# Плавающим остаётся только инструмент сборки (`pip`/`setuptools`/`wheel` здесь и
+# `setuptools>=75` из `[build-system]` внутри изолированной сборки): рантайм-дерево заперто,
+# а инструментарий сборки — названная граница этого среза.
 RUN python -m venv /opt/venv \
     && /opt/venv/bin/pip install --upgrade pip setuptools wheel \
-    && /opt/venv/bin/pip install .
+    && /opt/venv/bin/pip install --no-deps -r requirements.lock \
+    && /opt/venv/bin/pip install --no-deps . \
+    && /opt/venv/bin/python -m pip check
 
 FROM python:3.12-slim
 LABEL org.opencontainers.image.source="https://github.com/rusiksoft-afk/tbot" \

@@ -1,29 +1,51 @@
-"""Контракт на границу транзитивной зависимости продакшн-слоя и проба ASGI-запроса.
+"""Контракт на состав зависимостей: потолок транзитивной зависимости и файлы блокировки.
 
 Повод появился сам: прогоны конвейера перестали сходиться на составе, которого не было в
 локальном окружении. Причина — не код, а разрешённая версия **транзитивной** зависимости: с
 `fastapi>=0.165` сам пакет требует `opentelemetry-api>=1.44`, а в ветке 1.46 сломался вызов
 `opentelemetry._logs.get_logger(...)`, который телеметрия `fastapi` делает на каждом ASGI-запросе.
+Замер: зелёный прогон `CI 47378856420` (`opentelemetry-api 1.45.3`) и отказной `CI 47390719395`
+(те же диапазоны в декларации, но `1.46.0`) — краснота головы приехала без правки кода.
 
-Что держат эти пробы, по отдельности:
+Срез закрывает обе половины причины (`ADR-077`, решение заказчика 2026-12-07 ask
+`1f659ffe-0968-44bd-8193-b119a51c03b3`, выбор `lock_file`):
 
 1. потолок у `opentelemetry-api` объявлен в продакшн-списке (не в `dev`) и не пускает ветку 1.46 —
-   иначе resolver CI снова поставит несовместимую версию, и отказ приедет в job'ы с живой базой;
+   иначе resolver снова поставит несовместимую версию, и отказ приедет в job'ы с живой базой;
 2. объявление одно: второго экземпляра имени в `dev`-списке быть не может (тот же приём, что у
    «одного числа» в `ADR-031` и `ADR-036`);
 3. основание границы названо в файле текстом — без него потолок выглядит вечным, а он временный;
-4. поведенческая проба: запрос через телеметрию `fastapi` проходит с теми зависимостями, которые
+4. фактический состав держат два запертых файла: `requirements.lock` (продакшн-замыкание, из него
+   собирается образ) и `requirements-dev.lock` (то же плюс dev-зависимости, из него ставятся
+   job'ы проверок). Их грамматика закрыта: только `имя==версия`, опционально ` ; маркер`;
+   диапазонов, флагов, индексов, прямых ссылок и самого пакета `tbot` в них быть не может;
+5. замок — замыкание, а не список прямых зависимостей: каждое объявленное имя стоит в замке
+   ровно один раз с версией **внутри** объявленного диапазона, а транзитивные свидетели
+   (`starlette`, `pydantic-core`, `psycopg-binary`, …) названы закрытым перечнем;
+6. замок универсальный, а не снимок одной платформы: маркеры пинов сверяются закрытым реестром,
+   потому что именно из них следует, каких пакетов не будет в Linux-образе (`colorama`, `tzdata`)
+   и какие придут вместо них (`uvloop`). Замок без `--universal` физически отличим: из него
+   выпадает `uvloop`, и образ тихо теряет рантайм-зависимость;
+7. потолок доживает до образа: запертая в замке версия `opentelemetry-api` обязана лежать внутри
+   объявленного потолка и не быть веткой 1.46 — иначе «образ собран из замка» не отличалось бы от
+   «образ собран из диапазонов»;
+8. CI и образ берут состав из замка (`--no-deps`), а не разрешают диапазоны: это проверяется по
+   тексту workflow и Dockerfile, потому что молча вернутая установка `-e ".[dev]"` сделала бы все
+   предыдущие пункты декорацией;
+9. поведенческая проба: запрос через телеметрию `fastapi` проходит с теми зависимостями, которые
    стоят в окружении. Она не привязана к версии и ловит ровно тот класс поломки, который иначе
    виден только в job'ах с базой: приложение отвечает не `500`, а телеметрийная обёртка не бросает.
 
-Числа и замеры, на которые ссылается файл `pyproject.toml`: зелёный прогон `CI 47378856420`
-(`opentelemetry-api 1.45.3`) и отказной `CI 47390719395` (тот же состав пакетов, но `1.46.0`).
+Числа, которые держит файл: 45 пинов в продакшн-замке и 85 в dev-замке (замер головы среза),
+шесть пинов с маркерами платформы из них два — только под `win32`.
 """
 
 from __future__ import annotations
 
+import importlib.metadata
 import re
 import tomllib
+from pathlib import Path
 from typing import Any, Final
 
 from fastapi import FastAPI
@@ -33,6 +55,11 @@ from packaging.specifiers import SpecifierSet
 from tests.paths import ROOT
 
 PYPROJECT: Final = ROOT / "pyproject.toml"
+PROD_LOCK: Final = ROOT / "requirements.lock"
+DEV_LOCK: Final = ROOT / "requirements-dev.lock"
+CI_WORKFLOW: Final = ROOT / ".github" / "workflows" / "ci.yml"
+DOCKERFILE: Final = ROOT / "deploy" / "Dockerfile"
+
 NAME: Final = "opentelemetry-api"
 #: Версии-свидетели: 1.45.3 — та, на которой конвейер зелёный; 1.46.0 — та, на которой падает
 #: каждый HTTP-запрос. Граница обязана различать ровно эту пару.
@@ -47,6 +74,138 @@ REASON_MARKERS: Final = (
     "транзитивн",
     "Потолок временный",
 )
+
+# ─── Грамматика файла блокировки ────────────────────────────────────────────────────────────
+
+#: Единственная форма строки состава: `имя==версия` плюс опциональный маркер платформы.
+#: Диапазон (`>=`, `<=`, `~=`, `!=`), прямой ссылки (`@`, `git+`, `file://`), флага pip и
+#: самого пакета приложения в замке быть не может.
+PIN_RE: Final = re.compile(r"^([a-z0-9][a-z0-9._-]*)==([A-Za-z0-9_.+!-]+)( ; (.+))?$")
+#: Шапка сгенерированного файла: в ней названа команда пересъёмки. Двухстрочная — на столько
+#: строк опирается и шаг CI «свежесть файла блокировки».
+HEADER_MARKERS: Final = ("autogenerated by uv", "uv pip compile", "--universal")
+#: Что запрещено в файле состава как таковое: второй источник разрешённых диапазонов, чужие
+#: индексы, локальные и сетевые прямые ссылки, редактимые установки.
+FORBIDDEN_LOCK_TOKENS: Final = (
+    ">=",
+    "<=",
+    "~=",
+    "!=",
+    " -e ",
+    "@ ",
+    "git+",
+    "file:",
+    "--index-url",
+    "--extra-index-url",
+    "--find-links",
+    "--no-deps",
+)
+#: Состав приложения не содержит самого пакета: его ставит установка проекта, иначе `pip-audit`
+#: ищет в PyPI несуществующий `tbot (0.0.0)` и падает с `--strict`.
+LOCK_SELF: Final = "tbot"
+
+#: Транзитивные свидетели замыкания. Если файл окажется списком только прямых зависимостей
+#: (то есть «замок» написан руками), этих имён в нём не будет.
+CLOSURE_WITNESSES: Final = (
+    "anyio",
+    "certifi",
+    "cffi",
+    "greenlet",
+    "h11",
+    "httpcore",
+    "idna",
+    "mako",
+    "markupsafe",
+    "opentelemetry-api",
+    "psycopg-binary",
+    "psycopg-pool",
+    "pycparser",
+    "pydantic-core",
+    "python-dotenv",
+    "sniffio",
+    "socksio",
+    "starlette",
+    "typing-extensions",
+    "uvloop",
+)
+#: Закрытый реестр маркеров продакшн-замка: имя → текст маркера. Именно из него следует, каких
+#: пакетов не будет в Linux-образе и какие придут вместо них; сравнение «образ == замок» в job`е
+#: `compose-smoke` опирается на тот же признак («только win32»), второй платформы в репозитории
+#: нет. Изменение текста красит контракт намеренно: маркеры — часть состава, а не оформление.
+LOCK_MARKERS: Final = {
+    "colorama": "sys_platform == 'win32'",
+    "greenlet": (
+        "platform_machine == 'AMD64' or platform_machine == 'WIN32' or "
+        "platform_machine == 'aarch64' or platform_machine == 'amd64' or "
+        "platform_machine == 'ppc64le' or platform_machine == 'win32' or "
+        "platform_machine == 'x86_64'"
+    ),
+    "psycopg-binary": "implementation_name != 'pypy'",
+    "pycparser": "implementation_name != 'PyPy'",
+    "tzdata": "sys_platform == 'win32'",
+    "uvloop": (
+        "platform_python_implementation != 'PyPy' and sys_platform != 'cygwin' and "
+        "sys_platform != 'win32'"
+    ),
+}
+#: Пины, которые законно отсутствуют в Linux-образе: ровно те, чей маркер — «только win32».
+WINDOWS_ONLY_PINS: Final = frozenset(
+    name for name, marker in LOCK_MARKERS.items() if marker == "sys_platform == 'win32'"
+)
+
+# Границы слоя. Числа — замер головы среза (45 пинов в продакшн-замке, 85 в dev-замке, 40
+# dev-только, 6 пинов с маркерами), полы стоят ниже замера с зазором и не дают составу осесть
+# молча: удаление строк из замка красит контракт, а не остаётся «просто меньше пакетов».
+MIN_PROD_PINS: Final = 40
+MIN_DEV_PINS: Final = 78
+MIN_DEV_ONLY_PINS: Final = 30
+MIN_MARKED_PINS: Final = 5
+MIN_CLOSURE_WITNESSES: Final = 18
+MIN_PROD_DECLARED: Final = 15
+
+#: Каталоги артефактов инструментов: они не часть дерева поставки и не могут быть вторым
+#: источником состава (`test_no_forbidden_references` обходит дерево теми же именами).
+SKIP_DIRS: Final = frozenset(
+    {
+        ".git",
+        ".venv",
+        "__pycache__",
+        "node_modules",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".pytest_cache",
+        ".pi-web",
+        "htmlcov",
+    }
+)
+#: Имена файлов, которые могут претендовать на роль состава. Перечень закрытый: новый носитель
+#: состава обязан появиться здесь, иначе он живёт вне гейта.
+COMPOSITION_NAMES: Final = frozenset(
+    {
+        "Pipfile",
+        "Pipfile.lock",
+        "poetry.lock",
+        "uv.lock",
+        "setup.py",
+        "setup.cfg",
+        "conda-lock.yml",
+    }
+)
+
+#: Установки «плавающего» инструмента, которым разрешено не брать состав из замка, с основанием
+#: на каждую. Всё остальное обязан ставить замок.
+MIN_INSTALL_STEPS: Final = 15
+
+ALLOWED_FLOATING_INSTALLS: Final = {
+    # Инструмент установки: версия не входит ни в рантайм-состав, ни в состав проверок.
+    "python -m pip install --upgrade pip",
+    # Слой-строитель образа: сборочный инструмент, не рантайм-дерево (`ADR-077` названный остаток).
+    "/opt/venv/bin/pip install --upgrade pip setuptools wheel",
+    # Сам аудитор ставится в окружение раннера, а аудитируется окружение `.venv-audit` из замка.
+    "python -m pip install pip-audit",
+}
+
+# ─── Разбор декларации и замков ─────────────────────────────────────────────────────────────
 
 
 def _manifest() -> dict[str, Any]:
@@ -67,6 +226,28 @@ def _dev_specs() -> list[str]:
     return [str(spec) for spec in dev]
 
 
+def _canonical(name: str) -> str:
+    """Нормализация имени по PEP 503: `PyYAML` и `pyyaml`, `SQLAlchemy` и `sqlalchemy` — одно."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _split_declaration(spec: str) -> tuple[str, str]:
+    """`имя[экстры]>=диапазон ; маркер` → (`имя`, `диапазон`)."""
+    head = spec.split(";")[0].strip()
+    match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(\[.*?\])?\s*(.*)$", head)
+    assert match, f"строка декларации разобрана не была: {spec!r}"
+    return _canonical(match.group(1)), match.group(3).strip()
+
+
+def _declared(specs: list[str]) -> dict[str, SpecifierSet]:
+    out: dict[str, SpecifierSet] = {}
+    for spec in specs:
+        name, rest = _split_declaration(spec)
+        assert name not in out, f"второе объявление имени в декларации: {name}"
+        out[name] = SpecifierSet(rest)
+    return out
+
+
 def _specs_named(specs: list[str], name: str) -> list[str]:
     found: list[str] = []
     for spec in specs:
@@ -81,6 +262,55 @@ def _ceiling() -> SpecifierSet:
     declared = _specs_named(_production_specs(), NAME)
     assert len(declared) == 1, f"граница должна быть объявлена ровно один раз, найдено: {declared}"
     return SpecifierSet(declared[0].split(";")[0].partition(NAME)[2].strip())
+
+
+def _looks_like_composition(path: Path) -> bool:
+    """Похож ли файл на носитель состава: имя из закрытого перечня или суффикс `.lock`."""
+    return (
+        path.name.startswith("requirements")
+        or path.name in COMPOSITION_NAMES
+        or path.suffix == ".lock"
+    )
+
+
+def _lock(path: Path) -> dict[str, tuple[str, str | None]]:
+    """Замок → `{имя: (версия, маркер)}`. Грамматика закрыта, всё остальное — отказ."""
+    assert path.is_file(), f"нет файла блокировки: {path}"
+    text = path.read_text(encoding="utf-8")
+    assert (
+        "\r" not in text
+    ), f"{path.name}: перевод строки обязан быть LF (compose и Linux их читают)"
+    lines = text.splitlines()
+    header = "\n".join(lines[:2])
+    for marker in HEADER_MARKERS:
+        assert marker in header, (
+            f"{path.name}: в шапке нет {marker!r} — состав обязан пересниматься одной командой, "
+            "её и печатает генератор"
+        )
+    entries: dict[str, tuple[str, str | None]] = {}
+    for number, raw in enumerate(lines, start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = PIN_RE.match(line)
+        assert match, f"{path.name}:{number}: строка не разобрана грамматикой состава: {raw!r}"
+        name, version, _, marker = match.groups()
+        # Запреты смотрятся только на части «имя==версия»: маркеры платформы по ПЭП 508 сами
+        # содержат `!=` и сравнения, и запрещать их в маркере — значит поймать законную строку.
+        pin_part = f" {name}=={version} "
+        for token in FORBIDDEN_LOCK_TOKENS:
+            assert token not in pin_part, (
+                f"{path.name}:{number}: в составе запрещён {token!r}: файл описывает версии, "
+                "а не диапазоны и не источники"
+            )
+        assert version == version.strip(), f"{path.name}:{number}: версия с пробелом"
+        assert name != LOCK_SELF, f"{path.name}:{number}: сам пакет приложения в составе не стоит"
+        assert name not in entries, f"{path.name}: дубль имени {name}"
+        entries[name] = (version, marker)
+    return entries
+
+
+# ─── 1–5: потолок транзитивной зависимости (срез §1.116) ─────────────────────────────────────
 
 
 def test_продакшн_список_держит_потолок_opentelemetry_api() -> None:
@@ -106,7 +336,7 @@ def test_потолок_объявлен_в_продакшн_списке_а_н�
 def test_основание_границы_названо_в_файле_оснований() -> None:
     """Потолок временный: без основания его снимают «за ненадобностью» и привозят тот же отказ."""
     text = PYPROJECT.read_text(encoding="utf-8")
-    declaration = re.search(r'^[ 	]*"opentelemetry-api[^"]*"', text, re.MULTILINE)
+    declaration = re.search(r'^[ \t]*"opentelemetry-api[^"]*"', text, re.MULTILINE)
     assert declaration, (
         "в pyproject.toml нет отдельной строки с ограничением на opentelemetry-api: норма обязана "
         "быть видна как элемент списка, а не только в чужом тексте"
@@ -147,3 +377,302 @@ def test_запрос_проходит_через_телеметрию_fastapi()
         f"статус {response.status_code}, тело {response.text[:200]!r}"
     )
     assert response.json() == {"status": "ok"}
+
+
+# ─── 6–10: файлы блокировки ─────────────────────────────────────────────────────────────────
+
+
+def test_файлы_состава_описаны_одной_грамматикой_пинов() -> None:
+    """Замок — это версии, а не диапазоны и не источники.
+
+    Разрешить в файле состава `>=` или `-e git+…` — значит вернуть ровно то состояние, из
+    которого вырос срез: набор разрешается заново, и два прогона собирают разные деревья.
+    """
+    prod = _lock(PROD_LOCK)
+    dev = _lock(DEV_LOCK)
+    assert len(prod) >= MIN_PROD_PINS, f"в продакшн-замке {len(prod)} пинов, пол {MIN_PROD_PINS}"
+    assert len(dev) >= MIN_DEV_PINS, f"в dev-замке {len(dev)} пинов, пол {MIN_DEV_PINS}"
+
+
+def test_продакшн_замок_замыкает_декларацию() -> None:
+    """Каждое объявленное имя стоит в замке один раз и версией внутри диапазона.
+
+    Проверка работает в обе стороны: имя из `pyproject.toml`, которого нет в замке, красит её
+    (новый пакет не доедет до образа), как и запертая версия вне объявленного диапазона
+    (замок устарел или его поправили руками).
+    """
+    declared = _declared(_production_specs())
+    lock = _lock(PROD_LOCK)
+    assert len(declared) >= MIN_PROD_DECLARED, "декларация продакшн-слоя пуста или осела"
+    missing = sorted(name for name in declared if name not in lock)
+    assert not missing, f"в замке нет объявленных пакетов: {missing}"
+    drifted = [
+        f"{name}: заперто {lock[name][0]}, декларация ждёт {declared[name]}"
+        for name in declared
+        if name in lock and not declared[name].contains(lock[name][0])
+    ]
+    assert not drifted, f"состав расходится с декларацией: {drifted}"
+    witnesses = sorted(name for name in CLOSURE_WITNESSES if name in lock)
+    assert len(witnesses) >= MIN_CLOSURE_WITNESSES, (
+        f"транзитивных свидетелей в замке {len(witnesses)}, пол {MIN_CLOSURE_WITNESSES}: "
+        f"файл похож на список прямых зависимостей, а не на замыкание; нет: "
+        f"{sorted(set(CLOSURE_WITNESSES) - set(lock))}"
+    )
+    dropped_witnesses = sorted(set(CLOSURE_WITNESSES) - set(lock))
+    assert not dropped_witnesses, (
+        f"из замка выпал свидетель замыкания: {dropped_witnesses}: набор перестаёт быть полным "
+        "замыканием декларации, и оффлайн это видно без пересъёмки"
+    )
+
+
+def test_потолок_доживает_до_образа_через_замок() -> None:
+    """Потолок в декларации и запертая версия — одно и то же число.
+
+    Образ собирается из замка. Если в замке стоит ветка 1.46, декларация с потолком уже ничего
+    не значит: `pip install --no-deps -r requirements.lock` поставит ровно то, что записано.
+    """
+    lock = _lock(PROD_LOCK)
+    assert NAME in lock, f"{NAME} выпал из продакшн-замка: потолок нечем удержать в образе"
+    version = lock[NAME][0]
+    spec = _ceiling()
+    assert spec.contains(version), f"в замке {NAME} {version}, а декларация её не разрешает"
+    assert (
+        version != KNOWN_BAD
+    ), f"в замок попала версия, на которой падает каждый запрос: {version}"
+    assert not SpecifierSet(">=1.46").contains(
+        version
+    ), f"замок пропустил ветку 1.46 ({version}): потолок обязан остаться и в составе"
+
+
+def test_dev_замок_согласован_с_продакшн_замком() -> None:
+    """Общий пакет не имеет права иметь две версии в двух списках одного конвейера.
+
+    `requirements-dev.lock` — надмножество продакшн-замка: job'ы проверок и образ обязаны
+    видеть одни и те же версии общих пакетов, иначе зелёный прогон описывает не тот состав,
+    который уехал в контейнер. Инструмент пересъёмки (`uv`) заперт тем же файлом: версия
+    инструмента — пин замка, а не число, переписанное в workflow.
+    """
+    prod = _lock(PROD_LOCK)
+    dev = _lock(DEV_LOCK)
+    declared_dev = _declared(_dev_specs())
+    missing_dev = sorted(name for name in declared_dev if name not in dev)
+    assert not missing_dev, f"в dev-замке нет объявленных dev-пакетов: {missing_dev}"
+    missing_shared = sorted(name for name in prod if name not in dev)
+    assert not missing_shared, f"dev-замок не надмножество продакшн-замка: {missing_shared}"
+    conflict = [
+        f"{name}: продакшн {prod[name][0]}, dev {dev[name][0]}"
+        for name in prod
+        if dev[name][0] != prod[name][0]
+    ]
+    assert not conflict, f"общие пакеты заперты разными версиями: {conflict}"
+    dev_only = sorted(set(dev) - set(prod))
+    assert len(dev_only) >= MIN_DEV_ONLY_PINS, (
+        f"dev-только пакетов {len(dev_only)}, пол {MIN_DEV_ONLY_PINS}: dev-замок похож на "
+        "копию продакшн-состава"
+    )
+    assert "uv" in dev, "инструмент пересъёмки не заперт своим же файлом"
+    assert declared_dev["uv"].contains(
+        dev["uv"][0]
+    ), f"uv заперт версией {dev['uv'][0]}, декларация ждёт {declared_dev['uv']}"
+
+
+def test_замок_универсален_а_не_снимок_одной_платформы() -> None:
+    """Маркеры пинов — закрытый реестр, и он же объясняет разницу образа и dev-машины.
+
+    Замок, снятый без `--universal` на Windows, физически отличим: в нём не остаётся `uvloop`
+    (Linux-зависимость `uvicorn[standard]`), и боевой образ тихо теряет рантайм-пакет, а
+    `tzdata`/`colorama` остаются без маркера и лезут в Linux. Тексты маркеров сверяются
+    дословно: они часть состава, а не оформление.
+    """
+    markers = {name: marker for name, (version, marker) in _lock(PROD_LOCK).items() if marker}
+    assert len(markers) >= MIN_MARKED_PINS, (
+        f"пинов с маркерами {len(markers)}, пол {MIN_MARKED_PINS}: похоже, состав снят под "
+        "одну платформу"
+    )
+    assert markers == LOCK_MARKERS, f"реестр маркеров разошёлся с замком: {markers}"
+    assert (
+        {
+            "colorama",
+            "tzdata",
+        }
+        == WINDOWS_ONLY_PINS
+    ), "набор пинов «только win32» разошёлся: на нём держится сравнение состава образа с замком"
+    uvloop_marker = LOCK_MARKERS["uvloop"]
+    assert "sys_platform != 'win32'" in uvloop_marker, "маркер uvloop обязан исключать win32"
+    dev = _lock(DEV_LOCK)
+    shared = [name for name in dev if name in _lock(PROD_LOCK)]
+    assert all(
+        dev[name][1] == _lock(PROD_LOCK)[name][1] for name in shared
+    ), "маркеры общих пакетов в двух замках разошлись: их пересняли по-разному"
+
+
+# ─── 11–12: единственный источник состава и его потребители ─────────────────────────────────
+
+
+def test_второго_источника_состава_в_дереве_нет() -> None:
+    """Третьего файла состава и второй секции разрешений в дереве быть не может.
+
+    `requirements.txt`, `setup.py`, `setup.cfg`, `Pipfile`, `poetry.lock`, `uv.lock` или
+    `[tool.uv]` в `pyproject.toml` — это второй набор чисел, который неизбежно разойдётся с
+    первыми. Проверка перечисляет допустимые имена, а не ищет запрещённые: новый файл состава
+    обязан быть назван здесь, иначе он живёт вне гейта.
+    """
+    allowed = {PROD_LOCK.name, DEV_LOCK.name}
+    found = sorted(
+        path.name
+        for path in ROOT.rglob("*")
+        if path.is_file() and not (SKIP_DIRS & set(path.parts)) and _looks_like_composition(path)
+    )
+    extra = sorted(set(found) - allowed)
+    assert not extra, f"в дереве появились файлы состава вне перечня: {extra}"
+    manifest = _manifest()
+    assert "uv" not in manifest.get("tool", {}), (
+        "секция [tool.uv] — второй источник правил разрешения: их обязана задавать команда "
+        "пересъёмки из шапки файла состава"
+    )
+    for name in allowed:
+        assert (ROOT / name).is_file(), f"названный файл состава исчез из дерева: {name}"
+
+
+def test_ci_и_образ_ставят_состав_из_замка() -> None:
+    """CI и образ обязаны ставить состав из файла блокировки, а не разрешать диапазоны.
+
+    Плавающая установка в job'ах и в слое-строителе означает, что проверяется один набор пакетов,
+    а работает другой: ровно так и краснеет голова после планового релиза транзитивной
+    зависимости (`ADR-008` п. 3, `ADR-042`, замер `docs/HANDOFF.md` §1.116). Проверка читает текст
+    workflow и докерфайла: закрытый перечень плавающих установок, наличие шага пересъёмки обоих
+    замков, чтение версии решателя из самого замка, сравнение состава образа и окружения аудита с
+    замком, `pip check` в слое-строителя и внутри контейнера. Имена job'ов и их набор держит
+    `test_ci_workflows`, этот срез отвечает за шаги.
+    """
+    ci_text = CI_WORKFLOW.read_text(encoding="utf-8")
+    docker_text = DOCKERFILE.read_text(encoding="utf-8")
+
+    install_lines: list[str] = []
+    for block in ci_text.split("run:")[1:]:
+        for line in block.split("\n"):
+            stripped = line.strip()
+            if "pip install" in stripped and not stripped.startswith("#"):
+                install_lines.append(stripped)
+    for line in docker_text.splitlines():
+        stripped = line.strip()
+        if "pip install" in stripped and not stripped.startswith("#"):
+            install_lines.append(stripped)
+    # Строки докерфайла продолжаются обратной чертой и склеены через `&&`: нормализация одна, чтобы
+    # закрытый перечень плавающих установок сверялся текстом, а не совпадением с переносом.
+    install_lines = [
+        line.rstrip("\\").removeprefix("&& ").removeprefix("&&").strip() for line in install_lines
+    ]
+
+    floating = {line for line in install_lines if "--no-deps" not in line}
+    undeclared = sorted(floating - ALLOWED_FLOATING_INSTALLS)
+    assert not undeclared, f"появилась плавающая установка вне закрытого перечня: {undeclared}"
+    declared_missing = sorted(ALLOWED_FLOATING_INSTALLS - floating)
+    assert not declared_missing, (
+        "объявленная плавающая установка исчезла из носителя: перечень обязан пересниматься "
+        "вместе с ним, а не оставаться висящей ссылкой"
+    )
+    assert len(install_lines) >= MIN_INSTALL_STEPS, (
+        f"установочных шагов стало меньше {MIN_INSTALL_STEPS}: состав ставится не во всех job'ах, "
+        "которые его читают"
+    )
+    for line in install_lines:
+        if "--no-deps" not in line:
+            continue
+        assert "requirements" in line or line.endswith(
+            " ."
+        ), f"шаг `--no-deps` ставит не замок и не сам пакет: {line}"
+
+    assert (
+        "pip install --no-deps -r requirements-dev.lock" in ci_text
+    ), "dev-замок ни в одном job'е не подставляется: dev-состав снова разрешается заново"
+    assert (
+        "pip install --no-deps -r requirements.lock" in ci_text
+    ), "в CI нет прод-состава из замка: окружения аудита и гейта готовности собираются заново"
+    assert (
+        "pip install --no-deps -e ." in ci_text
+    ), "сам пакет ставится с разрешением диапазонов: замок обходится на шаге установки"
+    assert (
+        "check_lock requirements.lock" in ci_text
+    ), "прод-замок не переснимается: он расходится с `pyproject.toml` молча"
+    assert (
+        "check_lock requirements-dev.lock --extra dev" in ci_text
+    ), "dev-замок не переснимается: тесты идут по одному набору пакетов, а проверяется другой"
+    assert "uv pip compile --universal --python-version 3.12" in ci_text, (
+        "у пересъёмки снят флаг универсальности: замок переснимается под платформу раннера и "
+        "теряет пины других платформ"
+    )
+    assert "uv --version" in ci_text, (
+        "шаг не сверяет версию решателя с пином из самого замка: разные решатели дают разные "
+        "наборы молча"
+    )
+    assert "grep -E '^uv==' requirements-dev.lock" in ci_text, (
+        "ожидаемая версия решателя больше не читается из замка: в шаге появляется вторая копия "
+        "числа"
+    )
+    assert (
+        'tail -n +3 "$lock"' in ci_text
+    ), "сравнение замка с пересъёмкой снято: шаг переснимает состав в пустоту"
+    assert (
+        "sort > image-env.txt" in ci_text
+    ), "состав образа больше не выгружается: сравнивать с замком становится нечем"
+    assert "версия uv в окружении не совпадает с пином" in ci_text, (
+        "шаг пересъёмки перестал сверять решатель с пином из замка: пересъёмка другим решателем "
+        "даёт другой набор и остаётся зелёной"
+    )
+    assert "python -m pip check" in ci_text, (
+        "изнутри контейнера не сверяется полнота графа зависимостей: рваный состав выглядит "
+        "установленным"
+    )
+    win32_anchor = """if marker and marker.strip() == "sys_platform == 'win32'":"""
+    assert win32_anchor in ci_text, (
+        "признак «только под win32» в сравнении образа изменён: из эталона вычитаются не те пины, "
+        "и легитимная платформа красит гейт"
+    )
+    assert 'BUILD_TOOLS = {"pip", "setuptools", "wheel", "tbot"}' in ci_text, (
+        "в сравнении состава образа с замком не названы инструменты установки и сам пакет: их "
+        "законное расхождение печаталось бы как находка"
+    )
+    assert "comm -23 env-set.txt lock-set.txt" in ci_text, (
+        "в CI нет сверки состава окружения аудита с замком: «аудировали одно, в образ уехало "
+        "другое» остаётся неназванным"
+    )
+    assert (
+        "COPY pyproject.toml requirements.lock ./" in docker_text
+    ), "Dockerfile не копирует замок: у сборки нет входного файла состава"
+    assert (
+        "/opt/venv/bin/pip install --no-deps -r requirements.lock" in docker_text
+    ), "слой-строитель разрешает диапазоны вместо замка: образ собирается из другого набора"
+    assert "/opt/venv/bin/python -m pip check" in docker_text, (
+        "в слое-строителя нет пробы полноты замыкания под платформу сборки: выпавший обязательный "
+        "пакет обнаружился бы только внутри контейнера"
+    )
+
+
+# ─── 13: окружение не выходит за декларированные границы ────────────────────────────────────
+
+
+def test_установленное_окружение_не_выходит_за_декларированные_диапазоны() -> None:
+    """Поведенческая половина потолка: то, что реально стоит в интерпретаторе, обязано быть в нём.
+
+    Точное равенство окружения замку проверяет CI (установкой из файла состава), а оффлайн-проба
+    держит более слабое, но полезное отношение: локальное окружение вправе быть старее замка, но
+    не вправе уехать в ветку, которую декларация отвергает. Именно такую поломку привёз
+    `CI 47390719395`: окружение с `opentelemetry-api 1.46.0` падает на каждом запросе.
+    """
+    declared = _declared(_production_specs())
+    problems: list[str] = []
+    checked = 0
+    for name, spec in sorted(declared.items()):
+        try:
+            version = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+        checked += 1
+        if not spec.contains(version):
+            problems.append(f"{name}: окружение {version}, декларация {spec}")
+    assert checked >= 10, (
+        f"из продакшн-декларации в окружении найдено только {checked} пакетов: проба "
+        "разыгрывается на пустом наборе и ничего не проверяет"
+    )
+    assert not problems, f"окружение вышло за декларированные диапазоны: {problems}"

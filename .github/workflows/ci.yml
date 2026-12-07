@@ -45,7 +45,45 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
       - run: python -m pip install --upgrade pip
-      - run: pip install -e ".[dev]"
+      # Состав конвейера берётся из файла блокировки (`ADR-077`, решение заказчика 2026-12-07 ask
+      # `1f659ffe-0968-44bd-8193-b119a51c03b3`): job'ы обязаны видеть ровно те версии, которые потом
+      # соберёт образ, а не разрешать диапазоны `pyproject.toml` заново. `--no-deps` у обеих
+      # установок — форма, а не экономия: без неё pip разрешил бы диапазоны из декларации, и замок
+      # перестал бы быть составом.
+      - run: pip install --no-deps -r requirements-dev.lock
+      - run: pip install --no-deps -e .
+      - name: 'свежесть файла блокировки: замок переснят из pyproject.toml (TZ §15, ADR-077)'
+        run: |
+          set -euo pipefail
+          # Правка `pyproject.toml` без пересъёмки состава — тот класс дефекта, который замок и
+          # заводит. `uv` ставится из `requirements-dev.lock` (он же dev-зависимость), поэтому
+          # версии инструмента в workflow второй копией нет; шаг сверяет вывод `uv --version` с
+          # пином из того же файла. Пересъёмка идёт во временный каталог ИЗ уже записанного замка:
+          # `uv pip compile` держит уже записанные пины, поэтому проверка не зависит от того, что
+          # покажет PyPI завтра, и не красит голову из-за чужого релиза.
+          work="$(mktemp -d)"
+          uv_pin="$(grep -E '^uv==' requirements-dev.lock | cut -d= -f3)"
+          echo "uv: $(uv --version); пин замка: ${uv_pin}"
+          case "$(uv --version)" in
+            *" ${uv_pin} ") ;;
+            *)
+              echo "версия uv в окружении не совпадает с пином из requirements-dev.lock"
+              exit 1
+              ;;
+          esac
+          check_lock() {
+            lock="$1"
+            shift
+            cp "$lock" "$work/$lock"
+            uv pip compile --universal --python-version 3.12 "$@" --output-file "$work/$lock" pyproject.toml > /dev/null
+            if ! diff -u <(tail -n +3 "$lock") <(tail -n +3 "$work/$lock"); then
+              echo "$lock не переснят: прогнать команду из его шапки и закоммитить результат"
+              exit 1
+            fi
+            echo "$lock: $(grep -cE '^[A-Za-z0-9._-]+==' "$lock") пакетов, состав совпадает с пересъёмкой"
+          }
+          check_lock requirements.lock
+          check_lock requirements-dev.lock --extra dev
       - name: ruff format --check
         run: ruff format --check .
       - name: ruff check
@@ -79,7 +117,10 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
       - run: python -m pip install --upgrade pip
-      - run: pip install -e ".[dev]"
+      # Состав — dev-замок (`ADR-077`): тесты и покрытие обязаны идти на тех же версиях, что
+      # стоят в job'е `миграции` и в боевом образе.
+      - run: pip install --no-deps -r requirements-dev.lock
+      - run: pip install --no-deps -e .
       - name: pytest (без live_api и e2e)
         run: python -m pytest -m "not live_api and not e2e" --cov --cov-report=term-missing --cov-report=xml
       - uses: actions/upload-artifact@v4
@@ -118,9 +159,10 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
       - run: python -m pip install --upgrade pip
-      # `[dev]`, а не голое `-e .`: в этом job'е после цикла миграций исполняются тесты поведения
-      # схемы и прав (pytest их не тянет как рантайм-зависимость).
-      - run: pip install -e ".[dev]"
+      # Состав — dev-замок (`ADR-077`), а не голое `-e .`: в этом job'е после цикла миграций
+      # исполняются тесты поведения схемы и прав (pytest их не тянет как рантайм-зависимость).
+      - run: pip install --no-deps -r requirements-dev.lock
+      - run: pip install --no-deps -e .
       - run: mkdir -p /tmp/tbot-secrets
       - name: upgrade head
         run: alembic upgrade head
@@ -424,14 +466,30 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
       - run: python -m pip install --upgrade pip
-      # Аудит ровно продакшн-зависимостей: отдельное окружение, в котором ставится только
-      # пакет приложения (без dev-зависимостей), и список зависимостей без самого пакета —
-      # иначе pip-audit ищет в PyPI наш `tbot (0.0.0)` и падает с `--strict`.
+      # Аудит ровно продакшн-зависимостей: отдельное окружение, в котором ставится ТОТ ЖЕ
+      # продакшн-замок, что и в образ (`ADR-077`), и список зависимостей без самого пакета —
+      # иначе pip-audit ищет в PyPI наш `tbot (0.0.0)` и падает с `--strict`. Аудит заново
+      # разрешённых диапазонов не имел бы отношения к тому, что уезжает в образ.
       - run: python -m venv .venv-audit
-      - run: .venv-audit/bin/pip install -e .
-      - name: список продакшн-зависимостей
+      - run: .venv-audit/bin/pip install --no-deps -r requirements.lock
+      - name: 'окружение аудита обязано быть подмножеством замка (ADR-077)'
         run: |
+          set -euo pipefail
+          # Направление проверки то же, что в job`е `compose-smoke`, только без образов: каждый
+          # установленный дистрибутив назван замком с той же версией. Обратное направление
+          # (каждый пин замка установлен) требует разбора маркеров платформы, а его держат
+          # `pip check` и закрытый оффлайн-реестр маркеров в контракте.
+          .venv-audit/bin/pip check
           .venv-audit/bin/pip freeze --exclude-editable > deps-audit.txt
+          norm() { sed -E 's/\[[^]]*\]//; s/ ;.*$//; s/_/-/g' | tr '[:upper:]' '[:lower:]' | grep -E '^[a-z0-9][a-z0-9._-]*==[A-Za-z0-9_.+!-]+$' | sort; }
+          norm < deps-audit.txt > env-set.txt
+          norm < requirements.lock > lock-set.txt
+          extra="$(comm -23 env-set.txt lock-set.txt)"
+          if [ -n "$extra" ]; then
+            echo "в окружении аудита есть пакеты, которых нет в requirements.lock (состав разрешили заново):"
+            printf '%s\n' "$extra"
+            exit 1
+          fi
           echo "аудит по списку ($(wc -l < deps-audit.txt) пакетов):"; cat deps-audit.txt
       - name: pip-audit
         run: |
@@ -504,6 +562,65 @@ jobs:
         run: |
           docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml \
             exec -T web python -m packages.common.health_probe --url http://127.0.0.1:8080/readyz
+      - name: 'состав образа заперт замком: контейнер несёт ровно requirements.lock без win-only (TZ §15, ADR-077)'
+        run: |
+          set -euo pipefail
+          # Проверка изнутри образа, а не с раннера: §1.116 привёл красноту головы из разрешённой
+          # версии транзитивной зависимости, и «образ собран» не отличалось бы от «образ несёт тот
+          # же состав, что прогон CI». Равенство точное: сравнение строит ожидаемый набор из самого
+          # файла блокировки, отнимая только пины с маркером «только win32» (грамматику маркеров
+          # сверяет оффлайн-контракт `tests/contract/test_dependency_bounds.py`), поэтому в workflow
+          # нет второго числа и нет догадки о платформе.
+          compose="docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml"
+          $compose exec -T web python -c 'import importlib.metadata as md; [print(d.metadata["Name"].lower().replace("_", "-") + "==" + d.version) for d in md.distributions()]' | sort > image-env.txt
+          $compose exec -T web python -m pip check
+          python3 - <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          PIN = re.compile(r"^([a-z0-9][a-z0-9._-]*)==([A-Za-z0-9_.+!-]+)( ; (.+))?$")
+          # Инструменты слоя-строителя и сам пакет: они не входят в рантайм-замок намеренно
+          # (`deploy/Dockerfile`: пинуются отдельно и не являются составом приложения).
+          BUILD_TOOLS = {"pip", "setuptools", "wheel", "tbot"}
+          lock: dict[str, str] = {}
+          windows_only: set[str] = set()
+          for line in Path("requirements.lock").read_text(encoding="utf-8").splitlines():
+              match = PIN.match(line.strip())
+              if not match:
+                  continue
+              name, version, _, marker = match.groups()
+              lock[name] = version
+              if marker and marker.strip() == "sys_platform == 'win32'":
+                  windows_only.add(name)
+          image: dict[str, str] = {}
+          for line in Path("image-env.txt").read_text(encoding="utf-8").splitlines():
+              match = PIN.match(line.strip())
+              if match:
+                  image[match.group(1)] = match.group(2)
+          expected = {name: version for name, version in lock.items() if name not in windows_only}
+          problems = []
+          for name, version in sorted(image.items()):
+              if name in BUILD_TOOLS:
+                  continue
+              if name not in lock:
+                  problems.append(f"{name}: в образе {version}, в замке такого пакета нет")
+              elif lock[name] != version:
+                  problems.append(f"{name}: в образе {version}, в замке {lock[name]}")
+          for name, version in sorted(expected.items()):
+              if image.get(name) != version:
+                  problems.append(f"{name}: замок ждёт {version}, в образе {image.get(name)!r}")
+          print(
+              f"пинов в замке: {len(lock)}; только под win32: {len(windows_only)} "
+              f"({', '.join(sorted(windows_only))}); ожидаемо в образе: {len(expected)}; "
+              f"найдено в образе: {sum(1 for name in expected if name in image)}"
+          )
+          if problems:
+              print("состав образа не совпадает с файлом блокировки:")
+              for problem in problems:
+                  print(" -", problem)
+              sys.exit(1)
+          PY
       - name: файл ключей читается изнутри контейнера web (TZ §8.4, ADR-014)
         # Проверка ровно того, ради чего KEK монтируется: путь из настроек указывает на точку
         # монтирования секрета, файл открылся процессом контейнера (uid/gid 10001), и связка
@@ -3393,7 +3510,10 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
       - run: python -m pip install --upgrade pip
-      - run: pip install -e .
+      # Состав — продакшн-замок (`ADR-077`): гейт готовности обязан крутиться на тех же версиях,
+      # что и боевой образ, иначе «проверка прошла» относилась бы к другому составу.
+      - run: pip install --no-deps -r requirements.lock
+      - run: pip install --no-deps -e .
       - name: запуск проверки (база и туннель на раннере недоступны намеренно)
         run: python scripts/deploy_check.py --json | tee deploy-check.json
       - name: TLS брокера на раннере обязан падать без корня НУЦ (страховка от тихого отключения)

@@ -428,9 +428,13 @@ def test_проверки_прав_не_исчезли_из_ci() -> None:
             f"в job'е `migrations` не осталось шага, который исполняет {target}: "
             "проверка схемы или прав молча перестала запускаться"
         )
-    assert any('-e ".[dev]"' in run for run in runs), (
-        "в job'е `migrations` должен ставиться dev-экстра: pytest не является "
-        "рантайм-зависимостью проекта, и шаг с тестами упадёт с «No module named pytest»"
+    assert any("-r requirements-dev.lock" in run for run in runs), (
+        "в job'е `migrations` не ставится dev-файл блокировки (`ADR-077`): dev-зависимости "
+        "(pytest) перестали ставиться, и шаг с тестами упадёт с «No module named pytest»"
+    )
+    assert any("pip install --no-deps -e ." in run for run in runs), (
+        "сам пакет обязан ставиться без разрешения диапазонов: иначе состав job'а снова "
+        "разрешается по декларации, а не по замку"
     )
 
 
