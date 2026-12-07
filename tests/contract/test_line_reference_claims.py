@@ -9102,6 +9102,10 @@ def test_границу_строки_сторону_и_принадлежнос�
     `link_line` (форма плюс строковая дистанция) и независимо — из начала абзаца, найденного по
     строке формы. Разойдутся — краснеет, хотя ни один из двух счётчиков сам по себе не выглядит
     сломанным.
+
+    Третье требование того же контроля — связка `line_doc_lines` и `line_offsets`: начало
+    абзаца, вычисленное из строки формы и смещения формы внутри абзаца, обязано попадать
+    внутрь документа и не может стоять позже самой формы (`ADR-074` п. 2.2, замер `C31`).
     """
     facts = line_relations()
     paragraphs = line_paragraphs()
@@ -9155,6 +9159,12 @@ def test_границу_строки_сторону_и_принадлежнос�
         start_line = doc_lines[key[:3]] - paragraph.count("\n", 0, offsets[key[:3]])
         position = next(pos for path, pos in paragraph_links(paragraph) if path == record.link)
         derived = start_line + paragraph.count("\n", 0, position)
+        if start_line < 1 or start_line > fact.form_line:
+            problems.append(
+                f"{key}: строка формы {fact.form_line} и смещение формы внутри абзаца "
+                f"{offsets[key[:3]]} дают начало абзаца {start_line}: абзац не может начинаться "
+                "раньше первой строки документа и не может стоять позже самой формы"
+            )
         if derived != fact.link_line:
             problems.append(
                 f"{key}: строка ссылки выведена из формы как {fact.link_line}, а из начала "
