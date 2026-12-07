@@ -9635,3 +9635,1343 @@ def test_оформление_ADR_074_называет_реестр_границ
         "собственное оформление гейта содержит формы грамматик зоны (тот же урок, что у `ADR-068`, "
         f"`ADR-071`, `ADR-072` и `ADR-073`): формы называются словами, а не цитатами — {found[:6]}"
     )
+
+
+# ==================================================================================================
+# Двенадцатый слой: блок абзаца — врез и пункт списка (`ADR-075`)
+# ==================================================================================================
+
+ADR_075: Final = ROOT / "docs" / "adr" / "ADR-075-paragraph-block-attribution-boundary-gate.md"
+
+#: Маркер начала пункта списка (`ADR-075` п. 2.1): строка абзаца, начинающаяся со знака маркера
+#: и пробела. Отступ читается: вложенный подпункт — это следующий блок, а не часть родителя
+#: (граница названа оформлением п. 6.4, отдельного признака вложенности грамматика не имеет).
+#: Нумерованные пункты читаются так же, как маркированные: протоколы приёмки набраны перечнями
+#: «1. … 2. …», и именно в них стоит самая широкая дальность притязания. Строка таблицы (`|`),
+#: цитата (`>`) и заголовок (`#`) маркером не считаются.
+LIST_ITEM_RE: Final = re.compile(r"^[ \t]*(?:[-*+]|\d{1,3}[.)])[ \t]+\S")
+
+#: Два слова о том, чем является блок абзаца. Врез — кусок до первого маркера списка: он отвечает
+#: за весь перечень. Пункт — кусок от маркера до следующего маркера.
+BLOCK_LEAD: Final = "врез"
+BLOCK_ITEM: Final = "пункт"
+BLOCK_KINDS: Final[tuple[str, ...]] = (BLOCK_LEAD, BLOCK_ITEM)
+
+#: Два слова о границе: форма и назвавший её токен лежат в одном блоке или в разных.
+BLOCK_ONE: Final = "один_блок"
+BLOCK_ACROSS: Final = "разные_блоки"
+BLOCK_VERDICTS: Final[tuple[str, ...]] = (BLOCK_ONE, BLOCK_ACROSS)
+
+#: Три слова о стороне: где лежит называющий блок относительно блока формы.
+BLOCK_BEFORE: Final = "блок раньше"
+BLOCK_IN: Final = "блок тот же"
+BLOCK_AFTER: Final = "блок позже"
+BLOCK_SIDES: Final[tuple[str, ...]] = (BLOCK_BEFORE, BLOCK_IN, BLOCK_AFTER)
+
+#: Слова дальности в пунктах: основание записи обязано назвать число словесно, как `ADR-073`
+#: заставлял называть длину числа. Слов ровно столько, какой у слоя потолок дальности: снять
+#: слово из перечня — значит перестать описывать дальность, которую дерево правда считает.
+BLOCK_DISTANCE_WORDS: Final[tuple[str, ...]] = (
+    "один",
+    "два",
+    "три",
+    "четыре",
+    "пять",
+    "шесть",
+)
+
+NAMED_MARKER: Final = "@@сущность@@"
+
+# --- границы слоя (число каждой сверяется таблицей раздела 5 оформления `ADR-075`) --------------
+
+MIN_BLOCK_RECORDS: Final = 15
+MIN_BLOCK_CLAIM_FACTS: Final = 37
+MIN_BLOCK_SAME: Final = 22
+MIN_BLOCK_CROSS: Final = 15
+MIN_BLOCK_DOCS: Final = 4
+MIN_BLOCK_CLASSES: Final = 4
+MIN_BLOCK_ENTITIES: Final = 12
+MIN_BLOCK_FORMS: Final = 7
+MIN_BLOCK_EARLIER: Final = 8
+MIN_BLOCK_LATER: Final = 7
+MIN_BLOCK_DISTANCES: Final = 5
+MIN_BLOCK_NOISE_RECORDS: Final = 2
+MIN_BLOCK_PAIRS: Final = 13
+MIN_BLOCK_PAIR_SAME: Final = 11
+MIN_BLOCK_PAIR_CROSS: Final = 2
+MIN_BLOCK_PAIR_LATER: Final = 2
+MIN_BLOCK_PARAGRAPHS: Final = 46
+MIN_BLOCK_MARKED_PARAGRAPHS: Final = 24
+MIN_BLOCK_LEAD_ITEM_PARAGRAPHS: Final = 5
+MIN_BLOCK_PARAGRAPH_BLOCKS: Final = 11
+MIN_BLOCK_CAP_ITEMS: Final = 1
+MIN_BLOCK_NEAR_CAP_ITEMS: Final = 3
+MIN_BLOCK_PROBE_FORMS: Final = 5
+
+#: Самая широкая дальность притязания в пунктах (замер — шесть) и самая широкая дальность пары
+#: (замер — две). Оба потолка стоят на замере: вырастет — красит, и переснять надо по замеру.
+MAX_BLOCK_ITEM_GAP: Final = 6
+MAX_BLOCK_PAIR_ITEM_GAP: Final = 2
+#: Притязание, названное врезом абзаца, а не пунктом списка: в зоне таких нет. Ноль держится
+#: пробой, а не молчанием грамматики (тот же приём, что `MAX_TABLE_RELATIONS` у `ADR-074`).
+MAX_BLOCK_LEAD_NAMED: Final = 0
+#: Пара «форма + полная ссылка», у которой ссылка стоит в более раннем пункте, чем форма.
+MAX_BLOCK_PAIR_EARLIER: Final = 0
+#: Самый широкий абзац домена: одиннадцать блоков (врез плюс десять пунктов, либо двенадцать
+#: пунктов без вреза). Двенадцатый блок красит — разметка абзаца вышла за пределы замера.
+MAX_BLOCK_BLOCKS: Final = 11
+
+FLOOR_FORMS_075: Final[tuple[tuple[str, int], ...]] = (
+    ("MIN_BLOCK_RECORDS", MIN_BLOCK_RECORDS),
+    ("MIN_BLOCK_CLAIM_FACTS", MIN_BLOCK_CLAIM_FACTS),
+    ("MIN_BLOCK_SAME", MIN_BLOCK_SAME),
+    ("MIN_BLOCK_CROSS", MIN_BLOCK_CROSS),
+    ("MIN_BLOCK_DOCS", MIN_BLOCK_DOCS),
+    ("MIN_BLOCK_CLASSES", MIN_BLOCK_CLASSES),
+    ("MIN_BLOCK_ENTITIES", MIN_BLOCK_ENTITIES),
+    ("MIN_BLOCK_FORMS", MIN_BLOCK_FORMS),
+    ("MIN_BLOCK_EARLIER", MIN_BLOCK_EARLIER),
+    ("MIN_BLOCK_LATER", MIN_BLOCK_LATER),
+    ("MIN_BLOCK_DISTANCES", MIN_BLOCK_DISTANCES),
+    ("MIN_BLOCK_NOISE_RECORDS", MIN_BLOCK_NOISE_RECORDS),
+    ("MIN_BLOCK_PAIRS", MIN_BLOCK_PAIRS),
+    ("MIN_BLOCK_PAIR_SAME", MIN_BLOCK_PAIR_SAME),
+    ("MIN_BLOCK_PAIR_CROSS", MIN_BLOCK_PAIR_CROSS),
+    ("MIN_BLOCK_PAIR_LATER", MIN_BLOCK_PAIR_LATER),
+    ("MIN_BLOCK_PARAGRAPHS", MIN_BLOCK_PARAGRAPHS),
+    ("MIN_BLOCK_MARKED_PARAGRAPHS", MIN_BLOCK_MARKED_PARAGRAPHS),
+    ("MIN_BLOCK_LEAD_ITEM_PARAGRAPHS", MIN_BLOCK_LEAD_ITEM_PARAGRAPHS),
+    ("MIN_BLOCK_PARAGRAPH_BLOCKS", MIN_BLOCK_PARAGRAPH_BLOCKS),
+    ("MIN_BLOCK_CAP_ITEMS", MIN_BLOCK_CAP_ITEMS),
+    ("MIN_BLOCK_NEAR_CAP_ITEMS", MIN_BLOCK_NEAR_CAP_ITEMS),
+    ("MIN_BLOCK_PROBE_FORMS", MIN_BLOCK_PROBE_FORMS),
+    ("MAX_BLOCK_ITEM_GAP", MAX_BLOCK_ITEM_GAP),
+    ("MAX_BLOCK_PAIR_ITEM_GAP", MAX_BLOCK_PAIR_ITEM_GAP),
+    ("MAX_BLOCK_LEAD_NAMED", MAX_BLOCK_LEAD_NAMED),
+    ("MAX_BLOCK_PAIR_EARLIER", MAX_BLOCK_PAIR_EARLIER),
+    ("MAX_BLOCK_BLOCKS", MAX_BLOCK_BLOCKS),
+)
+
+
+class ClaimBlock(NamedTuple):
+    """Одна запись закрытого реестра притязаний, названных не своим пунктом (`ADR-075` п. 3)."""
+
+    #: Класс формы — его пересчитывает дерево (`line_forms`).
+    cls: str
+    #: Документ зоны.
+    doc: str
+    #: Начертание формы — его тоже пересчитывает дерево.
+    raw: str
+    #: Который по счёту в документе формы этого класса — общий ключ реестров носителя.
+    ordinal: int
+    #: Сущность, названная другим пунктом того же абзаца.
+    entity: str
+    #: Датированное основание: обязано называть сущность, ровно одно слово стороны и ровно одно
+    #: слово дальности, и оба обязаны совпасть с пересчётом дерева.
+    basis: str
+
+
+class ClaimBlockFact(NamedTuple):
+    """Пересчёт блока для одной пары «форма + сущность» восьмого слоя."""
+
+    cls: str
+    doc: str
+    ordinal: int
+    raw: str
+    entity: str
+    #: Номер блока формы и номер блока, назвавшего сущность (нумерация с нуля).
+    form_block: int
+    named_block: int
+    #: Сколько всего блоков в абзаце.
+    blocks: int
+    #: Дальность в пунктах, вердикт, сторона и род называющего блока.
+    gap: int
+    verdict: str
+    side: str
+    kind: str
+
+
+class PairBlockFact(NamedTuple):
+    """Пересчёт блока для одной пары «форма + полная ссылка» одиннадцатого слоя."""
+
+    cls: str
+    doc: str
+    ordinal: int
+    link: str
+    own: bool
+    form_block: int
+    named_block: int
+    blocks: int
+    gap: int
+    verdict: str
+    side: str
+    kind: str
+
+
+class BlockProbe(NamedTuple):
+    """Подставной абзац с двумя отмеченными позициями и ожидаемым пересчётом блоков."""
+
+    name: str
+    paragraph: str
+    #: Чем отмечена вторая позиция: сущность притязания или полная ссылка пары.
+    named: str
+    expect_gap: int
+    expect_verdict: str
+    expect_side: str
+    expect_kind: str
+    expect_blocks: int
+    #: Какой именно потолок слоя переходит эта проба.
+    over_cap: str
+
+
+PROBE_BLOCK_ITEM_GAP: Final = "block_item_gap"
+PROBE_BLOCK_PAIR_ITEM_GAP: Final = "block_pair_item_gap"
+PROBE_BLOCK_LEAD_NAMED: Final = "block_lead_named"
+PROBE_BLOCK_PAIR_EARLIER: Final = "block_pair_earlier"
+PROBE_BLOCK_BLOCKS: Final = "block_blocks"
+
+
+#: Закрытый реестр притязаний, названных не тем пунктом абзаца, в котором стоит форма
+#: (`ADR-075` п. 3). Ключ — тот же, что у записей `LINE_CLAIMS`: класс, документ, который по
+#: счёту и сущность. Запись ставится только на притязание за границей пункта: притязание внутри
+#: своего пункта записи не требует, и лишняя запись на нём красит голову.
+CLAIM_BLOCKS: Final[tuple[ClaimBlock, ...]] = (
+    ClaimBlock(
+        cls="прозаическая",
+        doc="tls-edge.md",
+        raw="строки 22–24",
+        ordinal=2,
+        entity="log_credentials",
+        basis="замер 2026-12-07: протокол TLS периметра называет выписывание токенов в журнал "
+        "первым пунктом перечня, а форма стоит вторым пунктом про закрытый UDP: log_credentials "
+        "лежит в пункте раньше, блок раньше, дальность один пункт",
+    ),
+    ClaimBlock(
+        cls="прозаическая",
+        doc="tls-edge.md",
+        raw="строки 22–24",
+        ordinal=2,
+        entity="max_header_size",
+        basis="замер 2026-12-07: ограничитель размера заголовка описан третьим пунктом того же "
+        "перечня, а форма — вторым: max_header_size лежит в пункте позже, блок позже, дальность "
+        "один пункт",
+    ),
+    ClaimBlock(
+        cls="прозаическая",
+        doc="tls-edge.md",
+        raw="строки 22–24",
+        ordinal=2,
+        entity="rate_limit",
+        basis="замер 2026-12-07: ограничитель частоты запросов назван третьим пунктом перечня "
+        "про веб-сервер, форма — вторым пунктом про Caddy: rate_limit лежит в пункте позже, "
+        "блок позже, дальность один пункт",
+    ),
+    ClaimBlock(
+        cls="прозаическая",
+        doc="tls-edge.md",
+        raw="строки 22–24",
+        ordinal=2,
+        entity="read_header 10s",
+        basis="замер 2026-12-07: таймаут чтения заголовка описан тем же третьим пунктом, что и "
+        "размер заголовка, а форма — вторым: read_header 10s лежит в пункте позже, блок позже, "
+        "дальность один пункт",
+    ),
+    ClaimBlock(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="routes/login.py:235, 256",
+        ordinal=6,
+        entity="locked_until",
+        basis="замер 2026-12-07: протокол приёмки половинки авторизации — перечень из четырёх "
+        "пунктов; поле блокировки адреса названо пунктом про счётчик неудач, форма — пунктом про "
+        "окно перебора по адресу: locked_until в пункте раньше, блок раньше, дальность один пункт",
+    ),
+    ClaimBlock(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="routes/login.py:235, 256",
+        ordinal=6,
+        entity="audit_log",
+        basis="замер 2026-12-07: отсутствие событий фазы B в журнале названо следующим пунктом "
+        "того же перечня, а форма — предыдущим: audit_log в пункте позже, блок позже, дальность "
+        "один пункт",
+    ),
+    ClaimBlock(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="routes/sessions.py:326–329",
+        ordinal=3,
+        entity="revoked_at",
+        basis="замер 2026-12-07: форма стоит в перечне про чужой сеанс, а поле отзыва названо "
+        "первым пунктом того же абзаца — там, где выход подтверждается базой: revoked_at в пункте "
+        "раньше, блок раньше, дальность пять пунктов",
+    ),
+    ClaimBlock(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="security/sessions.py:355",
+        ordinal=1,
+        entity="expires_at",
+        basis="замер 2026-12-07: абзац протокола — перечень на десять пунктов; срок idle- конца "
+        "назван пунктом про idle-завершение, а форма — пунктом про немедленный отзыв другого "
+        "держателя: expires_at в пункте позже, блок позже, дальность пять пунктов",
+    ),
+    ClaimBlock(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="security/sessions.py:355",
+        ordinal=1,
+        entity="last_seen_at",
+        basis="замер 2026-12-07: время последней активности названо первым пунктом перечня про "
+        "живой список сеансов, форма — пунктом про отзыв: last_seen_at в пункте раньше, блок "
+        "раньше, дальность три пункта",
+    ),
+    ClaimBlock(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="security/sessions.py:355",
+        ordinal=1,
+        entity="token_hash",
+        basis="замер 2026-12-07: хэш билета назван тем же первым пунктом перечня, что и живые "
+        "строки сеансов, форма — пунктом про отзыв: token_hash в пункте раньше, блок раньше, "
+        "дальность три пункта",
+    ),
+    ClaimBlock(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="security/sessions.py:344",
+        ordinal=2,
+        entity="expires_at",
+        basis="замер 2026-12-07: форма во втором перечне протокола — пункте про различие «билета "
+        "нет» и «билет отозван», а срок назван пунктом про idle-завершение: expires_at в пункте "
+        "позже, блок позже, дальность четыре пункта",
+    ),
+    ClaimBlock(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="security/sessions.py:344",
+        ordinal=2,
+        entity="last_seen_at",
+        basis="замер 2026-12-07: время последней активности названо первым пунктом перечня про "
+        "живой список, а форма — пунктом про различие отказов: last_seen_at в пункте раньше, "
+        "блок раньше, дальность четыре пункта",
+    ),
+    ClaimBlock(
+        cls="частичный_путь",
+        doc="prod-accept-t106-auth-half.md",
+        raw="security/sessions.py:344",
+        ordinal=2,
+        entity="token_hash",
+        basis="замер 2026-12-07: хэш билета назван тем же первым пунктом перечня про живые "
+        "строки, форма — пунктом про различие отказов: token_hash в пункте раньше, блок раньше, "
+        "дальность четыре пункта",
+    ),
+    ClaimBlock(
+        cls="голое_имя",
+        doc="ADR-064-document-test-path-reality-gate.md",
+        raw="test_web_role_matrix.py:664",
+        ordinal=1,
+        entity="web_audit_outbox",
+        basis="замер 2026-12-07: оформление гейта путей перечисляет правки; таблица допусков "
+        "зовётся пунктом про журнал уведомлений, а форма — пунктом про остаток этого среза: "
+        "web_audit_outbox в пункте раньше, блок раньше, дальность шесть пунктов",
+    ),
+    ClaimBlock(
+        cls="продолжение",
+        doc="prod-deploy-t112-first-account.md",
+        raw=":222",
+        ordinal=2,
+        entity="ip_ban",
+        basis="замер 2026-12-07: форма продолжения стоит в перечне про окна перебора по токенам, "
+        "а счётчик по адресу назван следующим пунктом того же абзаца: ip_ban в пункте позже, "
+        "блок позже, дальность один пункт",
+    ),
+)
+
+
+#: Пять проб — по одной на каждый потолок слоя. Ни одна проба не читает репозиторий: у неё тот же
+#: `block_between`, что у зоны, поэтому «в зоне таких случаев нет» нельзя получить молчанием
+#: грамматики.
+BLOCK_PROBES: Final[tuple[BlockProbe, ...]] = (
+    BlockProbe(
+        name="восемь пунктов, сущность в первом",
+        paragraph="- первый пункт: @@сущность@@\n- второй пункт\n- третий пункт\n"
+        "- четвёртый пункт\n- пятый пункт\n- шестой пункт\n- седьмой пункт\n"
+        "- восьмой пункт: @@форма@@",
+        named=NAMED_MARKER,
+        expect_gap=7,
+        expect_verdict=BLOCK_ACROSS,
+        expect_side=BLOCK_BEFORE,
+        expect_kind=BLOCK_ITEM,
+        expect_blocks=8,
+        over_cap=PROBE_BLOCK_ITEM_GAP,
+    ),
+    BlockProbe(
+        name="пара через три пункта",
+        paragraph="- @@форма@@ первый пункт\n- второй пункт\n- третий пункт\n"
+        "- @@ссылка@@ четвёртый пункт",
+        named=LINK_MARKER,
+        expect_gap=3,
+        expect_verdict=BLOCK_ACROSS,
+        expect_side=BLOCK_AFTER,
+        expect_kind=BLOCK_ITEM,
+        expect_blocks=4,
+        over_cap=PROBE_BLOCK_PAIR_ITEM_GAP,
+    ),
+    BlockProbe(
+        name="сущность названа врезом",
+        paragraph="Врез абзаца называет @@сущность@@ до перечня\n- @@форма@@ первый пункт\n"
+        "- второй пункт",
+        named=NAMED_MARKER,
+        expect_gap=1,
+        expect_verdict=BLOCK_ACROSS,
+        expect_side=BLOCK_BEFORE,
+        expect_kind=BLOCK_LEAD,
+        expect_blocks=3,
+        over_cap=PROBE_BLOCK_LEAD_NAMED,
+    ),
+    BlockProbe(
+        name="ссылка в более раннем пункте",
+        paragraph="- @@ссылка@@ первый пункт\n- второй пункт\n- @@форма@@ третий пункт",
+        named=LINK_MARKER,
+        expect_gap=2,
+        expect_verdict=BLOCK_ACROSS,
+        expect_side=BLOCK_BEFORE,
+        expect_kind=BLOCK_ITEM,
+        expect_blocks=3,
+        over_cap=PROBE_BLOCK_PAIR_EARLIER,
+    ),
+    BlockProbe(
+        name="двенадцать пунктов списка",
+        paragraph="\n".join(
+            (
+                "- @@сущность@@ первый пункт",
+                *(f"- пункт номер {index}" for index in range(2, 12)),
+                "- @@форма@@ двенадцатый пункт",
+            )
+        ),
+        named=NAMED_MARKER,
+        expect_gap=11,
+        expect_verdict=BLOCK_ACROSS,
+        expect_side=BLOCK_BEFORE,
+        expect_kind=BLOCK_ITEM,
+        expect_blocks=12,
+        over_cap=PROBE_BLOCK_BLOCKS,
+    ),
+)
+
+
+def paragraph_blocks(paragraph: str) -> tuple[tuple[int, int, str], ...]:
+    """Границы блоков абзаца: врез до первого маркера, затем пункт от маркера до маркера.
+
+    Разбор идёт по строкам того же абзаца, который отдал `line_paragraphs`: второго деления на
+    абзацы срез не заводил (`ADR-075` п. 2.1). Абзац без маркеров — один блок, и он врез.
+    """
+    starts: list[int] = []
+    position = 0
+    for row in paragraph.split("\n"):
+        if LIST_ITEM_RE.match(row):
+            starts.append(position)
+        position += len(row) + 1
+    marked = set(starts)
+    edges = [0, *starts, len(paragraph)]
+    blocks: list[tuple[int, int, str]] = []
+    for index in range(len(edges) - 1):
+        start, end = edges[index], edges[index + 1]
+        if start == end:
+            continue
+        blocks.append((start, end, BLOCK_ITEM if start in marked else BLOCK_LEAD))
+    return tuple(blocks)
+
+
+def block_of(paragraph: str, offset: int) -> int:
+    """Номер блока, в котором стоит позиция абзаца."""
+    for index, (start, end, _) in enumerate(paragraph_blocks(paragraph)):
+        if start <= offset < end:
+            return index
+    raise ValueError("позиция не попадает ни в один блок абзаца")
+
+
+def block_by_markers(paragraph: str, offset: int) -> int:
+    """Вторая независимая оценка номера блока: сколько строк-маркеров стоит до строки позиции.
+
+    Если абзац начинается маркером, первого блока-вреза нет, и счётчик обязан дать тот же номер,
+    что и границы: два счёта расходятся ровно на пропущенный врез и на строку самого маркера.
+    """
+    row_start = paragraph.rfind("\n", 0, offset) + 1
+    counted = 0
+    position = 0
+    for row in paragraph.split("\n"):
+        if position <= row_start and LIST_ITEM_RE.match(row):
+            counted += 1
+        position += len(row) + 1
+    if counted == 0:
+        return 0
+    blocks = paragraph_blocks(paragraph)
+    has_lead = bool(blocks) and blocks[0][2] == BLOCK_LEAD
+    return counted - 1 + (1 if has_lead else 0)
+
+
+def entity_offsets(paragraph: str, entity: str) -> tuple[int, ...]:
+    """Позиции сущности в абзаце: только как целый токен в обратных кавычках.
+
+    Грамматика та же `BACKTICK_RE`, что у закрытого определения сущности (`ADR-066` п. 2): второй
+    разметки токенов срез не заводил, иначе перечни «что названо абзацем» разошлись бы молча.
+    """
+    return tuple(
+        match.start(1) for match in BACKTICK_RE.finditer(paragraph) if match.group(1) == entity
+    )
+
+
+def block_between(
+    paragraph: str, form_offset: int, named_offset: int
+) -> tuple[int, int, int, int, str, str, str]:
+    """Одна точка пересчёта пары блоков: оба номера, дальность, вердикт, сторона и род блока.
+
+    Её же вызывают пробы: у пробы и у зоны один пересчёт, иначе достижимость нулевых потолков
+    проверялась бы по другому правилу.
+    """
+    blocks = paragraph_blocks(paragraph)
+    form_block = block_of(paragraph, form_offset)
+    named_block = block_of(paragraph, named_offset)
+    gap = abs(named_block - form_block)
+    kind = blocks[named_block][2]
+    if named_block < form_block:
+        side = BLOCK_BEFORE
+    elif named_block > form_block:
+        side = BLOCK_AFTER
+    else:
+        side = BLOCK_IN
+    return (
+        form_block,
+        named_block,
+        len(blocks),
+        gap,
+        BLOCK_ONE if gap == 0 else BLOCK_ACROSS,
+        side,
+        kind,
+    )
+
+
+def block_distance_words(basis: str) -> tuple[int, ...]:
+    """Какие слова дальности стоят в основании: число совпадений и сами числа."""
+    found: list[int] = []
+    for index, word in enumerate(BLOCK_DISTANCE_WORDS, start=1):
+        if re.search(r"\b" + word + r"\b", basis):
+            found.append(index)
+    return tuple(found)
+
+
+def claim_block_facts() -> dict[tuple[str, str, int, str], ClaimBlockFact]:
+    """Блок для каждой пары «форма + сущность» восьмого слоя, кроме шумовых токенов.
+
+    Домен — записи `LINE_CLAIMS` (`ADR-071`): ни новой грамматики формы, ни новой грамматики
+    сущности, ни второго обхода каталога. Шумовые токены закрытого перечня `LINE_CLAIM_NOISE_TOKENS`
+    из домена исключены: у них нет притязания, которому можно отвечать пунктом, и их число
+    держится нижней границей, а не молчанием.
+    """
+    forms = line_forms()
+    paragraphs = line_paragraphs()
+    offsets = line_offsets()
+    facts: dict[tuple[str, str, int, str], ClaimBlockFact] = {}
+    for record in LINE_CLAIMS:
+        key = (record.cls, record.doc, record.ordinal)
+        if record.entity in LINE_CLAIM_NOISE_TOKENS or key not in forms:
+            continue
+        paragraph = paragraphs[key]
+        positions = entity_offsets(paragraph, record.entity)
+        if not positions:
+            continue
+        form_offset = offsets[key]
+        form_block_index = block_of(paragraph, form_offset)
+        nearest = min(
+            positions, key=lambda position: abs(block_of(paragraph, position) - form_block_index)
+        )
+        form_block, named_block, blocks, gap, verdict, side, kind = block_between(
+            paragraph, form_offset, nearest
+        )
+        facts[(record.cls, record.doc, record.ordinal, record.entity)] = ClaimBlockFact(
+            cls=record.cls,
+            doc=record.doc,
+            ordinal=record.ordinal,
+            raw=record.raw,
+            entity=record.entity,
+            form_block=form_block,
+            named_block=named_block,
+            blocks=blocks,
+            gap=gap,
+            verdict=verdict,
+            side=side,
+            kind=kind,
+        )
+    return facts
+
+
+def pair_block_facts() -> dict[tuple[str, str, int, str], PairBlockFact]:
+    """Блок для каждой пары «форма + полная ссылка» одиннадцатого слоя.
+
+    Домен одиннадцатого слоя (`line_relations`) пересчитывается той же мерой: у слоя нет ни своей
+    грамматики ссылки, ни своего чтения абзацев. На замере направление у двух доменов
+    противоположное: притязания смотрят в более ранние пункты, пары — в более поздние.
+    """
+    paragraphs = line_paragraphs()
+    offsets = line_offsets()
+    facts: dict[tuple[str, str, int, str], PairBlockFact] = {}
+    for key, fact in line_relations().items():
+        paragraph = paragraphs[key[:3]]
+        position = next(place for path, place in paragraph_links(paragraph) if path == fact.link)
+        form_block, named_block, blocks, gap, verdict, side, kind = block_between(
+            paragraph, offsets[key[:3]], position
+        )
+        facts[key] = PairBlockFact(
+            cls=fact.cls,
+            doc=fact.doc,
+            ordinal=fact.ordinal,
+            link=fact.link,
+            own=fact.own,
+            form_block=form_block,
+            named_block=named_block,
+            blocks=blocks,
+            gap=gap,
+            verdict=verdict,
+            side=side,
+            kind=kind,
+        )
+    return facts
+
+
+def block_reach(paragraph: str, cap: int) -> int:
+    """Сколько пунктов списка накрывает потолок в `cap` знаков при самом коротком пункте.
+
+    Мера не читает путей и не сравнивает адреса: она считает длину блоков. Отказ — предпосылка, а
+    не находка: без пунктов списка мера не определяется (тот же приём, что `table_row_reach`).
+    """
+    blocks = [block for block in paragraph_blocks(paragraph) if block[2] == BLOCK_ITEM]
+    if not blocks:
+        raise ValueError("мера блоков определяется только пунктами списка")
+    shortest = min(end - start for start, end, _ in blocks)
+    return cap // shortest
+
+
+def domain_block_reach(cap: int) -> int:
+    """Худший случай по домену: наибольшее число пунктов под одним знаковым потолком."""
+    return max(
+        (
+            block_reach(paragraph, cap)
+            for paragraph in set(line_paragraphs().values())
+            if any(kind == BLOCK_ITEM for _, _, kind in paragraph_blocks(paragraph))
+        ),
+        default=0,
+    )
+
+
+def block_counts(
+    claims: dict[tuple[str, str, int, str], ClaimBlockFact],
+    pairs: dict[tuple[str, str, int, str], PairBlockFact],
+) -> dict[str, int]:
+    """Числа, которые держат границы двенадцатого слоя: их пересчитывает дерево."""
+    cross = [fact for fact in claims.values() if fact.verdict == BLOCK_ACROSS]
+    same = [fact for fact in claims.values() if fact.verdict == BLOCK_ONE]
+    pair_cross = [fact for fact in pairs.values() if fact.verdict == BLOCK_ACROSS]
+    paragraphs = set(line_paragraphs().values())
+    marked = [
+        paragraph
+        for paragraph in paragraphs
+        if any(kind == BLOCK_ITEM for _, _, kind in paragraph_blocks(paragraph))
+    ]
+    both = [paragraph for paragraph in marked if paragraph_blocks(paragraph)[0][2] == BLOCK_LEAD]
+    noise = sum(1 for record in LINE_CLAIMS if record.entity in LINE_CLAIM_NOISE_TOKENS)
+    return {
+        "facts": len(claims),
+        "records": len(CLAIM_BLOCKS),
+        "same": len(same),
+        "cross": len(cross),
+        "docs": len({fact.doc for fact in cross}),
+        "classes": len({fact.cls for fact in cross}),
+        "entities": len({fact.entity for fact in cross}),
+        "forms": len({(fact.cls, fact.doc, fact.ordinal) for fact in cross}),
+        "earlier": sum(1 for fact in cross if fact.side == BLOCK_BEFORE),
+        "later": sum(1 for fact in cross if fact.side == BLOCK_AFTER),
+        "lead_named": sum(1 for fact in cross if fact.kind == BLOCK_LEAD),
+        "distances": len({fact.gap for fact in cross}),
+        "max_gap": max((fact.gap for fact in cross), default=0),
+        "noise": noise,
+        "pairs": len(pairs),
+        "pair_same": sum(1 for fact in pairs.values() if fact.verdict == BLOCK_ONE),
+        "pair_cross": len(pair_cross),
+        "pair_earlier": sum(1 for fact in pair_cross if fact.side == BLOCK_BEFORE),
+        "pair_later": sum(1 for fact in pair_cross if fact.side == BLOCK_AFTER),
+        "pair_lead_named": sum(1 for fact in pair_cross if fact.kind == BLOCK_LEAD),
+        "pair_max_gap": max((fact.gap for fact in pair_cross), default=0),
+        "paragraphs": len(paragraphs),
+        "marked": len(marked),
+        "lead_item": len(both),
+        "max_blocks": max(len(paragraph_blocks(paragraph)) for paragraph in paragraphs),
+    }
+
+
+def test_притязание_за_границей_пункта_названо_закрытым_реестром_и_наоборот() -> None:
+    """Каждое притязание, названное чужим пунктом, обязано быть записью, и наоборот.
+
+    Восьмой слой записывал притязание и сверял сущность с файлом-мишенью, но не спрашивал, **кем**
+    абзаца названа сущность: пунктом, где стоит сама форма, или другим пунктом того же абзаца.
+    Замер головы: из 37 притязаний домена 15 названы чужим пунктом — от одного пункта до шести.
+    Запись ставится только на такой случай; притязание внутри своего пункта записи не требует.
+    """
+    facts = claim_block_facts()
+    problems: list[str] = []
+    keys: set[tuple[str, str, int, str]] = set()
+
+    for record in CLAIM_BLOCKS:
+        key = (record.cls, record.doc, record.ordinal, record.entity)
+        if key in keys:
+            problems.append(
+                f"запись {record.cls} {record.doc} #{record.ordinal} {record.entity} повторяется: "
+                "две записи на одно притязание позволяют спрятать второй пункт перечня"
+            )
+            continue
+        keys.add(key)
+        fact = facts.get(key)
+        if fact is None:
+            problems.append(
+                f"запись {record.cls} {record.doc} #{record.ordinal} ({record.raw!r}, "
+                f"{record.entity}) стоит на притязании, которого двенадцатый слой не видит: "
+                "шумовой токен, форма перестала разрешаться или сущность больше не стоит в абзаце"
+            )
+            continue
+        if record.raw != fact.raw or record.cls != fact.cls:
+            problems.append(
+                f"{record.doc} #{record.ordinal}: запись называет начертание {record.raw!r}, а "
+                f"разбор даёт {fact.raw!r}: класс и начертание пересчитывает дерево"
+            )
+        if fact.verdict != BLOCK_ACROSS:
+            problems.append(
+                f"{key}: запись стоит на притязании внутри своего пункта: реестр называет только "
+                "случаи за границей пункта"
+            )
+
+    cross_keys = {key for key, fact in facts.items() if fact.verdict == BLOCK_ACROSS}
+    missing = sorted(cross_keys - keys)
+    if missing:
+        problems.append(
+            f"дерево находит {len(missing)} притязаний за границей пункта без записи: "
+            + "; ".join(
+                f"{cls} {doc} #{ordinal} {entity}" for cls, doc, ordinal, entity in missing[:5]
+            )
+        )
+    if len(facts) < MIN_BLOCK_CLAIM_FACTS:
+        problems.append(
+            f"притязаний домена блоков {len(facts)}, ожидалось не меньше {MIN_BLOCK_CLAIM_FACTS}: "
+            "домен восьмого слоя сузился бы молча"
+        )
+    if len(CLAIM_BLOCKS) < MIN_BLOCK_RECORDS:
+        problems.append(
+            f"записей в реестре {len(CLAIM_BLOCKS)}, ожидалось не меньше {MIN_BLOCK_RECORDS}"
+        )
+    for token in LINE_CLAIM_NOISE_TOKENS:
+        hits = [record for record in LINE_CLAIMS if record.entity == token]
+        if hits and any(
+            (record.cls, record.doc, record.ordinal, record.entity) in keys for record in hits
+        ):
+            problems.append(
+                f"запись стоит на шумовом токене {token!r}: шум закрытого определения сущности "
+                "не имеет притязания, которому отвечал бы пункт"
+            )
+
+    assert not problems, "реестр притязаний за границей пункта разошёлся с деревом: " + "; ".join(
+        problems
+    )
+
+    counts = block_counts(facts, pair_block_facts())
+    assert counts["cross"] >= MIN_BLOCK_CROSS, (
+        f"притязаний за границей пункта {counts['cross']}, ожидалось не меньше {MIN_BLOCK_CROSS}: "
+        "слой потерял бы предмет измерения"
+    )
+    assert counts["same"] >= MIN_BLOCK_SAME, (
+        f"притязаний внутри своего пункта {counts['same']}, ожидалось не меньше {MIN_BLOCK_SAME}: "
+        "граница «абзац» не должна превращаться в границу «пункт» молча"
+    )
+    assert counts["noise"] >= MIN_BLOCK_NOISE_RECORDS, (
+        f"записей на шумовых токенах {counts['noise']}, ожидалось не меньше "
+        f"{MIN_BLOCK_NOISE_RECORDS}: исключение шума повисло бы без примера"
+    )
+
+
+def test_блок_и_дальность_пересчитывает_дерево_а_основание_называет_словом_сторону() -> None:
+    """Автор записи называет сущность, дату и два слова; номер блока считает дерево.
+
+    Дальность обязана быть названа словесно и совпасть с пересчётом (тот же приём, что у слов
+    длины числа в `ADR-073`). Номер блока сверяется **двумя** независимыми счётами: границами
+    блоков и числом маркеров до позиции. Отдельно проверяется, что блок формы не может стоять
+    позже строки, чем сам абзац: блоков не больше строк абзаца.
+    """
+    facts = claim_block_facts()
+    paragraphs = line_paragraphs()
+    offsets = line_offsets()
+    problems: list[str] = []
+
+    for key, fact in facts.items():
+        paragraph = paragraphs[key[:3]]
+        form_offset = offsets[key[:3]]
+        if fact.form_block != block_by_markers(paragraph, form_offset):
+            problems.append(
+                f"{key}: блок формы по границам {fact.form_block}, а по числу маркеров до позиции "
+                f"{block_by_markers(paragraph, form_offset)}: два счёта разъехались"
+            )
+        rows = paragraph.count("\n") + 1
+        if fact.blocks < 1 or fact.form_block >= fact.blocks:
+            problems.append(f"{key}: номер блока {fact.form_block} вне числа блоков {fact.blocks}")
+        if fact.blocks > rows:
+            problems.append(
+                f"{key}: блоков {fact.blocks} больше, чем строк абзаца {rows}: "
+                "блоки не могут быть короче строки"
+            )
+        if fact.verdict not in BLOCK_VERDICTS or fact.side not in BLOCK_SIDES:
+            problems.append(f"{key}: пересчёт выдал слово вне закрытого перечня")
+        if fact.kind not in BLOCK_KINDS:
+            problems.append(f"{key}: род называющего блока вне закрытого перечня")
+        if (fact.side == BLOCK_BEFORE) != (fact.named_block < fact.form_block):
+            problems.append(f"{key}: сторона разошлась с номерами блоков")
+        if fact.gap > MAX_BLOCK_ITEM_GAP:
+            problems.append(
+                f"{key}: притязание дотянулось на {fact.gap} пунктов при потолке "
+                f"{MAX_BLOCK_ITEM_GAP}: перечень стал шире, чем описывает реестр"
+            )
+
+    for record in CLAIM_BLOCKS:
+        key = (record.cls, record.doc, record.ordinal, record.entity)
+        matched = facts.get(key)
+        if matched is None:
+            continue
+        if not record.basis or not BASIS_DATE_RE.search(record.basis):
+            problems.append(f"{key}: основание записи не датировано")
+        if record.entity not in record.basis:
+            problems.append(
+                f"{key}: основание не называет сущность {record.entity}: без имени записи "
+                "не отвечает, о каком притязании речь"
+            )
+        sides = [word for word in BLOCK_SIDES if word in record.basis]
+        if len(sides) != 1:
+            problems.append(
+                f"{key}: в основании слов стороны {sides}, а нужно ровно одно из "
+                f"{list(BLOCK_SIDES)}"
+            )
+        elif sides[0] != matched.side:
+            problems.append(
+                f"{key}: основание называет {sides[0]!r}, а дерево пересчитало {matched.side!r} "
+                f"(дальность {matched.gap} пунктов)"
+            )
+        distances = block_distance_words(record.basis)
+        if len(distances) != 1:
+            problems.append(
+                f"{key}: в основании слов дальности {list(distances)}, а нужно ровно одно из "
+                f"{list(BLOCK_DISTANCE_WORDS)}: дальность без слова не проверяема"
+            )
+        elif distances[0] != matched.gap:
+            problems.append(
+                f"{key}: основание называет дальность {distances[0]}, а дерево пересчитало "
+                f"{matched.gap}"
+            )
+
+    assert not problems, "пересчёт блоков абзаца не совпадает с записями: " + "; ".join(problems)
+
+    assert len(BLOCK_DISTANCE_WORDS) == MAX_BLOCK_ITEM_GAP, (
+        f"слов дальности {len(BLOCK_DISTANCE_WORDS)}, а потолок {MAX_BLOCK_ITEM_GAP}: перечень "
+        "слов и потолок дальности обязаны расти одним числом"
+    )
+
+
+def test_числа_блоков_пар_и_проб_не_оседают_а_нулевые_потолки_достижимы() -> None:
+    """Границы слоя держат числа, а два нулевых потолка и три перехода reachable пробой.
+
+    Проба обязана переходить ровно свой потолок: подъём потолка без пересъёмки пробы красит
+    саму пробу. Направление у двух доменов противоположное, и ни одно из направлений не стало
+    нулевым «по молчанию».
+    """
+    claims = claim_block_facts()
+    pairs = pair_block_facts()
+    counts = block_counts(claims, pairs)
+
+    floors = {
+        "facts": MIN_BLOCK_CLAIM_FACTS,
+        "records": MIN_BLOCK_RECORDS,
+        "same": MIN_BLOCK_SAME,
+        "cross": MIN_BLOCK_CROSS,
+        "docs": MIN_BLOCK_DOCS,
+        "classes": MIN_BLOCK_CLASSES,
+        "entities": MIN_BLOCK_ENTITIES,
+        "forms": MIN_BLOCK_FORMS,
+        "earlier": MIN_BLOCK_EARLIER,
+        "later": MIN_BLOCK_LATER,
+        "distances": MIN_BLOCK_DISTANCES,
+        "noise": MIN_BLOCK_NOISE_RECORDS,
+        "pairs": MIN_BLOCK_PAIRS,
+        "pair_same": MIN_BLOCK_PAIR_SAME,
+        "pair_cross": MIN_BLOCK_PAIR_CROSS,
+        "pair_later": MIN_BLOCK_PAIR_LATER,
+        "paragraphs": MIN_BLOCK_PARAGRAPHS,
+        "marked": MIN_BLOCK_MARKED_PARAGRAPHS,
+        "lead_item": MIN_BLOCK_LEAD_ITEM_PARAGRAPHS,
+        "max_blocks": MIN_BLOCK_PARAGRAPH_BLOCKS,
+    }
+    low = [
+        f"{name}: {counts[name]} < {floor}"
+        for name, floor in floors.items()
+        if counts[name] < floor
+    ]
+    assert not low, "домен двенадцатого слоя осел ниже границы: " + "; ".join(low)
+
+    ceilings = {
+        "max_gap": MAX_BLOCK_ITEM_GAP,
+        "pair_max_gap": MAX_BLOCK_PAIR_ITEM_GAP,
+        "lead_named": MAX_BLOCK_LEAD_NAMED,
+        "pair_earlier": MAX_BLOCK_PAIR_EARLIER,
+        "pair_lead_named": MAX_BLOCK_LEAD_NAMED,
+        "max_blocks": MAX_BLOCK_BLOCKS,
+    }
+    over = [
+        f"{name}: {counts[name]} > {cap}" for name, cap in ceilings.items() if counts[name] > cap
+    ]
+    assert not over, "двенадцатый слой перешёл потолок: " + "; ".join(over)
+
+    relations = line_relations()
+    assert set(pairs) == set(relations), (
+        f"домен блоков пар покрывает {len(pairs)} пар, а одиннадцатый слой нашёл "
+        f"{len(relations)}: один и тот же абзац два слоя посчитали разными парами"
+    )
+    assert counts["pairs"] >= MIN_RELATION_PAIRS, (
+        f"пар блоков {counts['pairs']}, а одиннадцатый слой держит границу {MIN_RELATION_PAIRS}: "
+        "двенадцатый слой не имеет права жить по более узкому домену пар"
+    )
+
+    assert len(BLOCK_PROBES) >= MIN_BLOCK_PROBE_FORMS, (
+        f"проб слоя {len(BLOCK_PROBES)}, ожидалось не меньше {MIN_BLOCK_PROBE_FORMS}: "
+        "нулевой потолок без достижимости неотличим от молчания"
+    )
+    crossed: list[str] = []
+    for probe in BLOCK_PROBES:
+        form_offset = probe.paragraph.index(FORM_MARKER)
+        named_offset = probe.paragraph.index(probe.named)
+        result = block_between(probe.paragraph, form_offset, named_offset)
+        _, named_block, blocks, gap, verdict, side, kind = result
+        assert (
+            gap == probe.expect_gap
+        ), f"проба {probe.name}: дальность {gap}, ожидалось {probe.expect_gap}"
+        assert (
+            verdict == probe.expect_verdict
+        ), f"проба {probe.name}: вердикт {verdict!r}, ожидалось {probe.expect_verdict!r}"
+        assert side == probe.expect_side, f"проба {probe.name}: сторона {side!r}"
+        assert kind == probe.expect_kind, f"проба {probe.name}: род блока {kind!r}"
+        assert blocks == probe.expect_blocks, f"проба {probe.name}: блоков {blocks}"
+        assert (
+            block_by_markers(probe.paragraph, named_offset) == named_block
+        ), f"проба {probe.name}: два счёта блока разошлись"
+
+        if probe.over_cap == PROBE_BLOCK_ITEM_GAP:
+            assert (
+                gap > MAX_BLOCK_ITEM_GAP
+            ), f"проба не переходит потолок дальности притязания {MAX_BLOCK_ITEM_GAP}"
+        elif probe.over_cap == PROBE_BLOCK_PAIR_ITEM_GAP:
+            assert (
+                gap > MAX_BLOCK_PAIR_ITEM_GAP
+            ), f"проба не переходит потолок дальности пары {MAX_BLOCK_PAIR_ITEM_GAP}"
+        elif probe.over_cap == PROBE_BLOCK_LEAD_NAMED:
+            assert kind == BLOCK_LEAD, "проба называет сущность не врезом"
+            assert (
+                counts["lead_named"] <= MAX_BLOCK_LEAD_NAMED
+            ), "проба показывает врез в зоне — потолок нулю быть не может"
+        elif probe.over_cap == PROBE_BLOCK_PAIR_EARLIER:
+            assert side == BLOCK_BEFORE, "пробы пары в более раннем пункте не показали"
+            assert (
+                counts["pair_earlier"] <= MAX_BLOCK_PAIR_EARLIER
+            ), "проба показывает более ранний пункт у пары в зоне"
+        elif probe.over_cap == PROBE_BLOCK_BLOCKS:
+            assert (
+                blocks > MAX_BLOCK_BLOCKS
+            ), f"проба не переходит потолок ширины абзаца {MAX_BLOCK_BLOCKS}"
+        else:
+            raise AssertionError(f"проба {probe.name} называет потолок вне закрытого перечня")
+        crossed.append(probe.over_cap)
+    assert len(set(crossed)) == len(crossed) == len(BLOCK_PROBES), (
+        "каждый потолок слоя обязан быть перейдён своей пробой, а названо: " + ", ".join(crossed)
+    )
+
+    old_words = (
+        set(CLAIM_VERDICTS)
+        | set(PROSE_VERDICTS)
+        | set(BARE_VERDICTS)
+        | set(PARTIAL_VERDICTS)
+        | set(CONT_VERDICTS)
+        | set(COINCIDENCE_VERDICTS)
+        | set(COINCIDENCE_DIRECTIONS)
+        | set(LONG_VERDICTS)
+        | set(RELATION_LINE_VERDICTS)
+        | set(RELATION_SIDES)
+        | set(RELATION_LINK_KINDS)
+        | set(LONG_DIGIT_WORDS)
+    )
+    mine = set(BLOCK_KINDS) | set(BLOCK_VERDICTS) | set(BLOCK_SIDES) | set(BLOCK_DISTANCE_WORDS)
+    clash = mine & old_words
+    assert not clash, (
+        f"слова двенадцатого слоя пересекаются со словами прежних слоёв: {sorted(clash)} — "
+        "одно свойство дерева не должно называться одним словом в двух значениях"
+    )
+
+    classes = {fact.cls for fact in claims.values()}
+    assert classes == set(LINE_CLASSES), (
+        f"домен блоков описывает классы {sorted(classes)}, ожидался закрытый перечень "
+        f"{sorted(LINE_CLASSES)}"
+    )
+    assert (
+        len({fact.doc for fact in claims.values()}) >= MIN_LINE_CLAIM_DOCS
+    ), "документов домена блоков меньше, чем у восьмого слоя: слой жил бы по более узкому домену"
+    assert len(CLAIM_WINDOWS) == 2, (
+        "перечень окон притязаний изменился: это значение заказчика (ask "
+        "`248c0fab-1e7a-41b0-a8bc-9d44ff641153`)"
+    )
+
+
+def test_знаковый_потолок_не_накрывает_и_двух_пунктов_а_мера_отказывается_без_пунктов() -> None:
+    """Смысл слоя: 120 и 250 знаков не дают защиты атрибуции внутри перечня.
+
+    Девятый и четвёртый слои держат знаковые потолки 250 и 120 знаков. Мера без чтения путей
+    показывает, что в худшем абзаце домена эти потолки накрывают одну и три строки перечня,
+    тогда как притязание дотягивается до шести пунктов. То есть знаковый потолок не является
+    границей «кто отвечает за сущность» там, где абзац набран перечнем.
+    """
+    spans = domain_block_reach(MAX_INHERIT_GAP_CHARS)
+    near = domain_block_reach(MAX_COINCIDENCE_NEAR_CHARS)
+    assert spans >= MIN_BLOCK_CAP_ITEMS, (
+        f"потолок {MAX_INHERIT_GAP_CHARS} знаков накрывает в худшем случае {spans} пунктов "
+        f"списка, ожидалось не меньше {MIN_BLOCK_CAP_ITEMS}: мера повисла бы без объекта"
+    )
+    assert near >= MIN_BLOCK_NEAR_CAP_ITEMS, (
+        f"потолок {MAX_COINCIDENCE_NEAR_CHARS} знаков накрывает в худшем случае {near} пунктов, "
+        f"ожидалось не меньше {MIN_BLOCK_NEAR_CAP_ITEMS}"
+    )
+    assert (
+        near > spans
+    ), "два потолка знаков дают один и тот же охват в пунктах: один из двух замеров бессмыслен"
+    claims = claim_block_facts()
+    gaps = [fact.gap for fact in claims.values() if fact.verdict == BLOCK_ACROSS]
+    assert max(gaps) > near, (
+        f"дальность притязания в пунктах ({max(gaps)}) не превысила охват потолка знаков ({near}): "
+        "утверждение слоя о несовпадении мер стало бы пустым"
+    )
+
+    paragraphs = set(line_paragraphs().values())
+    marked = [
+        paragraph
+        for paragraph in paragraphs
+        if any(kind == BLOCK_ITEM for _, _, kind in paragraph_blocks(paragraph))
+    ]
+    assert len(marked) >= MIN_BLOCK_MARKED_PARAGRAPHS, (
+        f"абзацев домена с пунктами списка {len(marked)}, ожидалось не меньше "
+        f"{MIN_BLOCK_MARKED_PARAGRAPHS}: домен слоя не перестал бы быть перечнем"
+    )
+    both = [p for p in marked if paragraph_blocks(p)[0][2] == BLOCK_LEAD]
+    assert len(both) >= MIN_BLOCK_LEAD_ITEM_PARAGRAPHS, (
+        f"абзацев, где есть и врез, и пункты, {len(both)}, ожидалось не меньше "
+        f"{MIN_BLOCK_LEAD_ITEM_PARAGRAPHS}: слово `врез` нечем было бы проверить вне проб"
+    )
+    widest = max(len(paragraph_blocks(p)) for p in paragraphs)
+    assert (
+        widest >= MIN_BLOCK_PARAGRAPH_BLOCKS
+    ), f"самый широкий абзац домена держит {widest} блоков при полу {MIN_BLOCK_PARAGRAPH_BLOCKS}"
+    assert widest <= MAX_BLOCK_BLOCKS, (
+        f"самый широкий абзац домена держит {widest} блоков при потолке {MAX_BLOCK_BLOCKS}: "
+        "перечень вырос, и реестр обязан быть переснят по замеру"
+    )
+
+    try:
+        block_reach("абзац без перечня, одной строкой", MAX_INHERIT_GAP_CHARS)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(
+            "мера блоков определилась на абзаце без пунктов: отказ обязан быть, иначе пустой "
+            "замер выглядел бы как «перечней в зоне нет»"
+        )
+
+    probe = next(p for p in BLOCK_PROBES if p.over_cap == PROBE_BLOCK_BLOCKS)
+    assert (
+        block_reach(probe.paragraph, MAX_COINCIDENCE_NEAR_CHARS) >= 1
+    ), "подставный перечень не измерился: проба потолка ширины не держит"
+
+
+def test_двенадцатый_слой_не_заводит_второго_разбора_ни_второй_грамматики_токенов() -> None:
+    """Слой отделён от чужих зон: абзацы, ссылки и токены приходят из прежних разборов.
+
+    * блоки считаются по строкам абзаца, который отдал `line_paragraphs`: второго деления нет;
+    * позиции сущности даёт `entity_offsets`, а она читает `BACKTICK_RE` восьмого слоя;
+    * ссылки пар читаёт `paragraph_links` одиннадцатого слоя;
+    * аналитическим функциям запрещены чтение файлов и обход каталога (`FORBIDDEN_SCANS`);
+    * новая грамматика одна — маркер пункта списка, и её шаблон зафиксирован.
+    """
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    banned_calls = {"read_text", "walk", "scandir", "list" + "dir", "it" + "erdir", "glo" + "b"}
+    analytic = {
+        "paragraph_blocks",
+        "block_of",
+        "block_by_markers",
+        "entity_offsets",
+        "block_between",
+        "block_distance_words",
+        "claim_block_facts",
+        "pair_block_facts",
+        "block_reach",
+        "domain_block_reach",
+        "block_counts",
+    }
+    by_name: dict[str, ast.FunctionDef] = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in analytic
+    }
+    assert (
+        set(by_name) == analytic
+    ), f"в носителе не найдены функции двенадцатого слоя: {sorted(analytic - set(by_name))}"
+    for name, definition in by_name.items():
+        banned = {
+            inner.func.attr
+            for inner in ast.walk(definition)
+            if isinstance(inner, ast.Call)
+            and isinstance(inner.func, ast.Attribute)
+            and inner.func.attr in banned_calls
+        }
+        assert not banned, (
+            f"функция {name} снова читает каталог или файл зоны напрямую: {sorted(banned)} — "
+            "один обход `гейт_путей.zone_documents()` остаётся единственным"
+        )
+        compiled = [
+            inner
+            for inner in ast.walk(definition)
+            if isinstance(inner, ast.Call)
+            and isinstance(inner.func, ast.Attribute)
+            and inner.func.attr == "compile"
+        ]
+        assert not compiled, f"{name} завела собственный шаблон: второй грамматики срез не заводил"
+
+    called = {
+        inner.func.id
+        for inner in ast.walk(by_name["claim_block_facts"])
+        if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name)
+    }
+    for required in ("line_paragraphs", "line_offsets", "entity_offsets"):
+        assert required in called, (
+            f"`claim_block_facts` больше не зовёт `{required}`: слой получил бы собственный "
+            "разбор абзацев или токенов"
+        )
+    called_pairs = {
+        inner.func.id
+        for inner in ast.walk(by_name["pair_block_facts"])
+        if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name)
+    }
+    for required in ("line_relations", "paragraph_links"):
+        assert required in called_pairs, (
+            f"`pair_block_facts` больше не зовёт `{required}`: домен пар разъехался бы с "
+            "одиннадцатым слоем"
+        )
+    assert any(
+        isinstance(inner, ast.Call)
+        and isinstance(inner.func, ast.Attribute)
+        and inner.func.attr == "finditer"
+        and isinstance(inner.func.value, ast.Name)
+        and inner.func.value.id == "BACKTICK_RE"
+        for inner in ast.walk(by_name["entity_offsets"])
+    ), "`entity_offsets` больше не читает абзац грамматикой `BACKTICK_RE`: второго токенизатора нет"
+    assert any(
+        isinstance(inner, ast.Call)
+        and isinstance(inner.func, ast.Attribute)
+        and inner.func.attr == "match"
+        and isinstance(inner.func.value, ast.Name)
+        and inner.func.value.id == "LIST_ITEM_RE"
+        for inner in ast.walk(by_name["paragraph_blocks"])
+    ), "`paragraph_blocks` больше не зовёт `LIST_ITEM_RE`: второй grammar маркеров списка нет"
+    assert "block_reach" in {
+        inner.func.id
+        for inner in ast.walk(by_name["domain_block_reach"])
+        if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name)
+    }, "`domain_block_reach` больше не мерит через `block_reach`"
+
+    assert (
+        LIST_ITEM_RE.pattern == r"^[ \t]*(?:[-*+]|\d{1,3}[.)])[ \t]+\S"
+    ), "грамматика маркера списка перестала быть описанием строки списка: читать пути ей нельзя"
+    for token in FORBIDDEN_SCANS:
+        assert token not in Path(__file__).read_text(
+            encoding="utf-8"
+        ), f"носитель гейта снова использует {token!r}"
+
+    # Единица атрибуции не менялась: абзац, отданный `line_paragraphs`, по-прежнему содержит
+    # начертание формы и начертание названной сущности. Граница «пункт» добавлена как мера,
+    # а не как новая единица разрешения.
+    paragraphs = line_paragraphs()
+    for key, form in line_forms().items():
+        assert (
+            form.raw in paragraphs[key]
+        ), f"{key[:3]}: абзац больше не содержит начертание формы: атрибутация уехала из абзаца"
+    for fact in claim_block_facts().values():
+        paragraph = paragraphs[(fact.cls, fact.doc, fact.ordinal)]
+        assert (
+            fact.raw in paragraph
+        ), f"{fact.cls} {fact.doc} #{fact.ordinal}: абзац больше не содержит начертание формы"
+        assert f"`{fact.entity}`" in paragraph, (
+            f"{fact.cls} {fact.doc} #{fact.ordinal} {fact.entity}: абзац больше не называет "
+            "сущность притязания в обратных кавычках"
+        )
+    assert len(CLAIM_WINDOWS) == 2, "окна притязаний тронуты: это значение заказчика"
+
+
+def test_оформление_ADR_075_называет_реестр_границы_пробы_и_поправки() -> None:
+    """Гейт блоков абзаца без оформления не принимается, а поправки обязаны остаться."""
+    assert ADR_075.exists(), f"оформление гейта блоков абзаца не найдено: {ADR_075}"
+    text = ADR_075.read_text(encoding="utf-8")
+    markers = [
+        "LIST_ITEM_RE",
+        "paragraph_blocks",
+        "block_of",
+        "block_by_markers",
+        "block_between",
+        "entity_offsets",
+        "claim_block_facts",
+        "pair_block_facts",
+        "block_reach",
+        "domain_block_reach",
+        "block_counts",
+        "block_distance_words",
+        "ClaimBlock",
+        "ClaimBlockFact",
+        "PairBlockFact",
+        "CLAIM_BLOCKS",
+        "BlockProbe",
+        "BLOCK_PROBES",
+        "BLOCK_KINDS",
+        "BLOCK_VERDICTS",
+        "BLOCK_SIDES",
+        "BLOCK_DISTANCE_WORDS",
+        "BLOCK_LEAD",
+        "BLOCK_ITEM",
+        "BLOCK_ONE",
+        "BLOCK_ACROSS",
+        "BLOCK_BEFORE",
+        "BLOCK_AFTER",
+        "MAX_BLOCK_ITEM_GAP",
+        "MAX_BLOCK_PAIR_ITEM_GAP",
+        "MAX_BLOCK_LEAD_NAMED",
+        "MAX_BLOCK_PAIR_EARLIER",
+        "MAX_BLOCK_BLOCKS",
+        "FLOOR_FORMS_075",
+        "MIN_BLOCK_RECORDS",
+        "MIN_BLOCK_CROSS",
+        "MIN_BLOCK_SAME",
+        "MIN_BLOCK_PAIR_CROSS",
+        "MIN_BLOCK_MARKED_PARAGRAPHS",
+        "MIN_BLOCK_CAP_ITEMS",
+        "MIN_BLOCK_NEAR_CAP_ITEMS",
+        "MIN_BLOCK_PROBE_FORMS",
+        "MIN_MARKER_MENTIONS",
+        "line_paragraphs",
+        "line_offsets",
+        "line_relations",
+        "paragraph_links",
+        "LINE_CLAIMS",
+        "LINE_CLAIM_NOISE_TOKENS",
+        "BACKTICK_RE",
+        "MAX_INHERIT_GAP_CHARS",
+        "MAX_COINCIDENCE_NEAR_CHARS",
+        "zone_documents()",
+        "FORBIDDEN_SCANS",
+        "CLAIM_WINDOWS",
+        "ADR-064",
+        "ADR-065",
+        "ADR-066",
+        "ADR-067",
+        "ADR-068",
+        "ADR-069",
+        "ADR-070",
+        "ADR-071",
+        "ADR-072",
+        "ADR-073",
+        "ADR-074",
+        "docs/acceptance",
+        "docs/runbook",
+        "docs/HANDOFF.md",
+        "tasks/todo.md",
+        "AGENTS.md",
+        "tls-edge.md",
+        "prod-accept-t106-auth-half.md",
+        "prod-deploy-t112-first-account.md",
+        "ADR-064-document-test-path-reality-gate.md",
+    ]
+    thin = [marker for marker in markers if text.count(marker) < MIN_MARKER_MENTIONS]
+    assert not thin, (
+        "оформление гейта блоков абзаца называет отметку реже, чем "
+        f"{MIN_MARKER_MENTIONS} раза (таблица границ раздела 5 и перечень отметок — два места): "
+        f"{thin}"
+    )
+
+    no_number = [
+        f"{name} = {value}"
+        for name, value in FLOOR_FORMS_075
+        if text.count(f"{name} = {value}") == 0
+    ]
+    assert not no_number, (
+        "оформление больше не называет границу её числом (таблица раздела 5): имя границы без "
+        f"числа не отвечает на вопрос, где именно граница осела — {no_number}"
+    )
+
+    section = text.split("## 5.")[1].split("## 6.")[0]
+    rows = [line for line in section.splitlines() if line.startswith("   |")]
+    in_table = [
+        f"{name} = {value}"
+        for name, value in FLOOR_FORMS_075
+        if any(f"{name} = {value}" in row for row in rows)
+    ]
+    assert len(in_table) == len(FLOOR_FORMS_075), (
+        "числа границ этого слоя больше не стоят в строках таблицы границ (раздел 5 оформления "
+        f"`ADR-075`): в таблице найдено {len(in_table)} из {len(FLOOR_FORMS_075)} — {in_table}"
+    )
+
+    carrier_tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    literals: list[int] = []
+    for node in ast.walk(carrier_tree):
+        if not isinstance(node, ast.AnnAssign) or node.value is None:
+            continue
+        if isinstance(node.target, ast.Name) and node.target.id == "FLOOR_FORMS_075":
+            literals.extend(
+                item.value
+                for item in ast.walk(node.value)
+                if isinstance(item, ast.Constant) and isinstance(item.value, int)
+            )
+    assert not literals, (
+        "числовые формы границ двенадцатого слоя переписаны литералами, а не взяты из констант "
+        f"носителя: {literals}"
+    )
+
+    for name, path in (("`ADR-066`", ADR_066), ("`ADR-071`", ADR_071)):
+        amended = path.read_text(encoding="utf-8")
+        assert "ADR-075" in amended, (
+            f"поправка к {name} больше не называет срез `ADR-075`: в ней остаётся текст, который "
+            "объявляет широкую границу «абзац» не измеренной ничем"
+        )
+
+    agents = AGENTS_MD_067.read_text(encoding="utf-8")
+    assert "`ADR-075` занят гейтом" in agents, (
+        "реестр слотов ADR в `AGENTS.md` не закрыт записью про `ADR-075`: следующий срез пришёл "
+        "бы на занятый номер"
+    )
+    assert "ADR-075-paragraph-block-attribution-boundary-gate.md" in agents, (
+        "запись реестра слотов `AGENTS.md` перестала называть файл оформления двенадцатого "
+        "слоя: по записи читатель узнаёт, кем занят номер"
+    )
+
+    found = [
+        f"{cls}:{match.group(0)}"
+        for cls, grammar in list(NORMAL_GRAMMARS.items()) + list(LONG_GRAMMARS.items())
+        for match in grammar.finditer(text)
+    ]
+    assert not found, (
+        "собственное оформление гейта содержит формы грамматик зоны (тот же урок, что у `ADR-068`, "
+        f"`ADR-071`, `ADR-072`, `ADR-073` и `ADR-074`): формы называются словами, а не цитатами — "
+        f"{found[:6]}"
+    )
