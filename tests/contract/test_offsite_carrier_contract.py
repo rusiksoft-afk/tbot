@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import os
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -772,6 +773,124 @@ def test_заглушка_автомонтирования_не_есть_хра�
     monkeypatch.setattr(oc, "_mount_lines", lambda: (("proc", "proc"), (point, "fuse.davfs2")))
     mounted, note = oc.mount_state(Path(point))
     assert mounted, note
+
+
+# ─── 8.1 способ снять монтирование: его ищут, а не предполагают ───────────────────────────────
+#
+# Живой замер на площадке 2026-12-08: боевой `python3` — 3.14, и в нём `os.umount` нет (функцию
+# убрали из модуля `os`). Единожды обращённый `os.umount` означал бы на боевой машине «четвёртая
+# нога не исполняется никогда», и этот пробел не показал бы ни один прогон: CI не поднимает
+# `davfs2`, а dev-машина — Windows. Поэтому список способов снимается по факту вызова, а пустой
+# список — отдельный названный отказ.
+
+
+def test_на_posix_способ_снять_монтирование_обязан_найтись() -> None:
+    """Способ обязан быть именно там, где переносчик исполняется.
+
+    На POSIX это не «как повезёт с версией интерпретатора», а проверяемое свойство: пустой список
+    способов здесь означал бы, что сверка «шифртекст на сервере, а не в кэше `davfs2`» не
+    исполняется никогда. На Windows список пуст законно — там переносчик не поднимает `davfs2`.
+    """
+    if os.name != "posix":
+        pytest.skip("снятие монтирования существует только на POSIX-машине")
+    backends = oc.umount_backends()
+    assert backends, "на POSIX-машине не нашлось ни одного способа снять монтирование"
+    assert all(callable(item) for item in backends)
+
+    # Список способов не только существует — он вызывается там, где принимается решение.
+    tree = _tree()
+    callers = [
+        node.func.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    ]
+    assert "umount_backends" in callers, "список способов никогда не вызывается из разбора"
+
+    # Живая привязка к libc: она обязана отдавать вызов, иначе предыдущая проверка держится
+    # только на осиротевшей функции интерпретатора.
+    if getattr(os, "umount", None) is None:
+        assert oc.libc_umount2() is not None, (
+            "интерпретатор не даёт `os.umount`, и `libc` не даёт `umount2` — четвёртая нога "
+            "неисполнима, и это находка, а не норма"
+        )
+
+
+def test_привязка_umount2_из_libc_отказывается_на_несмонтированном_пути() -> None:
+    """Биндинг проверяется настоящим вызовом, который ничего не меняет.
+
+    Несуществующий путь даёт `ENOENT` до любых действий с монтированием: иначе проверка выше
+    утверждала бы наличие связи, которую никто не исполнял. Ни одно монтирование этой пробой не
+    снимается.
+    """
+    if os.name != "posix":
+        pytest.skip("`umount2` существует только в libc POSIX-системы")
+    probe = "/tbot-нет-такого-пути-umount2-probe"
+    call = oc.libc_umount2()
+    assert call is not None
+    with pytest.raises(OSError, match=probe) as caught:
+        call(probe)
+    assert caught.value.errno is not None, "отказ не называет код ошибки libc"
+
+
+def test_первый_способ_отказывается_пробуется_второй(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Отказ одного способа не останавливает перемонтаж: второй пробуется, и порядок видим.
+
+    На площадке `os.umount` может отсутствовать, а `umount2` — отказать на занятой точке. Если бы
+    первый отказ прерывал попытку, машина с обоими способами вела бы себя хуже машины с одним.
+    """
+    calls: list[str] = []
+
+    def first(_target: str) -> None:
+        calls.append("первый")
+        raise OSError(22, "не является точкой монтирования")
+
+    def second(_target: str) -> None:
+        calls.append("второй")
+
+    monkeypatch.setattr(oc, "umount_backends", lambda: (first, second))
+    monkeypatch.setattr(oc, "_is_mount_point", lambda _path: True)
+    monkeypatch.setattr(oc, "REMOUNT_PAUSE_SECONDS", 0)
+    monkeypatch.setattr(oc, "_await_automount", lambda _path: (True, "фикстура: перемонтировано"))
+
+    ok, note = oc.remount_store(Path("/mnt/offsite"))
+    assert ok, note
+    assert calls == ["первый", "второй"], calls
+    assert "фикстура" in note, note
+
+
+def test_способы_отказывают_сверка_после_перечтения_не_исполняется(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ни один способ не снял монтаж — прогон несовершён, и это называется словами."""
+
+    def failing(_target: str) -> None:
+        raise OSError(16, "ресурс занят")
+
+    monkeypatch.setattr(oc, "umount_backends", lambda: (failing,))
+    monkeypatch.setattr(oc, "_is_mount_point", lambda _path: True)
+    monkeypatch.setattr(oc, "REMOUNT_TRIES", 2)
+    monkeypatch.setattr(oc, "REMOUNT_PAUSE_SECONDS", 0)
+    monkeypatch.setattr(oc, "_await_automount", lambda _path: (True, "не должен вызываться"))
+
+    ok, note = oc.remount_store(Path("/mnt/offsite"))
+    assert not ok
+    assert "снять монтаж не удалось" in note, note
+
+
+def test_ни_одного_способа_прогон_называется_несовершённым(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Машина без способов обязана отказать, а не доложить зелёное отсутствие ноги.
+
+    На Windows это единственное законное состояние; здесь список подменяется, чтобы тот же отказ
+    был виден на любой платформе прогона.
+    """
+    monkeypatch.setattr(oc, "umount_backends", lambda: ())
+    monkeypatch.setattr(oc, "_is_mount_point", lambda _path: True)
+
+    ok, note = oc.remount_store(Path("/mnt/offsite"))
+    assert not ok
+    assert "ни один способ" in note, note
 
 
 # ─── 9. проба записи ───────────────────────────────────────────────────────────────────────────

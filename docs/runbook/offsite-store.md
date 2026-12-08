@@ -7,6 +7,12 @@
 Инструмент один: `scripts/offsite_carrier.py`. Он ничего не стирает на хранилище, не читает ключи
 и не трогает монтаж в режимах `report` и `verify`.
 
+Оба пути передаются аргументами: `--carrier-dir /var/backups/tbot` (носитель площадки,
+`ADR-029`) и `--offsite-dir /mnt/offsite` (хранилище вне машины, `OFFSITE_MOUNT_DIR` политики).
+Значения по умолчанию не подставляются намеренно: переносчик пишет на чужой носитель, и путь «по
+умолчанию» — это способ написать не туда. В примерах ниже пути те же, что держит политика, и
+совпадают со значениями хозяйского входа гейта.
+
 ## 1. Предпосылки машины
 
 | Предпосылка | Где живёт | Как проверить |
@@ -34,7 +40,7 @@ grep ' /mnt/offsite ' /proc/mounts
 ## 2. Что делать, когда нужно просто посмотреть
 
 ```bash
-sudo python3 scripts/offsite_carrier.py --tool report
+sudo python3 scripts/offsite_carrier.py --tool report --carrier-dir /var/backups/tbot --offsite-dir /mnt/offsite
 ```
 
 Докладывает состав по классам (`dumps`, `bases`, `wal`), объём в байтах, лишние копии (поимённо) и
@@ -45,7 +51,7 @@ sudo python3 scripts/offsite_carrier.py --tool report
 ## 3. Проверка, что на сервере лежит тот же шифртекст
 
 ```bash
-sudo python3 scripts/offsite_carrier.py --tool verify --remount
+sudo python3 scripts/offsite_carrier.py --tool verify --remount --carrier-dir /var/backups/tbot --offsite-dir /mnt/offsite
 ```
 
 Сверка идёт по ногам: локальный отпечаток, боковой `.sha256` на хранилище, перечитывание
@@ -60,7 +66,7 @@ sudo python3 scripts/offsite_carrier.py --tool verify --remount
 ## 4. Перенос недостающего
 
 ```bash
-sudo python3 scripts/offsite_carrier.py --tool transfer
+sudo python3 scripts/offsite_carrier.py --tool transfer --carrier-dir /var/backups/tbot --offsite-dir /mnt/offsite
 ```
 
 Переносятся только отсутствующие или неполные копии (тройками: шифртекст, `.sha256`, `.meta`).
@@ -115,6 +121,11 @@ sudo python3 scripts/deploy_check_host.py --contour production --skip-broker
    `integrity-check`), а не с хранилищем: переносчик такие файлы не переносит.
 5. `OFFSITE_ROW_UNMEASURED`: проверить, что локальный носитель на месте и читается, и что
    монтирование снимается и поднимается. «Замер не состоялся» обязан отличаться от «всё пусто».
+
+Перемонтаж ищется по факту, а не по платформе: если интерпретатор хоста не даёт `os.umount`
+(боевой `python3.14` — не даёт), переносчик зовёт `umount2` из `libc`; когда не доступен ни один
+способ, прогон называется несовершённым, а не зелёным, и четвёртая нога сверки остаётся
+неизмеренной (`ADR-085` п. 2.5).
 
 ## 7. Границы этого ранбука
 

@@ -46,14 +46,22 @@
 
 Модуль исполняется **штатным `python3` хоста площадки** и потому, как `scripts/backup_catalog.py`,
 не импортирует `packages.*` и не зовёт `subprocess` (уровень подавлений 14): перемонтирование для
-третьей сверки делается системным вызовом `os.umount` и автосмонтированием `systemd`
-(`ADR-085` п. 6), а не оболочкой.
+четвёртой сверки делается системным вызовом и автосмонтированием `systemd` (`ADR-085` п. 6), а не
+оболочкой.
+
+Способ снять монтирование ищется, а не предполагается. Живой замер на площадке 2026-12-08:
+боевой `python3` — 3.14, и в нём `os.umount` **нет** (функцию убрали из модуля `os`), поэтому
+один только `os.umount` на боевой машине означает «четвёртая нога не исполняется никогда», причём
+прогона этого виден не был: CI не поднимает `davfs2`. Второй способ — `umount2` из `libc` через
+`ctypes`: тот же системный вызов, без оболочки и без второй реализации порядка действий. Если
+нет ни одного способа, прогон называется несовершённым, а не зелёным.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import hashlib
 import os
 import sys
@@ -437,13 +445,58 @@ def mount_state(target: Path) -> tuple[bool, str]:
     return True, f"{point} ({kind})"
 
 
-def remount_store(target: Path) -> tuple[bool, str]:
-    """Снять монтаж и дождаться повторного. Третья сверка без этого шага не исполняется.
+def libc_umount2() -> Callable[[str], None] | None:
+    """`umount2` из `libc` через `ctypes` — второй способ снять монтирование.
 
-    Системный вызов `os.umount` плюс первое обращение к точке: её поднимает automount-триггер, и
-    это тот же путь, по которому хранилище поднимается при загрузке. `subprocess` не используется
-    (шапка модуля): команда в оболочке — это второй способ сделать то же самое, и он расходится с
-    первым при первой правке.
+    Нужен ровно потому, что боевой интерпретатор площадки (`python3.14`) больше не отдаёт
+    `os.umount`: живой замер 2026-12-08. Оболочки нет (шапка модуля): `subprocess` — это второй
+    порядок действий, который расходится с первым при первой же правке. Ошибка возвращается
+    исключениями того же класса, что у `os.umount`, чтобы вызывающий слой не различал способы.
+    """
+    try:
+        lib = ctypes.CDLL(None, use_errno=True)
+    except OSError:
+        return None
+    entry = getattr(lib, "umount2", None)
+    if entry is None:
+        return None
+    entry.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    entry.restype = ctypes.c_int
+
+    def call(target: str) -> None:
+        result = int(entry(os.fsencode(target), 0))
+        if result != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), target)
+
+    return call
+
+
+def umount_backends() -> tuple[Callable[[str], None], ...]:
+    """Доступные способы снять монтирование, в порядке попытки.
+
+    Порядок важен: сначала то, что отдаёт интерпретатор, затем `libc`. Пустой кортеж — это не
+    «нечего пробовать, значит всё в порядке», а отдельный отказ вызывающего слоя: на машине без
+    способов четвёртая нога сверки не исполняется, и прогон обязан это называть.
+    """
+    backends: list[Callable[[str], None]] = []
+    native = getattr(os, "umount", None)
+    if callable(native):
+        backends.append(native)
+    if os.name == "posix":
+        fallback = libc_umount2()
+        if fallback is not None:
+            backends.append(fallback)
+    return tuple(backends)
+
+
+def remount_store(target: Path) -> tuple[bool, str]:
+    """Снять монтаж и дождаться повторного. Четвёртая сверка без этого шага не исполняется.
+
+    Снятие монтажа плюс первое обращение к точке: её поднимает automount-триггер, и это тот же
+    путь, по которому хранилище поднимается при загрузке. Способ выбирается из доступных
+    (`os.umount`, если интерпретатор его даёт, и `umount2` из `libc`); ни одного способа нет —
+    отказ с названием причины, а не зелёная проба.
     """
     point = target
     if not _is_mount_point(point):
@@ -451,11 +504,11 @@ def remount_store(target: Path) -> tuple[bool, str]:
             "путь не является точкой монтирования — снимать нечего; сначала `--tool report` "
             "называет состояние монтирования"
         )
-    umount = getattr(os, "umount", None)
-    if umount is None:
+    backends = umount_backends()
+    if not backends:
         return False, (
-            "снятие монтирования — возможность POSIX-платформы боевого хоста (`os.umount`): здесь "
-            "этого вызова нет, и прогон называется несовершённым, а не зелёным"
+            "ни один способ снять монтирование недоступен (`os.umount` в интерпретаторе и `umount2` "
+            "в `libc`): прогон называется несовершённым, а не зелёным"
         )
     # Сброс буферов перед снятием монтажа. Вызов берётся через getattr: на Windows его нет, и
     # прямое обращение к `os.sync` разбор типов отвергает на не-POSIX-машине, а ветвление по
@@ -464,15 +517,20 @@ def remount_store(target: Path) -> tuple[bool, str]:
     sync = getattr(os, "sync", None)
     if sync is not None:
         sync()
+    removed = False
     last = ""
     for attempt in range(1, REMOUNT_TRIES + 1):
-        try:
-            umount(str(point))
+        for backend in backends:
+            try:
+                backend(str(point))
+                removed = True
+                break
+            except (OSError, AttributeError) as error:
+                last = f"попытка {attempt}: {error}"
+                time.sleep(REMOUNT_PAUSE_SECONDS)
+        if removed:
             break
-        except OSError as error:
-            last = f"попытка {attempt}: {error}"
-            time.sleep(REMOUNT_PAUSE_SECONDS)
-    else:
+    if not removed:
         return False, f"снять монтаж не удалось ({last}) — сверка после перечтения не исполнена"
     return _await_automount(target)
 
