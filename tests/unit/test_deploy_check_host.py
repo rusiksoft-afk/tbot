@@ -1283,6 +1283,50 @@ def _rehash_off(carrier: Path) -> Path:
     return carrier
 
 
+def _davfs_owner_is_root_ownable() -> bool:
+    """Может ли этот прогон задать владельца файла `root` — то есть измерить норму `ADR-005` целиком.
+
+    На Windows POSIX-бит нет, на машине CI процесс работает без прав `chown`. Граница называется
+    словами: там, где норму не измерить, измерение прав подменяется фикстурой, а не замалчивается.
+    """
+    if os.name != "posix":
+        return False
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is None:
+        return False
+    try:
+        return int(geteuid()) == 0
+    except OSError:
+        return False
+
+
+def _davfs_mode_only(path: Path) -> tuple[bool, str]:
+    """Измерение прав без владельца: режим сверяется, владелец называется неизмеренным.
+
+    Фикстура не изображает «измерено всё»: она говорит, чего прогон не мерил. Норма владельца и
+    отказ на чужом владельце остаются у отдельной пробы разбора политики.
+    """
+    if os.name != "posix":
+        return (
+            True,
+            f"{path}: POSIX-бит на этой машине нет, режим не измерить; "
+            f"норма {deploy_policy.DAVFS_SECRETS_UID}:{deploy_policy.DAVFS_SECRETS_GID} "
+            f"и {oct(deploy_policy.DAVFS_SECRETS_MODE)} — константы политики",
+        )
+    mode = path.stat().st_mode & 0o777
+    if mode != deploy_policy.DAVFS_SECRETS_MODE:
+        return (
+            False,
+            f"{path}: права {oct(mode)} шире нормы {oct(deploy_policy.DAVFS_SECRETS_MODE)}",
+        )
+    norm = f"{deploy_policy.DAVFS_SECRETS_UID}:{deploy_policy.DAVFS_SECRETS_GID}"
+    return (
+        True,
+        f"{path}: {oct(mode)}, владелец не измерен (у прогона нет права chown; "
+        f"норма {norm} — константы политики)",
+    )
+
+
 def _davfs_fixture(root: Path, *, mode: int = 0o600) -> Path:
     """Файл учётных данных `davfs2`: содержимое подставное, проверка читает только метаданные.
 
@@ -1454,14 +1498,29 @@ def test_норму_прав_файла_учётных_данных_держит
     """
     narrow = _davfs_fixture(tmp_path / "a", mode=0o600)
     narrow.chmod(0o600)
-    ok, text = deploy_policy.evaluate_davfs_secret(narrow)
+    owner = {"expected_uid": int(narrow.stat().st_uid), "expected_gid": int(narrow.stat().st_gid)}
+
+    ok, text = deploy_policy.evaluate_davfs_secret(narrow, **owner)
     assert ok, text
     assert oct(deploy_policy.DAVFS_SECRETS_MODE) in text
 
     wide = _davfs_fixture(tmp_path / "b", mode=0o644)
-    wide_ok, wide_text = deploy_policy.evaluate_davfs_secret(wide)
+    wide_ok, wide_text = deploy_policy.evaluate_davfs_secret(wide, **owner)
     assert not wide_ok, wide_text
     assert "шире нормы" in wide_text, wide_text
+
+    # Чужой владелец — отдельное названное расхождение. Сравнение живое и там, где у прогона нет
+    # права сменить владельца файла: ожидаемого владельца подаёт вызов, а не файл.
+    alien_ok, alien_text = deploy_policy.evaluate_davfs_secret(
+        narrow, expected_uid=owner["expected_uid"] + 1, expected_gid=owner["expected_gid"]
+    )
+    assert not alien_ok, alien_text
+    assert "владелец" in alien_text, alien_text
+
+    # Норму называют константы политики, и это ровно 0600 root:root (`ADR-005`).
+    assert deploy_policy.DAVFS_SECRETS_MODE == 0o600
+    assert deploy_policy.DAVFS_SECRETS_UID == 0
+    assert deploy_policy.DAVFS_SECRETS_GID == 0
 
 
 def test_тонкое_покрытие_хранилища_это_замечание_и_называет_класс(tmp_path: Path) -> None:
@@ -1567,14 +1626,12 @@ def test_строка_off_site_есть_даже_при_двух_пропуск�
         "mount_state",
         lambda _target: (True, "фикстура: путь есть в таблице монтирования"),
     )
-    if os.name != "posix":
-        # POSIX-битов у файла на тестовой машине нет: подменяется *измерение* прав, а разбор и
-        # решение об уровне остаются политикой (норма прав мерится POSIX-проверкой выше).
-        monkeypatch.setattr(
-            deploy_policy,
-            "evaluate_davfs_secret",
-            lambda _path: (True, "фикстура: права измерены (POSIX-битов на машине нет)"),
-        )
+    if not _davfs_owner_is_root_ownable():
+        # Норму `0600 root:root` измерить нечем: на Windows нет POSIX-бит, на прогоновой машине
+        # CI нет права `chown`. Подменяется только *измерение* прав (фикстура сверяет режим), а
+        # разбор политики и решение об уровне остаются прежними; норму владельца и отказ на чужом
+        # владельце проверяет проба «норму прав файла учётных данных держит разбор политики».
+        monkeypatch.setattr(deploy_policy, "evaluate_davfs_secret", _davfs_mode_only)
     davfs = _davfs_fixture(tmp_path / "davfs")
     code = deploy_check_host.main(
         [

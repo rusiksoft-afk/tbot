@@ -413,19 +413,21 @@ def mount_state(target: Path) -> tuple[bool, str]:
 
     Возвращает признак и пояснение: тип и точку. Пояснение печатается в отчёте — «не смонтировано»
     и «смонтировано, но это `autofs`-заглушка» для оператора разные причины.
+
+    Путь обязан быть точкой монтирования ровно в этой строке перечня. Запись о родительском каталоге
+    или о `/` за содержимое этого пути не отвечает: иначе неотмонтированный `/mnt/offsite` читается
+    как смонтированный (`/` на ext4), а зелёный ответ выдаётся о недоступном носителе. Находка
+    прогона CI 2026-12-08 (run 48120672945): проба «несмонтированное хранилище» на Linux оказалась
+    зелёной именно на этом.
     """
     resolved = str(target)
     try:
         lines = _mount_lines()
     except OSError as error:
         return False, f"/proc/mounts не читается ({error})"
-    hits = [
-        (point, kind)
-        for point, kind in lines
-        if point == resolved or resolved.startswith(point.rstrip("/") + "/")
-    ]
+    hits = [(point, kind) for point, kind in lines if point == resolved]
     if not hits:
-        return False, "в перечне монтирования нет ни записи об этом пути"
+        return False, "в перечне монтирования нет записи об этом пути как о точке монтирования"
     real = [(point, kind) for point, kind in hits if kind != "autofs"]
     if not real:
         return False, (
@@ -444,27 +446,35 @@ def remount_store(target: Path) -> tuple[bool, str]:
     первым при первой правке.
     """
     point = target
-    while str(point) != "/" and not _is_mount_point(point):
-        point = point.parent
-    if str(point) == "/":
-        return False, "путь не лежит внутри точки монтирования — снимать нечего"
-    if sys.platform != "win32":
-        os.sync()
-        last = ""
-        for attempt in range(1, REMOUNT_TRIES + 1):
-            try:
-                os.umount(str(point))
-                break
-            except OSError as error:
-                last = f"попытка {attempt}: {error}"
-                time.sleep(REMOUNT_PAUSE_SECONDS)
-        else:
-            return False, f"снять монтаж не удалось ({last}) — сверка после перечтения не исполнена"
-        return _await_automount(target)
-    return False, (
-        "снятие монтирования — возможность POSIX-платформы боевого хоста (`os.umount`): на "
-        "Windows этот шаг не исполняется, и прогон называется несовершённым, а не зелёным"
-    )
+    if not _is_mount_point(point):
+        return False, (
+            "путь не является точкой монтирования — снимать нечего; сначала `--tool report` "
+            "называет состояние монтирования"
+        )
+    umount = getattr(os, "umount", None)
+    if umount is None:
+        return False, (
+            "снятие монтирования — возможность POSIX-платформы боевого хоста (`os.umount`): здесь "
+            "этого вызова нет, и прогон называется несовершённым, а не зелёным"
+        )
+    # Сброс буферов перед снятием монтажа. Вызов берётся через getattr: на Windows его нет, и
+    # прямое обращение к `os.sync` разбор типов отвергает на не-POSIX-машине, а ветвление по
+    # `sys.platform` разбор считает недостижимым (`warn_unreachable`) — то есть контроль над
+    # кодом теряется именно там, где он нужнее всего.
+    sync = getattr(os, "sync", None)
+    if sync is not None:
+        sync()
+    last = ""
+    for attempt in range(1, REMOUNT_TRIES + 1):
+        try:
+            umount(str(point))
+            break
+        except OSError as error:
+            last = f"попытка {attempt}: {error}"
+            time.sleep(REMOUNT_PAUSE_SECONDS)
+    else:
+        return False, f"снять монтаж не удалось ({last}) — сверка после перечтения не исполнена"
+    return _await_automount(target)
 
 
 def _await_automount(target: Path) -> tuple[bool, str]:

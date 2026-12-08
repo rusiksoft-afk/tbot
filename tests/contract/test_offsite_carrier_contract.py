@@ -731,7 +731,7 @@ def test_несмонтированное_хранилище_не_бывает_�
     monkeypatch.setattr(oc, "_mount_lines", lambda: (("proc", "proc"), ("/", "ext4")))
     mounted, note = oc.mount_state(fix.store)
     assert not mounted
-    assert "нет ни записи об этом пути" in note, note
+    assert "нет записи об этом пути" in note, note
 
     report = oc.execute(
         fix.carrier,
@@ -749,7 +749,7 @@ def test_несмонтированное_хранилище_не_бывает_�
     census = oc.offsite_census(fix.carrier, fix.store, now=NOW, mounted=(False, note))
     assert not census.ok
     assert not census.mounted
-    assert "нет ни записи об этом пути" in census.mount_note
+    assert "нет записи об этом пути" in census.mount_note
 
 
 def test_заглушка_автомонтирования_не_есть_хранилище(monkeypatch: pytest.MonkeyPatch) -> None:

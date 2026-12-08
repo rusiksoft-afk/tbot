@@ -1037,12 +1037,22 @@ def short_hash(value: str) -> str:
     return value[:12] if len(value) == 64 else value
 
 
-def evaluate_davfs_secret(path: Path = DAVFS_SECRETS_FILE) -> tuple[bool, str]:
+def evaluate_davfs_secret(
+    path: Path = DAVFS_SECRETS_FILE,
+    *,
+    expected_uid: int = DAVFS_SECRETS_UID,
+    expected_gid: int = DAVFS_SECRETS_GID,
+) -> tuple[bool, str]:
     """Права файла учётных данных `davfs2`: только метаданные, значение не читается.
 
     Тот же приём, что у `evaluate_kek_file` (`ADR-041`): меряются `lstat`-метаданные, содержимое не
     открывается ни при каком исходе. Файл выдаёт доступ ко всему хранилищу вне машины, а репозиторий
     и артефакты прогонов публичные (`ADR-019`).
+
+    Норму владельца называют константы политики, и хозяйский вход их не переопределяет. Параметр
+    нужен ради чувствительности сравнения на машине без права `chown` (прогоновая машина CI): тест
+    подаёт фактического владельца фикстуры и отдельно подаёт заведомо чужого, чтобы отказ на
+    расхождении владельца печатался и там, где сменить владельца файла нельзя.
     """
     try:
         info = path.lstat()
@@ -1056,10 +1066,9 @@ def evaluate_davfs_secret(path: Path = DAVFS_SECRETS_FILE) -> tuple[bool, str]:
     problems: list[str] = []
     if mode & 0o077:
         problems.append(f"права {oct(mode)} шире нормы {oct(DAVFS_SECRETS_MODE)}")
-    if info.st_uid != DAVFS_SECRETS_UID or info.st_gid != DAVFS_SECRETS_GID:
+    if info.st_uid != expected_uid or info.st_gid != expected_gid:
         problems.append(
-            f"владелец {info.st_uid}:{info.st_gid}, ожидается "
-            f"{DAVFS_SECRETS_UID}:{DAVFS_SECRETS_GID}"
+            f"владелец {info.st_uid}:{info.st_gid}, ожидается {expected_uid}:{expected_gid}"
         )
     if problems:
         return False, f"{path}: " + "; ".join(problems)
