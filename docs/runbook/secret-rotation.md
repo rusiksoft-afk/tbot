@@ -10,7 +10,7 @@
 | Значение | Кто ротирует | Чем |
 |---|---|---|
 | `db_password`, собираемый из него `db_url` | агент (режим 2 `ADR-004`: значение машиногенерируемое) | `deploy/vps/secrets-setup.sh --only db_password db_url --force` + `ALTER ROLE` (§3) |
-| SSH deploy-ключ клона `/opt/tbot` | агент (значения генерируются на ВМ) | `ssh-keygen` + GitHub API, read-only (§4) |
+| SSH deploy-ключ клона `/opt/tbot` | агент (значения генерировались на прежней машине) | отзыв записей `prod-vm-tbot*` в настройках репозитория — только заказчик (§4); на новой площадке ключа нет: клон — анонимный HTTPS (`docs/adr/ADR-083` п. 4) |
 | `telegram_token` | **только заказчик** (режим 1 `ADR-004`) | `@BotFather` + `secrets-setup.sh --only telegram_token` (§5) |
 | `ghcr_token` | **только заказчик** (режим 1 `ADR-004`) | GitHub → tokens + `secrets-setup.sh --only ghcr_token` (§5) |
 | `telegram_socks_pass` | вне этого ранбука | относится к узлу B `176.32.39.234` (стоп-лист `AGENTS.md`), меняется только вместе с `/etc/tbot-tunnel/config.json` по отдельному разрешению |
@@ -87,6 +87,14 @@ redirection читает оболочка от имени `rusiksoft`, а кат
 
 ## 4. SSH deploy-ключ клона `/opt/tbot`
 
+**Раздел описывает прежнюю площадку.** На новой машине deploy-ключа нет: клон `/opt/tbot` идёт
+анонимным HTTPS из публичного репозитория (решение заказчика `anon_https`, `docs/adr/ADR-083`
+п. 4; замер 2026-12-09 — в `/root/.ssh` только `authorized_keys`). Переставать ротировать то, чего
+на машине нет, — не повод терять остаток: **действие заказчика остаётся** — отозвать запись
+`prod-vm-tbot-2026-11-22` (id `170741500`) в разделе deploy keys настроек репозитория; приватная
+половина уничтожена вместе с прежней машиной, отзыв — гигиена (`docs/HANDOFF.md §4` п. 3). Ниже —
+прежний порядок целиком, он нужен, если канал когда-нибудь вернут к ключу.
+
 Порядок: новый ключ → проверка → добавление → проверка с ВМ при активном старом → отзыв старого
 → повторная проверка (новый работает, старый отказывает). Обратный порядок рвёт канал клона.
 
@@ -130,7 +138,7 @@ sudo mv /root/.ssh/tbot_deploy_key.pub /root/.ssh/tbot_deploy_key.pub.revoked-<�
 1. Отозвать прежний токен (`@BotFather` → `/revoke` для `telegram_token`; GitHub →developer
    settings → personal access tokens → revoke для `ghcr_token`) и создать новый.
 2. Ввести значение интерактивно, со скрытым вводом и подтверждением перезаписи:
-   `ssh -t -i ~/.ssh/tbot/ssh-key-… rusiksoft@153.51.172.30 'sudo bash /opt/tbot/deploy/vps/secrets-setup.sh --only ghcr_token telegram_token'`
+   `ssh -t -i ~/.ssh/tbot/ssh-key-… root@45.81.255.153 'sudo bash /opt/tbot/deploy/vps/secrets-setup.sh --only ghcr_token telegram_token'`
    (ключ `-t` даёт терминал; без него скрипт под sudo не пишет файлы — нужен был бы `--force`).
 3. Проверить: `sudo bash /opt/tbot/deploy/vps/secrets-setup.sh --check`.
 4. Для `ghcr_token` — перелогин на ВМ (`docs/runbook/ghcr-pull.md` §3: форма с `sudo sh -c`,
@@ -159,6 +167,9 @@ sudo mv /root/.ssh/tbot_deploy_key.pub /root/.ssh/tbot_deploy_key.pub.revoked-<�
 
 ## 7. Что остаётся незакрытым
 
+- Отзыв записей `prod-vm-tbot*` в разделе deploy keys репозитория (прежняя площадка) — действие
+  заказчика, агент GitHub API для отзыва не дёргает; позиция и напоминание — `docs/HANDOFF.md §4`
+  п. 3. Приватная половина уничтожена вместе с прежней машиной (`docs/adr/ADR-083`).
 - Ротация KEK-файла (`/etc/tbot/keys/kek.json`) — задача `T-107`, отдельная процедура: версия KEK
   внутри `secret_enc` (`ADR-014`), перешифрование привязок, а не замена файла.
 - Ротация `telegram_socks_pass` — только вместе с узлом B, вне этого ранбука.

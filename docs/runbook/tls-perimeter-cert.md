@@ -1,16 +1,23 @@
 # Срок сертификата TLS-периметра: как мерится, что значит краснота и что делать (TZ §12.4, `T-716`, `ADR-036`)
 
-Применяется к периметру `tbot.rusiksoft.ru:443` (краевой прокси Caddy, `deploy/caddy/Caddyfile`,
+Применяется к периметру `bot-trading.ru:443` (краевой прокси Caddy, `deploy/caddy/Caddyfile`,
 сертификат выпускает Let's Encrypt через ACME). Документ отвечает на три вопроса: где смотреть срок,
 что означает конкретный красный ответ и какие действия разрешены (`AGENTS.md`, стоп-лист по
 площадке и по лимиту Let's Encrypt).
+
+Периметр с 2026-12-08 живёт на новой машине `45.81.255.153`, и имя периметра — `bot-trading.ru`
+(`docs/adr/ADR-083`): боевое имя держит `PERIMETER_HOSTNAME` в `scripts/deploy_policy.py`, и все
+пробы ниже берут именно его. Замер 2026-12-09: наружу раздаются **два** листа — по одному SAN на
+голое имя и на `www`, оба от Let's Encrypt со сроком до 2027-03-08; `www` отвечает `301` на
+голое имя. Меряет срок один адрес — голое имя: и ежедневный проб, и строка `perimeter_cert`
+хозяйского входа. Отдельного порога у листа `www` нет, и это названная граница раздела (`ADR-036`).
 
 ## 1. Где смотреть: три места, один порог
 
 | Где | Что отвечает | Как выглядит зелёный ответ |
 | --- | --- | --- |
 | workflow `perimeter-tls` (ежедневный проб с чужой машины, `03:17 UTC`) | «что видит чужой клиент»: доверие цепочки + остаток срока | job зелёный, в артефакте `perimeter-tls.json` — `verdict: verified`, `expiry: EXPIRY_OK` |
-| `python scripts/tls_trust_probe.py --host tbot.rusiksoft.ru --expect verified --min-days-left 14` | тот же вопрос, вручную, с любой своей машины | две строки: `[verified ]` и `[expiry-ok ] … срок до … (осталось N дн., порог 14 дн.)` |
+| `python scripts/tls_trust_probe.py --host bot-trading.ru --expect verified --min-days-left 14` | тот же вопрос, вручную, с любой своей машины | две строки: `[verified ]` и `[expiry-ok ] … срок до … (осталось N дн., порог 14 дн.)` |
 | строка `perimeter_cert` хозяйского входа гейта | «какой лист раздаёт этой машине её же прокси» | `[OK ] perimeter_cert … EXPIRY_OK: срок до … (осталось N дн., порог 14 дн.)` |
 
 Порог один — `MIN_LEAF_DAYS_LEFT = 14` в `scripts/ca_policy.py`; это то же число, что в таблице
@@ -53,11 +60,11 @@ issuer    = Let's Encrypt (ACME у Caddy)
 
 ```bash
 # 1) наружная половина: доверие + остаток, той же пробой, что исполняет ежедневный job
-python scripts/tls_trust_probe.py --host tbot.rusiksoft.ru --port 443 \
+python scripts/tls_trust_probe.py --host bot-trading.ru --port 443 \
     --expect verified --min-days-left 14 --json
 
 # 2) тот же ответ глазами OpenSSL (для сверки даты и выпускающего)
-openssl s_client -servername tbot.rusiksoft.ru -connect tbot.rusiksoft.ru:443 </dev/null 2>/dev/null \
+openssl s_client -servername bot-trading.ru -connect bot-trading.ru:443 </dev/null 2>/dev/null \
     | openssl x509 -noout -dates -issuer -subject
 
 # 3) ежедневный проб вне расписания (GitHub): Actions → perimeter-tls → Run workflow
@@ -114,7 +121,7 @@ sudo env TBOT_CONTOUR=production TBOT_CONFIRM_PRODUCTION=true \
    `docs/runbook/yandex-sg.md`), и что DNS указывает на нужный адрес:
 
    ```bash
-   curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' http://tbot.rusiksoft.ru/
+   curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' http://bot-trading.ru/
    ss -ltnp | grep ':443'          # на ВМ: слушает ли caddy
    sudo ufw status numbered         # набор 22/tcp, 80/tcp, 443/tcp, 443/udp
    ```
@@ -166,10 +173,10 @@ workflow — число и расписание относятся к контр
 
 ```bash
 # отпечаток и выпускающий того, что отдаёт периметр
-openssl s_client -servername tbot.rusiksoft.ru -connect tbot.rusiksoft.ru:443 </dev/null 2>/dev/null \
+openssl s_client -servername bot-trading.ru -connect bot-trading.ru:443 </dev/null 2>/dev/null \
     | openssl x509 -noout -fingerprint -sha256 -issuer -dates
 # куда реально уходит имя
-getent hosts tbot.rusiksoft.ru
+getent hosts bot-trading.ru
 ```
 
 Отпечатки листов Let's Encrypt меняются при каждом переводе — сверять надо выпускающего и срок, а
@@ -182,8 +189,8 @@ web PKI, а корень НУЦ нужен брокерскому каналу (
 ## 7. `unreachable`: рукопожатия нет
 
 ```bash
-getent hosts tbot.rusiksoft.ru          # DNS (OQ-2)
-curl -sSI --max-time 10 https://tbot.rusiksoft.ru/healthz || echo "наружу не проходит"
+getent hosts bot-trading.ru          # DNS (OQ-2)
+curl -sSI --max-time 10 https://bot-trading.ru/healthz || echo "наружу не проходит"
 ss -ltnp | grep -E ':(443|80)\b'        # на ВМ: слушает ли прокси
 sudo ufw status numbered
 sudo docker compose -f deploy/compose.yaml -f deploy/compose.prod.yaml ps

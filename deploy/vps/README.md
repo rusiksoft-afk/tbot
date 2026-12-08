@@ -1,13 +1,17 @@
 # Файлы хоста (`deploy/vps/`)
 
-Это эталонные файлы конфигурации **хоста** боевого контура (рабочая ВМ `153.51.172.30`,
-`docs/adr/ADR-001-stand-is-prod-vm.md`). Они не живут внутри контейнеров: их задача — чтобы
-состояние площадки можно было пересобрать по репозиторию, а не «как-то настроено руками».
+Это эталонные файлы конфигурации **хоста** боевого контура (рабочая ВМ `45.81.255.153` —
+`docs/adr/ADR-083` и `docs/adr/ADR-001-stand-is-prod-vm.md`). Они не живут внутри контейнеров: их
+задача — чтобы состояние площадки можно было пересобрать по репозиторию, а не «как-то настроено
+руками». С 2026-12-08 `ufw` — **единственный** фильтр входящих портов площадки: облачных групп
+безопасности у этого хостера нет, и прежняя двухслойная модель (SG облака + `ufw`) описана историей
+в `docs/runbook/yandex-sg.md §8`.
 
 | Файл | Куда кладётся на площадке | Назначение |
 | --- | --- | --- |
 | `ufw.rules` | читает `firewall.sh` | список разрешённых входящих портов и политик (TZ §8.3, §14.5) |
 | `firewall.sh` | `/tmp/tbot-ops/` | применяет правила и включает ufw; умеет `--revert` |
+| `ufw_apply_safe.sh` | `/tmp/tbot-ops/` | то же применение, но с аварийным watchdog: через 150 с `ufw disable`, если проверка нового входа не сняла таймер |
 | `fail2ban-jail.local` | `/etc/fail2ban/jail.d/tbot.local` | бан источника за неудачные входы: 3 попытки / 10 минут → 30 минут, с ростом до 24 ч (TZ §8.3) |
 | `docker-daemon.json` | `/etc/docker/daemon.json` | ротация логов контейнеров 50 МБ × 10 (TZ §14.6) и пул сетей Docker вне адресного пространства ВМ |
 | `secrets-setup.sh` | запускается из клона репозитория (`/opt/tbot`) | ввод секретов площадки заказчиком: `read -s`, `--check` без содержимого; права по классам `ADR-005` — `640` и группа с `gid 10001` у тех, что compose монтирует в контейнер, `600 root:root` у хозяйского `ghcr_token` (TZ §14.3, `docs/runbook/secrets-on-host.md §2.1`) |
@@ -16,13 +20,18 @@
 Применение (порядок важен: файрвол включается до запуска контейнеров):
 
 ```bash
-scp deploy/vps/firewall.sh deploy/vps/ufw.rules rusiksoft@153.51.172.30:/tmp/tbot-ops/
-ssh rusiksoft@153.51.172.30 'sudo bash /tmp/tbot-ops/firewall.sh'          # разбор без изменений
-ssh rusiksoft@153.51.172.30 'sudo bash /tmp/tbot-ops/firewall.sh --apply'  # применить
+ssh root@45.81.255.153 'sudo install -d -m 700 /tmp/tbot-ops'
+scp deploy/vps/firewall.sh deploy/vps/ufw.rules root@45.81.255.153:/tmp/tbot-ops/
+ssh root@45.81.255.153 'sudo bash /tmp/tbot-ops/firewall.sh'          # разбор без изменений
+ssh root@45.81.255.153 'sudo bash /tmp/tbot-ops/firewall.sh --apply'  # применить
 # сразу проверить вход НОВЫМ соединением, текущее окно не закрывать
-ssh rusiksoft@153.51.172.30 'sudo cp /tmp/tbot-ops/fail2ban-jail.local /etc/fail2ban/jail.d/tbot.local
+ssh root@45.81.255.153 'sudo cp /tmp/tbot-ops/fail2ban-jail.local /etc/fail2ban/jail.d/tbot.local
   && sudo systemctl restart fail2ban && sudo fail2ban-client status sshd'
 ```
+
+Вход на новую машину — `root` (решение заказчика `keep_password_auth`, `docs/adr/ADR-083` п. 5),
+поэтому `sudo` в командах читается как «от root», а не как надстройка над учёткой оператора;
+`ADR-003` п. 3 («в группу `docker` не добавлять») при этом не ослаблен.
 
 Что нужно держать в голове:
 
@@ -34,6 +43,10 @@ ssh rusiksoft@153.51.172.30 'sudo cp /tmp/tbot-ops/fail2ban-jail.local /etc/fail
   (TZ §8.5, egress-политика) — она не относится ни к ufw, ни к compose.
 - **`DEFAULT_FORWARD_POLICY`.** В `/etc/default/ufw` стоит `ACCEPT`: с `DROP` (значение Ubuntu
   по умолчанию) у контейнеров не работает исходящий трафик, и выглядит это как «брокер не отвечает».
+  Переводить его в `deny` без решения заказчика нельзя (`AGENTS.md`, стоп-лист по площадке).
+- **Порядок UDP-половины.** `443/udp` подтверждается замером снаружи раньше, чем Caddyfile
+  объявляет `h3` (`docs/adr/ADR-003` п. 5); проверка счётчика и команды —
+  `docs/runbook/yandex-sg.md §2`.
 - **Откат файрвола.** `sudo ufw disable` — правила остаются в памяти ufw, но перестают применяться;
   это аварийная команда, если новый SSH-вход не поднимается.
 - **`/etc/tbot/secrets`.** Секреты боевого контура (токен Telegram, токен GHCR, пароли SOCKS) —
@@ -61,4 +74,6 @@ ssh rusiksoft@153.51.172.30 'sudo cp /tmp/tbot-ops/fail2ban-jail.local /etc/fail
   открыт `udp`, но `h3` убран — порт работает впустую. Проход UDP снаружи проверяется счётчиком
   правила: датаграммы на 443 → `sudo iptables -L ufw-user-input -n -v | grep udp.dpt:443`.
 
-Приёмка этого раздела — `docs/acceptance/prod-firewall.md`.
+Приёмка этого раздела — `docs/acceptance/prod-firewall.md` (датированный протокол прежней
+площадки; по `docs/adr/ADR-083` п. 11 приёмка переснимается на новой машине, а прежний протокол не
+ревизуется).

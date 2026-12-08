@@ -2,8 +2,15 @@
 
 Площадка одна и она боевая (`docs/adr/ADR-001-stand-is-prod-vm.md`), поэтому порядок здесь — часть
 безопасности: сначала то, что можно проверить без запуска (разбор состава, digest, права секретов),
-потом запуск одного среза (`postgres` + `web` + `caddy`), потом приёмок. Все команды — от `root`
-через `sudo`: пользователь `rusiksoft` в группу `docker` не добавляется (`ADR-003 §3`).
+потом запуск одного среза (`postgres` + `web` + `caddy`), потом приёмок.
+
+Площадка с 2026-12-08 — `45.81.255.153`, боевое имя `bot-trading.ru` (`docs/adr/ADR-083`); прежняя
+машина выведена из боя, и все команды ниже адресованы новой. Вход на неё — `root` (решение
+заказчика `keep_password_auth`: отдельного пользователя с `sudo` на этой машине нет, парольный
+вход не отключён, публичный ключ dev-машины добавлен вторым способом). Норма `ADR-003 §3` («в
+группу `docker` не добавлять, сокет не перенастраивать») выполняется в форме «команды исполняются
+от `root`»; там, где команда написана с `sudo`, она остаётся верной и читается одинаково при
+обоих способах входа.
 
 Рабочий каталог: `/opt/tbot` (корень репозитория). Команды compose — из него же.
 
@@ -24,26 +31,33 @@
 
 ## 2. Клон репозитория на площадку
 
-Репозиторий с 2026-11-22 **публичный** (`docs/adr/ADR-019`), но способ не меняется: SSH **deploy-key
-только на чтение**: свой ключ ВМ, без прав на запись, без токена в URL (`https://<token>@github…`
-попал бы в `.git/config`, в argv и в логи). Переход на анонимный HTTPS-клон не выполнялся и
-отдельным решением не согласовывался — `git pull` в `/opt/tbot` остаётся тем же каналом.
+Репозиторий с 2026-11-22 **публичный** (`docs/adr/ADR-019`), и с 2026-12-08 канал клона —
+**анонимный HTTPS** (решение заказчика `anon_https`, `docs/adr/ADR-083` п. 4): право чтения
+публичного репозитория не даёт ничего лишнего, а deploy-ключ — это ещё одна пара ключей на
+площадке, которую надо заводить, хранить и отзывать. На новой машине deploy-ключа **нет**: замер
+2026-12-09 — в `/root/.ssh` лежат только `authorized_keys` и его копия от 2026-12-08.
+Запрет прежней половины абзаца остаётся в силе: токен в URL (`https://<token>@github…`) попал бы
+в `.git/config`, в argv и в логи.
 
 ```bash
 sudo install -d -m 750 /opt/tbot
-sudo ssh-keygen -t ed25519 -f /root/.ssh/tbot_deploy_key_20261122 -N '' \
-  -C 'tbot-deploy-key-2026-11-22/rotation-ADR-019'  # создан 2026-11-22, не пересоздавать
-sudo cat /root/.ssh/tbot_deploy_key_20261122.pub # публичная часть — не секрет
-# владелец репозитория добавляет её: Settings → Deploy keys → Add (не ставить write access)
-sudo sh -c 'ssh-keyscan -t ed25519 github.com >> /root/.ssh/known_hosts'
-# Ключ назван НЕ id_ed25519 — ssh сам его не предложит (он перебирает только id_*), поэтому
-# путь обязан быть указан явно и для проверки, и для клона:
-KEYOPTS="-o IdentitiesOnly=yes -o BatchMode=yes -i /root/.ssh/tbot_deploy_key_20261122"
-sudo ssh $KEYOPTS -T git@github.com        # ожидание: Hi rusiksoft-afk/tbot! …
-sudo GIT_SSH_COMMAND="ssh $KEYOPTS -o StrictHostKeyChecking=accept-new" \
-  git clone git@github.com:rusiksoft-afk/tbot.git /opt/tbot
+# проверка, что канал чтения работает без ключа и без токена (answer: SHA головы main)
+git ls-remote https://github.com/rusiksoft-afk/tbot HEAD
+sudo git clone https://github.com/rusiksoft-afk/tbot.git /opt/tbot
 cd /opt/tbot && git log --oneline -1
+# обновление клона перед сверкой хэша с дайджестами (`/opt/tbot` — 750 root:root)
+sudo git -C /opt/tbot pull --ff-only
+sudo git -C /opt/tbot remote -v          # origin обязан быть https://github.com/rusiksoft-afk/tbot.git
 ```
+
+Замер 2026-12-09 на новой площадке: `origin` — `https://github.com/rusiksoft-afk/tbot.git`,
+анонимный `git ls-remote` из самой машины отдаёт голову `main`, клон — `main...origin/main`.
+
+**История канала клона (прежняя машина, выведена 2026-12-08 — `docs/adr/ADR-083`).** Абзацы ниже
+описывают прежнюю площадку и её deploy-ключи: на новой машине ключ не заводится, а запись
+`prod-vm-tbot-2026-11-22` в списке deploy keys репозитория обязан отозвать заказчик (позиция
+`docs/HANDOFF.md §4` п. 3). Отзывы прежних значений — действие заказчика; приватная половина
+уничтожена вместе с машиной.
 
 **Статус на 2026-11-22 (ротация после перехода в публичный режим, `ADR-019`):** ключ от 2026-11-20 **отозван**: запись deploy key удалена из репозитория агентом по решению заказчика о ротации (ask `1dc0e2a8-b664-458e-ab28-6b8b06be17fb`). Рабочий файл на ВМ — `/root/.ssh/tbot_deploy_key_20261122` (600 `root:root`, `.pub` 644), в репозитории — deploy key `prod-vm-tbot-2026-11-22` (id `170741500`) с `read_only=true`, отпечаток `SHA256:IyvhuQQybp8m2dtinPdw/dAUw1EAz9dvidK/ninEj90`. Прежний deploy key `prod-vm-tbot` (id `170553844`, отпечаток `SHA256:bYb6ZnLlpjbjQoAG3GomNid/zWuRgL0yXvr8N6KVYxI`) удалён, проба им после отзыва даёт `Permission denied (publickey)` — это и есть доказательство отзыва. Файлы прежнего ключа сохранены на ВМ как `tbot_deploy_key{,.pub}.revoked-20261122`: отозванная приватная часть бесполезна, публичная нужна для сопоставления отпечатка в приёмке. Процедура целиком — `docs/runbook/secret-rotation.md` §4. Абзац «Статус на 2026-11-20» ниже описывает историю, а не рабочее состояние.
 
@@ -97,7 +111,7 @@ IdentitiesOnly=yes -i /root/.ssh/tbot_deploy_key" pull --ff-only` — замер
 `ee9c4b208380a67b2c89b43a5397aa5712ba4f3a075f6423e3b8fc8b8359b610` — в скрипте появились политика
 прав (`CONTAINER_GID`, `apply_policy`) и режим `--remed`. Прежние значения (`b8266865…9191f` и
 `5499b18679…fe7f35`) остаются в тексте как история: сверять надо актуальное, и для этого клон
-обязан быть подтянут (`git pull` с явным deploy-ключом, выше).
+обязан быть подтянут (`sudo git -C /opt/tbot pull --ff-only`, выше).
 
 Проверка, что клон соответствует ожидаемому commit: хеш из `git log --oneline -1` обязан совпадать
 с commit, из которого собраны digest'ы в `deploy/tbot.prod.env` (иначе на площадку поедет чужой
@@ -243,7 +257,7 @@ sudo sh -c "$COMPOSE ps" < /dev/null
 
 Порядок не косметический: `migrate` до `web` иначе первая же миграция накладывается поверх
 одновременного старта панели, а `caddy` последним — выпуск сертификата Let's Encrypt идёт через
-`http://tbot.rusiksoft.ru/.well-known/acme-challenge/`, и порт 80 обязан отвечать уже после старта.
+`http://bot-trading.ru/.well-known/acme-challenge/`, и порт 80 обязан отвечать уже после старта.
 
 **`up -d postgres` нельзя делать раньше финальных секретов.** compose передаёт базе
 `POSTGRES_PASSWORD_FILE: /run/secrets/db_password` (`deploy/compose.yaml`, сервис `postgres`), а
@@ -272,22 +286,29 @@ TZ §14.7 шаг 3 — бэкапы и WAL-архив (T-702) до первог�
 ## 6. Приёмка периметра и TLS (снаружи, с dev-машины)
 
 ```bash
-curl -sSI https://tbot.rusiksoft.ru/healthz
-curl -sS -o /dev/null -w '%{http_code} -> %{redirect_url}\n' http://tbot.rusiksoft.ru/
-openssl s_client -connect 153.51.172.30:443 -servername tbot.rusiksoft.ru -tls1_2 </dev/null
-openssl s_client -connect 153.51.172.30:443 -servername tbot.rusiksoft.ru -tls1_1 </dev/null   # обязан отказать
+curl -sS -o /dev/null -w 'healthz=%{http_code}\n' https://bot-trading.ru/healthz
+curl -sS -o /dev/null -w '%{http_code} -> %{redirect_url}\n' http://bot-trading.ru/
+curl -sS -o /dev/null -w '%{http_code} -> %{redirect_url}\n' https://www.bot-trading.ru/
+openssl s_client -connect 45.81.255.153:443 -servername bot-trading.ru -tls1_2 </dev/null
+openssl s_client -connect 45.81.255.153:443 -servername bot-trading.ru -tls1_1 </dev/null   # обязан отказать
 sudo ss -lntp 'sport = :80 or sport = :443'      # на площадке: слушатель только у docker-proxy
 ```
+
+`/healthz` принимает только `GET`: `curl -sSI` (это `HEAD`) даёт `405` с заголовком `Allow: GET` —
+это не отказ периметра, а метод запроса. Замер 2026-12-09 на новой площадке: `healthz=200`,
+`http` — `308` на `https`, `www` — `301` на голое имя.
 
 Ожидаемый набор заголовков на `https`-ответе: `strict-transport-security: max-age=63072000;
 includeSubDomains`, CSP из TZ §8.3, `x-content-type-options: nosniff`, `x-frame-options: DENY`,
 `referrer-policy: same-origin`, `permissions-policy`, `cache-control: no-store`; заголовка `Server`
 нет. Редирект с `http` — `308` на `https` (не `301`: метод и тело обязаны сохраниться).
 
-Сертификат: выпускатель `Let's Encrypt`, SAN ровно `tbot.rusiksoft.ru`:
+Сертификат: выпускатель `Let's Encrypt`, SAN ровно одно имя — голое. `www` получает **отдельный**
+лист с отдельным SAN (замер 2026-12-08, `docs/adr/ADR-083` §7: выпущено два листа, срок до
+2027-03-08); мерит периметр daily-job и хозяйский вход по голому имени (`ADR-036`):
 
 ```bash
-echo | openssl s_client -connect 153.51.172.30:443 -servername tbot.rusiksoft.ru 2>/dev/null \
+echo | openssl s_client -connect 45.81.255.153:443 -servername bot-trading.ru 2>/dev/null \
   | openssl x509 -noout -issuer -subject -ext subjectAltName -dates
 ```
 
@@ -313,7 +334,7 @@ dcid, scid = os.urandom(8), os.urandom(8)
 pkt = bytearray([0xC0]) + (0x0a0a0a0a).to_bytes(4, 'big')
 pkt += bytes([8]) + dcid + bytes([8]) + scid + b'\x00\x00\x00\x00' + os.urandom(1179)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(5)
-s.sendto(bytes(pkt), ('153.51.172.30', 443))
+s.sendto(bytes(pkt), ('45.81.255.153', 443))
 try:
     d, _ = s.recvfrom(4096)
     print('quic_reply=', len(d), 'VN=', int.from_bytes(d[1:5], 'big') == 0)
@@ -321,11 +342,13 @@ except Exception as e:
     print('quic_reply=FAIL', type(e).__name__)   # ConnectionResetError = UDP/443 не публикуется
 PY
 # альтернатива, если curl собран с HTTP/3:
-curl -sSI --http3 https://tbot.rusiksoft.ru/healthz
+curl -sS -o /dev/null -w '%{http_code}\n' --http3 https://bot-trading.ru/healthz
 ```
 
-Замер 2026-11-20 16:41 UTC: `quic_reply= 35 VN= True`; до исправления публикации —
-`ConnectionResetError` (ICMP port unreachable).
+Замер 2026-11-20 16:41 UTC на **прежней** машине: `quic_reply= 35 VN= True`; до исправления
+публикации — `ConnectionResetError` (ICMP port unreachable). На новой площадке публикация
+`443:443/udp` входит в утверждённый набор брандмауэра, а `Alt-Svc: h3=":443"` отвечает на обоих
+именах (замер 2026-12-09).
 
 Журнал прокси: `sudo docker logs tbot-caddy-1` (имя контейнера на площадке — с префиксом состава,
 просто `caddy` его не находит) — в строках доступа query-параметры `token`, `key`, `sig` и
@@ -678,7 +701,7 @@ $COMPOSE run --rm -v /opt/tbot/scripts:/srv/tbot/scripts:ro web python3 scripts/
 команда: второго показа, файла и журнала процесса у скрипта нет (`ADR-023`). Если завод
 выполняется через канал агента (ssh с перехватом вывода), значение попадает в журнал этого
 канала — то есть нарушается `ADR-004`. Поэтому штатный порядок: интерактивная сессия
-оператора (`ssh -t -i <ключ> -o IdentitiesOnly=yes rusiksoft@153.51.172.30`) и запуск
+оператора (`ssh -t -i <ключ> -o IdentitiesOnly=yes root@45.81.255.153`) и запуск
 команды в ней; агент после этого сверяет состояние базы запросами ниже и не видит значений.
 Тот же смысл у запрета оборачивать запуск в `script`, `tee` или лог tmux: прокрутка терминала
 остаётся у оператора, а копия в журнале — уже лишний носитель.

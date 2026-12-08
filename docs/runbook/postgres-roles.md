@@ -188,7 +188,7 @@ $COMPOSE exec -T web python -c "import urllib.parse, pathlib; print(urllib.parse
 #    — уровень postmaster, возвращается тем же RESET; окно включения — секунды.
 $COMPOSE exec -T postgres psql -U tbot -d tbot -q   -c "ALTER SYSTEM SET log_connections = on" -c "select pg_reload_conf()"
 curl -sS -m 10 -o /dev/null -w '%{http_code}
-' https://tbot.rusiksoft.ru/readyz
+' https://bot-trading.ru/readyz
 sudo docker logs --since 60s tbot-postgres-1 2>&1 | grep 'connection authorized' | tail -3
 $COMPOSE exec -T postgres psql -U tbot -d tbot -q   -c "ALTER SYSTEM RESET log_connections" -c "select pg_reload_conf()"
 ```

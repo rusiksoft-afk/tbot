@@ -77,7 +77,7 @@ tgbot `sha256:5d009e00…1a19`, engine `sha256:b0740c89…6b21`, jobs `sha256:9a
 2. На рабочей ВМ создаётся каталог с правильными правами:
 
    ```bash
-   ssh -i ~/.ssh/tbot/ssh-key-1795095923419 rusiksoft@153.51.172.30 \
+   ssh -i ~/.ssh/tbot/ssh-key-1795095923419 root@45.81.255.153 \
      'sudo install -d -m 700 -o root -g root /etc/tbot/secrets'
 
    Режим каталога — `700`. На замере 2026-11-20 каталог был `750` (его создавала настройка
@@ -97,7 +97,7 @@ tgbot `sha256:5d009e00…1a19`, engine `sha256:b0740c89…6b21`, jobs `sha256:9a
 
    # вариант 2: значение вводится на dev-машине и проливается в stdin скрипта по SSH-каналу
    read -rs -p "GHCR read-only token: " TOK
-   printf '%s' "$TOK" | ssh -i ~/.ssh/tbot/ssh-key-1795095923419 rusiksoft@153.51.172.30 \
+   printf '%s' "$TOK" | ssh -i ~/.ssh/tbot/ssh-key-1795095923419 root@45.81.255.153 \
      'sudo bash /opt/tbot/deploy/vps/secrets-setup.sh --force --only ghcr_token'
    unset TOK
    ```
@@ -131,7 +131,7 @@ tgbot `sha256:5d009e00…1a19`, engine `sha256:b0740c89…6b21`, jobs `sha256:9a
 Проба, которая ничего не печатает кроме вердиктов (значение читается внутри процесса под `sudo`):
 
 ```bash
-ssh -i ~/.ssh/tbot/ssh-key-1795095923419 rusiksoft@153.51.172.30 'sudo python3 -' <<'PROBE'
+ssh -i ~/.ssh/tbot/ssh-key-1795095923419 root@45.81.255.153 'sudo python3 -' <<'PROBE'
 import base64, json, urllib.request, urllib.error
 tok = open('/etc/tbot/secrets/ghcr_token', 'rb').read().strip().decode()
 basic = base64.b64encode(('rusiksoft-afk:' + tok).encode()).decode()
@@ -178,7 +178,7 @@ Contents: Read-only + Packages: Read-only), либо ставится класс
 не показывает значение:
 
 ```bash
-ssh -i ~/.ssh/tbot/ssh-key-1795095923419 rusiksoft@153.51.172.30 \
+ssh -i ~/.ssh/tbot/ssh-key-1795095923419 root@45.81.255.153 \
   'sudo python3 - <<PY
 import json, urllib.request, urllib.error
 tok = open("/etc/tbot/secrets/ghcr_token").read().strip()
@@ -207,7 +207,7 @@ fine-grained PAT этот эндпоинт может ответить `403`, и
 4. Проверка прав (вывод не содержит значения):
 
    ```bash
-   ssh -i ~/.ssh/tbot/ssh-key-1795095923419 rusiksoft@153.51.172.30 \
+   ssh -i ~/.ssh/tbot/ssh-key-1795095923419 root@45.81.255.153 \
      'sudo ls -l /etc/tbot/secrets; sudo stat -c "%a %U:%G %n" /etc/tbot/secrets/ghcr_token; sudo wc -c /etc/tbot/secrets/ghcr_token'
    ```
 
@@ -223,7 +223,7 @@ fine-grained PAT этот эндпоинт может ответить `403`, и
 ## 4. Вход и загрузка по digest
 
 ```bash
-ssh -i ~/.ssh/tbot/ssh-key-1795095923419 rusiksoft@153.51.172.30 '
+ssh -i ~/.ssh/tbot/ssh-key-1795095923419 root@45.81.255.153 '
   sudo docker login ghcr.io --username <логин-владельца-токена> \
     --password-stdin < /etc/tbot/secrets/ghcr_token
   sudo docker pull ghcr.io/rusiksoft-afk/tbot-web@sha256:5705a7baf471c5f16ae8035774a600f2966e63e410b7ebc3725d19610d5f5fdc
@@ -237,6 +237,14 @@ ssh -i ~/.ssh/tbot/ssh-key-1795095923419 rusiksoft@153.51.172.30 '
 
 `docker login` пишет только `Login Succeeded` (имя пользователя не секрет). Вывод `docker pull`
 содержит только digest — это ожидаемо и безопасно для логов.
+
+Ловушка прежней модели входа, которую нельзя забыть при возврате к ней: редирект
+`< /etc/tbot/secrets/ghcr_token` открывает та оболочка, под которой исполняется команда. С
+входом `root` (форма новой площадки, `docs/adr/ADR-083` п. 5) она читает файл сама, и форма выше
+работает. Под непривилегированной учёткой оператора тот же редирект давал `Permission denied`
+ещё до обращения к реестру, и рабочей была форма `sudo sh -c "docker login ghcr.io --username
+rusiksoft-afk --password-stdin < /etc/tbot/secrets/ghcr_token"` — она остаётся верной при любом
+способе входа, но значение по-прежнему не попадает в argv.
 
 ## 5. Деплой и откат
 
@@ -252,12 +260,17 @@ cd /opt/tbot && sudo docker compose -f deploy/compose.yaml -f deploy/compose.pro
 вперёд обратно. Миграции обязаны быть совместимы с прежним образом (шаг миграции — отдельный
 прогон `migrate`, downgrade только если явно разрешено).
 
-## 6. Что сейчас заблокировано
+## 6. Границы раздела (что не мерится этим ранбуком)
 
-- Токена на площадке **нет**: в `/etc/tbot/secrets` лежат только `telegram_socks_user`/
-  `telegram_socks_pass`. Пока он не размещён, pull образов приложений проверить нельзя
-  (`ghcr.io/v2/` → 401), поэтому половина приёмки T-712 («pull по digest») не принята.
-- Секретов приложения (`db_password`, `db_url`, `tg_bot_token`) на площадке тоже нет — их кладёт
-  заказчик теми же файлами `600` (процедура токена Telegram — `docs/runbook/telegram-token.md`).
-- Боевой `compose.prod.yaml` ещё не написан: он появляется вместе с Caddy (T-713), потому что
-  единственный публикуемый наружу порт — 80/443 самого Caddy.
+- Раздел описывает **новую** площадку `45.81.255.153` (`docs/adr/ADR-083`). Прежняя машина
+  выведена из боя, и её состояние токенов (2026-11-20: в `/etc/tbot/secrets` лежали только
+  файлы туннеля, `ghcr_token` отсутствовал) — история, а не рабочее состояние.
+- Права токена и «тянет ли он образ» на новой площадке проверялись при переезде: первая попытка
+  заказчика с новым значением (49 знаков) реестром **отвергнута** (`401` и несовпадение формы),
+  после ввода прежнего значения вход в реестр и `pull` по пину проходят (`docs/adr/ADR-083` §7).
+  Значений агент не читал: только длина, форма и коды ответов.
+- Ротацию `ghcr_token` и `telegram_token` заказчик не делает до конца проекта (решение от
+  2026-12-03) — повторный `docker login` с новым значением не репетируется.
+- Откат набора образов — не `pull` свежего, а пара «прогон `Image` → коммит-пин»
+  (`docs/adr/ADR-040`, `docs/runbook/deploy.md`): дайджесты меняются и от «немых» правок, поэтому
+  сверяется только содержимое `deploy/tbot.prod.env`.
