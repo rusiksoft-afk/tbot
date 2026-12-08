@@ -278,6 +278,327 @@ def test_отпечаток_корня_не_дублируется_вне_пол
         )
 
 
+# Маркер шага живой TLS-пробы к брокеру (`ADR-081`): имя уникально в job`е. Ловить живой цикл
+# фразой «доверена набору образа» было бы правдоподобной ошибкой контракта — та же фраза звучит
+# в job`е `broker-tls`, и позитивные проверки прошли бы по чужому шагу.
+_TLS_STEP_MARKER: Final = "корень НУЦ установлен в системный набор доверия образа"
+
+# Имена, которым запрещено получать числовой литерал внутри шага: именно они задают границы
+# повтора, а второй экземпляр числа в workflow означал бы, что шаг больше не читает политику
+# (тот же приём, что `MIN_LEAF_DAYS_LEFT` в `ADR-033` и `LIVENESS_MAX_AGE_HOURS` в `ADR-052`).
+_RETRY_BOUND_NAMES: Final = frozenset(
+    {"attempts_limit", "pause_seconds", "attempts", "pause", "retries", "backoff"}
+)
+
+# Формы отказа, которые превращают живой шаг в пропускаемый. Живой шаг доказывает половинку
+# AC-broker-gateway-02 «с установленным корнем соединение обязано состояться»: шаг, который
+# глушит собственную ошибку, перестаёт доказывать что-либо, а прогон остаётся зелёным.
+_SUPPRESSION_FORMS: Final = ("|| true", "set +e", "set +o pipefail", "continue")
+
+# Закрытый перечень модулей живой пробы: `time` нужен паузе повтора, `socket` и `ssl` — самой
+# пробе, а `base64`/`hashlib`/`re`/`pathlib` — разбору связки. Расширение перечня — это не
+# деталь вывода, а новый способ обойти проверку (подмена `os.system`).
+_PROBE_ALLOWED_IMPORTS: Final = frozenset(
+    {"base64", "hashlib", "pathlib", "re", "socket", "ssl", "sys", "time"}
+)
+
+
+def _tls_probe_halves() -> tuple[int, str, str]:
+    """Индекс шага живой TLS-пробы, её shell-половина и тело heredoc'а как отдельный Python.
+
+    Половины разделяются намеренно: границы повтора читает shell-половина вызовом политики,
+    а живая проба — Python внутри heredoc'а, и его обязан разбирать `ast`, а не `grep`: текстом
+    легко принять комментарий за обработчик отказа.
+    """
+    index, script = _step_of("compose-smoke", _TLS_STEP_MARKER)
+    head, separator, tail = script.partition("<<'PY'\n")
+    assert separator, "в шаге живой TLS-пробы пропал heredoc с Python-половиной"
+    body = tail.rsplit("PY", 1)[0]
+    return index, head, body
+
+
+def _tls_probe_body_ast() -> ast.Module:
+    """Разобранное тело живой пробы: `ast` видит обработчики, а не строки со словом `except`."""
+    return ast.parse(_tls_probe_halves()[2])
+
+
+def test_живой_tls_шаг_идёт_после_сборки_образа_и_подъёма_стенда() -> None:
+    """Живая проба мерит доверие того образа, который собрал и поднял этот же job.`
+
+    Порядок шагов в job`е не защищён ничем, кроме этого контракта: перенос пробы выше сборки
+    даёт «no such image» вместо ответа о наборе доверия, и отличить одно от другого по журналу
+    нельзя.
+    """
+    tls_index, _, _ = _tls_probe_halves()
+    for marker in (
+        "deploy/compose.override.yaml build",
+        "deploy/compose.override.yaml up -d --wait",
+    ):
+        marker_index, _ = _step_of("compose-smoke", marker)
+        assert tls_index > marker_index, (
+            f"шаг живой TLS-пробы стоит раньше {marker!r}: у пробы ещё нет образа стенда, "
+            "а проверка доверия обязана мерить именно собранный конвейером образ"
+        )
+
+
+def test_живой_tls_шаг_получает_границы_повтора_из_политики() -> None:
+    """Число попыток и пауза закреплены в `scripts/ca_policy.py`, шаг читает их оттуда.
+
+    Второй экземпляр числа в workflow — это рассинхронизация: шаг повторял бы по своему числу,
+    а политика и оформление описывали другое. Тот же приём, что `--print-fingerprint` для
+    отпечатка корня: значение передаётся в шаг argv, а не переписывается в него.
+    """
+    _, shell, body = _tls_probe_halves()
+    for marker in ("--print-fingerprint", "--print-probe-retry-bounds"):
+        assert marker in shell, f"в shell-половине шага пропал вызов политики {marker!r}"
+    for argument in ('"$expected"', '"$attempts"', '"$pause"'):
+        assert argument in shell, (
+            f"shell-половина больше не передаёт в живую пробу {argument}: Python-половина "
+            "читает границы из argv, и без передачи они берутся не из политики"
+        )
+
+    tree = ast.parse(body)
+    assigned: dict[str, ast.expr] = {}
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            assigned[node.targets[0].id] = node.value
+
+    for name, source in (
+        ("attempts_limit", "int(sys.argv[2])"),
+        ("pause_seconds", "float(sys.argv[3])"),
+    ):
+        assert name in assigned, f"живая проба больше не читает границу {name!r}"
+        value = assigned[name]
+        assert isinstance(value, ast.Call), f"{name} больше не разбирается из argv"
+        assert ast.unparse(value) == source, (
+            f"{name} присваивается не {source!r}: граница повтора перестала приходить из "
+            "политики через argv (или слоты argv перепутаны местами)"
+        )
+    for name, value in assigned.items():
+        assert not (name in _RETRY_BOUND_NAMES and isinstance(value, ast.Constant)), (
+            f"граница повтора {name!r} записана числом прямо в шаге — второй экземпляр "
+            "числа из scripts/ca_policy.py"
+        )
+
+    policy = load_script("ca_policy")
+    completed = run_text(
+        [sys.executable, str(ROOT / "scripts" / "ca_policy.py"), "--print-probe-retry-bounds"],
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    printed = completed.stdout.strip().split()
+    assert printed == [str(policy.TLS_PROBE_ATTEMPTS), str(policy.TLS_PROBE_PAUSE_SECONDS)], (
+        f"флаг политики печатает {printed}, а её константы — {policy.TLS_PROBE_ATTEMPTS} и "
+        f"{policy.TLS_PROBE_PAUSE_SECONDS}: шаг получил бы границы не из единственного места"
+    )
+
+
+def test_живой_tls_шаг_повторяет_сетевой_отказ_и_не_прячет_отказ_доверия() -> None:
+    """Повтор снимает шум resolver-пути исполнителя, но не находку и не саму проверку.
+
+    Отказ доверия цепочки — ровно то, ради чего шаг существует (половинка
+    AC-broker-gateway-02, `ADR-043`): если повторять и его, сломанный набор доверия переживал бы
+    несколько попыток и краснел бы итогом без имени причины. Поэтому обработчик отказа доверия
+    обязан стоять раньше повторяющего обработчика и обязан прерывать пробу, а голый `except`
+    и пропускаемый шаг ловятся этим контрактом.
+    """
+    _, shell, body = _tls_probe_halves()
+    code = _code_only("\n".join((shell, body)))
+    for forbidden in _SUPPRESSION_FORMS:
+        assert forbidden not in code, (
+            f"в шаге живой TLS-пробы появился {forbidden!r}: живой шаг не имеет права "
+            "становиться пропускаемым — снятие проверки выглядит зелёным прогоном"
+        )
+
+    tree = _tls_probe_body_ast()
+    handlers = [node for node in ast.walk(tree) if isinstance(node, ast.ExceptHandler)]
+    assert (
+        handlers
+    ), "в живой пробе не осталось обработчиков — отказ сети стал бы падением без имени"
+    for handler in handlers:
+        assert handler.type is not None, "голый except в живой TLS-пробе прячет причину отказа"
+        assert ast.unparse(handler.type) not in ("Exception", "BaseException", "OSError"), (
+            "обработчик живой пробы расширен до класса, который накрывает и отказ доверия: "
+            "находка набора доверия начала бы повторяться"
+        )
+
+    def _handler_line(pattern: str) -> int:
+        for handler in handlers:
+            if handler.type is not None and pattern in ast.unparse(handler.type):
+                return handler.lineno
+        raise AssertionError(f"в живой пробе нет обработчика {pattern!r}")
+
+    verification_line = _handler_line("SSLCertVerificationError")
+    retry_line = _handler_line("PROBE_RETRY_ERRORS")
+    assert verification_line < retry_line, (
+        "повторяющий обработчик стоит раньше обработчика отказа доверия: "
+        "ssl.SSLCertVerificationError входит в повторяемый набор, и сломанный набор доверия "
+        "образа перестал быть находкой"
+    )
+
+    verification_handler = next(
+        node
+        for node in handlers
+        if node.type is not None and "SSLCertVerificationError" in ast.unparse(node.type)
+    )
+    assert any(
+        isinstance(node, ast.Raise) for node in verification_handler.body
+    ), "обработчик отказа доверия перестал прерывать пробу: отказ цепочки стал бы повтором"
+
+    probe_funcs = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "probe"
+    ]
+    assert len(probe_funcs) == 1, (
+        "живая проба больше не описана одной функцией `probe`: второй экземпляр — это вторая "
+        "половинка AC-broker-gateway-02, и зелёным становится не та, что исполняется"
+    )
+    assert isinstance(probe_funcs[-1].body[-1], ast.Raise), (
+        "исчерпание попыток больше не обрывается отказом: без последнего `raise` проба "
+        "возвращает пустое значение, и шаг либо врёт зелёным, либо падает без имени причины"
+    )
+    returns = [node for node in ast.walk(probe_funcs[0]) if isinstance(node, ast.Return)]
+    assert len(returns) == 1, (
+        "в пробе появился второй возврат: возврат пустого значения перед отказом печатает "
+        "строку OK для имени, по которому соединение так и не состоялось"
+    )
+
+    retry_defs = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "PROBE_RETRY_ERRORS"
+            for target in node.targets
+        )
+    ]
+
+    assert len(retry_defs) == 1, (
+        "повторяемый набор отказов определён не в одной точке: второй перечень означает, "
+        "что часть классов повторяется не в том обработчике"
+    )
+    assert ast.unparse(retry_defs[0].value) == (
+        "(socket.gaierror, TimeoutError, ConnectionError, ssl.SSLError)"
+    ), (
+        "набор повторяемых отказов перестал быть закрытым: `socket.gaierror` — тот самый шум "
+        "resolver-пути исполнителя, ради которого заведён повтор, и выпадение любого из четырёх "
+        "классов либо возвращает шаг к красному прогону без повтора, либо накрывает отказ доверия"
+    )
+
+    calls = [ast.unparse(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    assert calls.count("socket.create_connection") == 1, (
+        "живая проба перестала делать ровно одно соединение на попытку: второе соединение "
+        "обычно означает, что проверка вынесена из перебора имён и одно имя брокера не мерится"
+    )
+    assert calls.count("ssl.create_default_context") == 1, (
+        "контекст доверия больше не создаётся в каждой попытке: переиспользованный после "
+        "неудачного рукопожатия контекст — поведение, которого в правиле нет"
+    )
+
+    sleeps = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "time.sleep"
+    ]
+    assert len(sleeps) == 1, (
+        "живая проба перестала делать ровно одну паузу: без паузы повтор идёт в тот же "
+        "resolver-путь, а две паузы держат job'а на шаге живой сети"
+    )
+    assert ast.unparse(sleeps[0].args[0]) == "pause_seconds", (
+        "пауза повтора больше не приходит из argv: пауза литералом в шаге — второй экземпляр "
+        "числа политики"
+    )
+    for marker in ("не пропущена", "попыток", "с первой попытки"):
+        assert marker in body, (
+            f"в выводе или в отказе живой пробы пропало {marker!r}: повтор обязан называть "
+            "число попыток и то, что проверка не пропущена, — иначе зелёный прогон врёт о шуме"
+        )
+
+
+def test_живой_tls_проба_держит_свои_импорты_и_не_заводит_обход_сети() -> None:
+    """Тело heredoc'а — обычный Python, и его импорты перечислены явно.
+
+    Тело heredoc'а не видит ни `ruff`, ни `mypy`: снятый `import time` превращает паузу в
+    `NameError` внутри контейнера, то есть в красный job без имени причины. Обратная сторона
+    та же: `os`/`subprocess` в пробе — это способ обойти проверку соединения вызовом изнутри.
+    """
+    tree = _tls_probe_body_ast()
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    for name in ("socket", "ssl", "sys", "time"):
+        assert name in imported, (
+            f"проба больше не импортирует {name!r}: без `time` пауза повтора падает "
+            "`NameError` внутри контейнера, и отказ шага не называет причину"
+        )
+    assert imported <= _PROBE_ALLOWED_IMPORTS, (
+        f"в пробе появились чужие модули {sorted(imported - _PROBE_ALLOWED_IMPORTS)}: "
+        "живая TLS-проба обязана мерить соединение, а не заводить обход через процессы или хост"
+    )
+    calls = [ast.unparse(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    for forbidden in ("os.system", "subprocess.run", "subprocess.Popen"):
+        assert not any(
+            call.startswith(forbidden) for call in calls
+        ), f"в пробе появился вызов {forbidden!r}: отказ соединения подменяется чужой программой"
+
+
+def test_живой_tls_шаг_остаётся_на_обоих_именах_брокера_а_повтор_конечен() -> None:
+    """Ни одно имя брокера не выпало из живой половины, а сам повтор ограничен числом политики.
+
+    Конечность читается формой цикла, а не числом: `range(1, attempts_limit + 1)` исчерпывается
+    ровно за попыток из политики, и любое другое тело цикла означает, что шаг либо не повторяет
+    вовсе, либо повторяется по своей границе.
+    """
+    _, _, body = _tls_probe_halves()
+    for host in ("invest-public-api.tbank.ru", "sandbox-invest-public-api.tbank.ru"):
+        assert host in body, (
+            f"имя {host!r} выпало из живой TLS-пробы: половина AC-broker-gateway-02 для этого "
+            "контура перестала проверяться, а прогон остался зелёным"
+        )
+    assert "for host in hosts:" in body, "живая проба больше не перебирает имена брокера"
+
+    tree = _tls_probe_body_ast()
+    loops = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.For)
+        and isinstance(node.iter, ast.Call)
+        and ast.unparse(node.iter.func) == "range"
+    ]
+    assert len(loops) == 1, "границы цикла попыток больше не одна: конечность повтора не читается"
+    assert ast.unparse(loops[0].iter) == "range(1, attempts_limit + 1)", (
+        "цикл попыток живой пробы перестал быть range(1, attempts_limit + 1): конечность "
+        "повтора читается именно этой формой"
+    )
+    assert any(
+        isinstance(node, ast.Compare) and ast.unparse(node) == "attempt < attempts_limit"
+        for node in ast.walk(tree)
+    ), (
+        "пауза стала безусловной: последняя несостоявшаяся попытка обязана уходить в итог, "
+        "а не спать перед отказом — это держит шаг живой сети на границе задержки job'а"
+    )
+
+    policy = load_script("ca_policy")
+    attempts = int(policy.TLS_PROBE_ATTEMPTS)
+    pause = int(policy.TLS_PROBE_PAUSE_SECONDS)
+    assert 2 <= attempts <= 4, (
+        f"TLS_PROBE_ATTEMPTS={attempts}: единица превращает «повтор» в прежний молчаливый шаг, "
+        "а больше четырёх попыток — это уже ожидание здоровой сети, а не снятие шума resolver-пути"
+    )
+    assert 1 <= pause <= 30, (
+        f"TLS_PROBE_PAUSE_SECONDS={pause}: нулевая пауза не даёт resolver-путу смениться, "
+        "а длинная держит job'а на шаге живой сети"
+    )
+
+
 def _scripts_of(job: str) -> str:
     """Скрипты всех шагов job'а одним текстом — так удобнее искать договорённости шагов."""
     steps = _load(CI_FILE)["jobs"][job]["steps"]

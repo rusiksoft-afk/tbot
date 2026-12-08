@@ -65,6 +65,15 @@ MIN_ROOT_DAYS_LEFT = 90
 # сломался» (`ADR-036`).
 MIN_LEAF_DAYS_LEFT = 14
 
+# Границы ограниченного повтора живой TLS-пробы к брокеру в шаге `compose-smoke` (`ADR-081`).
+# Числа закреплены здесь и только здесь: шаг живой сети умеет краснеть на отказе resolver-пути
+# исполнителя (замер — `docs/HANDOFF.md §1.148`: четыре отказа подряд на двух головах при том,
+# что зону публикуют авторитетные серверы имён), а повтор обязан быть конечным, названным и
+# вычитываемым исполняемым шагом, а не написанным в workflow второй копией (тот же приём, что
+# `MIN_LEAF_DAYS_LEFT` выше и `LIVENESS_MAX_AGE_HOURS` в `ADR-052`).
+TLS_PROBE_ATTEMPTS = 3
+TLS_PROBE_PAUSE_SECONDS = 5
+
 # Ярусы срока конца цепочки (`ADR-036`). Замкнуты четырьмя именами: пятого нет. «Срок не
 # разобран» и «срок истёк» — разные ответы, и смешивать их нельзя: тот же смысл, что у
 # `ARCHIVE_PARTIAL` в `ADR-034`, где отсутствие замера не имеет права выглядеть зелёным.
@@ -266,7 +275,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="напечатать только отпечаток закреплённого корня (для передачи в другие шаги CI)",
     )
+    parser.add_argument(
+        "--print-probe-retry-bounds",
+        action="store_true",
+        help="напечатать границы ограниченного повтора живой TLS-пробы: число попыток и паузу "
+        "в секундах (для шага живого TLS CI; второго места, где эти числа закреплены, нет)",
+    )
     arguments = parser.parse_args(argv)
+
+    if arguments.print_probe_retry_bounds:
+        print(f"{TLS_PROBE_ATTEMPTS} {TLS_PROBE_PAUSE_SECONDS}")
+        return 0
 
     if arguments.print_fingerprint:
         problems = check_root(arguments.file)

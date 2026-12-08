@@ -2460,11 +2460,16 @@ jobs:
           # ищется среди якорей, которые образ реально показал.
           set -euo pipefail
           expected=$(python3 scripts/ca_policy.py --print-fingerprint)
+          # Границы повтора приходят из политики (scripts/ca_policy.py), здесь их чисел нет:
+          # второй экземпляр числа в workflow — это будущая тихая рассинхронизация.
+          read -r attempts pause <<<"$(python3 scripts/ca_policy.py --print-probe-retry-bounds)"
           docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml \
-            exec -T engine python - "$expected" <<'PY'
-          import base64, hashlib, pathlib, re, socket, ssl, sys
+            exec -T engine python - "$expected" "$attempts" "$pause" <<'PY'
+          import base64, hashlib, pathlib, re, socket, ssl, sys, time
 
           wanted = sys.argv[1]
+          attempts_limit = int(sys.argv[2])
+          pause_seconds = float(sys.argv[3])
           anchors = pathlib.Path("/usr/local/share/ca-certificates")
           bundle = pathlib.Path("/etc/ssl/certs/ca-certificates.crt")
           hosts = ("invest-public-api.tbank.ru", "sandbox-invest-public-api.tbank.ru")
@@ -2495,11 +2500,42 @@ jobs:
                   f"*.crt верхнего уровня {anchors} — проверьте расширение и каталог"
               )
 
+          # Живая половина не повторяет проверку доверия и не прячет отказ. Повторяется только
+          # отказ разбора имени и сбой соединения или рукопожатия: это шум resolver-пути
+          # исполнителя (замер — `docs/HANDOFF.md §1.148`). Отказ доверия цепочки — находка,
+          # а не шум: он обрывает пробу сразу, повтор её спрятать не может. Число попыток
+          # конечно и приходит из политики; каждая несостоявшаяся попытка печатается в stderr,
+          # а итог называется отказом шага, если не удалась ни одна.
+          PROBE_RETRY_ERRORS = (socket.gaierror, TimeoutError, ConnectionError, ssl.SSLError)
+
+          def probe(host: str) -> tuple[str, int, list[str]]:
+              failures: list[str] = []
+              for attempt in range(1, attempts_limit + 1):
+                  context = ssl.create_default_context()
+                  try:
+                      with socket.create_connection((host, 443), timeout=20) as sock, \
+                              context.wrap_socket(sock, server_hostname=host) as tls:
+                          return tls.version(), attempt, failures
+                  except ssl.SSLCertVerificationError as exc:
+                      raise SystemExit(
+                          f"{host}: набор доверия образа отклонил цепочку (попытка {attempt}): {exc}"
+                      )
+                  except PROBE_RETRY_ERRORS as exc:
+                      note = f"попытка {attempt}: {type(exc).__name__}: {exc}"
+                      failures.append(note)
+                      print(f"ПОВТОР {host}: {note}", file=sys.stderr)
+                      if attempt < attempts_limit:
+                          time.sleep(pause_seconds)
+              raise SystemExit(
+                  f"{host}: живая TLS-проба не состоялась за {attempts_limit} попыток "
+                  f"({'; '.join(failures)}); проверка не пропущена и не ослаблена — "
+                  "отказ повторяется в resolver-пути исполнителя или в самой связке доверия"
+              )
+
           for host in hosts:
-              context = ssl.create_default_context()
-              with socket.create_connection((host, 443), timeout=20) as sock, \
-                      context.wrap_socket(sock, server_hostname=host) as tls:
-                  print(f"OK {host}: цепочка доверена набору образа ({tls.version()})")
+              version, attempts_used, _ = probe(host)
+              shown = f"попыток: {attempts_used}" if attempts_used > 1 else "с первой попытки"
+              print(f"OK {host}: цепочка доверена набору образа ({version}); {shown}")
           print(f"OK: корень {wanted[:16]}… из {copied[wanted]} входит в {bundle} ({len(store)} якорей)")
           PY
       - name: у контейнера базы нет исходящего трафика
