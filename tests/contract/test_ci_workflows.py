@@ -1215,10 +1215,15 @@ def test_проба_периметра_не_хранит_своих_значен
     # — политики. Комментарий имя назвать вправе: оно объясняет оператору, что именно мерится, и
     # вымарывать его — значит потерять подсказку ровно в том месте, где она нужна.
     executable = "\n".join(f"{step.get('run', '')}\n{step.get('uses', '')}" for step in steps)
-    assert "tbot.rusiksoft.ru" not in executable, (
-        "боевое имя периметра переписано в шаг: единственный источник — "
-        "deploy_policy.PERIMETER_HOSTNAME (его же сверяет контракт о составе)"
-    )
+    # Запрещены оба имени: и боевое (его единственный источник — политика), и выведенное из
+    # боя вместе со старой ВМ (ADR-083): оно не имеет права вернуться в исполняемый шаг,
+    # иначе алерт мерил бы сертификат домена, который наружу не отдаётся.
+    banned_names = (load_script("deploy_policy").PERIMETER_HOSTNAME, "tbot.rusiksoft.ru")
+    for banned in banned_names:
+        assert banned not in executable, (
+            f"боевое имя периметра {banned!r} переписано в шаг: единственный источник — "
+            "deploy_policy.PERIMETER_HOSTNAME (его же сверяет контракт о составе)"
+        )
     for pattern in (r"--min-days-left\s+[0-9]",):
         assert (
             re.search(pattern, executable) is None

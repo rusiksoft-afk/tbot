@@ -557,16 +557,25 @@ def test_имя_и_порт_периметра_совпадают_с_тем_чт
     deploy_policy = load_script("deploy_policy")
 
     sites = [
-        match.group(1)
+        address.strip()
         for match in re.finditer(
-            r"^([A-Za-z0-9.*-]+) \{$", CADDYFILE.read_text(encoding="utf-8"), re.M
+            r"^([A-Za-z0-9.*-]+(?:\s*,\s*[A-Za-z0-9.*-]+)*) \{$",
+            CADDYFILE.read_text(encoding="utf-8"),
+            re.M,
         )
+        for address in match.group(1).split(",")
     ]
     assert deploy_policy.PERIMETER_HOSTNAME in sites, (
         f"`PERIMETER_HOSTNAME` ({deploy_policy.PERIMETER_HOSTNAME}) не среди сайтов Caddyfile "
         f"{sites}: алерт мерил бы имя, которое наружу не отдаётся"
     )
-    assert len(sites) == 1, "в Caddyfile несколько сайтов — контракт обязан назвать каждый"
+    # Открытый перечень адресов: закрытым остаёт и голое имя, и `www`-форма того же домена
+    # (`ADR-083`). Молча выросший третий адрес — это опубликованный наружу домен, чей лист
+    # никто не мерит, поэтому он обязан покраснеть строкой контракта, а не зелёным пропуском.
+    assert sites == ["bot-trading.ru", "www.bot-trading.ru"], (
+        f"в Caddyfile адреса не те, что названы контрактом: {sites} "
+        "(боевое имя и `www`-форма — docs/adr/ADR-083-new-prod-host-and-bot-trading-domain.md)"
+    )
 
     compose = yaml.safe_load(COMPOSE_PROD.read_text(encoding="utf-8"))
     ports = [str(item) for item in compose["services"]["caddy"]["ports"]]

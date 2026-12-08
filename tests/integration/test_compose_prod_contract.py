@@ -920,13 +920,34 @@ def test_Caddyfile_ограничивает_тело_запроса_методы
 
 
 def test_в_Caddyfile_один_сайт_это_боевой_домен() -> None:
-    """Отдельный `:80`-сайт не нужен: редирект и ACME-вызовы строит сам Caddy."""
+    """Отдельный `:80`-сайт не нужен: редирект и ACME-вызовы строит сам Caddy.
+
+    Сайт один, но адрес у него два: голое имя и `www`-форма (`ADR-083`, решение заказчика
+    от 2026-12-08). Одна заявка ACME на два имени держит выпуск в пределах лимитов
+    сертификатного центра по домену, а `www` разворачивается 301 на голое имя — иначе
+    обе формы жили бы с разными листами и с разными обещаниями HSTS.
+    """
     sites = [
         line[:-1].strip()
         for _, chain, line in _caddy_scopes()
         if not chain and line.endswith("{") and line.strip() != "{"
     ]
-    assert sites == ["tbot.rusiksoft.ru"], f"в Caddyfile неожиданные сайты: {sites}"
+    assert sites == [
+        "bot-trading.ru, www.bot-trading.ru"
+    ], f"в Caddyfile неожиданные сайты: {sites}"
+    raw = CADDYFILE.read_text(encoding="utf-8")
+    # Прежнее имя выводится из боя вместе со старой ВМ: в краевой конфигурации его быть не
+    # должно ни в каком виде, включая закомментированный пример ящика ACME.
+    assert "rusiksoft" not in raw, (
+        "в Caddyfile осталось имя прежней площадки: оно больше не публикуется наружу "
+        "(docs/adr/ADR-083-new-prod-host-and-bot-trading-domain.md)"
+    )
+    assert re.search(
+        r"^\t@www host www\.bot-trading\.ru$", raw, re.MULTILINE
+    ), "нет matcher'а www-формы: без него redirect не отличает голое имя от поддомена"
+    assert re.search(
+        r"^\tredir @www https://bot-trading\.ru\{uri\} 301$", raw, re.MULTILINE
+    ), "нет 301 с www на голое имя: обе формы обязаны сходиться к одному HSTS-обещанию"
 
 
 def test_Caddyfile_разобран_без_искажения_структуры() -> None:

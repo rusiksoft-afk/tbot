@@ -10,14 +10,15 @@
 #   sudo bash deploy/vps/firewall.sh --revert   # откат: ufw disable (правила не удаляются)
 #
 # После --apply ОБЯЗАТЕЛЬНО проверить вход НОВЫМ соединением, не закрывая текущее:
-#   ssh -i ~/.ssh/tbot/ssh-key-1795095923419 rusiksoft@153.51.172.30 'echo ok'
+#   ssh -i ~/.ssh/tbot/ssh-key-1795095923419 root@45.81.255.153 'echo ok'   # вход по ключу
+#   ssh root@45.81.255.153 'echo ok'                                       # вход по паролю (ADR-083 п. 5)
 # Если новый вход не поднимается — в текущем окне сразу: sudo ufw disable
 
 set -euo pipefail
 
 RULES_FILE="$(dirname "$0")/ufw.rules"
 MODE="${1:-show}"
-SSH_KEY_NOTE="ssh -i ~/.ssh/tbot/ssh-key-1795095923419 rusiksoft@153.51.172.30 'echo ok'"
+SSH_KEY_NOTE="ssh -i ~/.ssh/tbot/ssh-key-1795095923419 root@45.81.255.153 'echo ok'"
 
 if [[ ! -f "$RULES_FILE" ]]; then
     echo "не найден файл правил: $RULES_FILE" >&2

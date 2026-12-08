@@ -8,7 +8,7 @@
 #
 #   sudo bash deploy/vps/ufw_apply_safe.sh
 # затем из ДРУГОГО терминала проверить вход и снять watchdog:
-#   ssh -i ~/.ssh/tbot/ssh-key-1795095923419 rusiksoft@153.51.172.30 'echo ok'
+#   ssh -i ~/.ssh/tbot/ssh-key-1795095923419 root@45.81.255.153 'echo ok'
 #   sudo kill <WATCHDOG_PID>
 
 set -euo pipefail
