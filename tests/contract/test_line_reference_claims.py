@@ -12210,3 +12210,885 @@ def test_оформление_ADR_075_называет_реестр_границ
         f"`ADR-071`, `ADR-072`, `ADR-073` и `ADR-074`): формы называются словами, а не цитатами — "
         f"{found[:6]}"
     )
+
+
+# ==================================================================================================
+# Четырнадцатый слой: второй счёт абсолютной строки формы (`ADR-082`)
+#
+# Одиннадцатый слой (`ADR-074`) измерил дальность пары **строками**, но абсолютная строка формы
+# осталась с одним источником: её несёт поле `doc_line` четырёх находок первого и пятого слоёв, а
+# оба счёта строки **ссылки** от него и выводятся. Поэтому сдвиг строки формы вверх по документу
+# оставался согласованным в обоих счётах — оформительский замер `C56` был зелёным, а п. 6.11
+# называл это дырой. Этот слой заводит вторую оценку абсолютной строки формы, **не** выведенную из
+# `doc_line`: якорем служит строка полной ссылки того же абзаца, которую измерил первый разбор
+# (`scan_line_refs`), — другой цикл, другие грамматические находки, другое книжение смещений.
+# Разбор абзаца при этом остаётся одним: якоря подаёт вызывающий слой, а аналитические функции
+# нового слоя зону не читают.
+# ==================================================================================================
+
+ADR_082: Final = ROOT / "docs" / "adr" / "ADR-082-form-absolute-line-second-count-anchor-gate.md"
+
+#: Чем кончилась сверка двух разборов одного абзаца: закрытый перечень из четырёх слов. Первые два
+#: описывают расхождение **разборов** (число полных ссылок и их порядок), третье — что якоря нет
+#: вовсе, четвёртое — что разборы сошлись и второй счёт состоялся (`ADR-082` п. 2.3).
+SECOND_ANCHOR_MATCHED: Final = "якоря_совпали"
+SECOND_ANCHOR_COUNT: Final = "число_разошлось"
+SECOND_ANCHOR_ORDER: Final = "порядок_разошёлся"
+SECOND_ANCHOR_NONE: Final = "якорей_нет"
+SECOND_ANCHOR_KINDS: Final[tuple[str, ...]] = (
+    SECOND_ANCHOR_MATCHED,
+    SECOND_ANCHOR_COUNT,
+    SECOND_ANCHOR_ORDER,
+    SECOND_ANCHOR_NONE,
+)
+
+#: Исход второго счёта: оба счёта абсолютной строки формы сошлись, разошлись на число строк, или
+#: второй счёт не состоялся вовсе — потому что якоря нет или разборы абзаца не сошлись. Третье слово
+#: не разрешает считать расхождение нулём: «не измерено» неотлично от «совпало» быть не должно.
+SECOND_AGREED: Final = "счёта_сошлись"
+SECOND_DRIFT: Final = "счёта_разошлись"
+SECOND_UNMEASURED: Final = "счёт_не_состоялся"
+SECOND_LINE_VERDICTS: Final[tuple[str, ...]] = (
+    SECOND_AGREED,
+    SECOND_DRIFT,
+    SECOND_UNMEASURED,
+)
+
+# --- границы слоя (число каждой сверяется таблицей раздела 5 оформления `ADR-082`) --------------
+
+#: Пар домена, покрытых вторым счётом (замер: 13) — это ровно реестр `LINE_RELATIONS`.
+MIN_SECOND_PAIRS: Final = 13
+#: Форм домена, у которых второй счёт есть (замер: 9) — второй счёт не должен осесть до горсти пар.
+MIN_SECOND_FORMS: Final = 9
+#: Форм домена, у которых второго счёта **нет**: абзац не называет ни одной полной ссылки
+#: (замер: 16 из 25). Названная граница слоя держится полом, а не молчанием (`ADR-082` п. 6.1).
+MIN_SECOND_UNANCHORED_FORMS: Final = 16
+#: Документы зоны, где второй счёт состоялся (замер: 3).
+MIN_SECOND_DOCS: Final = 3
+#: Классы форм, покрытые вторым счётом (замер: 4) — привязка к четырём классам без пути.
+MIN_SECOND_CLASSES: Final = 4
+#: Пар второго счёта на каждый класс (замер минимума: 1). Смысл пола в том, что расхождение в
+#: книжении любого из четырёх разборов находится своей половиной домена (`ADR-082` п. 2.2).
+MIN_SECOND_CLASS_MIN_PAIRS: Final = 1
+#: Разных файлов-якорей (замер: 8) — второй счёт не выродился в одну ссылку одного файла.
+MIN_SECOND_ANCHOR_PATHS: Final = 8
+#: Групп «документ + абзац», которые первый разбор предлагает как якоря по всей зоне (замер: 19).
+#: Пол ниже замера: группа прибавляется каждой новой ссылкой зоны, и осесть он может только вместе
+#: с сужением грамматики полной ссылки (`ADR-082` п. 2.4).
+MIN_SECOND_ANCHOR_GROUPS: Final = 15
+#: Пар, где два разбора абзаца сошлись в числе и порядке полных ссылок (замер: 13).
+MIN_SECOND_ALIGNED: Final = 13
+#: Пар, где два счёта абсолютной строки формы совпали (замер: 13).
+MIN_SECOND_AGREED: Final = 13
+#: Пар, где якорь лежит **ниже** формы по документу (замер: 4) — знак считает второй счёт, а не
+#: дистанция одиннадцатого слоя.
+MIN_SECOND_ANCHOR_BELOW: Final = 4
+#: Пар, где якорь лежит **выше** формы (замер: 6).
+MIN_SECOND_ANCHOR_ABOVE: Final = 6
+#: Пар, где якорь стоит на той же строке, что и форма (замер: 3) — третья сторона.
+MIN_SECOND_ANCHOR_SAME: Final = 3
+#: Строк между формой и самым далёким якорем (замер: 10). Пол: второй счёт обязан успевать
+#: работать на дальних парах, иначе он свёлся бы к соседним строкам.
+MIN_SECOND_REACH: Final = 10
+#: Проб — по одной на каждое нулевое или предельное ограничение второго счёта.
+MIN_SECOND_PROBE_FORMS: Final = 5
+
+#: Пар, где два счёта разъехались (замер: 0). Ноль держится пробой, а не молчанием пересчёта.
+MAX_SECOND_DRIFTS: Final = 0
+#: Пар, где два разбора абзаца назвали **разное число** полных ссылок (замер: 0).
+MAX_SECOND_ANCHOR_COUNT_FAILURES: Final = 0
+#: Пар, где разборы назвали одно число ссылок, но разошлись в **порядке** (замер: 0).
+MAX_SECOND_ANCHOR_ORDER_FAILURES: Final = 0
+#: Пар домена без якоря вообще (замер: 0): ссылка абзаца есть у каждой пары, и отсутствие якоря
+#: значит, что первый разбор её не видит.
+MAX_SECOND_ANCHOR_NONE: Final = 0
+
+#: Числовые формы границ четырнадцатого слоя — тот же приём, что `FLOOR_FORMS_074`…`FLOOR_FORMS_076`:
+#: литералы в кортеже запрещены AST-пробой, а число каждой границы обязано стоять в строке таблицы
+#: границ раздела 5 оформления.
+FLOOR_FORMS_082: Final[tuple[tuple[str, int], ...]] = (
+    ("MIN_SECOND_PAIRS", MIN_SECOND_PAIRS),
+    ("MIN_SECOND_FORMS", MIN_SECOND_FORMS),
+    ("MIN_SECOND_UNANCHORED_FORMS", MIN_SECOND_UNANCHORED_FORMS),
+    ("MIN_SECOND_DOCS", MIN_SECOND_DOCS),
+    ("MIN_SECOND_CLASSES", MIN_SECOND_CLASSES),
+    ("MIN_SECOND_CLASS_MIN_PAIRS", MIN_SECOND_CLASS_MIN_PAIRS),
+    ("MIN_SECOND_ANCHOR_PATHS", MIN_SECOND_ANCHOR_PATHS),
+    ("MIN_SECOND_ANCHOR_GROUPS", MIN_SECOND_ANCHOR_GROUPS),
+    ("MIN_SECOND_ALIGNED", MIN_SECOND_ALIGNED),
+    ("MIN_SECOND_AGREED", MIN_SECOND_AGREED),
+    ("MIN_SECOND_ANCHOR_BELOW", MIN_SECOND_ANCHOR_BELOW),
+    ("MIN_SECOND_ANCHOR_ABOVE", MIN_SECOND_ANCHOR_ABOVE),
+    ("MIN_SECOND_ANCHOR_SAME", MIN_SECOND_ANCHOR_SAME),
+    ("MIN_SECOND_REACH", MIN_SECOND_REACH),
+    ("MIN_SECOND_PROBE_FORMS", MIN_SECOND_PROBE_FORMS),
+    ("MAX_SECOND_DRIFTS", MAX_SECOND_DRIFTS),
+    ("MAX_SECOND_ANCHOR_COUNT_FAILURES", MAX_SECOND_ANCHOR_COUNT_FAILURES),
+    ("MAX_SECOND_ANCHOR_ORDER_FAILURES", MAX_SECOND_ANCHOR_ORDER_FAILURES),
+    ("MAX_SECOND_ANCHOR_NONE", MAX_SECOND_ANCHOR_NONE),
+)
+
+
+class SecondLine(NamedTuple):
+    """Одна точка сверки: два счёта абсолютной строки формы и то, чем кончилась сверка абзацев."""
+
+    #: Чем кончилась сверка двух разборов абзаца — слово из `SECOND_ANCHOR_KINDS`.
+    anchor_kind: str
+    #: Исход второго счёта — слово из `SECOND_LINE_VERDICTS`.
+    verdict: str
+    #: Который по счёту якорь внутри абзаца (−1, если якорь не найден).
+    anchor_index: int
+    #: Строка якоря по измерению **первого** разбора (0, если якоря нет).
+    anchor_line: int
+    #: Первый счёт: строка формы из поля `doc_line` четырёх находок.
+    form_line: int
+    #: Второй счёт: строка формы, выведенная из строки якоря (0, если счёта не было).
+    form_line_again: int
+    #: Второй счёт минус первый: ноль только у совпавшей пары.
+    drift: int
+    #: Строки между формой и якорем: знак считает первый разбор.
+    reach: int
+
+
+class SecondProbe(NamedTuple):
+    """Подставной абзац с подставным набором якорей и ожидаемым пересчётом (`ADR-082` п. 2.6)."""
+
+    name: str
+    #: Абзац набран заново: якорная ссылка в нём читается грамматикой полной ссылки.
+    paragraph: str
+    #: Путь ссылки, для которой ищется якорь.
+    link: str
+    #: Первый счёт, который даёт подставная находка.
+    form_line: int
+    #: Строковая дистанция пары из одиннадцатого слоя.
+    line_gap: int
+    #: Подставной взгляд первого разбора на тот же абзац: путь и строка по порядку ссылок.
+    anchors: tuple[tuple[str, int], ...]
+    expect_anchor: str
+    expect_verdict: str
+    expect_again: int
+    expect_drift: int
+    #: Какое ограничение слоя проба переходит или подтверждает.
+    shows: str
+
+
+PROBE_SECOND_AGREED: Final = "agreed"
+PROBE_SECOND_DRIFT: Final = "drift"
+PROBE_SECOND_COUNT: Final = "anchor_count"
+PROBE_SECOND_ORDER: Final = "anchor_order"
+PROBE_SECOND_NONE: Final = "anchor_none"
+
+#: Пять проб. Каждая вызывает **тот же** `second_line_count`, что и зона: «в зоне таких расхождений
+#: нет» нельзя получить молчанием пересчёта, а ноль без достижимости неотличим от отсутствия правил.
+SECOND_PROBES: Final[tuple[SecondProbe, ...]] = (
+    SecondProbe(
+        name="второй_счёт_совпал",
+        paragraph=(
+            "форма @@форма@@ в первой строке абзаца\n"
+            "ссылка @@ссылка@@ `apps/web/routes/sessions.py:322` во второй строке"
+        ),
+        link="apps/web/routes/sessions.py",
+        form_line=20,
+        line_gap=1,
+        anchors=(("apps/web/routes/sessions.py", 21),),
+        expect_anchor=SECOND_ANCHOR_MATCHED,
+        expect_verdict=SECOND_AGREED,
+        expect_again=20,
+        expect_drift=0,
+        shows=PROBE_SECOND_AGREED,
+    ),
+    SecondProbe(
+        name="счёта_разошлись_на_строку",
+        paragraph=(
+            "форма @@форма@@ в первой строке абзаца\n"
+            "ссылка @@ссылка@@ `apps/web/routes/sessions.py:322` во второй строке"
+        ),
+        link="apps/web/routes/sessions.py",
+        form_line=20,
+        line_gap=1,
+        anchors=(("apps/web/routes/sessions.py", 22),),
+        expect_anchor=SECOND_ANCHOR_MATCHED,
+        expect_verdict=SECOND_DRIFT,
+        expect_again=21,
+        expect_drift=1,
+        shows=PROBE_SECOND_DRIFT,
+    ),
+    SecondProbe(
+        name="число_ссылок_разошлось",
+        paragraph=(
+            "форма @@форма@@ `sessions.py:326` — первая строка\n"
+            "ссылка @@ссылка@@ `apps/web/routes/sessions.py:322` — вторая\n"
+            "ссылка `apps/web/main.py:210` — третья"
+        ),
+        link="apps/web/routes/sessions.py",
+        form_line=31,
+        line_gap=1,
+        anchors=(("apps/web/routes/sessions.py", 32),),
+        expect_anchor=SECOND_ANCHOR_COUNT,
+        expect_verdict=SECOND_UNMEASURED,
+        expect_again=0,
+        expect_drift=0,
+        shows=PROBE_SECOND_COUNT,
+    ),
+    SecondProbe(
+        name="порядок_ссылок_разошёлся",
+        paragraph=(
+            "форма @@форма@@ `sessions.py:326` — первая строка\n"
+            "ссылка @@ссылка@@ `apps/web/routes/sessions.py:322` — вторая\n"
+            "ссылка `apps/web/main.py:210` — третья"
+        ),
+        link="apps/web/routes/sessions.py",
+        form_line=31,
+        line_gap=1,
+        anchors=(("apps/web/main.py", 33), ("apps/web/routes/sessions.py", 32)),
+        expect_anchor=SECOND_ANCHOR_ORDER,
+        expect_verdict=SECOND_UNMEASURED,
+        expect_again=0,
+        expect_drift=0,
+        shows=PROBE_SECOND_ORDER,
+    ),
+    SecondProbe(
+        name="якорей_нет",
+        paragraph=(
+            "форма @@форма@@ в первой строке абзаца\n"
+            "ссылка @@ссылка@@ `apps/web/routes/sessions.py:322` во второй строке"
+        ),
+        link="apps/web/routes/sessions.py",
+        form_line=20,
+        line_gap=1,
+        anchors=(),
+        expect_anchor=SECOND_ANCHOR_NONE,
+        expect_verdict=SECOND_UNMEASURED,
+        expect_again=0,
+        expect_drift=0,
+        shows=PROBE_SECOND_NONE,
+    ),
+)
+
+
+def relation_anchor_lines(
+    refs: list[tuple[LineRef, str]],
+) -> dict[tuple[str, str], tuple[tuple[str, int], ...]]:
+    """Якоря **первого** разбора: для каждой пары «документ + абзац» — строки его полных ссылок.
+
+    Порядок — порядок совпадений `LINE_REF_RE` внутри абзаца, как их выстроил цикл первого
+    разбора: `scan_line_refs` идёт документами зоны, а внутри документа сверху вниз. Второй счёт
+    опирается ровно на эти строки и больше ни на что: поле `doc_line` четырёх находок в него не
+    попадает, и потому второй счёт не наследует ошибок первого.
+
+    Ключ — имя документа и сам текст абзаца: второго обхода каталога и повторного чтения зоны слой
+    не заводит, якоря ему подаёт вызывающий слой одним снимком `scan_line_refs()`.
+    """
+    groups: dict[tuple[str, str], list[tuple[str, int]]] = {}
+    for ref, paragraph in refs:
+        groups.setdefault((ref.doc.name, paragraph), []).append((ref.source, ref.doc_line))
+    return {key: tuple(items) for key, items in groups.items()}
+
+
+def second_line_count(
+    paragraph: str,
+    link: str,
+    form_line: int,
+    line_gap: int,
+    group: tuple[tuple[str, int], ...],
+) -> SecondLine:
+    """Одна точка пересчёта: второй счёт абсолютной строки формы по якорю первого разбора.
+
+    Якорь — полная ссылка абзаца, путь и номер которой знает и зона, и первый разбор. Второй счёт
+    строки формы: строка якоря минус строковая дистанция пары (`ADR-082` п. 2.2). До того, как
+    считать, слой сверяет **два взгляда на абзац**: число полных ссылок и их порядок. Расхождение
+    названа словом, а не подменой нулём: «не сошлись» и «совпали» — разные исходы.
+
+    Её же вызывают пробы (`SECOND_PROBES`): у пробы и у зоны один и тот же пересчёт.
+    """
+    matches = tuple(match.group(0).split(":", 1)[0] for match in LINE_REF_RE.finditer(paragraph))
+    if not group:
+        return SecondLine(SECOND_ANCHOR_NONE, SECOND_UNMEASURED, -1, 0, form_line, 0, 0, 0)
+    if len(group) != len(matches):
+        return SecondLine(SECOND_ANCHOR_COUNT, SECOND_UNMEASURED, -1, 0, form_line, 0, 0, 0)
+    index = matches.index(link) if link in matches else -1
+    if index < 0 or group[index][0] != link:
+        return SecondLine(SECOND_ANCHOR_ORDER, SECOND_UNMEASURED, index, 0, form_line, 0, 0, 0)
+    anchor_line = group[index][1]
+    again = anchor_line - line_gap
+    drift = again - form_line
+    return SecondLine(
+        SECOND_ANCHOR_MATCHED,
+        SECOND_AGREED if drift == 0 else SECOND_DRIFT,
+        index,
+        anchor_line,
+        form_line,
+        again,
+        drift,
+        anchor_line - form_line,
+    )
+
+
+def relation_second_lines(
+    facts: dict[tuple[str, str, int, str], RelationFact],
+    paragraphs: dict[tuple[str, str, int], str],
+    anchors: dict[tuple[str, str], tuple[tuple[str, int], ...]],
+) -> dict[tuple[str, str, int, str], SecondLine]:
+    """Второй счёт для каждой пары домена одиннадцатого слоя — тем же пересчётом, что и пробы."""
+    measured: dict[tuple[str, str, int, str], SecondLine] = {}
+    for key, fact in facts.items():
+        paragraph = paragraphs[key[:3]]
+        measured[key] = second_line_count(
+            paragraph,
+            fact.link,
+            fact.form_line,
+            fact.line_gap,
+            anchors.get((fact.doc, paragraph), ()),
+        )
+    return measured
+
+
+def second_line_counts(
+    measured: dict[tuple[str, str, int, str], SecondLine],
+    facts: dict[tuple[str, str, int, str], RelationFact],
+    anchors: dict[tuple[str, str], tuple[tuple[str, int], ...]],
+    forms: dict[tuple[str, str, int], LineForm],
+) -> dict[str, int]:
+    """Числа, которые держат границы слоя: их пересчитывает дерево, а не записывает автор."""
+    per_class: dict[str, int] = {}
+    for fact in facts.values():
+        per_class[fact.cls] = per_class.get(fact.cls, 0) + 1
+    measured_forms = {(fact.cls, fact.doc, fact.ordinal) for fact in facts.values()}
+    return {
+        "pairs": len(facts),
+        "forms": len(measured_forms),
+        "unanchored_forms": len(forms) - len(measured_forms),
+        "docs": len({fact.doc for fact in facts.values()}),
+        "classes": len(per_class),
+        "class_min_pairs": min(per_class.values(), default=0),
+        "anchor_paths": len({fact.link for fact in facts.values()}),
+        "groups": len(anchors),
+        "aligned": sum(
+            1 for item in measured.values() if item.anchor_kind == SECOND_ANCHOR_MATCHED
+        ),
+        "agreed": sum(1 for item in measured.values() if item.verdict == SECOND_AGREED),
+        "drifts": sum(1 for item in measured.values() if item.verdict == SECOND_DRIFT),
+        "count_failures": sum(
+            1 for item in measured.values() if item.anchor_kind == SECOND_ANCHOR_COUNT
+        ),
+        "order_failures": sum(
+            1 for item in measured.values() if item.anchor_kind == SECOND_ANCHOR_ORDER
+        ),
+        "none_anchors": sum(
+            1 for item in measured.values() if item.anchor_kind == SECOND_ANCHOR_NONE
+        ),
+        "above": sum(1 for item in measured.values() if item.reach < 0),
+        "below": sum(1 for item in measured.values() if item.reach > 0),
+        "same": sum(
+            1 for item in measured.values() if item.verdict == SECOND_AGREED and item.reach == 0
+        ),
+        "max_reach": max((abs(item.reach) for item in measured.values()), default=0),
+    }
+
+
+def test_абсолютная_строка_формы_имеет_второй_счёт_и_он_совпал_с_первым() -> None:
+    """Каждая пара реестра `LINE_RELATIONS` обязана иметь вторую оценку строки формы, и она совпала.
+
+    Первый счёт — `doc_line` четырёх находок. Второй — строка якоря (полной ссылки абзаца по
+    измерению первого разбора) минус строковая дистанция пары. Это ровно тот контроль, которого не
+    хватало одиннадцатому слою: у строки **ссылки** два счёта были, а у строки формы — один, и
+    сдвиг формы по документу оставался невидимым (п. 6.11 `ADR-074`, зелёная строка `C56`).
+    """
+    anchors = relation_anchor_lines(scan_line_refs())
+    facts = line_relations()
+    paragraphs = line_paragraphs()
+    measured = relation_second_lines(facts, paragraphs, anchors)
+    problems: list[str] = []
+
+    for record in LINE_RELATIONS:
+        key = (record.cls, record.doc, record.ordinal, record.link)
+        fact = facts.get(key)
+        item = measured.get(key)
+        if fact is None or item is None:
+            problems.append(
+                f"{key}: пара реестра осталась без второго счёта: домен одиннадцатого слоя и "
+                "четырнадцатый слой разошлись по составу пар"
+            )
+            continue
+        if item.anchor_kind != SECOND_ANCHOR_MATCHED:
+            problems.append(
+                f"{key}: два разбора абзаца сошлись не полностью ({item.anchor_kind}): первый "
+                "разбор знает другое число или другой порядок полных ссылок того же абзаца, и "
+                "второй счёт построить нечем"
+            )
+            continue
+        if item.verdict != SECOND_AGREED:
+            problems.append(
+                f"{key}: строка формы по первому счёту {item.form_line}, по второму — "
+                f"{item.form_line_again} (якорь {item.anchor_line}, дистанция {fact.line_gap}): "
+                "два независимых разбора разошлись в абсолютном положении формы"
+            )
+        if item.anchor_line != fact.link_line:
+            problems.append(
+                f"{key}: строка ссылки у первого разбора {item.anchor_line}, а у "
+                f"одиннадцатого слоя {fact.link_line}: тот же абзац два слоя измерили по-разному"
+            )
+
+    counts = second_line_counts(measured, facts, anchors, line_forms())
+    if counts["drifts"] > MAX_SECOND_DRIFTS:
+        problems.append(
+            f"счёта разошлись на {counts['drifts']} парах при потолке {MAX_SECOND_DRIFTS}"
+        )
+    if counts["count_failures"] > MAX_SECOND_ANCHOR_COUNT_FAILURES:
+        problems.append(
+            f"число ссылок абзаца разошлось на {counts['count_failures']} парах при потолке "
+            f"{MAX_SECOND_ANCHOR_COUNT_FAILURES}"
+        )
+    if counts["order_failures"] > MAX_SECOND_ANCHOR_ORDER_FAILURES:
+        problems.append(
+            f"порядок ссылок абзаца разошёлся на {counts['order_failures']} парах при потолке "
+            f"{MAX_SECOND_ANCHOR_ORDER_FAILURES}"
+        )
+    if counts["none_anchors"] > MAX_SECOND_ANCHOR_NONE:
+        problems.append(
+            f"пар без якоря {counts['none_anchors']} при потолке {MAX_SECOND_ANCHOR_NONE}: "
+            "ссылка абзаца есть, а первый разбор её не видит"
+        )
+
+    assert not problems, (
+        "второй счёт абсолютной строки формы не совпал с первым или абзацы сошлись не полностью: "
+        + "; ".join(problems)
+    )
+
+
+def test_числа_второго_счёта_направлений_и_проб_не_оседают_а_нули_достижимы() -> None:
+    """Границы слоя держат числа, а четыре нулевых потолка и совпадение достижимы пробами.
+
+    Ни одна проба не читает репозиторий: у неё тот же `second_line_count`, что и у зоны, поэтому
+    «в зоне расхождений нет» нельзя получить молчанием пересчёта.
+    """
+    anchors = relation_anchor_lines(scan_line_refs())
+    facts = line_relations()
+    paragraphs = line_paragraphs()
+    forms = line_forms()
+    measured = relation_second_lines(facts, paragraphs, anchors)
+    counts = second_line_counts(measured, facts, anchors, forms)
+
+    floors = {
+        "pairs": MIN_SECOND_PAIRS,
+        "forms": MIN_SECOND_FORMS,
+        "unanchored_forms": MIN_SECOND_UNANCHORED_FORMS,
+        "docs": MIN_SECOND_DOCS,
+        "classes": MIN_SECOND_CLASSES,
+        "class_min_pairs": MIN_SECOND_CLASS_MIN_PAIRS,
+        "anchor_paths": MIN_SECOND_ANCHOR_PATHS,
+        "groups": MIN_SECOND_ANCHOR_GROUPS,
+        "aligned": MIN_SECOND_ALIGNED,
+        "agreed": MIN_SECOND_AGREED,
+        "below": MIN_SECOND_ANCHOR_BELOW,
+        "above": MIN_SECOND_ANCHOR_ABOVE,
+        "same": MIN_SECOND_ANCHOR_SAME,
+        "max_reach": MIN_SECOND_REACH,
+    }
+    low = [
+        f"{name}: {counts[name]} < {floor}"
+        for name, floor in floors.items()
+        if counts[name] < floor
+    ]
+    assert not low, (
+        "домен второго счёта осел ниже границы (числа пересчитывает дерево): " + "; ".join(low)
+    )
+
+    ceilings = {
+        "drifts": MAX_SECOND_DRIFTS,
+        "count_failures": MAX_SECOND_ANCHOR_COUNT_FAILURES,
+        "order_failures": MAX_SECOND_ANCHOR_ORDER_FAILURES,
+        "none_anchors": MAX_SECOND_ANCHOR_NONE,
+    }
+    over = [
+        f"{name}: {counts[name]} > {cap}" for name, cap in ceilings.items() if counts[name] > cap
+    ]
+    assert not over, "четырнадцатый слой перешёл потолок: " + "; ".join(over)
+
+    # Состав домена — ровно реестр пар одиннадцатого слоя: ни новой грамматики, ни нового класса.
+    assert (
+        set(measured)
+        == set(facts)
+        == {(record.cls, record.doc, record.ordinal, record.link) for record in LINE_RELATIONS}
+    ), (
+        "домен второго счёта разошёлся с реестром `LINE_RELATIONS`: второй счёт считается по тем же "
+        "парам, и ни одна пара не осталась без него"
+    )
+    classes = {fact.cls for fact in facts.values()}
+    assert classes == set(LINE_CLASSES), (
+        f"второй счёт покрывает классы {sorted(classes)}, ожидался закрытый перечень "
+        f"{sorted(LINE_CLASSES)}"
+    )
+    assert LINE_FULL_CLASS not in classes, (
+        "полная ссылка вошла в домен второго счёта как форма: её адрес держит реестр `CLAIMS`, "
+        "а живой класс ссылок остаётся ровно один"
+    )
+
+    assert len(SECOND_PROBES) >= MIN_SECOND_PROBE_FORMS, (
+        f"проб слоя {len(SECOND_PROBES)}, ожидалось не меньше {MIN_SECOND_PROBE_FORMS}: нулевой "
+        "потолок без достижимости неотличим от молчания пересчёта"
+    )
+    shown: list[str] = []
+    for probe in SECOND_PROBES:
+        item = second_line_count(
+            probe.paragraph, probe.link, probe.form_line, probe.line_gap, probe.anchors
+        )
+        assert (
+            item.anchor_kind == probe.expect_anchor
+        ), f"проба {probe.name}: сверка абзацев дала {item.anchor_kind!r}"
+        assert (
+            item.verdict == probe.expect_verdict
+        ), f"проба {probe.name}: исход {item.verdict!r}, ожидалось {probe.expect_verdict!r}"
+        assert (
+            item.form_line_again == probe.expect_again
+        ), f"проба {probe.name}: второй счёт {item.form_line_again}, ожидалось {probe.expect_again}"
+        assert item.drift == probe.expect_drift, f"проба {probe.name}: расхождение {item.drift}"
+        if probe.expect_verdict == SECOND_AGREED:
+            assert item.anchor_line != 0, f"проба {probe.name}: якорь не измерен при совпадении"
+        shown.append(probe.shows)
+
+    if PROBE_SECOND_AGREED in shown:
+        assert counts["agreed"] >= MIN_SECOND_AGREED, (
+            "проба совпадения есть, а в зоне совпавших пар меньше поля: пересчёт пробы не совпадает "
+            "с пересчётом зоны"
+        )
+    if PROBE_SECOND_DRIFT in shown:
+        assert counts["drifts"] <= MAX_SECOND_DRIFTS, (
+            f"проба показывает расхождение, а в зоне расхождений {counts['drifts']} при потолке "
+            f"{MAX_SECOND_DRIFTS}: потолок нельзя поднять, не пересняв пробу"
+        )
+    if PROBE_SECOND_COUNT in shown:
+        assert counts["count_failures"] <= MAX_SECOND_ANCHOR_COUNT_FAILURES, (
+            "проба показывает расхождение числа ссылок, а в зоне такое уже есть: ноль потолка "
+            "держится пробой, а не молчанием"
+        )
+    if PROBE_SECOND_ORDER in shown:
+        assert (
+            counts["order_failures"] <= MAX_SECOND_ANCHOR_ORDER_FAILURES
+        ), "проба показывает расхождение порядка ссылок, а в зоне такое уже есть"
+    if PROBE_SECOND_NONE in shown:
+        assert (
+            counts["none_anchors"] <= MAX_SECOND_ANCHOR_NONE
+        ), "проба показывает отсутствие якоря, а в зоне пара без якоря уже есть"
+    assert len(set(shown)) == len(shown) == len(SECOND_PROBES), (
+        "каждое ограничение слоя обязано быть названо своей пробой, а названо: " + ", ".join(shown)
+    )
+
+    # Слова слоя не имеют права пересекаться со словами прежних слоёв.
+    old_words = (
+        set(CLAIM_VERDICTS)
+        | set(PROSE_VERDICTS)
+        | set(BARE_VERDICTS)
+        | set(PARTIAL_VERDICTS)
+        | set(CONT_VERDICTS)
+        | set(COINCIDENCE_VERDICTS)
+        | set(COINCIDENCE_DIRECTIONS)
+        | set(LONG_VERDICTS)
+        | set(LONG_DIGIT_WORDS)
+        | set(RELATION_LINE_VERDICTS)
+        | set(RELATION_SIDES)
+        | set(RELATION_LINK_KINDS)
+        | set(BLOCK_KINDS)
+        | set(BLOCK_VERDICTS)
+        | set(BLOCK_SIDES)
+        | set(BLOCK_DISTANCE_WORDS)
+        | set(WINDOW_DOMAINS)
+        | set(WINDOW_PROBE_EXPECTS)
+    )
+    mine = set(SECOND_ANCHOR_KINDS) | set(SECOND_LINE_VERDICTS)
+    clash = mine & old_words
+    assert not clash, (
+        "слова четырнадцатого слоя пересекаются со словами прежних слоёв: "
+        f"{sorted(clash)} — одно свойство дерева не называется одним словом в двух значениях"
+    )
+
+    intact = customer_windows_intact()
+    assert not intact, (
+        "перечень окон `CLAIM_WINDOWS` больше не держит пары значения заказчика: "
+        + "; ".join(intact)
+    )
+
+
+def test_четырнадцатый_слой_не_заводит_второго_чтения_зоны_и_не_трогает_окна() -> None:
+    """Слой живёт на уже прочитанном: якоря подаёт вызывающий слой, пересчёт зону не читает.
+
+    * `relation_anchor_lines`, `second_line_count`, `relation_second_lines` и `second_line_counts`
+      не читают файл зоны и не обходят каталог — они работают со снимком `scan_line_refs()`,
+      который забирает вызывающая проверка;
+    * новый пересчёт не заводит собственной грамматики: ссылки он читает `LINE_REF_RE`, той же,
+      что у первого и одиннадцатого слоёв;
+    * единственный источник строки формы для прежних слоёв не подменён: `line_doc_lines` остаётся
+      точкой первого счёта, а второй счёт — отдельная величина.
+    """
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    banned_calls = {
+        "read_text",
+        "walk",
+        "scandir",
+        "list" + "dir",
+        "it" + "erdir",
+        "glo" + "b",
+        "zone_documents",
+        "scan_line_refs",
+        "line_relations",
+        "scan_prose",
+        "scan_bare",
+        "scan_partial",
+        "scan_continuations",
+    }
+    analytic = {
+        "relation_anchor_lines",
+        "second_line_count",
+        "relation_second_lines",
+        "second_line_counts",
+    }
+    by_name: dict[str, ast.FunctionDef] = {
+        node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)
+    }
+    missing = sorted(analytic - set(by_name))
+    assert not missing, f"в носителе не найдены функции четырнадцатого слоя: {missing}"
+    for name in analytic:
+        definition = by_name[name]
+        calls = {
+            inner.func.attr
+            for inner in ast.walk(definition)
+            if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Attribute)
+        } | {
+            inner.func.id
+            for inner in ast.walk(definition)
+            if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name)
+        }
+        banned = sorted(calls & banned_calls)
+        assert not banned, (
+            f"функция {name} снова читает зону или другой разбор напрямую: {banned} — якоря "
+            "слою подаёт вызывающий слой одним снимком первого разбора"
+        )
+        compiles = [
+            inner
+            for inner in ast.walk(definition)
+            if isinstance(inner, ast.Call)
+            and isinstance(inner.func, ast.Attribute)
+            and inner.func.attr == "compile"
+        ]
+        assert not compiles, f"{name} завела собственный шаблон ссылки: второй грамматики нет"
+
+    called = {
+        inner.func.id
+        for inner in ast.walk(by_name["relation_second_lines"])
+        if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name)
+    }
+    assert "second_line_count" in called, (
+        "`relation_second_lines` больше не зовёт `second_line_count`: у зоны и у проб остался бы "
+        "разный пересчёт, и достижимость нулей проверялась бы по другому правилу"
+    )
+    used = {
+        inner.id
+        for inner in ast.walk(by_name["second_line_count"])
+        if isinstance(inner, ast.Name) and isinstance(inner.ctx, ast.Load)
+    }
+    assert "LINE_REF_RE" in used, (
+        "`second_line_count` больше не читает абзац грамматикой `LINE_REF_RE`: у второго счёта "
+        "появился бы второй источник перечня ссылок абзаца"
+    )
+    assert "finditer" in {
+        inner.func.attr
+        for inner in ast.walk(by_name["second_line_count"])
+        if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Attribute)
+    }, "`second_line_count` больше не перебирает совпадения грамматики: сверять порядок нечем"
+
+    # Якоря обязан давать вызывающий слой: ровно один снимок `scan_line_refs()` на проверку.
+    feeds: list[ast.Call] = []
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef) or not node.name.startswith("test_"):
+            continue
+        for inner in ast.walk(node):
+            if (
+                isinstance(inner, ast.Call)
+                and isinstance(inner.func, ast.Name)
+                and inner.func.id == "relation_anchor_lines"
+            ):
+                feeds.append(inner)
+    assert feeds, "ни одна проверка не строит якоря из первого разбора: второй счёт мёртв"
+    for call in feeds:
+        assert len(call.args) == 1, (
+            "`relation_anchor_lines` вызывается не с одним снимком первого разбора: второй счёт "
+            "мог получить якоря из сохранённого слова"
+        )
+        first = call.args[0]
+        assert isinstance(first, ast.Call), (
+            "аргумент `relation_anchor_lines` — не вызов: якоря приехали не из первого разбора "
+            "зоны"
+        )
+        assert isinstance(first.func, ast.Name), (
+            "аргумент `relation_anchor_lines` — не вызов разбора зоны: якоря приехали не из "
+            "первого разбора"
+        )
+        assert first.func.id == "scan_line_refs", (
+            "якоря четвёртого слоя приехали не из первого разбора зоны: "
+            "`relation_anchor_lines` обязан получать свежий снимок `scan_line_refs()`"
+        )
+
+    for token in FORBIDDEN_SCANS:
+        assert token not in Path(__file__).read_text(
+            encoding="utf-8"
+        ), f"носитель гейта снова использует {token!r}"
+
+    # Первый счёт остаётся на своём месте: слой его не подменяет и не ослабляет.
+    doc_lines = line_doc_lines()
+    facts = line_relations()
+    offsets = line_offsets()
+    paragraphs = line_paragraphs()
+    for key, fact in facts.items():
+        start_line = doc_lines[key[:3]] - paragraphs[key[:3]].count("\n", 0, offsets[key[:3]])
+        assert 1 <= start_line <= fact.form_line, (
+            f"{key[:3]}: первый счёт строки формы перестал отвечать началу абзаца — контроль "
+            "`ADR-074` п. 2.2 ослаблен вместе с приходом второго счёта"
+        )
+
+    intact = customer_windows_intact()
+    assert not intact, (
+        "перечень окон `CLAIM_WINDOWS` больше не держит пары значения заказчика: "
+        + "; ".join(intact)
+    )
+
+
+def test_оформление_ADR_082_называет_якоря_границы_пробы_и_поправку() -> None:
+    """Гейт четырнадцатого слоя без оформления не принимается, а поправка обязана остаться."""
+    assert ADR_082.exists(), f"оформление гейта второго счёта не найдено: {ADR_082}"
+    text = ADR_082.read_text(encoding="utf-8")
+    markers = [
+        "SECOND_ANCHOR_KINDS",
+        "SECOND_ANCHOR_MATCHED",
+        "SECOND_ANCHOR_COUNT",
+        "SECOND_ANCHOR_ORDER",
+        "SECOND_ANCHOR_NONE",
+        "SECOND_LINE_VERDICTS",
+        "SECOND_AGREED",
+        "SECOND_DRIFT",
+        "SECOND_UNMEASURED",
+        "SecondLine",
+        "SecondProbe",
+        "SECOND_PROBES",
+        "second_line_count",
+        "relation_anchor_lines",
+        "relation_second_lines",
+        "second_line_counts",
+        "FLOOR_FORMS_082",
+        "MIN_SECOND_PAIRS",
+        "MIN_SECOND_FORMS",
+        "MIN_SECOND_UNANCHORED_FORMS",
+        "MIN_SECOND_ANCHOR_GROUPS",
+        "MIN_SECOND_ALIGNED",
+        "MIN_SECOND_AGREED",
+        "MIN_SECOND_CLASS_MIN_PAIRS",
+        "MIN_SECOND_REACH",
+        "MIN_SECOND_PROBE_FORMS",
+        "MAX_SECOND_DRIFTS",
+        "MAX_SECOND_ANCHOR_COUNT_FAILURES",
+        "MAX_SECOND_ANCHOR_ORDER_FAILURES",
+        "MAX_SECOND_ANCHOR_NONE",
+        "MIN_MARKER_MENTIONS",
+        "scan_line_refs",
+        "LINE_REF_RE",
+        "doc_line",
+        "line_doc_lines",
+        "line_relations",
+        "RelationFact",
+        "LINE_RELATIONS",
+        "paragraph_links",
+        "relation_between",
+        "line_offsets",
+        "FORBIDDEN_SCANS",
+        "zone_documents()",
+        "ADR-064",
+        "ADR-065",
+        "ADR-066",
+        "ADR-071",
+        "ADR-072",
+        "ADR-074",
+        "ADR-075",
+        "ADR-076",
+        "docs/acceptance",
+        "docs/HANDOFF.md",
+        "tasks/todo.md",
+        "AGENTS.md",
+    ]
+    thin = [marker for marker in markers if text.count(marker) < MIN_MARKER_MENTIONS]
+    assert not thin, (
+        "оформление гейта второго счёта называет отметку реже, чем "
+        f"{MIN_MARKER_MENTIONS} раза (таблица границ раздела 5 и перечень отметок — два места): "
+        f"{thin}"
+    )
+
+    no_number = [
+        f"{name} = {value}"
+        for name, value in FLOOR_FORMS_082
+        if text.count(f"{name} = {value}") == 0
+    ]
+    assert not no_number, (
+        "оформление больше не называет границу её числом (таблица раздела 5): имя границы без "
+        f"числа не отвечает на вопрос, где именно граница осела — {no_number}"
+    )
+
+    section = _floor_section(text)
+    rows = [line for line in section.splitlines() if line.startswith("   |")]
+    in_table = [
+        f"{name} = {value}"
+        for name, value in FLOOR_FORMS_082
+        if any(f"{name} = {value}" in row for row in rows)
+    ]
+    assert len(in_table) == len(FLOOR_FORMS_082), (
+        "числа границ этого слоя больше не стоят в строках таблицы границ (раздел 5 оформления "
+        f"`ADR-082`): в таблице найдено {len(in_table)} из {len(FLOOR_FORMS_082)} — {in_table}"
+    )
+
+    carrier_tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    literals: list[int] = []
+    for node in ast.walk(carrier_tree):
+        if not isinstance(node, ast.AnnAssign) or node.value is None:
+            continue
+        if isinstance(node.target, ast.Name) and node.target.id == "FLOOR_FORMS_082":
+            literals.extend(
+                item.value
+                for item in ast.walk(node.value)
+                if isinstance(item, ast.Constant) and isinstance(item.value, int)
+            )
+    assert not literals, (
+        "числовые формы границ четырнадцатого слоя переписаны литералами, а не взяты из констант "
+        f"носителя: {literals}"
+    )
+
+    amended = ADR_074.read_text(encoding="utf-8")
+    assert "ADR-082" in amended, (
+        "поправка к `ADR-074` больше не называет срез `ADR-082`: в п. 6.11 остаётся текст, "
+        "который объявляет абсолютную строку формы оценённой единственным источником"
+    )
+    assert "ADR-082" in text, (
+        "оформление этого среза перестало называть собственный номер: поправка к `ADR-074` "
+        "осталась бы неотличима от правки прежнего оформления"
+    )
+    assert "поправка 1" in text, (
+        "оформление этого среза перестало называть поправку к `ADR-074`: читатель не узнает, "
+        "какой пункт прежнего оформления заменён"
+    )
+
+    agents = AGENTS_MD_067.read_text(encoding="utf-8")
+    assert "`ADR-082 занят гейтом" in agents, (
+        "реестр слотов ADR в `AGENTS.md` не закрыт записью про `ADR-082`: следующий срез пришёл "
+        "бы на занятый номер"
+    )
+    assert "ADR-082-form-absolute-line-second-count-anchor-gate.md" in agents, (
+        "запись реестра слотов `AGENTS.md` перестала называть файл оформления четырнадцатого "
+        "слоя: по записи читатель узнаёт, кем занят номер"
+    )
+
+    found = [
+        f"{cls}:{match.group(0)}"
+        for cls, grammar in list(NORMAL_GRAMMARS.items()) + list(LONG_GRAMMARS.items())
+        for match in grammar.finditer(text)
+    ]
+    assert not found, (
+        "собственное оформление гейта содержит формы грамматик зоны (тот же урок, что у `ADR-068`, "
+        "`ADR-071`, `ADR-072`, `ADR-073`, `ADR-074` и `ADR-075`): формы называются словами, а не "
+        f"цитатами — {found[:6]}"
+    )
