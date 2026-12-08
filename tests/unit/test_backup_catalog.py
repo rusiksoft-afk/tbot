@@ -1407,13 +1407,15 @@ def test_наблюдение_мерит_три_каталога_одним_за
     assert observation.verdict == module.ARCHIVE_OK
 
 
-@pytest.mark.parametrize("доля", [(0.60, 12 * 1024**3), (0.80, 16 * 1024**3)])
+@pytest.mark.parametrize("доля", [(0.60, 60 * 1024**3), (0.80, 80 * 1024**3)])
 def test_границы_коридора_числа_заказчика_a_не_выбор_программы(доля: tuple[float, int]) -> None:
-    """60 % и 80 % от 20 ГиБ — 12 ГиБ и 16 ГиБ (решение заказчика, ask
-    `282a1fdc-1284-4ef7-8b65-e3f2bbaae998`).
+    """60 % и 80 % от 100 ГиБ — 60 ГиБ и 80 ГиБ.
 
-    Числа держатся долями, а не байтами: потолок площадки — константа `ADR-002` п. 4, и при его
-    пересмотре заказчиком (`TZ` §15.5) коридор обязан пересчитаться сам, а не остаться в байтах.
+    Доли — решение заказчика от 2026-12-01 (ask `282a1fdc-1284-4ef7-8b65-e3f2bbaae998`),
+    потолок — решение от 2026-12-08 (ask `42dc6fe5-dedb-438c-bddb-638eed378b68`, ответ
+    `cap_100gib`, `ADR-084`). Числа держатся долями, а не байтами: при пересмотре потолка
+    заказчиком (`TZ` §15.5) коридор обязан пересчитаться сам, а не остаться в байтах
+    прежней границы.
     """
     fraction, expected_bytes = доля
     assert int(module.CAP_BYTES_DEFAULT * fraction) == expected_bytes
@@ -1561,12 +1563,13 @@ def test_коридор_пересчитывается_сегментами(tmp_
 
     Оператор архива думает сегментами: `archive_timeout` отдаёт сегменты (`ADR-029` п. 31), и
     хвост под границей уборки считается сегментами (`scripts/wal_catalog.py`). Байты без этого
-    пересчёта заставляют считать в уме — а именно в уме потолок и обходят.
+    пересчёта заставляют считать в уме — а именно в уме потолок и обходят. Порог взят от
+    потолка политики (`ADR-084` — 100 ГиБ), поэтому числа в пробе — 60 ГиБ и 80 ГиБ.
     """
     _carrier(tmp_path)
-    observation = module.observe_carrier(tmp_path, cap_bytes=20 * 1024**3)
-    assert observation.segments_to_warn == (12 * 1024**3) // module.WAL_SEGMENT_BYTES
-    assert observation.segments_to_critical == (16 * 1024**3) // module.WAL_SEGMENT_BYTES
+    observation = module.observe_carrier(tmp_path, cap_bytes=module.CAP_BYTES_DEFAULT)
+    assert observation.segments_to_warn == (60 * 1024**3) // module.WAL_SEGMENT_BYTES
+    assert observation.segments_to_critical == (80 * 1024**3) // module.WAL_SEGMENT_BYTES
 
 
 def test_вердикт_наблюдения_последней_строкой_и_с_машинным_токеном(
