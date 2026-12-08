@@ -70,6 +70,7 @@ from packages.backtest import (
     POSITION_AND_CASH_UPDATE,
     run_bars,
 )
+from packages.backtest.fill_model import FillModelConfig
 from packages.backtest.optimizer import (
     AGGREGATION_MEAN_OUT_OF_SAMPLE,
     CONTOUR_DEVELOPMENT,
@@ -162,10 +163,11 @@ ADR_063: Final = (
     ROOT / "docs" / "adr" / "ADR-063-backtest-metrics-forced-exit-side-and-bar-outcome.md"
 )
 ADR_059: Final = ROOT / "docs" / "adr" / "ADR-059-backtest-fill-model-pessimistic-rules.md"
+ADR_080: Final = ROOT / "docs" / "adr" / "ADR-080-backtest-run-record-file-carrier.md"
 #: Оформления бэктест-срезов, которые ссылаются на проверки как на существующие артефакты.
 #: Список растёт вместе с каждым новым оформлением бэктест-среза — той же чертой, что и пробы
 #: `test_ADR_0NN_называет_прочтения_и_границы_этого_среЗА`.
-SLICE_ADR_TEXTS: Final = (ADR_057, ADR_059, ADR_060, ADR_061, ADR_062, ADR_063)
+SLICE_ADR_TEXTS: Final = (ADR_057, ADR_059, ADR_060, ADR_061, ADR_062, ADR_063, ADR_080)
 #: Путь к проверке, названный текстом оформления (тот же приём реальности ссылок, что
 #: `tests/contract/test_runbook_procedures.py` для текстов оператора).
 TEST_PATH_IN_ADR: Final = re.compile(r"tests/[A-Za-z0-9_./\-]*\.py")
@@ -182,7 +184,10 @@ STRATEGY_PACKAGE: Final = ROOT / "packages" / "strategy_engine"
 #: заведён срезом `T-504` (`ADR-060`) и держит формулы метрик, но не правила исполнения и не
 #: носитель хранения: имени таблицы из ТЗ в пакете нет. `warnings.py` заведён оффлайн-половиной
 #: `T-506` (`ADR-062`) и держит коды `§11.4` и гейт `REQ-backtest-03`, но не страницы, не хранение
-#: и не вторую формулу показателей.
+#: и не вторую формулу показателей. `run_catalog.py` заведён срезом `R2a` задачи `T-506`
+#: (`ADR-080`) и есть **носитель** значения прогона: он пишет и читает запись прогона в файловый
+#: каталог (решение заказчика — не таблица), но не считает метрик, не переводит предупреждения в
+#: «закрытые», не имеет состояния «подтверждено оператором» и не знает про страницы консоли.
 PACKAGE_FILES: Final[dict[Path, set[str]]] = {
     BACKTEST_PACKAGE: {
         "__init__.py",
@@ -191,6 +196,7 @@ PACKAGE_FILES: Final[dict[Path, set[str]]] = {
         "metrics.py",
         "optimizer.py",
         "phases.py",
+        "run_catalog.py",
         "warnings.py",
     },
     STRATEGY_PACKAGE: {"__init__.py", "contract.py"},
@@ -201,12 +207,14 @@ PACKAGE_FILES: Final[dict[Path, set[str]]] = {
 #: есть место правил (`ADR-059` п. 1). `metrics.py` описывает уже исполненное: проскальзывание он
 #: сверяет с планом заявки, а не пересчитывает правило (`ADR-060` п. 9). `warnings.py` считает
 #: предупреждения по готовому следу и по готовому вердикту: своей арифметики исполнения у него нет
-#: (`ADR-062` п. 6).
+#: (`ADR-062` п. 6). `run_catalog.py` входит: он переносит значения модели исполнения как набор
+#: полей, а не как правила, — второй копии таблицы `§11.2` в носителе нет (`ADR-080` п. 5).
 RULE_FREE_SOURCES: Final[tuple[Path, ...]] = (
     BACKTEST_PACKAGE / "engine.py",
     BACKTEST_PACKAGE / "metrics.py",
     BACKTEST_PACKAGE / "optimizer.py",
     BACKTEST_PACKAGE / "phases.py",
+    BACKTEST_PACKAGE / "run_catalog.py",
     BACKTEST_PACKAGE / "warnings.py",
     STRATEGY_PACKAGE / "__init__.py",
     STRATEGY_PACKAGE / "contract.py",
@@ -217,7 +225,11 @@ RULE_FREE_SOURCES: Final[tuple[Path, ...]] = (
 #: `§11.3` вправе перебирать только параметры стратегии: тариф, доля объёма бара и
 #: проскальзывание — значения оператора (`ADR-059` п. 5), и оптимизировать их слой не может
 #: (`ADR-061` п. 7). Слой предупреждений входит потому, что `FORCED_EXITS` считает по пометке
-#: движка, а не по правилу модели (`ADR-062` п. 4).
+#: движка, а не по правилу модели (`ADR-062` п. 4). `run_catalog.py` в набор **не** входит
+#: намеренно: носителю законно называть сам тип модели, потому что он хранит её значения; вместо
+#: этого контроля у него стоит проба
+#: `test_ADR_080_значения_модели_исполнения_переносятся_без_правил` — имён полей модели в его
+#: исходнике нет, а имена читаются `dataclasses.fields` (`ADR-080` п. 5).
 MODEL_RULE_FREE_SOURCES: Final[tuple[Path, ...]] = (
     BACKTEST_PACKAGE / "engine.py",
     BACKTEST_PACKAGE / "phases.py",
@@ -263,6 +275,13 @@ ALLOWED_IMPORT_ROOTS: Final[frozenset[str]] = frozenset(
         "uuid",
     }
 )
+#: Файловой половиной пакета остаётся ровно один модуль — носитель записи прогона
+#: (`run_catalog.py`, `ADR-080`). Корни `hashlib`, `json` и `pathlib` **не** добавлены в
+#: `ALLOWED_IMPORT_ROOTS`: остальным файлам среза файловая система и хэширование по-прежнему
+#: запрещены, а границы поблажки держит проба
+#: `test_ADR_080_файловой_половиной_пакета_остаётся_один_файл`.
+CARRIER_SOURCE: Final = BACKTEST_PACKAGE / "run_catalog.py"
+CARRIER_ONLY_ROOTS: Final[frozenset[str]] = frozenset({"hashlib", "json", "pathlib"})
 ALLOWED_PROJECT_ROOTS: Final[dict[Path, frozenset[str]]] = {
     BACKTEST_PACKAGE: frozenset(
         {"packages.backtest", "packages.indicators", "packages.strategy_engine"}
@@ -328,6 +347,40 @@ PACKAGE_CONSTANTS: Final[frozenset[str]] = frozenset(
         # --- имена `metrics.py` (`T-504`, `ADR-060`). Чисел оператора здесь нет: шаг
         # стресс-среза и доверительная вероятность — написания строк `§11.2`, а тариф,
         # доля объёма бара и проскальзывание остаются у модели (`ADR-059` п. 5).
+        # --- имена `run_catalog.py` (срез `R2a` задачи `T-506`, `ADR-080`). Чисел модели,
+        # стратегии и метрик здесь нет: носитель держит форму записи, грамматику имени прогона,
+        # закрытые наборы ключей и длину отпечатка.
+        "CARRIER_SCHEMA",
+        "RECORD_FILE_NAME",
+        "PART_FILE_NAME",
+        "RUN_UID_MIN_CHARS",
+        "RUN_UID_MAX_CHARS",
+        "RUN_UID_ALPHABET",
+        "RUN_UID_EDGE_ALPHABET",
+        "PARAM_NAME_MAX_CHARS",
+        "PARAM_TEXT_MAX_CHARS",
+        "FORBIDDEN_PARAM_NAME_MARKS",
+        "PARAM_VALUE_KINDS",
+        "REPRO_MATCH",
+        "REPRO_DIVERGED",
+        "REPRO_NOT_COMPARABLE",
+        "REPRO_VERDICTS",
+        "RECORD_KEYS",
+        "IDENTITY_KEYS",
+        "INPUT_KEYS",
+        "DATASET_KEYS",
+        "OUTCOME_KEYS",
+        "DIGEST_KEYS",
+        "METRICS_KEYS",
+        "SCALAR_KEYS",
+        "SERIES_KEYS",
+        "POINT_KEYS",
+        "WARNINGS_KEYS",
+        "GEOMETRY_KEYS",
+        "WARNING_ITEM_KEYS",
+        "FIELD_KEYS",
+        "DIGEST_HEX_CHARS",
+        "NO_DECLARED_CHECKSUM",
         "DAYS_PER_YEAR",
         "FORMULA_VERSION",
         "METRIC_ABSENT_REASONS",
@@ -653,6 +706,7 @@ SLICE_TEST_FILES: Final[tuple[Path, ...]] = (
     ROOT / "tests" / "unit" / "test_metrics_degenerate.py",
     ROOT / "tests" / "unit" / "test_backtest_optimizer.py",
     ROOT / "tests" / "unit" / "test_backtest_warnings.py",
+    ROOT / "tests" / "unit" / "test_backtest_run_catalog.py",
 )
 ROWS_SUPPORT: Final = ROOT / "tests" / "unit" / "backtest_rows.py"
 
@@ -1026,14 +1080,137 @@ def test_импорты_пакетов_замкнуты_стандартной_�
     offenders: list[str] = []
     for package, allowed_project in ALLOWED_PROJECT_ROOTS.items():
         for path in package_files(package):
+            extra = CARRIER_ONLY_ROOTS if path == CARRIER_SOURCE else frozenset()
             for name in imported_names(path):
                 root = name.split(".")[0]
-                if root in ALLOWED_IMPORT_ROOTS:
+                if root in ALLOWED_IMPORT_ROOTS or root in extra:
                     continue
                 if any(name == root or name.startswith(f"{root}.") for root in allowed_project):
                     continue
                 offenders.append(f"{path.relative_to(ROOT)}: {name}")
     assert not offenders, "импорт вне замкнутого списка: " + ", ".join(offenders)
+
+
+# --- файловый носитель значения прогона (`T-506` срез `R2a`, `ADR-080`) -------------------
+
+
+def test_ADR_080_файловой_половиной_пакета_остаётся_один_файл() -> None:
+    """Файловая система и хэширование разрешены ровно одному модулю пакета.
+
+    Носитель — единственный слой среза, который имеет право читать и писать на диске: у движка,
+    модели, метрик, оптимизатора и предупреждений своего источника времени и своих файлов нет
+    (`ADR-057`, `ADR-060`, `ADR-061`, `ADR-062`). Поблажка в перечне импортов без этой пробы
+    разъехалась бы тихо: довольно одного `import json` в чужом файле, чтобы «носителя нет»
+    перестало быть правдой.
+    """
+    assert CARRIER_SOURCE.exists(), "файл-носитель пропал из пакета, а контракт о нём говорит"
+    assert CARRIER_SOURCE in RULE_FREE_SOURCES, (
+        "носитель выпал из слоя без правил: правила модели исполнения перестали быть запрещены "
+        "в слое, который хранит их значения"
+    )
+    assert (
+        ROOT / "tests" / "unit" / "test_backtest_run_catalog.py" in SLICE_TEST_FILES
+    ), "проверки носителя выпали из ряда проверок среза и общего носителя рядов"
+    offenders: list[str] = []
+    for path in slice_sources():
+        if path == CARRIER_SOURCE:
+            continue
+        offenders.extend(
+            f"{path.relative_to(ROOT)}: {name}"
+            for name in imported_names(path)
+            if name.split(".")[0] in CARRIER_ONLY_ROOTS
+        )
+    assert not offenders, "файловая половина пакета перестала быть одной: " + ", ".join(offenders)
+
+
+def test_ADR_080_носителем_значения_остаётся_файл_а_не_таблица() -> None:
+    """Носитель значения — файловый каталог, а не таблица: слоты Alembic не заняты.
+
+    Основание — **ответ заказчика** (пакет позиций `docs/HANDOFF.md §4`, ask
+    `1f659ffe-0968-44bd-8193-b119a51c03b3`): файловый каталог на диске. Строка `§11.2` требует
+    таблицу-носитель прогона (`backtest_metrics`), и это расхождение формы остаётся позицией
+    (`ADR-039`, `ADR-060` п. 12): агент ТЗ не правил и таблицу не заводил. Проба держит ровно то,
+    что разъезжается тихо: имя таблицы из ТЗ в исходниках, ревизии `0009`/`0010` и половина
+    «подтверждено оператором»/«предупреждение закрыто».
+    """
+    needles = [
+        "backtest_metrics",
+        "backtest_runs",
+        "strategy_events",
+        "CREATE TABLE",
+        "op.create_table",
+        "sessionmaker",
+        "create_engine",
+        "alembic",
+        "confirmed_by_operator",
+        "warning_closed",
+    ]
+    text = CARRIER_SOURCE.read_text(encoding="utf-8")
+    offenders = [needle for needle in needles if needle in text]
+    assert not offenders, f"носитель называет таблицу или состояние, которых нет: {offenders}"
+    reserved = sorted((ROOT / "migrations" / "versions").glob("000[9]*.py")) + sorted(
+        (ROOT / "migrations" / "versions").glob("0010*.py")
+    )
+    assert not reserved, f"слоты Alembic 0009/0010 заняты: {[path.name for path in reserved]}"
+    pages = sorted((ROOT / "apps" / "web" / "routes").glob("backtests*.py"))
+    assert not pages, (
+        "страницы консоли появились, а карточка `T-506`, `ADR-080` и пункт очереди "
+        "`docs/HANDOFF.md §2` про них молчат — обновлять вместе"
+    )
+
+
+def test_ADR_080_значения_модели_исполнения_переносятся_без_правил() -> None:
+    """Носитель хранит значения модели исполнения, не заводя второй копии её таблицы.
+
+    Опасность здесь обратная обычной: носитель обязан перенести тариф, спред и шаг цены, и у него
+    есть соблазн выписать поля модели руками. Второй перечень расходится с `fill_model.py` молча
+    — ровно так же, как разошёлся бы второй словарь подписей состояний (`ADR-046`). Поэтому имена
+    полей читаются `dataclasses.fields`, а литералов имён полей в исходнике носителя нет.
+    """
+    model_fields = [field.name for field in fields(FillModelConfig)]
+    assert model_fields, "не удалось прочитать поля модели исполнения"
+    literals = [
+        node.value
+        for node in ast.walk(tree(CARRIER_SOURCE))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    ]
+    leaked = sorted({name for name in model_fields if any(name == literal for literal in literals)})
+    assert not leaked, f"имя поля модели записано литералом в носителе: {leaked}"
+
+    functions = {
+        node.name: node for node in tree(CARRIER_SOURCE).body if isinstance(node, ast.FunctionDef)
+    }
+    for name in ("_encode_fill_model", "_read_fill_model"):
+        calls = [
+            f"{node.func.attr if isinstance(node.func, ast.Attribute) else ast.unparse(node.func)}"
+            for node in ast.walk(functions[name])
+            if isinstance(node, ast.Call)
+        ]
+        assert (
+            "fields" in calls
+        ), f"{name} больше не читает поля модели через `fields`: второй перечень полей в носителе"
+
+
+def test_ADR_080_носитель_не_перечисляет_чужие_закрытые_словари() -> None:
+    """Метрики, коды предупреждений и исходят держатся одним слоем каждый.
+
+    Носитель обязан переносить наборы `§11.2` и `§11.4`, а не переписывать их: написания метрик и
+    кодов предупреждений живут в `metrics.py` и в `warnings.py` — пробы того же файла контракта
+    `test_коды_предупреждений_из_ТЗ_живут_в_одном_слое_пакета` и
+    `test_носителя_хранения_метрик_в_срезе_нет` держат это для всего среза, и второй список в
+    носителе разошёлся бы с ними в тот же день, когда кто-то добавит метрику.
+    """
+    imports = set(imported_names(CARRIER_SOURCE))
+    assert "packages.backtest.metrics" in imports
+    assert "packages.backtest.warnings" in imports
+    assert "packages.backtest.fill_model" in imports
+    body = CARRIER_SOURCE.read_text(encoding="utf-8")
+    metric_names = list(metrics.METRIC_NAMES)
+    spelled = sorted(name for name in metric_names if f'"{name}"' in body)
+    assert not spelled, f"носитель переписывает перечень метрик: {spelled}"
+    codes = list(warnings_layer.WARNING_CODES)
+    coded = sorted(code for code in codes if f'"{code}"' in body)
+    assert not coded, f"носитель переписывает коды предупреждений `§11.4`: {coded}"
 
 
 # --- отсутствующие половины --------------------------------------------------------------
