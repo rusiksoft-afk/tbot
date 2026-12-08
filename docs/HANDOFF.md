@@ -18942,6 +18942,36 @@ success** (45 с). Коммитов два: оформление `92257e9` и г
   приёмка переноса данных (дамп + сверка реестра контрольных значений `deploy/backup/control_queries.toml`
   и головы `0008`, `scripts/audit_verify.py` на перенесённой цепочке).
 
+  **Итог пакета и где срез уперся (2026-12-08, замер после двух волн исполнения).** Ответы
+  получены (выбор заказчика): `console_address=bot_trading_only`,
+  `host_access_model=keep_password_auth`, `carrier_token=operator_pastes`,
+  `clone_channel=anon_https`, `kek_on_new_host=copy_kek`, `backup_cap=cap_100gib`,
+  `old_copies=fresh_copies_only`, `old_vm_shutdown=poweroff_then_delete`. Оформление —
+  `docs/adr/ADR-083-new-prod-host-and-bot-trading-domain.md`; следующая волна (права ретентции
+  100 ГиБ кодом) — `ADR-084` (номер зарезервирован, срез не исполнен: `CAP_BYTES_DEFAULT` и
+  потолок WAL не поднимались). Исполнено на новой машине: пакеты и `daemon.json`, корень НУЦ,
+  `ufw` (`FORWARD=ACCEPT`), разметка и монтаж `sdb` в `/var/backups/tbot` (`UUID` в `fstab`),
+  `chrony`/`swap`/`fail2ban`, гейт `prod_bootstrap_check.py` — зелёный; машиногенерируемые
+  секреты эталонным скриптом; `kek.json` перенесён (размер, права и отпечаток содержимого совпали
+  с прежней машиной); **база перенесена**: дамп `pg_dump -Fc` → `pg_restore`, голова `0008`,
+  ревизий Alembic не потребовалось, `roles.sql` дважды (идемпотентность), роль приложения
+  получила пароль и `LOGIN`; реестр `deploy/backup/control_queries.toml` прогнан на **обеих**
+  площадках — **все 23 значения совпали** (включая голову цепочки `audit_log` и `audit_log=126`).
+  Домен `bot-trading.ru` (+ `www` → `301`) заведён в `Caddyfile` и `PERIMETER_HOSTNAME`,
+  `caddy validate` по закреплённому digest на новой машине — «Valid configuration».
+  **Блокер:** введённый заказчиком `ghcr_token` (49 байт, `600 root:root`) GHCR **не принимает** —
+  `docker login ghcr.io` даёт `denied`, `pull` — `unauthorized` (пакеты `rusiksoft-afk/tbot-*`
+  приватные). Значение на новой машине отличается от прежнего (40 байт на прежней ВМ, им прежняя
+  машина успешно тянет образы; содержимое агент не видит — только имена, размеры и отпечатки
+  совпадения/различия). Нужен один из двух шагов заказчика: (1) ввести на новой машине
+  **прежнее** значение (`ssh rusiksoft@153.51.172.30` → `sudo cat /etc/tbot/secrets/ghcr_token`,
+  затем `bash /opt/tbot/deploy/vps/secrets-setup.sh --only ghcr_token` на новой), либо (2)
+  выдать токену область `Packages: Read-only` (приватные пакеты личного аккаунта) и, если
+  требуется, `Contents: Read-only`. Ротация прежнего токена не делается (стоящее решение
+  `f7b0bef3-6b6e-4ae4-92e7-1f9c468c7b29`), `telegram_token` и `telegram_socks_pass` для запуска
+  `web`/`jobs`/`caddy` не нужны: сервиса `tgbot` в боевом контуре нет (позиция `T-714`), а
+  `compose` отсутствующих неиспользуемых секретов не требует.
+
 ## 5. Инфраструктурные факты (экономят часы повторной разведки)
 
 - **Минуты Actions и публичный репозиторий.** Для публичного репозитория GitHub-раннеры Linux
