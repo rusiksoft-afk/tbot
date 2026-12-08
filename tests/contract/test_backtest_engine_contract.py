@@ -53,6 +53,7 @@ from typing import Any, Final
 import pytest
 
 import packages.backtest as backtest
+import packages.backtest.datasets as datasets
 import packages.backtest.metrics as metrics
 import packages.backtest.warnings as warnings_layer
 import packages.strategy_engine as strategy_engine
@@ -164,10 +165,26 @@ ADR_063: Final = (
 )
 ADR_059: Final = ROOT / "docs" / "adr" / "ADR-059-backtest-fill-model-pessimistic-rules.md"
 ADR_080: Final = ROOT / "docs" / "adr" / "ADR-080-backtest-run-record-file-carrier.md"
+ADR_086: Final = (
+    ROOT / "docs" / "adr" / "ADR-086-backtest-dataset-manifest-checksum-and-gaps-gate.md"
+)
+#: Ядро оформления среза обязано называться не реже этого числа раз: одиночное упоминание
+#: стирается вместе с абзацем, и оформление перестаёт отвечать за прочтение, оставаясь зелёным
+#: (тот же приём, что `MIN_MARKER_MENTIONS` гейта ссылок на строки).
+ADR_086_MARKER_MENTIONS: Final = 2
 #: Оформления бэктест-срезов, которые ссылаются на проверки как на существующие артефакты.
 #: Список растёт вместе с каждым новым оформлением бэктест-среза — той же чертой, что и пробы
 #: `test_ADR_0NN_называет_прочтения_и_границы_этого_среЗА`.
-SLICE_ADR_TEXTS: Final = (ADR_057, ADR_059, ADR_060, ADR_061, ADR_062, ADR_063, ADR_080)
+SLICE_ADR_TEXTS: Final = (
+    ADR_057,
+    ADR_059,
+    ADR_060,
+    ADR_061,
+    ADR_062,
+    ADR_063,
+    ADR_080,
+    ADR_086,
+)
 #: Путь к проверке, названный текстом оформления (тот же приём реальности ссылок, что
 #: `tests/contract/test_runbook_procedures.py` для текстов оператора).
 TEST_PATH_IN_ADR: Final = re.compile(r"tests/[A-Za-z0-9_./\-]*\.py")
@@ -176,8 +193,9 @@ TODO: Final = ROOT / "tasks" / "todo.md"
 BACKTEST_PACKAGE: Final = ROOT / "packages" / "backtest"
 STRATEGY_PACKAGE: Final = ROOT / "packages" / "strategy_engine"
 
-#: Состав файлов пакетов закрыт: `datasets.py` появляется своей задачей (`T-501`), а не молча
-#: внутри чужого среза. `optimizer.py` заведён срезом `T-505` (`ADR-061`) и держит сетку,
+#: Состав файлов пакетов закрыт: `datasets.py` заведён срезом `R1` задачи `T-501` (`ADR-086`) —
+#: манифест датасета, сумма строк и записями о разрывах; у него нет загрузчика истории (`T-206`)
+#: и нет бинарного архива ряда. `optimizer.py` заведён срезом `T-505` (`ADR-061`) и держит сетку,
 #: walk-forward, вердикт устойчивости, стресс-периоды и бюджеты `§11.3` — но не вторую формулу
 #: показателей и не носитель их хранения. `fill_model.py` заведён срезом `T-503`
 #: (`ADR-059`) — это единственный файл пакета, которому разрешены правила модели; `metrics.py`
@@ -188,9 +206,18 @@ STRATEGY_PACKAGE: Final = ROOT / "packages" / "strategy_engine"
 #: (`ADR-080`) и есть **носитель** значения прогона: он пишет и читает запись прогона в файловый
 #: каталог (решение заказчика — не таблица), но не считает метрик, не переводит предупреждения в
 #: «закрытые», не имеет состояния «подтверждено оператором» и не знает про страницы консоли.
+#: «закрытые», а не «замкнутые»: имена читаются `dataclasses.fields` (`ADR-080` п. 5).
+#
+#: `datasets.py` заведён срезом `R1` задачи `T-501` (`ADR-086`) и держит манифест датасета
+#: (`§11.1`: `datasets.manifest`): покрытие рядом, контрольную сумму данных по канонической
+#: сортировке, записями о разрывах (`history_gaps`) и файловый носитель манифеста. У него нет
+#: загрузчика истории (`T-206`), бинарного архива ряда (новая зависимость — решение заказчика),
+#: таблицы схемы (голова `0008`, слоты `0009`/`0010` забронированы `ADR-051`) и классификации
+#: разрывов — носителя торговых сессий нет (`T-205`).
 PACKAGE_FILES: Final[dict[Path, set[str]]] = {
     BACKTEST_PACKAGE: {
         "__init__.py",
+        "datasets.py",
         "engine.py",
         "fill_model.py",
         "metrics.py",
@@ -209,7 +236,10 @@ PACKAGE_FILES: Final[dict[Path, set[str]]] = {
 #: предупреждения по готовому следу и по готовому вердикту: своей арифметики исполнения у него нет
 #: (`ADR-062` п. 6). `run_catalog.py` входит: он переносит значения модели исполнения как набор
 #: полей, а не как правила, — второй копии таблицы `§11.2` в носителе нет (`ADR-080` п. 5).
+#: `datasets.py` входит: он измеряет поданный ряд и переносит его отпечаток, правил модели
+#: исполнения у него нет (`ADR-086` п. 6).
 RULE_FREE_SOURCES: Final[tuple[Path, ...]] = (
+    BACKTEST_PACKAGE / "datasets.py",
     BACKTEST_PACKAGE / "engine.py",
     BACKTEST_PACKAGE / "metrics.py",
     BACKTEST_PACKAGE / "optimizer.py",
@@ -229,8 +259,11 @@ RULE_FREE_SOURCES: Final[tuple[Path, ...]] = (
 #: намеренно: носителю законно называть сам тип модели, потому что он хранит её значения; вместо
 #: этого контроля у него стоит проба
 #: `test_ADR_080_значения_модели_исполнения_переносятся_без_правил` — имён полей модели в его
-#: исходнике нет, а имена читаются `dataclasses.fields` (`ADR-080` п. 5).
+#: исходнике нет, а имена читаются `dataclasses.fields` (`ADR-080` п. 5). `datasets.py` в набор
+#: **входит**: написаний таблицы `§11.2` у него нет ни в каком виде — он измеряет геометрию ряда,
+#: а не правила её получения (`ADR-086` п. 6).
 MODEL_RULE_FREE_SOURCES: Final[tuple[Path, ...]] = (
+    BACKTEST_PACKAGE / "datasets.py",
     BACKTEST_PACKAGE / "engine.py",
     BACKTEST_PACKAGE / "phases.py",
     BACKTEST_PACKAGE / "optimizer.py",
@@ -275,12 +308,19 @@ ALLOWED_IMPORT_ROOTS: Final[frozenset[str]] = frozenset(
         "uuid",
     }
 )
-#: Файловой половиной пакета остаётся ровно один модуль — носитель записи прогона
-#: (`run_catalog.py`, `ADR-080`). Корни `hashlib`, `json` и `pathlib` **не** добавлены в
-#: `ALLOWED_IMPORT_ROOTS`: остальным файлам среза файловая система и хэширование по-прежнему
-#: запрещены, а границы поблажки держит проба
-#: `test_ADR_080_файловой_половиной_пакета_остаётся_один_файл`.
+#: Файловой половиной пакета остаются ровно **два** модуля: носитель записи прогона
+#: (`run_catalog.py`, `ADR-080`) и носитель манифеста датасета (`datasets.py`, `ADR-086`). Оба —
+#: закрытые формы с отпечатками и атомарной публикацией; общего кода у них нет, а перечни ключей
+#: разведены намеренно: запись прогона и манифест датасета описывают разные наборы полей.
+#: Корни `hashlib`, `json` и `pathlib` **не** добавлены в `ALLOWED_IMPORT_ROOTS`: остальным файлам
+#: среза файловая система и хэширование по-прежнему запрещены, а границы поблажки держит проба
+#: `test_файловой_половиной_пакета_остаются_два_носителя` (прежняя проба называла один файл —
+#: поправка 1 к `ADR-080`).
 CARRIER_SOURCE: Final = BACKTEST_PACKAGE / "run_catalog.py"
+DATASET_CARRIER_SOURCE: Final = BACKTEST_PACKAGE / "datasets.py"
+#: Оба носителя имеют право на `hashlib`, `json` и `pathlib`; перечень закрыт, и новый файл с
+#: поблажкой обязан быть назван здесь же.
+CARRIER_SOURCES: Final[tuple[Path, ...]] = (CARRIER_SOURCE, DATASET_CARRIER_SOURCE)
 CARRIER_ONLY_ROOTS: Final[frozenset[str]] = frozenset({"hashlib", "json", "pathlib"})
 ALLOWED_PROJECT_ROOTS: Final[dict[Path, frozenset[str]]] = {
     BACKTEST_PACKAGE: frozenset(
@@ -459,6 +499,44 @@ PACKAGE_CONSTANTS: Final[frozenset[str]] = frozenset(
         "_LCG_ADDEND",
         "_LCG_MODULUS",
         "_LCG_MULTIPLIER",
+        # --- имена `datasets.py` (срез `R1` задачи `T-501`, `ADR-086`). Чисел здесь только
+        # грамматики идентификатора, потолки длины описательных строк и граница «ряд из трёх
+        # свечей уже позволяет увидеть ровную кратность шагов»: сумм бюджета, окон стратегии,
+        # порога предупреждения или шага цены тут быть не может (`ADR-086` п. 10).
+        "CANDLE_FIELD_NAMES",
+        "CHECKSUM_ALGORITHM",
+        "CHECKSUM_CANONICAL_FORM",
+        "DATASET_EXTRACT_VERSION_MAX_CHARS",
+        "DATASET_HALF_NAMES",
+        "DATASET_NAME_MAX_CHARS",
+        "DATASET_REFERENCE_AMBIGUOUS",
+        "DATASET_REFERENCE_COVERED",
+        "DATASET_REFERENCE_DIVERGED",
+        "DATASET_REFERENCE_UNCOVERED",
+        "DATASET_REFERENCE_UNDECLARED",
+        "DATASET_REFERENCE_VERDICTS",
+        "DATASET_ROWS_DIVERGED",
+        "DATASET_ROWS_MATCH",
+        "DATASET_ROWS_VERDICTS",
+        "DATASET_SCHEMA",
+        "DATASET_SOURCE_MAX_CHARS",
+        "DATASET_UID_ALPHABET",
+        "DATASET_UID_EDGE_ALPHABET",
+        "DATASET_UID_MAX_CHARS",
+        "DATASET_UID_MIN_CHARS",
+        "LEGAL_STEP_INTERVALS",
+        "MANIFEST_CHECKSUM_KEYS",
+        "MANIFEST_COVERAGE_KEYS",
+        "MANIFEST_DESCRIPTOR_KEYS",
+        "MANIFEST_DIGEST_KEYS",
+        "MANIFEST_FILE_NAME",
+        "MANIFEST_GAPS_KEY",
+        "MANIFEST_GAP_KEYS",
+        "MANIFEST_KEYS",
+        "MANIFEST_PART_FILE_NAME",
+        "MANIFEST_COMPLETENESS_KEYS",
+        "MANIFEST_TOTALS_KEYS",
+        "MIN_UNIFORM_GRID_ROWS",
     }
 )
 
@@ -504,6 +582,21 @@ SEARCH_OWN_NUMBER_NAMES: Final[dict[str, str]] = {
 #: `fill_model.py`, а остальным исходникам правила запрещены (`ADR-059` п. 1). А
 #: `WARNING_GAPS_IN_DATA` — это написание кода предупреждения из строки `§11.4`: состояние ряда,
 #: а не правило исполнения.
+#: Имя константы `datasets.py`, которому подстрока `GAP` разрешена. Тот же приём, что у
+#: `WARNING_CODE_NAME_BASIS`: запрет держит отсылку к правилу модели `gap_rule` из таблицы `§11.2`
+#: (`fill_model.py`, `ADR-059` п. 1), а `MANIFEST_GAP_KEYS` — это перечень ключей записи о разрыве
+#: из строки `§11.1` («разрывы >1 свечи → запись в `history_gaps`»), то есть машинное имя строки
+#: ТЗ, а не правило исполнения.
+DATASET_REGISTRY_NAME_BASIS: Final[dict[str, str]] = {
+    "MANIFEST_GAP_KEYS": (
+        "перечень ключей записи `history_gaps` из `§11.1` — состояние ряда, а не `gap_rule`"
+    ),
+    "MANIFEST_GAPS_KEY": (
+        "машинное имя раздела `history_gaps` из `§11.1` — состояние ряда, а не `gap_rule`"
+    ),
+}
+
+
 WARNING_CODE_NAME_BASIS: Final[dict[str, str]] = {
     "WARNING_GAPS_IN_DATA": (
         "написание кода `GAPS_IN_DATA` из `§11.4` — состояние ряда, а не `gap_rule`"
@@ -707,6 +800,7 @@ SLICE_TEST_FILES: Final[tuple[Path, ...]] = (
     ROOT / "tests" / "unit" / "test_backtest_optimizer.py",
     ROOT / "tests" / "unit" / "test_backtest_warnings.py",
     ROOT / "tests" / "unit" / "test_backtest_run_catalog.py",
+    ROOT / "tests" / "unit" / "test_backtest_dataset_manifest.py",
 )
 ROWS_SUPPORT: Final = ROOT / "tests" / "unit" / "backtest_rows.py"
 
@@ -1080,7 +1174,7 @@ def test_импорты_пакетов_замкнуты_стандартной_�
     offenders: list[str] = []
     for package, allowed_project in ALLOWED_PROJECT_ROOTS.items():
         for path in package_files(package):
-            extra = CARRIER_ONLY_ROOTS if path == CARRIER_SOURCE else frozenset()
+            extra = CARRIER_ONLY_ROOTS if path in CARRIER_SOURCES else frozenset()
             for name in imported_names(path):
                 root = name.split(".")[0]
                 if root in ALLOWED_IMPORT_ROOTS or root in extra:
@@ -1094,26 +1188,38 @@ def test_импорты_пакетов_замкнуты_стандартной_�
 # --- файловый носитель значения прогона (`T-506` срез `R2a`, `ADR-080`) -------------------
 
 
-def test_ADR_080_файловой_половиной_пакета_остаётся_один_файл() -> None:
-    """Файловая система и хэширование разрешены ровно одному модулю пакета.
+def test_файловой_половиной_пакета_остаются_два_носителя() -> None:
+    """Файловая система и хэширование разрешены ровно двум модулям пакета — носителям.
 
-    Носитель — единственный слой среза, который имеет право читать и писать на диске: у движка,
-    модели, метрик, оптимизатора и предупреждений своего источника времени и своих файлов нет
-    (`ADR-057`, `ADR-060`, `ADR-061`, `ADR-062`). Поблажка в перечне импортов без этой пробы
-    разъехалась бы тихо: довольно одного `import json` в чужом файле, чтобы «носителя нет»
-    перестало быть правдой.
+    Носители — единственные слои среза, которые имеют право читать и писать на диске: у движка,
+    модели, метрик, оптимизатора, предупреждений и индикаторного слоя своих источника времени и
+    своих файлов нет (`ADR-057`, `ADR-060`, `ADR-061`, `ADR-062`, `ADR-056`). Поблажка в перечне
+    импортов без этой пробы разъехалась бы тихо: довольно одного `import json` в чужом файле,
+    чтобы «носителя нет» перестало быть правдой.
+
+    Прежняя проба называлась «остаётся один файл» и вела счёт на один носитель — записей прогона
+    (`ADR-080`). Срез `R1` задачи `T-501` завёл второй носитель — манифест датасета (`ADR-086`),
+    поэтому проба переименована и ведёт счёт по закрытой паре `CARRIER_SOURCES`; требование не
+    ослаблено: список закрыт, а новый файл с поблажкой обязан появиться в нём же, где и пара.
     """
-    assert CARRIER_SOURCE.exists(), "файл-носитель пропал из пакета, а контракт о нём говорит"
-    assert CARRIER_SOURCE in RULE_FREE_SOURCES, (
-        "носитель выпал из слоя без правил: правила модели исполнения перестали быть запрещены "
-        "в слое, который хранит их значения"
-    )
-    assert (
-        ROOT / "tests" / "unit" / "test_backtest_run_catalog.py" in SLICE_TEST_FILES
-    ), "проверки носителя выпали из ряда проверок среза и общего носителя рядов"
+    for carrier in CARRIER_SOURCES:
+        assert (
+            carrier.exists()
+        ), f"носитель {carrier.name} пропал из пакета, а контракт о нём говорит"
+        assert carrier in RULE_FREE_SOURCES, (
+            "носитель выпал из слоя без правил: правила модели исполнения перестали быть запрещены "
+            "в слое, который хранит их значения"
+        )
+    for checks in (
+        ROOT / "tests" / "unit" / "test_backtest_run_catalog.py",
+        ROOT / "tests" / "unit" / "test_backtest_dataset_manifest.py",
+    ):
+        assert (
+            checks in SLICE_TEST_FILES
+        ), f"проверки {checks.name} выпали из ряда проверок среза и общего носителя рядов"
     offenders: list[str] = []
     for path in slice_sources():
-        if path == CARRIER_SOURCE:
+        if path in CARRIER_SOURCES:
             continue
         offenders.extend(
             f"{path.relative_to(ROOT)}: {name}"
@@ -1145,9 +1251,12 @@ def test_ADR_080_носителем_значения_остаётся_файл_�
         "confirmed_by_operator",
         "warning_closed",
     ]
-    text = CARRIER_SOURCE.read_text(encoding="utf-8")
-    offenders = [needle for needle in needles if needle in text]
-    assert not offenders, f"носитель называет таблицу или состояние, которых нет: {offenders}"
+    for path in CARRIER_SOURCES:
+        text = path.read_text(encoding="utf-8")
+        offenders = [needle for needle in needles if needle in text]
+        assert (
+            not offenders
+        ), f"{path.relative_to(ROOT)} называет таблицу или состояние, которых нет: {offenders}"
     reserved = sorted((ROOT / "migrations" / "versions").glob("000[9]*.py")) + sorted(
         (ROOT / "migrations" / "versions").glob("0010*.py")
     )
@@ -1401,17 +1510,217 @@ def test_ADR_060_называет_прочтения_и_границы_метр�
     assert not missing, f"ADR-060 не называет: {missing}"
 
 
-def test_имён_датасетов_и_загрузчика_из_ТЗ_в_пакете_нет() -> None:
-    """`REQ-backtest-01` (манифест датасета) и загрузчик `§11.1` — половина `T-501` и `T-206`."""
+def test_манифест_датасета_из_ТЗ_держится_одним_слоем_а_полнота_выводится_из_записей() -> None:
+    """`REQ-backtest-01` (манифест датасета) заведён срезом `R1` задачи `T-501` (`ADR-086`).
+
+    Прежняя проба объявляла имена `datasets.manifest` и `history_gaps` запрещёнными: срез ещё не
+    был. Срез завёл слой, поэтому проба перевёрнута — машинное имя строки `§11.1` обязано
+    называться в слое, а не прятаться: иначе «манифест есть» было бы нельзя отличить от «есть
+    какая-то форма». Границы загрузчика, архива и таблицы держит соседняя проба.
+
+    Что здесь реально разъезжается тихо: сумма строк, объявленная вызывающим слоем вместо
+    посчитанной; «наличие пропусков» числом без записей о разрывах; и вторая мера полноты, снятая
+    вместе с кодом, — тогда совпадение двух чисел перестало бы быть доказательством.
+    """
     names = tz_dataset_names()
-    assert {"datasets.manifest", "history_gaps"} <= set(
+    assert {"datasets.manifest", "history_gaps", "history_jobs"} <= set(
         names
-    ), "не удалось прочитать `§11.1` про манифест и разрывы"
-    needles = sorted(
-        {part for name in names for part in (name, name.split(".")[0]) if len(part) >= 6}
+    ), f"не удалось прочитать `§11.1`: {sorted(names)}"
+    assert DATASET_CARRIER_SOURCE.exists(), "слой манифеста датасета пропал из пакета"
+
+    layer = DATASET_CARRIER_SOURCE.read_text(encoding="utf-8")
+    for machine_name in ("datasets.manifest", "history_gaps"):
+        assert (
+            machine_name in layer
+        ), f"слой не называет машинное имя строки `§11.1`: {machine_name}"
+    assert (
+        datasets.MANIFEST_GAPS_KEY in names
+    ), "имя раздела о разрывах больше не совпадает с машинным именем строки `§11.1`"
+    assert (
+        datasets.MANIFEST_GAPS_KEY in datasets.MANIFEST_COMPLETENESS_KEYS
+    ), "раздел полноты больше не несёт раздел о разрывах: «наличие пропусков» не читается"
+
+    block = tz_section("## 11.1 Загрузчик истории", "## 11.2 Событийный движок")
+    assert datasets.CHECKSUM_ALGORITHM in block.lower().replace(
+        "-", ""
+    ), "алгоритм суммы больше не читается из строки `§11.1` («SHA-256 от канонической сортировки»)"
+    assert (
+        f">{datasets.LEGAL_STEP_INTERVALS} " in block
+    ), "порог разрывов больше не читается строкой `§11.1`: слой считает разрывы по другому порогу"
+    for form in (datasets.DATASET_SCHEMA, datasets.CHECKSUM_CANONICAL_FORM):
+        assert re.fullmatch(r"[a-z][a-z-]*/[0-9]+", form), (
+            f"форма {form!r} больше не несёт версии в имени: смена канонического вида суммы или "
+            "манифеста перестала быть явной, и старый файл читался бы как новый"
+        )
+        assert f'"{form}"' in layer, f"форма {form!r} больше не названа в слое литералом"
+    assert f'"{datasets.MANIFEST_FILE_NAME}"' in layer, (
+        "имя опубликованного файла больше не названо в слое литералом: «прочитать историю целиком» "
+        "читает другой набор файлов"
     )
-    assert_no_needles(needles, where="датасеты и манифест заведены в пакете раньше `T-501`")
-    assert not (BACKTEST_PACKAGE / "datasets.py").exists()
+    assert f'"{datasets.MANIFEST_PART_FILE_NAME}"' in layer, (
+        "имя незавершённой публикации больше не названо в слое литералом: незаконченная публикация "
+        "перестала называться, и «каталог прочитан целиком» становится молчанием"
+    )
+    for name, keys in (
+        ("MANIFEST_KEYS", datasets.MANIFEST_KEYS),
+        ("MANIFEST_COVERAGE_KEYS", datasets.MANIFEST_COVERAGE_KEYS),
+        ("MANIFEST_GAP_KEYS", datasets.MANIFEST_GAP_KEYS),
+    ):
+        assert len(keys) == len(set(keys)), f"{name}: ключи раздела повторены"
+
+    functions = {
+        node.name: node
+        for node in tree(DATASET_CARRIER_SOURCE).body
+        if isinstance(node, ast.FunctionDef)
+    }
+    writer_calls = {
+        node.func.attr
+        for node in ast.walk(functions["write_manifest"])
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    }
+    assert "write_text" in writer_calls, (
+        "публикация манифеста больше не пишет временный файл: «манифест публикуется один раз» "
+        "читается как незаконченная запись"
+    )
+    assert "replace" in writer_calls, (
+        "публикация манифеста больше не делается переименованием готового файла: между «пишется» и "
+        "«опубликовано» появился бы зазор, в котором манифест читается неполностью"
+    )
+    for name, callee in (("dataset_facts", "row_geometry"), ("dataset_facts", "geometry_of")):
+        calls = [
+            f"{node.func.attr if isinstance(node.func, ast.Attribute) else ast.unparse(node.func)}"
+            for node in ast.walk(functions[name])
+            if isinstance(node, ast.Call)
+        ]
+        assert callee in calls, (
+            f"`{name}` больше не зовёт `{callee}`: две независимые меры полноты (`ADR-062` и"
+            " записи о разрывах) сверять нечем"
+        )
+    geometry_loops = [
+        node
+        for node in ast.walk(functions["dataset_facts"])
+        if isinstance(node, ast.For)
+        and any(
+            isinstance(call, ast.Call)
+            and (
+                (isinstance(call.func, ast.Name) and call.func.id == "row_geometry")
+                or getattr(call.func, "attr", "") == "row_geometry"
+            )
+            for call in ast.walk(node)
+        )
+    ]
+    assert len(geometry_loops) == 1, (
+        "сверка двух мер полноты больше не лежит в цикле по рядам: второй счёт выключен так, чтобы "
+        "формальные вызовы сохранились"
+    )
+    assert "facts.ranges" in ast.unparse(geometry_loops[0].iter), (
+        "цикл сверки полноты больше не перебирает ряды датасета: свёрка не выполняется ни на одном "
+        "ряду, и совпадение двух мер ничего не доказывает"
+    )
+    assert "!= root" in ast.unparse(functions["manifest_path"]), (
+        "путь манифеста больше не сверяется с корнем каталога: идентификатор датасета имел бы право "
+        "выйти за пределы носителя"
+    )
+    assert warnings_layer.WARNING_GAPS_IN_DATA in warnings_layer.WARNING_UNMEASURABLE_CODES, (
+        "код `GAPS_IN_DATA` перестал быть неизмеримым: классификацию разрывов выводит слой без"
+        " носителя торговых сессий (`T-205`), и `ADR-062` п. 6 снимается только своим срезом"
+    )
+
+
+def test_загрузчика_истории_бинарного_архива_и_таблицы_датасетов_в_пакете_нет() -> None:
+    """Остаток `T-501` и `T-206` не изображается: загрузчик, архив и таблица.
+
+    Три границы среза держатся одними иглами по исходникам пакетов — иначе «половины нет» видно
+    только по честному слову оформления:
+
+    - **загрузчика истории** (`T-206`): машинное имя таблицы чекпойнтов загрузчика и имя метода
+      источника котировок в исходниках пакетах не появляются — слой измеряет поданный ряд и к
+      брокеру не ходит;
+    - **бинарного архива ряда**: колоночный формат архива требует новой зависимости, а состав
+      конвейера заперт двумя файлами блокировки (`ADR-077`) — новая зависимость здесь появляется
+      только решением заказчика;
+    - **таблицы схемы для датасетов**: голова Alembic `0008`, слоты `0009`/`0010` забронированы
+      `ADR-051`, а ревизия `0003`, на которую намекает карточка `T-501`, занята цепочкой
+      `0001…0004` — носителем выбран файл по значению заказчика (`ADR-080`).
+    """
+    needles = [
+        "history_jobs",
+        "GetCandles",
+        "Parquet",
+        "CREATE TABLE",
+        "op.create_table",
+        "sessionmaker",
+        "create_engine",
+        "alembic",
+        "psycopg",
+    ]
+    assert_no_needles(needles, where="слой датасетов называет чужую половину")
+    forbidden = sorted(
+        path.name
+        for path in (ROOT / "migrations" / "versions").iterdir()
+        if path.name.startswith("0003_") and "backtest" in path.name
+    )
+    assert not forbidden, f"карточка `T-501` намекает на ревизию, а слот `0003` занят: {forbidden}"
+
+
+def test_ADR_086_называет_прочтения_и_границы_этого_среЗА() -> None:
+    """Оформление среза `R1` задачи `T-501` обязано называть прочтения `§11.1` и отказанные половины."""
+    assert ADR_086.exists(), "оформление среза `T-501 R1` не найдено"
+    text = ADR_086.read_text(encoding="utf-8")
+    marks = (
+        "ADR-086",
+        "REQ-backtest-01",
+        "datasets.manifest",
+        "history_gaps",
+        "dataset-manifest/1",
+        "dataset-rows/1",
+        "CHECKSUM_ALGORITHM",
+        "CHECKSUM_CANONICAL_FORM",
+        "MIN_UNIFORM_GRID_ROWS",
+        "LEGAL_STEP_INTERVALS",
+        "DATASET_REFERENCE_AMBIGUOUS",
+        "DATASET_REFERENCE_UNDECLARED",
+        "NO_DECLARED_CHECKSUM",
+        "packages/backtest/datasets.py",
+        "tests/unit/test_backtest_dataset_manifest.py",
+        "test_dataset_manifest_reproducible",
+        "row_geometry",
+        "ADR-080",
+        "ADR-062",
+        "ADR-057",
+        "ADR-051",
+        "ADR-077",
+        "T-206",
+        "T-205",
+        "0009",
+        "0008",
+    )
+    missing = [mark for mark in marks if mark not in text]
+    assert not missing, f"ADR-086 не называет: {missing}"
+
+    # Ядро оформления обязано называться **не реже двух раз**: одиночное упоминание стирается
+    # вместе с абзацем, и оформление перестаёт отвечать за прочтение, оставаясь «зелёным».
+    double_mentions = (
+        "packages/backtest/datasets.py",
+        "tests/unit/test_backtest_dataset_manifest.py",
+        "test_dataset_manifest_reproducible",
+        "NO_DECLARED_CHECKSUM",
+        "row_geometry",
+        "CHECKSUM_ALGORITHM",
+        "datasets.manifest",
+        "history_gaps",
+        "REQ-backtest-01",
+        "T-205",
+        "T-206",
+        "ADR-080",
+        "ADR-062",
+        "ADR-086",
+    )
+    thin = [mark for mark in double_mentions if text.count(mark) < ADR_086_MARKER_MENTIONS]
+    assert not thin, (
+        f"ADR-086 называет ядро реже, чем {ADR_086_MARKER_MENTIONS} раза: {thin} — "
+        "прочтение или граница среза держатся одним абзацем, который можно снять без отказа"
+    )
 
 
 def test_коды_предупреждений_из_ТЗ_живут_в_одном_слое_пакета() -> None:
@@ -2012,7 +2321,7 @@ def test_названных_проверок_карточек_задач_бэк�
     """
     todo = TODO.read_text(encoding="utf-8")
     named: dict[str, list[str]] = {}
-    for number in ("T-503", "T-504", "T-505"):
+    for number in ("T-501", "T-503", "T-504", "T-505"):
         begin = todo.index(f"] **{number}**") + 2
         stop = todo.find("- [", begin)
         card = todo[begin : stop if stop != -1 else len(todo)]
@@ -2133,9 +2442,14 @@ def test_чисел_по_умолчанию_и_чужих_констант_у_п
         if any(mark in name for mark in FORBIDDEN_CONSTANT_NAME_MARKS)
         and name not in SEARCH_OWN_NUMBER_NAMES
         and name not in WARNING_CODE_NAME_BASIS
+        and name not in DATASET_REGISTRY_NAME_BASIS
     ]
     assert not offenders, f"имя константы отсылает к чужой половине: {offenders}"
-    own_bases = {**SEARCH_OWN_NUMBER_NAMES, **WARNING_CODE_NAME_BASIS}
+    own_bases = {
+        **SEARCH_OWN_NUMBER_NAMES,
+        **WARNING_CODE_NAME_BASIS,
+        **DATASET_REGISTRY_NAME_BASIS,
+    }
     stale = sorted(name for name in own_bases if name not in set(rule_free_constants))
     assert not stale, f"основание названо для имени, которого в слоях нет: {stale}"
 
