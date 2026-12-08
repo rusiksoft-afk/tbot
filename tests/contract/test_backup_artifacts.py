@@ -279,6 +279,13 @@ def test_job_compose_smoke_проходит_по_всем_четырём_яру�
     for token in ("ARCHIVE_OK", "ARCHIVE_WARN", "ARCHIVE_CRITICAL", "ARCHIVE_PARTIAL"):
         assert token in script, f"в шаге нет пробы яруса {token}"
     assert "--cap-bytes" in script, "шаг обязан менять потолок, иначе ярусов не увидеть"
+    assert (
+        "CAP_BYTES_DEFAULT" in script
+    ), "шаг обязан читать потолок по умолчанию из инструмента: литерал потолка в шаге разъедется с кодом (`ADR-084`)"
+    for ceiling_literal in ("21474836480", "107374182400"):
+        assert (
+            ceiling_literal not in script
+        ), f"в шаге появился литерал потолка {ceiling_literal}: число живёт в инструменте, а не в workflow"
     assert '"$rc" -eq 3' in script, (
         "критический и частичный ярусы проверяются кодом 3, а не только машинным токеном: "
         "иначе зелёный шаг не отвечает за замкнутый набор кодов (`ADR-029` п. 8)"
