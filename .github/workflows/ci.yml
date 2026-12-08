@@ -3707,6 +3707,55 @@ jobs:
             *) echo "сводка не объяснила, из чего считается глубина отката"; exit 1 ;;
           esac
 
+      # Off-site хранилище вне машины (`ADR-085`).
+      # После удаления прежней ВМ (`ADR-083`) единственным
+      # носителем восстановления остались копии на диске той
+      # же площадки, и строка `offsite_store` отвечает на вопрос
+      # «лежит ли тот же шифртекст вне машины». Зелёную половину
+      # нечего показывать без смонтированного пути: без монтажа
+      # строка обязана краснеть, и отличать её от «мы не смотрели»
+      # зеленой строкой нельзя. Зеркало строится тем же контрактным
+      # набором, что и носитель выше (`ADR-035`): переносчик и строка
+      # гейта знают имена копий из `scripts/backup_catalog.py`, а не из
+      # сочинения теста. Монтируется путь bind- mount'ом: `davfs2` поднять
+      # на раннере нечем, а проверяется разбор пути и типа в
+      # `/proc/mounts`, а не протокол WebDAV (живой `davfs2` и его ловушки
+      # меряются на площадке, `docs/runbook/offsite-store.md`).
+      - name: 'off-site репетиция: зеркало контрактного набора, монтирование пути, учётные данные davfs2 (ADR-085)'
+        run: |
+          set -euo pipefail
+          carrier=/tmp/tbot-hostgate-carrier
+          offsite=/mnt/tbot-offsite
+          davfs=/tmp/tbot-davfs-secrets
+          [ -d "$carrier/dumps" ] || {
+              echo "нет репетиционного носителя: предыдущий шаг его не собрал"
+              exit 1
+          }
+          sudo rm -rf "$offsite"
+          sudo mkdir -p "$offsite"
+          sudo cp -a "$carrier/." "$offsite/"
+          # Путь монтируется сам на себя: в /proc/mounts появляется
+          # та же точка и тип не автомонтирования. Проверка после
+          # mount обязательна: без нее «смонтировали» и «появилась
+          # пустая директория» в логе неразличимы, и именно эту
+          # пустую заглушку политика строки отвергает.
+          sudo mount --bind "$offsite" "$offsite"
+          awk -v point="$offsite" '$2 == point { found = 1 } END { exit !found }' /proc/mounts || {
+              echo "после монтирования путь $offsite не появился в /proc/mounts"
+              exit 1
+          }
+          # Файл учётных данных `davfs2`: фиктивный, путь передаётся
+          # аргументом (тот же приём, что `--kek-file` и `--carrier-dir`:
+          # путь — не переключатель поведения). Значение сюда
+          # не попадает настоящее: строка гейта меряет права и
+          # владельца, но не содержимое (`ADR-041`).
+          printf '%s\n' 'rehearsal-davfs2-fixture-not-a-secret' | sudo tee "$davfs" >/dev/null
+          sudo chown 0:0 "$davfs"
+          sudo chmod 600 "$davfs"
+          sudo stat -c '%n %a %u:%g %s' "$davfs"
+          printf '%s\n' '--- состав зеркала (имена, без содержимого) ---'
+          sudo find "$offsite" -maxdepth 2 -type f | sort | sed -n '1,12p'
+
       # Хозяйский вход гейта (`ADR-033`, `T-718`): `deploy_check.py` на площадке не исполняется,
       # поэтому проверяется тот же разбор политик, исполняемый без зависимостей приложения.
       # Каталог строится эталонным скриптом ввода — как его заводит оператор (`ADR-004`,
@@ -3760,7 +3809,8 @@ jobs:
           # Утверждения читаются построчно, а не по общему коду: на машине, не похожей на площадку,
           # гейт обязан отказать (ниже это и проверяется как отдельная половина контроля).
           sudo env TBOT_CONFIRM_PRODUCTION=true python3 "$PWD/scripts/deploy_check_host.py" --json \
-              --contour production --skip-broker --carrier-dir "$carrier" >"$logs/gate-good.json" || true
+              --contour production --skip-broker --carrier-dir "$carrier" --offsite-dir /mnt/tbot-offsite \
+              --davfs-secrets-file /tmp/tbot-davfs-secrets >"$logs/gate-good.json" || true
           python3 - "$logs/gate-good.json" <<'PY'
           import json
           import sys
@@ -3881,6 +3931,47 @@ jobs:
           # отсутствием рукопожатия, а не исчезнуть из вывода (тот же смысл, что у `database` и
           # `backup_copies`: отсутствие строки неотличимо от «проверено и хорошо»). Отдельно
           # держится требование не путать красноту по сроку с краснотой по доверию.
+          # Off-site хранилище вне машины (`ADR-085`).
+          # На смонтированном зеркале контрактного
+          # набора строка обязана быть зелёной и назвать
+          # машинный вердикт: «мы посмотрели на off-site» и «мы
+          # на него не смотрели» в выводе неразличимы без слова
+          # (тот же смысл, что у `backup_copies` ниже). Зелёная строка
+          # обязана назвать и свою границу: без неё она читается
+          # как «копии уже на сервере», хотя этот вход монтаж не
+          # снимал.
+          off = checks.get("offsite_store", {})
+          off_detail = str(off.get("detail", ""))
+          if not off:
+              problems.append(
+                  "в выводе хозяина нет строки offsite_store — "
+                  "покрытие off-site никто не докладывает (ADR-085)"
+              )
+          else:
+              if off.get("ok") is not True:
+                  problems.append(
+                      "offsite_store: смонтированное зеркало "
+                      "контрактного набора не принято — "
+                      + off_detail[:250]
+                  )
+              if "OFFSITE_ROW_OK" not in off_detail:
+                  problems.append(
+                      "offsite_store: в зелёной строке нет машинного "
+                      "вердикта OFFSITE_ROW_OK — " + off_detail[:250]
+                  )
+              if "не переносит копии" not in off_detail:
+                  problems.append(
+                      "offsite_store: зелёная строка не называет границы "
+                      "— её можно прочесть как «перенос исполнен»: "
+                      + off_detail[:250]
+                  )
+              if "wal=" not in off_detail:
+                  problems.append(
+                      "offsite_store: строка не называет объём архива WAL "
+                      "на хранилище — перенос сегментов не "
+                      "измерим: " + off_detail[:250]
+                  )
+
           perimeter = checks.get("perimeter_cert", {})
           perimeter_detail = str(perimeter.get("detail", ""))
           if not perimeter:
@@ -4273,6 +4364,185 @@ jobs:
           PY
           rm -rf "$work"
 
+          printf '%s\n' 'OK: репетиция состава копий закончена'
+
+      # Off-site хранилище вне машины (`ADR-085`): уровни строки
+      # репетируются тем же способом, что и уровни состава
+      # копий соседнего шага (`ADR-035`). Без этого зелёная строка
+      # из шага выше не отличима от строки, которая ничего не
+      # различает: пробел ручного расписания переносов (`ADR-003`)
+      # обязан оставаться замечанием, а отсутствие монтажа
+      # и мировые права файла, отдающего доступ ко всему
+      # хранилищу, — блокировать боевой контур. Каждый дефект
+      # привносится отдельно, и после него восстанавливается
+      # эталонное зеркало: тогда отказ нельзя объяснить остатком
+      # предыдущей порчи.
+      - name: 'off-site контроль: без монтажа и с мировыми правами — отказ, тоньшее покрытие — замечание (ADR-085)'
+        run: |
+          set -euo pipefail
+          logs=$(mktemp -d /tmp/tbot-offsite-XXXXXX)
+          carrier=/tmp/tbot-hostgate-carrier
+          offsite=/mnt/tbot-offsite
+          davfs=/tmp/tbot-davfs-secrets
+          [ -d "$offsite/dumps" ] || {
+              echo "нет смонтированного зеркала: шаг его не подготовил"
+              exit 1
+          }
+          gate_off() {
+              # Пути — аргументами, поведение — нет: флага пропуска
+              # у строки не существует (`ADR-035`, `ADR-078`).
+              sudo env TBOT_CONFIRM_PRODUCTION=true python3 "$PWD/scripts/deploy_check_host.py" --json \
+                  --contour production --skip-broker --carrier-dir "$1" --offsite-dir "$2" \
+                  --davfs-secrets-file "$3" >"$4" 2>"$4.err" || true
+          }
+          off_row() {
+              python3 - "$1" <<'OFFROW'
+          import json
+          import sys
+
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          row = {item["name"]: item for item in report["checks"]}.get("offsite_store")
+          if row is None:
+              print("NO_LINE: \u0432 \u043c\u0430\u0448\u0438\u043d\u043d\u043e\u043c \u0432\u044b\u0432\u043e\u0434\u0435 \u043d\u0435\u0442 \u0441\u0442\u0440\u043e\u043a\u0438 offsite_store")
+              raise SystemExit(1)
+          print(("OK " if row.get("ok") is True else "FAIL ") + str(row.get("detail", "")))
+          OFFROW
+          }
+          work=$(mktemp -d)
+          cp -a "$carrier" "$work/unmounted"
+
+          # Дефект 1: путь есть, монтажа нет. Именно так выглядит
+          # площадка после загрузки, если automount-триггер не поднял
+          # `davfs2`: каталог существует, он пуст, и «покрытия нет»
+          # было бы невидно, если бы строка смотрела только на путь.
+          gate_off "$carrier" "$work/unmounted" "$davfs" "$logs/unmounted.json"
+          row=$(off_row "$logs/unmounted.json")
+          printf '%s\n' "$row"
+          case "$row" in
+            "FAIL OFFSITE_ROW_NOT_MOUNTED"*) ;;
+            *) echo "off-site без монтажа принят боевым контуром: $row"; exit 1 ;;
+          esac
+          case "$row" in
+            *"нет ни записи об этом пути"*) ;;
+            *) echo "отказ не называет причину (путь вне перечня " \
+                   "монтирования): $row"; exit 1 ;;
+          esac
+
+          # Дефект 2: файл учётных данных читается всеми. Смысл
+          # тот же, что у мировых бит у `kek.json` (`ADR-041`): файл
+          # выдаёт доступ ко всему хранилищву чужим учётным записям
+          # хоста, а хранилище — единственная вторая половина набора
+          # восстановления после потери машины (`ADR-083`).
+          sudo chmod 644 "$davfs"
+          printf '%s\n' '--- после порчи: мировые биты файла davfs2 ---'
+          sudo stat -c '%n %a %u:%g %s' "$davfs"
+          gate_off "$carrier" "$offsite" "$davfs" "$logs/secret.json"
+          row=$(off_row "$logs/secret.json")
+          printf '%s\n' "$row"
+          case "$row" in
+            "FAIL OFFSITE_ROW_DAVFS_FILE"*) ;;
+            *) echo "файл davfs2 644 принят боевым контуром: $row"; exit 1 ;;
+          esac
+          case "$row" in
+            *"шире нормы 0o600"*) ;;
+            *) echo "отказ не про доступ чужим учётным записям: $row"; exit 1 ;;
+          esac
+          sudo chmod 600 "$davfs"
+
+          # Дефект 3: на хранилище не хватает самой свежей
+          # еженедельной копии — пробел ручного расписания
+          # переносов (`ADR-003`). Уровень — замечание, и строка не
+          # попадает в набор блокирующих: именно так держится решение
+          # не подменять отсутствующий порог (`ADR-035`).
+          newest=$(sudo sh -c "ls -1 $offsite/dumps/*weekly*.dump.gpg | sort | tail -1")
+          stem=${newest%.dump.gpg}
+          sudo rm -f "$stem".dump.gpg "$stem".dump.sha256 "$stem".dump.meta
+          printf '%s\n' '--- после порчи: на хранилище нет свежей недельной копии ---'
+          sudo ls -1 "$offsite/dumps" | grep -c weekly || true
+          gate_off "$carrier" "$offsite" "$davfs" "$logs/thin.json"
+          python3 - "$logs/thin.json" "$logs/unmounted.json" "$logs/secret.json" <<'PYOFF'
+          import json
+          import sys
+
+          thin, unmounted, secret = (json.load(open(p, encoding="utf-8")) for p in sys.argv[1:4])
+          problems: list[str] = []
+
+          def row(report: dict, name: str) -> dict:
+              return {item["name"]: item for item in report["checks"]}.get(name, {})
+
+          def blocking(report: dict) -> set[str]:
+              return {
+                  item["name"]
+                  for item in report["checks"]
+                  if item.get("ok") is not True and item.get("severity") == "fatal"
+              }
+
+          thin_row = row(thin, "offsite_store")
+          detail = str(thin_row.get("detail", ""))
+          if "OFFSITE_ROW_COVERAGE" not in detail:
+              problems.append(
+                  "без свежей недельной копии на хранилище "
+                  "нет вердикта OFFSITE_ROW_COVERAGE: " + detail[:250]
+              )
+          if thin_row.get("severity") != "warn":
+              problems.append(
+                  "offsite_store: пробел переносов обязан быть "
+                  "замечанием (ADR-003: расписание ручное), "
+                  f"получено severity={thin_row.get('severity')!r}"
+              )
+          if "offsite_store" in blocking(thin):
+              problems.append(
+                  "пробел покрытия off-site попал в набор "
+                  "блокирующих строк — значит замечание красит прогон"
+              )
+          for name, report in (("unmounted", unmounted), ("secret", secret)):
+              if "offsite_store" not in blocking(report):
+                  problems.append(
+                      f"offsite_store: дефект {name} обязан блокировать "
+                      "боевой контур (`ADR-085`)"
+                  )
+          # Пункт вне зоны: ёмкость хранилища из-под `davfs2`
+          # не читается, и строка не имеет права выглядеть её
+          # зелёной (тот же приём, что с пунктом `kek_document_shape`).
+          names = {item["name"] for item in thin.get("out_of_scope", [])}
+          if "offsite_store_quota" not in names:
+              problems.append(
+                  "в списке вне зоны нет пункта offsite_store_quota: "
+                  "ёмкость хранилища не названа тем, кто её знает"
+              )
+          if "offsite_store" in names:
+              problems.append(
+                  "пункт offsite_store вернулся в список вне зоны: "
+                  "покрытие докладывает строка гейта, а не признание, "
+                  "что его никто не смотрел"
+              )
+          if problems:
+              print("; ".join(problems), file=sys.stderr)
+              raise SystemExit(1)
+          print(
+              "OK: off-site без монтажа и с мировыми правами блокирует, "
+              "пробел переносов — замечание вне набора блокирующих"
+          )
+          PYOFF
+
+          # Возврат эталона и последний прогон: отказ после
+          # порчи не должен объясняться остатком порчи, а
+          # проба записи гейта обязана снять свой файл — остаток
+          # проб на хранилище показывает заметку переносчика, а
+          # не зелёную строку.
+          sudo cp -a "$carrier/." "$offsite/"
+          gate_off "$carrier" "$offsite" "$davfs" "$logs/final.json"
+          row=$(off_row "$logs/final.json")
+          printf '%s\n' "$row"
+          case "$row" in
+            "OK OFFSITE_ROW_OK"*) ;;
+            *) echo "после возврата эталона строка не зелёная: $row"; exit 1 ;;
+          esac
+          sudo find "$offsite/probes" -type f | grep . && {
+              echo "проба записи гейта оставила файлы на хранилище"
+              exit 1
+          } || true
+          rm -rf "$work"
       # Права файла ключей KEK (`TZ` §8.4, `ADR-014` п. 5, задача `T-719`, `ADR-041`). До этого
       # среза их не сверял ни один вход гейта: `kek.json` лежит вне каталога секретов, его заводит
       # отдельный инструмент, а список вне зоны хозяйского входа держал по нему отдельный пункт

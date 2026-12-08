@@ -160,9 +160,15 @@ WAL_SEGMENT_BYTES: Final = 16 * 1024 * 1024
 #: объём они входят: место на разделе занимает уже файл, а не тот, что получится после `mv`.
 _TMP_PREFIX: Final = ".tmp."
 
-_DUMP_SUFFIX: Final = ".dump.gpg"
-_SHA_SUFFIX: Final = ".dump.sha256"
-_META_SUFFIX: Final = ".dump.meta"
+# Суффиксы тройки — публичные имена: их читает `scripts/offsite_carrier.py`, и грамматика
+# имён копий обязана остаться одной программой (`ADR-085`). Прежние приватные имена остаются
+# ссылками на них, а не вторым литералом.
+DUMP_SUFFIX: Final = ".dump.gpg"
+SHA_SUFFIX: Final = ".dump.sha256"
+META_SUFFIX: Final = ".dump.meta"
+_DUMP_SUFFIX: Final = DUMP_SUFFIX
+_SHA_SUFFIX: Final = SHA_SUFFIX
+_META_SUFFIX: Final = META_SUFFIX
 
 #: Грамматика имени. Дата в имени — UTC (TZ §2.7 «хранение в UTC»); по ней же ретенция
 #: упорядочивает копии, поэтому метка времени файла (mtime) в политике не участвует вовсе:
@@ -192,9 +198,12 @@ BASE_CLASSES: Final[tuple[str, ...]] = (BASE_CLASS_FULL,)
 #: решением заказчика (`ADR-029` п. 26), а не кодом.
 BASE_KEEP_DEFAULT: Final = 2
 
-_BASE_SUFFIX: Final = ".base.tar.gpg"
-_BASE_SHA_SUFFIX: Final = ".base.tar.sha256"
-_BASE_META_SUFFIX: Final = ".base.tar.meta"
+BASE_SUFFIX: Final = ".base.tar.gpg"
+BASE_SHA_SUFFIX: Final = ".base.tar.sha256"
+BASE_META_SUFFIX: Final = ".base.tar.meta"
+_BASE_SUFFIX: Final = BASE_SUFFIX
+_BASE_SHA_SUFFIX: Final = BASE_SHA_SUFFIX
+_BASE_META_SUFFIX: Final = BASE_META_SUFFIX
 
 #: Грамматика копии-основы отличается от дампа намеренно: `tbot-<UTC>-daily.dump.gpg` и
 #: `tbot-base-<UTC>-full.base.tar.gpg` не перепутает ни политика удаления, ни человек. Тот же смысл,

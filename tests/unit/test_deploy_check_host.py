@@ -17,7 +17,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import mkdtemp
-from typing import Protocol
+from typing import Protocol, cast
 
 import pytest
 
@@ -29,6 +29,7 @@ ca_policy = load_script("ca_policy")
 deploy_check_host = load_script("deploy_check_host")
 deploy_policy = load_script("deploy_policy")
 tls_trust_probe = load_script("tls_trust_probe")
+offsite_carrier = load_script("offsite_carrier")
 
 POSIX_ONLY = pytest.mark.skipif(os.name != "posix", reason="права и владелец файлов — только POSIX")
 
@@ -133,6 +134,11 @@ def test_список_вне_зоны_покрывает_известные_ра
     `control_registry_live_schema` — граница строки `control_registry` (`ADR-078`): у входа нет
     драйвера базы и нет опубликованного порта, поэтому отношение за отношением он спросить не
     может, а сверяет реестр клона с головой схемы, записанной последней копией.
+    `offsite_store_quota` — граница строки `offsite_store` (`ADR-085`): из-под `davfs2` (FUSE)
+    ёмкость не читается, а квота живёт в аккаунте хранилища, которое принадлежит заказчику.
+    Приём записи меряется фактом записи, объём перенесённых копий называется числом, а потолка
+    эта строка не знает: потолок локального носителя (`ADR-084`) к хранилищу вне машины не
+    относится.
     """
     names = {name for name, _reason in deploy_check_host.OUT_OF_SCOPE}
     assert names == {
@@ -144,6 +150,7 @@ def test_список_вне_зоны_покрывает_известные_ра
         "container_states",
         "copy_schedule",
         "control_registry_live_schema",
+        "offsite_store_quota",
     }, (
         "список вне зоны закрыт: `kek_file` из него убран вместе с правом сверять права файла "
         "ключей (ADR-041), а вместо него назван разрыв, который остался, — формат документа"
@@ -166,6 +173,13 @@ def test_список_вне_зоны_покрывает_известные_ра
         "что про периметр не спрашивают вовсе"
     )
     assert "ADR-036" in reason
+
+    quota = dict(deploy_check_host.OUT_OF_SCOPE)["offsite_store_quota"]
+    for marker in ("offsite_store", "davfs2", "ADR-084", "ADR-085"):
+        assert marker in quota, (
+            f"в причине вне зоны нет {marker!r}: читатель не поймёт, что строка `offsite_store` "
+            "мерит приём записи и объём, а не потолок чужого аккаунта"
+        )
 
 
 def test_артефакт_корня_в_клоне_принимается_по_закреплённому_якорю() -> None:
@@ -1212,3 +1226,430 @@ def test_развилка_или_осиротевшая_ревизия_в_кло
     )
     assert not row_missing.ok, row_missing.detail
     assert "не найден" in row_missing.detail, row_missing.detail
+
+
+# ─── Off-site хранилище копий (`ADR-085`, переносчик `scripts/offsite_carrier.py`) ──────────
+#
+# Хранилище вне машины заведено и принято заказчиком (пакет
+# `49d1dc6c-49c4-4f7c-9a59-8bac1beaf0f2`), но сам факт подключения ничего не гарантирует:
+# `davfs2` поднимается automount-триггером, WebDAV-сервер может не отвечать, файл учётных
+# данных — читаться всеми, а копии на хранилище — отстать от локальных или разойтись с ними.
+# Живого монтирования у тестовой машины нет, поэтому подменяется только *измерение* (швы
+# политики `mounted`, `probe`, `davfs_check`), а решение об уровне остаётся политикой же — так
+# же, как в боевом прогоне, где швы не передаются вовсе.
+
+
+def _offsite_store(carrier: Path, root: Path, *, alert_ok: bool = False) -> Path:
+    """Перенести фикстуру на подставное хранилище самим переносчиком.
+
+    Собственная «копирка» внутри теста была бы вторым носителем грамматики имён: ниже покрытие
+    сходится именно после того переноса, которым его наводят на площадке (`ADR-085` п. 7).
+    """
+    store = root / "offsite"
+    report = offsite_carrier.execute(
+        carrier,
+        store,
+        offsite_carrier.TOOL_TRANSFER,
+        now=CARRIER_MOMENT,
+        mounted=(True, "фикстура: путь есть в таблице монтирования"),
+        remount=lambda _target: (True, "фикстура: перемонтаж исполнен"),
+    )
+    allowed = {offsite_carrier.EXIT_OK}
+    if alert_ok:
+        # Открытый сегмент WAL сам по себе тревога переносчика (`ADR-029`): перенос при этом
+        # исполняется, и именно этот исход здесь и нужен.
+        allowed.add(offsite_carrier.EXIT_ALERT)
+    assert report.exit_code in allowed, report.findings
+    return store
+
+
+def _rehash(carrier: Path) -> None:
+    """Пересчитать боковые файлы фикстуры настоящими отпечатками шифртекстов.
+
+    Штатная фикстура носителя пишет в `*.sha256` нулевой отпечаток: строку `backup_copies` это
+    не касается, а сверка хэшей на нулевом отпечатке сверяла бы подставное значение, а не
+    шифртекст. Отпечаток пересчитывается тем же `backup_catalog.sha256_of_file`, которым мерит
+    `backup.sh`.
+    """
+    for cipher in (carrier / backup_catalog.CARRIER_DUMPS).glob("*.dump.gpg"):
+        sidecar = cipher.with_name(cipher.name.removesuffix(".gpg") + ".sha256")
+        digest = backup_catalog.sha256_of_file(cipher)
+        sidecar.write_text(f"{digest}  {cipher.name}" + chr(10), encoding="utf-8")
+
+
+def _rehash_off(carrier: Path) -> Path:
+    """Фикстура носителя с настоящими отпечатками: без них сверка проверяла бы нули."""
+    _rehash(carrier)
+    return carrier
+
+
+def _davfs_fixture(root: Path, *, mode: int = 0o600) -> Path:
+    """Файл учётных данных `davfs2`: содержимое подставное, проверка читает только метаданные.
+
+    Тот же приём, что у `kek.json` (`ADR-041`): тест обязан пройти на любом содержимом, потому
+    что код его не открывает.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "davfs-secrets"
+    path.write_text(
+        "https://webdav.example.invalid/dav подставная-строка" + chr(10), encoding="utf-8"
+    )
+    if os.name == "posix":
+        path.chmod(mode)
+    return path
+
+
+def _davfs_ok(_path: Path) -> tuple[bool, str]:
+    return True, "фикстура: права измерены (измерение подменено)"
+
+
+def _offsite_context(carrier: Path, contour: str = "production") -> object:
+    return deploy_policy.GateContext(
+        contour=contour, secrets_dir=carrier.parent / "secrets", backup_carrier_dir=carrier
+    )
+
+
+class _Verdict(Protocol):
+    """Форма вердикта политики: полей у него больше, но проверкам нужны эти три.
+
+    Модули `scripts/` загружаются файлом, и их классы из теста не видны; описывать форму
+    протоколом честнее, чем аннотировать возврат «любым типом» или `object` (у `object` полей
+    нет, а «любой тип» — это способ перестать проверять форму вовсе").
+    """
+
+    ok: bool
+    detail: str
+    failure_severity: str
+
+
+def _offsite_row(
+    carrier: Path,
+    store: Path,
+    *,
+    contour: str = "production",
+    davfs_file: Path | None = None,
+    mounted: tuple[bool, str] | None = (True, "фикстура: путь есть в таблице монтирования"),
+    probe: Callable[[Path], tuple[bool, str]] | None = None,
+    davfs_check: Callable[[Path], tuple[bool, str]] | None = _davfs_ok,
+) -> _Verdict:
+    """Одна строка гейта: уровень решает политика, а не тест."""
+    return cast(
+        _Verdict,
+        deploy_policy.evaluate_offsite_store(
+            _offsite_context(carrier, contour),
+            store_dir=store,
+            carrier_dir=carrier,
+            davfs_secret_file=davfs_file,
+            now=CARRIER_MOMENT,
+            mounted=mounted,
+            probe=probe,
+            davfs_check=davfs_check,
+        ),
+    )
+
+
+def test_хранилище_сходится_и_строка_называет_объём_свежайшие_копии_и_границу(
+    tmp_path: Path,
+) -> None:
+    """Зелёная строка обязана быть числами: счёт по классам, объём и отпечаток свежайшей копии.
+
+    Строка `OFFSITE_ROW_OK` без этих чисел неотличима от «мы посмотрели, всё хорошо», сказанного
+    вслепую. Именно объём и отпечаток показывают оператору, что на чужом носителе лежит тот же
+    шифртекст, а не каталог с теми же именами.
+    """
+    carrier = _rehash_off(_carrier(tmp_path / "carrier"))
+    store = _offsite_store(carrier, tmp_path)
+
+    verdict = _offsite_row(carrier, store)
+    assert verdict.ok is True, verdict.detail
+    assert verdict.detail.startswith(deploy_policy.OFFSITE_ROW_OK), verdict.detail
+    assert "на хранилище:" in verdict.detail
+    for label in backup_catalog.CARRIER_DIRS:
+        assert f"{label}=" in verdict.detail, f"класс {label} не назван объёмом: {verdict.detail}"
+    assert "свежайшие копии:" in verdict.detail, verdict.detail
+    assert deploy_policy.OFFSITE_ROW_BOUNDARY in verdict.detail, (
+        "строка не называет свою границу: гейт мерит наличие и совпадение, а переносит — другая"
+        " программа"
+    )
+    probes = store / offsite_carrier.PROBE_DIR
+    left = sorted(p.name for p in probes.glob("*"))
+    assert not left, f"проба записи оставила файлы: {left}"
+
+
+def test_хранилища_нет_и_это_блокирующий_отказ_боевого_контура(tmp_path: Path) -> None:
+    """Не смонтировано — отказ, а не пустая строка: «мы не смотрели» не равно «всё в порядке».
+
+    Точка монтирования существует и тогда, когда `davfs2` не поднят, поэтому зелёная пустота на
+    ней была бы тем же дефектом, что «копий много» о несуществующем каталоге (`ADR-035`).
+    """
+    carrier = _rehash_off(_carrier(tmp_path / "carrier"))
+    store = _offsite_store(carrier, tmp_path)
+
+    verdict = _offsite_row(
+        carrier,
+        store,
+        mounted=(False, "фикстура: в таблице монтирования нет ни записи об этом пути"),
+    )
+    assert verdict.ok is False
+    assert verdict.detail.startswith(deploy_policy.OFFSITE_ROW_NOT_MOUNTED), verdict.detail
+    assert verdict.failure_severity == deploy_policy.FATAL
+    assert "нет ни записи об этом пути" in verdict.detail
+    assert deploy_policy.OFFSITE_ROW_BOUNDARY in verdict.detail
+
+
+def test_запись_не_принимается_и_это_отдельная_причина(tmp_path: Path) -> None:
+    """Смонтированный путь, который не принимает запись, — предпосылка сломана.
+
+    Отличить «монтаж есть, но сервер записи не принимает» от «монтажа нет» можно только фактом
+    записи: счётчики ёмкости у FUSE-монтирования нечитаемы (`ADR-085` п. 5).
+    """
+    carrier = _rehash_off(_carrier(tmp_path / "carrier"))
+    store = _offsite_store(carrier, tmp_path)
+
+    verdict = _offsite_row(carrier, store, probe=lambda _p: (False, "фикстура: запись не принята"))
+    assert verdict.ok is False
+    assert verdict.detail.startswith(deploy_policy.OFFSITE_ROW_NOT_WRITABLE), verdict.detail
+    assert verdict.failure_severity == deploy_policy.FATAL
+    assert "запись не принята" in verdict.detail
+
+
+def test_файл_учётных_данных_с_мировыми_правами_блокирует_боевой_контур(tmp_path: Path) -> None:
+    """Права файла, выдающего доступ ко всему хранилищу вне машины, — утечка, а не замечание.
+
+    Тот же класс решения, что у `kek.json` (`ADR-041`) и у монтируемых секретов (`ADR-005`).
+    Разбор мерит только `lstat`-метаданные и обязан сказать, что значений не касались.
+    """
+    carrier = _rehash_off(_carrier(tmp_path / "carrier"))
+    store = _offsite_store(carrier, tmp_path)
+    davfs = _davfs_fixture(tmp_path / "davfs", mode=0o644)
+
+    verdict = _offsite_row(carrier, store, davfs_file=davfs, davfs_check=None)
+    assert verdict.ok is False
+    assert deploy_policy.OFFSITE_ROW_DAVFS_FILE in verdict.detail, verdict.detail
+    assert verdict.failure_severity == deploy_policy.FATAL
+    assert "шире нормы" in verdict.detail, verdict.detail
+
+
+def test_нет_файла_учётных_данных_это_отдельная_причина_а_не_состояние_хранилища(
+    tmp_path: Path,
+) -> None:
+    """Файла нет — это предпосылка машины, и причина называет путь, а не «хранилище плохо»."""
+    carrier = _rehash_off(_carrier(tmp_path / "carrier"))
+    store = _offsite_store(carrier, tmp_path)
+    missing = tmp_path / "нет-такого-файла"
+
+    verdict = _offsite_row(carrier, store, davfs_file=missing, davfs_check=None)
+    assert verdict.ok is False
+    assert deploy_policy.OFFSITE_ROW_DAVFS_FILE in verdict.detail, verdict.detail
+    assert str(missing) in verdict.detail, verdict.detail
+    assert verdict.failure_severity == deploy_policy.FATAL
+
+
+@POSIX_ONLY
+def test_норму_прав_файла_учётных_данных_держит_разбор_политики(tmp_path: Path) -> None:
+    """Норма прав живёт у политики: 0600 проходит, 0644 — отказ, и число не переписывается тестом.
+
+    Тест, который задал бы норму собственным литералом, пережил бы расхождение с хозяйским
+    порядком (`ADR-005`): ровно поэтому проверяется и проход, и отказ на том же разборе.
+    """
+    narrow = _davfs_fixture(tmp_path / "a", mode=0o600)
+    narrow.chmod(0o600)
+    ok, text = deploy_policy.evaluate_davfs_secret(narrow)
+    assert ok, text
+    assert oct(deploy_policy.DAVFS_SECRETS_MODE) in text
+
+    wide = _davfs_fixture(tmp_path / "b", mode=0o644)
+    wide_ok, wide_text = deploy_policy.evaluate_davfs_secret(wide)
+    assert not wide_ok, wide_text
+    assert "шире нормы" in wide_text, wide_text
+
+
+def test_тонкое_покрытие_хранилища_это_замечание_и_называет_класс(tmp_path: Path) -> None:
+    """Нет еженедельной копии на хранилище — замечание: расписание переносов ручное (`ADR-003`).
+
+    Красить окно деплой-гейтом из-за пропущенной недели ручного переноса — значит подменять
+    отсутствующий порог (`ADR-035`). Молчать при этом строка не вправе и обязана назвать класс:
+    «покрытие разное» без имени отправляет оператора гадать.
+    """
+    carrier = _rehash_off(_carrier(tmp_path / "carrier"))
+    store = _offsite_store(carrier, tmp_path)
+    victim = next((store / backup_catalog.CARRIER_DUMPS).glob("*weekly*.dump.gpg"))
+    stem = victim.name.removesuffix(".dump.gpg")
+    for suffix in (".dump.gpg", ".dump.sha256", ".dump.meta"):
+        (victim.parent / f"{stem}{suffix}").unlink()
+
+    verdict = _offsite_row(carrier, store)
+    assert verdict.ok is False
+    assert verdict.detail.startswith(deploy_policy.OFFSITE_ROW_COVERAGE), verdict.detail
+    assert verdict.failure_severity == deploy_policy.WARN
+    assert "weekly" in verdict.detail, verdict.detail
+    assert deploy_policy.OFFSITE_ROW_BOUNDARY in verdict.detail
+
+
+def test_свежайшая_копия_на_хранилище_расходится_и_это_названо(tmp_path: Path) -> None:
+    """Имена и размеры совпали, а шифртекст на хранилище — другой: сверка обязана это произнести.
+
+    Сводка покрытия (имена и размеры) такую подмену не видит. Отдельно мерится отпечаток
+    свежайшей копии каждого класса — ровно то, что не следует из зелёной `backup_copies`
+    (`ADR-085` п. 3).
+    """
+    carrier = _rehash_off(_carrier(tmp_path / "carrier"))
+    store = _offsite_store(carrier, tmp_path)
+    victim = max((store / backup_catalog.CARRIER_DUMPS).glob("*.dump.gpg"), key=lambda p: p.name)
+    victim.write_bytes(b"x" * victim.stat().st_size)
+
+    verdict = _offsite_row(carrier, store)
+    assert verdict.ok is False
+    assert deploy_policy.OFFSITE_ROW_COVERAGE in verdict.detail, verdict.detail
+    assert "свежайшие копии:" in verdict.detail, verdict.detail
+    assert verdict.failure_severity == deploy_policy.WARN
+
+
+def test_открытый_сегмент_wal_на_носителе_называется_строкой(tmp_path: Path) -> None:
+    """Открытый сегмент WAL на локальном носителе — нарушение `ADR-029`, и гейт его видит.
+
+    Переносчик такой файл не переносит, а строка обязана его назвать: завести долговременную
+    копию открытого журнала на чужом носителе — значит умножить утечку там, где её ожидают меньше.
+    """
+    carrier = _rehash_off(_carrier(tmp_path / "carrier"))
+    plain = f"{0x200:024X}"
+    (carrier / backup_catalog.CARRIER_WAL / plain).write_bytes(b"otkrytyj segment")
+    store = _offsite_store(carrier, tmp_path, alert_ok=True)
+
+    verdict = _offsite_row(carrier, store)
+    assert deploy_policy.OFFSITE_ROW_COVERAGE in verdict.detail, verdict.detail
+    assert "OFFSITE_PLAIN_WAL" in verdict.detail, verdict.detail
+    assert plain in verdict.detail, verdict.detail
+
+
+def test_носитель_не_читается_и_строка_говорит_что_замер_не_состоялся(tmp_path: Path) -> None:
+    """Нет локального носителя — отказ замера, а не «копий нет».
+
+    Тот же класс, что `COPIES_UNMEASURED` (`ADR-035`): «смотреть некуда» обязано отличаться от
+    «там пусто», иначе оператор прочитает отсутствие каталога как отсутствие проблемы.
+    """
+    missing = tmp_path / "нет-такого-носителя"
+    verdict = _offsite_row(missing, tmp_path / "offsite")
+    assert verdict.ok is False
+    assert verdict.detail.startswith(deploy_policy.OFFSITE_ROW_UNMEASURED), verdict.detail
+    assert verdict.failure_severity == deploy_policy.FATAL
+
+
+def test_вне_боя_отказ_хранилища_становится_замечанием(tmp_path: Path) -> None:
+    """Строгость берётся из контура: на dev-машине off-site монтирования нет по определению."""
+    carrier = _rehash_off(_carrier(tmp_path / "carrier"))
+    store = _offsite_store(carrier, tmp_path)
+    verdict = _offsite_row(
+        carrier,
+        store,
+        contour="sandbox",
+        mounted=(False, "фикстура: в таблице монтирования нет ни записи об этом пути"),
+    )
+    assert verdict.ok is False
+    assert verdict.failure_severity == deploy_policy.WARN
+
+
+def test_строка_off_site_есть_даже_при_двух_пропусках(
+    capsys: pytest.CaptureFixture[str],
+    secrets_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """У строки нет флага пропуска: пропускаемые службы не отменяют вопрос про носители.
+
+    Прогон сквозной, поэтому доказывает и присутствие строки в выводе, и то, что переносчик
+    действительно измеряет переданный путь, а не «верит настройке».
+    """
+    carrier = _rehash_off(_carrier(tmp_path / "carrier"))
+    store = _offsite_store(carrier, tmp_path)
+    monkeypatch.setattr(
+        offsite_carrier,
+        "mount_state",
+        lambda _target: (True, "фикстура: путь есть в таблице монтирования"),
+    )
+    if os.name != "posix":
+        # POSIX-битов у файла на тестовой машине нет: подменяется *измерение* прав, а разбор и
+        # решение об уровне остаются политикой (норма прав мерится POSIX-проверкой выше).
+        monkeypatch.setattr(
+            deploy_policy,
+            "evaluate_davfs_secret",
+            lambda _path: (True, "фикстура: права измерены (POSIX-битов на машине нет)"),
+        )
+    davfs = _davfs_fixture(tmp_path / "davfs")
+    code = deploy_check_host.main(
+        [
+            "--json",
+            "--skip-broker",
+            "--skip-telegram",
+            "--contour",
+            "sandbox",
+            "--secrets-dir",
+            str(secrets_dir),
+            "--carrier-dir",
+            str(carrier),
+            "--offsite-dir",
+            str(store),
+            "--davfs-secrets-file",
+            str(davfs),
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    row = {item["name"]: item for item in payload["checks"]}[deploy_policy.OFFSITE_ROW]
+    assert row["ok"] is True, row["detail"]
+    assert deploy_policy.OFFSITE_ROW_OK in row["detail"]
+    # Сам прогон на тестовой машине закономерно красный другими строками (секретов, Docker API
+    # и证书的 на ней нет) — здесь важно, что off-site строка зелёная и не уехала из доклада.
+    assert code != 2, payload
+    names = {item["name"] for item in payload["out_of_scope"]}
+    assert deploy_policy.OFFSITE_ROW not in names, "строка уехала в список вне зоны"
+    assert "offsite_store_quota" in names, "не названо, что ёмкость хранилища вход не мерит"
+
+
+def test_флага_пропуска_строки_off_site_нет(capsys: pytest.CaptureFixture[str]) -> None:
+    """`--skip-offsite` не заведён: отсутствие строки неотлично от «off-site в порядке»."""
+    with pytest.raises(SystemExit) as failure:
+        deploy_check_host.main(["--skip-offsite"])
+    assert failure.value.code == 2, "вход принял флаг пропуска off-site"
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit) as helped:
+        deploy_check_host.main(["--help"])
+    assert helped.value.code == 0
+    out = capsys.readouterr().out
+    assert "--offsite-dir" in out
+    assert "--davfs-secrets-file" in out
+    assert "--skip-offsite" not in out
+
+
+def test_путь_хранилища_без_флага_мерится_путём_политики(
+    capsys: pytest.CaptureFixture[str],
+    secrets_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """На площадке путь не передают: значение по умолчанию обязано быть путём политики.
+
+    Ровно тот класс ошибки, что с каталогом секретов и портом SOCKS (`ADR-033`): путь,
+    повторённый входом собственным литералом, расходится с хозяйским порядком, и гейт начинает
+    мерить пустоту, докладывая о ней как о состоянии хранилища.
+    """
+    target = tmp_path / "offsite-default"
+    monkeypatch.setattr(deploy_policy, "OFFSITE_MOUNT_DIR", target)
+    carrier = _rehash_off(_carrier(tmp_path / "carrier"))
+    deploy_check_host.main(
+        [
+            "--json",
+            "--skip-broker",
+            "--skip-telegram",
+            "--contour",
+            "sandbox",
+            "--secrets-dir",
+            str(secrets_dir),
+            "--carrier-dir",
+            str(carrier),
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    row = {item["name"]: item for item in payload["checks"]}[deploy_policy.OFFSITE_ROW]
+    assert str(target) in row["detail"], row["detail"]
+    assert row["ok"] is False, row["detail"]

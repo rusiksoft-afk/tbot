@@ -34,7 +34,9 @@ ModuleNotFoundError: No module named 'packages'
    счёт копий и нижняя граница архива WAL — из `scripts/backup_catalog.py` (тоже только
    стандартная библиотека; тот же модуль спрашивают ретенция и уборка архива), а рукопожатие
    периметра и ярусы его срока — из `scripts/tls_trust_probe.py` и `scripts/deploy_policy.py`
-   (`ADR-036`). Причина измерена в `ADR-031`: копия политики расходится с оригиналом молча.
+   (`ADR-036`), покрытие off-site хранилища, имена копий и хэши свежайших копий — из `scripts/offsite_carrier.py`, который держит те же грамматики имён, что ретенция и уборка
+   архива WAL (`ADR-085`). Причина измерена в `ADR-031`: копия политики расходится с оригиналом
+   молча.
 3. Вывод не содержит значений секретов и ключей: читаются наличие, размер, права и владелец,
    а форма значений описывается подсказкой формата, а не прочитанным; файл ключей KEK меряется
    теми же метаданными и не читается вовсе (`REQ-sec-04`, публичный репозиторий `ADR-019`).
@@ -117,6 +119,10 @@ OUT_OF_SCOPE: tuple[tuple[str, str], ...] = (
         "(`ADR-003`), порога «копия устарела» не задавано (`ADR-034`). Строка `backup_copies` "
         "называет возраст старейшей копии-основы числом (глубина отката), но на возраст не "
         "жалуется и расписания не имеет (`ADR-035`)",
+    ),
+    (
+        "offsite_store_quota",
+        "сколько места осталось на off-site хранилище и каков его потолок: `davfs2` (FUSE) отдаёт изнутри `16E` и пустые счётчики (`ADR-085` п. 5), а квота живёт в аккаунте хранилища — его видит только заказчик. Строка `offsite_store` меряет приём записи фактом записи и называет объём перенесённых копий числом, но потолка не знает: потолок локального носителя (`ADR-084`, 100 ГиБ) к хранилищу вне машины не относится",
     ),
     (
         "control_registry_live_schema",
@@ -410,6 +416,53 @@ def check_control_registry(
     )
 
 
+def check_offsite_store(
+    context: deploy_policy.GateContext,
+    store_dir: Path,
+    davfs_secret_file: Path,
+) -> CheckResult:
+    """Состояние off-site хранилища копий (`ADR-085`).
+
+    Строка отвечает на вопрос, на который зелёная `backup_copies` не отвечает вовсе: лежат ли
+    копии **вне этой машины**. После удаления прежней ВМ (`ADR-083`, 2026-12-08) единственным
+    восстанимым носителем остались шифрованные копии на диске той же площадки, и до появления
+    хранилища вне машины отказ диска означал потерю данных вместе с копиями. Хранилище заведено
+    и принято (пакет `49d1dc6c-49c4-4f7c-9a59-8bac1beaf0f2`), но сам факт подключения ни монтажа,
+    ни записей, ни совпадения копий не гарантирует: `davfs2` поднимается automount-триггером,
+    WebDAV-сервер может не отвечать, файл учётных данных — быть доступен всем, а копия на
+    хранилище — расходиться с локальной.
+
+    Флага пропуска у строки нет по той же причине, что у `backup_copies` (`ADR-035`) и
+    `control_registry` (`ADR-078`): «мы не смотрели на off-site» обязано отличаться от «off-site
+    в порядке».
+
+    Уровень решает политика. Хранилища нет, запись не принимается, файл учётных данных читается
+    всеми — предпосылка сломана, на бою блокирует. Двойника нет, глубина off-site тоньше
+    локальной, хэш свежайшей копии разошёлся, на носителе открытый сегмент WAL — это пробел
+    ручного расписания переносов, и оно остаётся замечанием (`ADR-003`: расписание заводит
+    только заказчик). Ёмкость хранилища строка не называет: из-под `davfs2` она не читается, и
+    это отдельной строкой стоит в списке вне зоны.
+    """
+    verdict = deploy_policy.evaluate_offsite_store(
+        context,
+        store_dir=store_dir,
+        davfs_secret_file=davfs_secret_file,
+    )
+    if verdict.ok:
+        return CheckResult(
+            deploy_policy.OFFSITE_ROW,
+            True,
+            verdict.detail,
+            verdict.note_severity or FATAL,
+        )
+    return CheckResult(
+        deploy_policy.OFFSITE_ROW,
+        False,
+        verdict.detail,
+        verdict.failure_severity,
+    )
+
+
 def collect_checks(arguments: argparse.Namespace) -> tuple[list[CheckResult], str, bool]:
     """Собрать вердикты. Возвращает строки, контур и признак «контур подтверждён»."""
     contour, confirmed = contour_from_environment(arguments.contour)
@@ -488,6 +541,16 @@ def collect_checks(arguments: argparse.Namespace) -> tuple[list[CheckResult], st
     results.append(
         check_control_registry(context, arguments.registry_file, arguments.migrations_dir)
     )
+    # Off-site хранилище — сразу за реестром
+    # копий: у строк общий носитель (те же
+    # копии) и общий смысл — «копию можно
+    # восстановить». Разница в том, что
+    # эта строка спрашивает, лежит ли
+    # копия вне машины (`ADR-085`); флага пропуска
+    # у нее нет.
+    results.append(
+        check_offsite_store(context, arguments.offsite_dir, arguments.davfs_secrets_file)
+    )
     results.append(check_database_out_of_scope())
     return results, contour, confirmed
 
@@ -522,6 +585,32 @@ def main(argv: list[str] | None = None) -> int:
         help="файл ключей KEK (тот же путь, что у `Settings.kek_file` и у "
         "deploy/vps/keys_setup.py; каталог ключей берётся из него, а строка `kek_file` сверяет "
         "права файла, режим каталога и лишние имена — ADR-041)",
+    )
+    parser.add_argument(
+        "--offsite-dir",
+        type=Path,
+        default=deploy_policy.OFFSITE_MOUNT_DIR,
+        help="точка монтажа off-site хранилища "
+        "копий (`/mnt/offsite` из `/etc/fstab` и "
+        "`docs/runbook/offsite-store.md`; путь держит "
+        "`deploy_policy.OFFSITE_MOUNT_DIR`, и переносчик "
+        "пишет в тот же каталог — "
+        "строка `offsite_store` докладывает "
+        "покрытие и свежие хэши (`ADR-085`)",
+    )
+    parser.add_argument(
+        "--davfs-secrets-file",
+        type=Path,
+        default=deploy_policy.DAVFS_SECRETS_FILE,
+        help="файл учётных данных `davfs2` "
+        "(норма прав — `deploy_policy.DAVFS_SECRETS_MODE`). "
+        "Файл вне каталога секретов "
+        "состава, потому что его читает "
+        "хозяин по монтажу, а не контейнер; "
+        "содержимое не читается ни при "
+        "каком исходе — мерятся "
+        "`lstat`-метаданные, как у файла "
+        "ключей по `ADR-041`",
     )
     parser.add_argument(
         "--registry-file",

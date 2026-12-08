@@ -46,6 +46,12 @@
    пределом, который отвергает приложение (`packages.common.crypto.KEK_FILE_MODE_MAX`). Расхождение
    дало бы ровно тот дефект, что описан в `ADR-014` п. 5: «файл создан инструментом, а его не
    принимает ни приложение, ни гейт».
+8. Off-site носитель копий (`evaluate_offsite_store`, `ADR-085`) — та же схема: покрытие,
+   глубина, имена и хэши считает `scripts/offsite_carrier.py` (тот же `backup_catalog`, что
+   держит имена ретенции и границу уборки WAL), а здесь решается ровно одно — какой уровень
+   получает доклад. «Хранилище не подключено», «запись не принимается» и «файл учётных данных
+   davfs2 читается всеми» блокируют, «двойника нет» и «глубина тоньше» остаются замечанием:
+   расписание копий и переносов заводит только заказчик (`ADR-003`, `ADR-035`).
 """
 
 from __future__ import annotations
@@ -53,6 +59,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -60,6 +67,7 @@ from typing import Final
 
 import backup_catalog
 import ca_policy
+import offsite_carrier
 import tls_trust_probe
 import update_window
 
@@ -945,6 +953,248 @@ def evaluate_control_registry(
         ok=True,
         detail=f"{REGISTRY_MATCHED}: {heads}; {where}; {_names_difference(clone_names, control.names)} "
         f"— расхождений нет; ревизий в клоне {len(chain.revisions)}" + CONTROL_REGISTRY_BOUNDARY,
+    )
+
+
+# ─── Off-site носитель копий: строка `offsite_store` (`ADR-085`) ─────────────────────────
+#
+# Между удалением прежней машины (`ADR-083`, 2026-12-08) и заведением хранилища вне машины у
+# площадки был момент, когда единственный носитель восстановления лежал на том же диске, что и
+# база. Хранилище заведено и принято (пакет `49d1dc6c-49c4-4f7c-9a59-8bac1beaf0f2`, ask
+# `db4727a6-3652-41a4-a125-2b6b96c1ccbf`), но сам факт подключения ни монтажа, ни записей, ни
+# совпадения копий не гарантирует: `davfs2` поднимается automount-триггером, WebDAV-сервер может не
+# отвечать, файл учётных данных может быть доступен всем, а копия может «лежать» на хранилище и не
+# совпадать с локальной. Строка докладывать обязана: зелёный список входа без неё читался бы как
+# «про off-site спрашивали».
+#
+# Уровень для этой строки заказчик отдельным значением не назначал, поэтому он выведен аналогией и
+# назван: `ADR-035` делает блокирующим отказ замера («носителя не видно») и замечанием пробел
+# покрытия (расписание копий заводит только заказчик); `ADR-078` держит уровень одной именованной
+# константой, чтобы перевод в `fatal` был правкой политики, а не уровнем по месту.
+
+#: Имя строки в выводе входа.
+OFFSITE_ROW: Final = "offsite_store"
+
+#: Точка монтирования off-site хранилища. Держатель пути — здесь, а не в ранбуке и не у
+#: переносчика (у переносчика путь обязателен аргументом): третий путь, вписанный в команду
+#: вручную, разошёлся бы с реальным монтажом при первом же переносе. Соответствие `/etc/fstab`
+#: и `docs/runbook/offsite-store.md` держит контракт.
+OFFSITE_MOUNT_DIR: Final = Path("/mnt/offsite")
+
+#: Файл учётных данных `davfs2`: он вне `secrets_dir`, потому что его читает не состав, а
+#: хозяйский монтаж (`ADR-005` и поправка к нему в `ADR-085`). Норма прав своя и строже нормы
+#: монтируемых секретов: файл выдаёт доступ ко всему хранилищу, а не к одному тому.
+DAVFS_SECRETS_FILE: Final = Path("/etc/davfs2/secrets")
+DAVFS_SECRETS_MODE: Final = 0o600
+DAVFS_SECRETS_UID: Final = 0
+DAVFS_SECRETS_GID: Final = 0
+
+#: Уровень находок покрытия: двойника нет, глубина off-site тоньше локальной, хэш свежайшей копии
+#: разошёлся, на локальном носителе открытый сегмент WAL. `warn` — по аналогии с
+#: `COPIES_INCOMPLETE`/`COPIES_MISSING` (`ADR-035`): переносчик запускает человек (планировщик —
+#  решение заказчика, `ADR-003`), и блокировать окно из-за пробела ручного расписания — значит
+#: завести порог, которого в контракте нет. Перевод в `fatal` — отдельное решение заказчика и
+#: правка этой одной константы.
+OFFSITE_COVERAGE_SEVERITY: Final = WARN
+
+#: Зелёный токен строки.
+OFFSITE_ROW_OK: Final = "OFFSITE_ROW_OK"
+#: Права или доступность файла учётных данных `davfs2` не соответствуют норме.
+OFFSITE_ROW_DAVFS_FILE: Final = "OFFSITE_ROW_DAVFS_FILE"
+#: Хранилище не смонтировано (или поднят только automount-триггер): о покрытии не известно ничего.
+OFFSITE_ROW_NOT_MOUNTED: Final = "OFFSITE_ROW_NOT_MOUNTED"
+#: Смонтировано, но запись не принимается: off-site копий не будет, а ёмкость изнутри не читается.
+OFFSITE_ROW_NOT_WRITABLE: Final = "OFFSITE_ROW_NOT_WRITABLE"
+#: Что-то из покрытия, глубины или сверки хэшей требует действия человека.
+OFFSITE_ROW_COVERAGE: Final = "OFFSITE_ROW_COVERAGE"
+#: Локальный носитель или хранилище не прочитаны: спрашивать не о чём.
+OFFSITE_ROW_UNMEASURED: Final = "OFFSITE_ROW_UNMEASURED"
+
+#: Закрытый набор токенов строки. Вердикты переносчика (`OFFSITE_*`) — другой набор, и пересекаться
+#: они не должны: строка гейта обязана называть собственное решение об уровне, а не перекладывать
+#: слова инструмента на уровень.
+OFFSITE_ROW_VERDICTS: Final[tuple[str, ...]] = (
+    OFFSITE_ROW_OK,
+    OFFSITE_ROW_DAVFS_FILE,
+    OFFSITE_ROW_NOT_MOUNTED,
+    OFFSITE_ROW_NOT_WRITABLE,
+    OFFSITE_ROW_COVERAGE,
+    OFFSITE_ROW_UNMEASURED,
+)
+
+#: Граница, которую строка обязана произнести при любом вердикте, включая зелёный: этот вход не
+#: переносит копии и не снимает монтаж. Без фразы зелёная строка читалась бы как «off-site
+#: подтверждён целиком», а подтверждена здесь актуальность свежайших копий в рамках одного прогона.
+OFFSITE_ROW_BOUNDARY: Final = (
+    "; этот вход не переносит копии и не снимает монтаж: «шифртекст ушёл на сервер, а не в кэш "
+    "davfs2» доказывает `scripts/offsite_carrier.py --tool transfer` (`ADR-085`), состав локальных "
+    "копий докладывает строка `backup_copies` (`ADR-035`)"
+)
+
+
+def short_hash(value: str) -> str:
+    """Короткая форма хэша для строки гейта: 12 знаков из 64; нечитаемое значение остаётся как есть."""
+    return value[:12] if len(value) == 64 else value
+
+
+def evaluate_davfs_secret(path: Path = DAVFS_SECRETS_FILE) -> tuple[bool, str]:
+    """Права файла учётных данных `davfs2`: только метаданные, значение не читается.
+
+    Тот же приём, что у `evaluate_kek_file` (`ADR-041`): меряются `lstat`-метаданные, содержимое не
+    открывается ни при каком исходе. Файл выдаёт доступ ко всему хранилищу вне машины, а репозиторий
+    и артефакты прогонов публичные (`ADR-019`).
+    """
+    try:
+        info = path.lstat()
+    except OSError as error:
+        return False, f"{path}: файл учётных данных davfs2 не прочитан ({error})"
+    if stat.S_ISLNK(info.st_mode):
+        return False, f"{path}: это симлинк — учётные данные не должны вести наружу"
+    if not stat.S_ISREG(info.st_mode):
+        return False, f"{path}: это не обычный файл"
+    mode = stat.S_IMODE(info.st_mode)
+    problems: list[str] = []
+    if mode & 0o077:
+        problems.append(f"права {oct(mode)} шире нормы {oct(DAVFS_SECRETS_MODE)}")
+    if info.st_uid != DAVFS_SECRETS_UID or info.st_gid != DAVFS_SECRETS_GID:
+        problems.append(
+            f"владелец {info.st_uid}:{info.st_gid}, ожидается "
+            f"{DAVFS_SECRETS_UID}:{DAVFS_SECRETS_GID}"
+        )
+    if problems:
+        return False, f"{path}: " + "; ".join(problems)
+    return (
+        True,
+        f"{path}: {oct(mode)} {info.st_uid}:{info.st_gid}, {info.st_size} Б — значений не читали",
+    )
+
+
+def evaluate_offsite_store(
+    context: GateContext,
+    *,
+    store_dir: Path | None = None,
+    carrier_dir: Path | None = None,
+    davfs_secret_file: Path | None = None,
+    now: datetime | None = None,
+    mounted: tuple[bool, str] | None = None,
+    probe: Callable[[Path], tuple[bool, str]] | None = None,
+    davfs_check: Callable[[Path], tuple[bool, str]] | None = None,
+) -> GateVerdict:
+    """Состояние off-site носителя: монтаж, запись фактом, покрытие, хэш свежайших копий.
+
+    Имена, классы, глубина и хэши копий считаются не здесь, а в `scripts/offsite_carrier.py` — тем
+    же разбором, на котором держатся ретенция (`ADR-029` п. 28) и сводка состава (`ADR-035`). Здесь
+    решается ровно одно: какой уровень получает доклад (`ADR-031`: копия политики расходится с
+    оригиналом молча).
+
+    Три факта, которые обязан назвать именно этот вход, потому что ни один из них не следует из
+    зелёной строки `backup_copies`:
+
+    * **монтаж**. `davfs2` поднят automount-триггером, и тип `autofs` у точки означает «триггер
+      live, хранилище ещё не смонтировано». Принять такую заглушку за смонтированный носитель —
+      значит доложить зелёным пустой каталог;
+    * **запись фактом записи**. Ёмкость у FUSE-монтирования изнутри не читается (`df` даёт `16E`),
+      поэтому «место есть» неоткуда взять. Проба пишется, перечитывается, сверяется по хэшу и
+      снимается тем же прогоном;
+    * **покрытие и актуальность**. У каждой локальной копии обязан быть off-site двойник всей
+      тройки файлов, глубина off-site не обязана быть тоньше локальной, а свежайшая копия каждого
+      класса обязана совпадать по хэшу с локальной. Полная сверка всех копий — работа переносчика
+      (`--tool verify`), здесь мерится по одному объекту на класс: строка гейта не должна читать
+      сотни мегабайт перед каждым деплоем.
+
+    Уровни:
+
+    * файл учётных данных, монтаж и запись — `context.failure_severity` (на бою блокирующий): это
+      сломанная предпосылка машины, а не пробел расписания. Мировые права на файл, выдающий доступ
+      ко всему хранилищу, — утечка, а не замечание (`ADR-005`, `ADR-041`);
+    * покрытие, глубина, расхождение хэшей и открытый сегмент WAL — `OFFSITE_COVERAGE_SEVERITY`
+      (сейчас `warn`): переносчик запускает человек, и красить окно деплой-гейтом из-за пропущенной
+      недели ручного расписания — значит подменять отсутствующий порог (`ADR-035`). Уровень
+      открытого сегмента WAL (`OFFSITE_PLAIN_WAL`) — не решение этого среза: нарушение правила
+      «открытого сегмента на носителе не бывает» (`ADR-029`) называет строкой, а решает заказчик;
+    * «носитель или хранилище не прочитаны» — отказ замера той же строгости, что `COPIES_UNMEASURED`
+      (`ADR-035`): «не смотрели» неотлично от «всё в порядке».
+
+    `mounted`, `probe` и `davfs_check` — швы для служебных прогонов и репетиций (тот же приём, что
+    `now` у срока листа): фактического монтирования `davfs2` в репетиции нет, прав файла у
+    служебной машины тоже нет, и из-за этого отказываться от замера уровня нельзя. Боевой прогон
+    швы не передаёт, и смонтированным здесь считается только то, что видно в таблице монтирования:
+    путь совпадает, тип не `autofs`.
+    """
+    store = store_dir or OFFSITE_MOUNT_DIR
+    carrier = carrier_dir or context.backup_carrier_dir
+    davfs_file = davfs_secret_file or DAVFS_SECRETS_FILE
+    writer = probe or offsite_carrier.write_probe
+    reader = davfs_check or evaluate_davfs_secret
+
+    secret_ok, secret_text = reader(davfs_file)
+    try:
+        census = offsite_carrier.offsite_census(carrier, store, now=now, mounted=mounted)
+    except backup_catalog.CatalogError as error:
+        return GateVerdict(
+            ok=False,
+            detail=f"{OFFSITE_ROW_UNMEASURED}: {error.detail}; {secret_text}{OFFSITE_ROW_BOUNDARY}",
+            failure_severity=context.failure_severity,
+        )
+
+    tokens: list[str] = []
+    facts: list[str] = []
+    blocking = False
+
+    facts.append(secret_text)
+    if not secret_ok:
+        tokens.append(OFFSITE_ROW_DAVFS_FILE)
+        blocking = True
+
+    facts.append(f"хранилище {store}: {census.mount_note}")
+    if not census.mounted:
+        tokens.append(OFFSITE_ROW_NOT_MOUNTED)
+        blocking = True
+    else:
+        probe_ok, probe_text = writer(store)
+        facts.append(probe_text)
+        if not probe_ok:
+            tokens.append(OFFSITE_ROW_NOT_WRITABLE)
+            blocking = True
+
+    if census.verdicts:
+        tokens.append(OFFSITE_ROW_COVERAGE)
+        facts.append("покрытие: " + "; ".join(census.verdicts))
+        facts.extend(census.findings)
+
+    legs = offsite_carrier.newest_legs(census.local, census.store_scan)
+    differs = [leg for leg in legs if leg.outcome != offsite_carrier.ROW_MATCHED]
+    if differs:
+        tokens.append(OFFSITE_ROW_COVERAGE)
+        facts.append(
+            "свежайшие копии: "
+            + ", ".join(f"{leg.category}/{leg.stem} ({leg.note})" for leg in differs)
+        )
+    else:
+        facts.append(
+            "свежайшие копии: "
+            + ", ".join(f"{leg.category}/{leg.stem}={short_hash(leg.reread)}" for leg in legs)
+        )
+
+    per_class = ", ".join(
+        f"{scan.label}={len(scan.units)} копий, {scan.bytes_total} Б"
+        for scan in census.store_scan
+        if scan.present
+    )
+    facts.append("на хранилище: " + (per_class or "не прочитано ни одного каталога"))
+
+    if not tokens:
+        return GateVerdict(
+            ok=True,
+            detail=f"{OFFSITE_ROW_OK}: " + "; ".join(facts) + OFFSITE_ROW_BOUNDARY,
+        )
+
+    order = [token for token in OFFSITE_ROW_VERDICTS if token in set(tokens)]
+    severity = context.failure_severity if blocking else OFFSITE_COVERAGE_SEVERITY
+    return GateVerdict(
+        ok=False,
+        detail=" ".join(order) + ": " + "; ".join(facts) + OFFSITE_ROW_BOUNDARY,
+        failure_severity=severity,
     )
 
 

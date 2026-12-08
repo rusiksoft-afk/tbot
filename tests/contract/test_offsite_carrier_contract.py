@@ -1,0 +1,925 @@
+"""Контракт переносчика копий на off-site хранилище (`ADR-085`, хвост `T-702`, `TZ` §14.10).
+
+Почему это контракт, а не юнит-тесты переносчика. Половина правил этого среза существует в виде
+отсутствия: переносчик **не** читает ключи, **не** удаляет на хранилище, **не** переносит открытый
+сегмент WAL, **не** заводит планировщик и **не** считает имена копий сам. Отсутствие не видно ни
+`mypy`, ни прогоном на живом дереве: оно проявляется в тот день, когда кто-то добавит «удобное».
+Поэтому здесь два рода проверок:
+
+* разборы дерева разбора модуля — что в его тексте нет имён каталога ключей и каталога секретов,
+  что набор кодов возврата замкнут и приходит из `scripts/backup_catalog.py`, что удаление возможно
+  только в пробе записи, что грамматики имён копий у модуля своей нет;
+* поведенческие пробы на подставных каталогах — что именно отвечает переносчик: тоньше ли покрытие,
+  уехал ли открытый сегмент, различает ли он «бокового файла нет», «не читается» и «не
+  измерялось», бывает ли зелёным несмонтированное хранилище, мерит ли гейт по одной свежайшей
+  копии на класс.
+
+Отдельного прогона с настоящим `davfs2` здесь не заведено: раннер CI не поднимает WebDAV, а
+предмет проверки — разбор таблицы монтирования и факт записи, а не протокол. Живая половина —
+шаги job'а `deploy-check` и приёмка хранилища на площадке (`ADR-085` п. 9,
+`docs/runbook/offsite-store.md`); здесь проверяется правило, а не канал.
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Final
+
+import pytest
+
+from tests.paths import ROOT, load_script
+
+MODULE_PATH: Final = ROOT / "scripts" / "offsite_carrier.py"
+POLICY_PATH: Final = ROOT / "scripts" / "deploy_policy.py"
+
+oc = load_script("offsite_carrier")
+backup_catalog = load_script("backup_catalog")
+wal_catalog = load_script("wal_catalog")
+
+#: Имена, которых в модуле не должно быть ни в каких позициях: каталог ключей, каталог секретов
+#: площадки, файл ключа шифрования копий, `kek.json`, файл учётных данных `davfs2` и имена самих
+#: значений (`ADR-085` п. 2, ответ заказчика `keys_offline_only`). Слово `davfs2` в объяснениях —
+#: не нарушение: модуль объясняет, почему этот файл не читает. Нарушением было бы имя пути.
+FORBIDDEN_NAMES: Final[tuple[str, ...]] = (
+    "/etc/tbot",
+    "/etc/davfs2",
+    "kek.json",
+    "kek",
+    "backup_key",
+    "telegram_token",
+    "ghcr_token",
+    "db_password",
+    "secrets",
+)
+
+#: Импорт, которого в модуле нет по построению: оболочка, пакет приложения и копирование деревьев
+#: (`ADR-029` п. 10, `ADR-033`): переносчик исполняется штатным `python3` хоста и не тянет за
+#: собой зависимости приложения, а `shutil` — это второй способ переноса, который расходится с
+#: первым (атомарность и замер записанного объёма у него другие).
+FORBIDDEN_IMPORTS: Final = frozenset({"subprocess", "shutil", "requests", "urllib"})
+
+#: Закрытый перечень абсолютных литералов переносчика: разделитель пути (имя строится сборкой) и
+#: таблица монтирования. Любое новое абсолютное начало — правка этого перечня на виду у ревью:
+#: путь чужого каталога, записанный литералом, перестаёт быть случайностью (`ADR-085` п. 2).
+ALLOWED_ABSOLUTE_LITERALS: Final = frozenset({"/", "/proc/mounts"})
+
+#: Что вообще считается путём: набор знаков пути без пробелов. Строка объяснения, начинающаяся со
+#: слэша, путём не считается — иначе текст отказа нельзя было бы процитировать в проверке.
+PATH_LITERAL: Final = re.compile(r"/[A-Za-z0-9._/\-]*")
+
+#: Слова, которыми объяснение обязано назвать границу: запрет, о котором модуль молчит, читается как
+#: дозволение. Называются именно эти три понятия — ключи, значения и сам отказ их читать.
+BOUNDARY_WORDS: Final[tuple[str, ...]] = ("ключ", "секрет", "не читаются")
+
+NOW: Final = datetime(2026, 12, 8, 12, 0, 0, tzinfo=UTC)
+MOUNTED: Final = (True, "тестовая точка (rehearsal)")
+
+
+# ─── служебные построители ─────────────────────────────────────────────────────────────────────
+
+
+def _tree() -> ast.Module:
+    return ast.parse(MODULE_PATH.read_text(encoding="utf-8"))
+
+
+def _constants(tree: ast.Module) -> list[Any]:
+    return [node.value for node in ast.walk(tree) if isinstance(node, ast.Constant)]
+
+
+def _enclosing_functions(tree: ast.Module) -> dict[int, str]:
+    """`id(node)` → имя ближайшей внешней функции."""
+    owner: dict[int, str] = {}
+
+    def visit(node: ast.AST, current: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.FunctionDef):
+                visit(child, child.name)
+                continue
+            owner[id(child)] = current
+            visit(child, current)
+
+    visit(tree, "<module>")
+    return owner
+
+
+def _docstring_nodes(tree: ast.Module) -> set[int]:
+    """Узлы текстов объяснений: модуля, класса и каждой функции.
+
+    Разделение нужно проверке границы: имя чужого каталога в коде — это доступ, а имя чужого
+    каталога в объяснении — это и есть обязанность модуля сказать, чего он не читает.
+    """
+    nodes: set[int] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Module | ast.ClassDef | ast.FunctionDef):
+            continue
+        body = getattr(node, "body", [])
+        if (
+            body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
+            nodes.add(id(body[0].value))
+    return nodes
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@dataclass
+class Fixture:
+    """Подставной носитель копий и подставное off-site хранилище."""
+
+    root: Path
+    carrier: Path
+    store: Path
+
+    def category(self, category: str) -> Path:
+        return self.carrier / category
+
+    def store_category(self, category: str) -> Path:
+        return self.store / category
+
+
+@pytest.fixture
+def fix(tmp_path: Path) -> Fixture:
+    return Fixture(root=tmp_path, carrier=tmp_path / "carrier", store=tmp_path / "store")
+
+
+def add_dump(carrier: Path, name: str, payload: bytes) -> None:
+    """Тройка копии дампа по грамматике `scripts/backup_catalog.py`."""
+    directory = carrier / backup_catalog.CARRIER_DUMPS
+    directory.mkdir(parents=True, exist_ok=True)
+    cipher = directory / f"{name}.dump.gpg"
+    cipher.write_bytes(payload)
+    (directory / f"{name}.dump.sha256").write_text(
+        f"{_sha(cipher)}  {cipher.name}\n", encoding="utf-8"
+    )
+    (directory / f"{name}.dump.meta").write_text('{"meta_version": 1}\n', encoding="utf-8")
+
+
+def add_base(carrier: Path, name: str, payload: bytes) -> None:
+    directory = carrier / backup_catalog.CARRIER_BASES
+    directory.mkdir(parents=True, exist_ok=True)
+    cipher = directory / f"{name}.base.tar.gpg"
+    cipher.write_bytes(payload)
+    (directory / f"{name}.base.tar.sha256").write_text(
+        f"{_sha(cipher)}  {cipher.name}\n", encoding="utf-8"
+    )
+    (directory / f"{name}.base.tar.meta").write_text('{"meta_version": 1}\n', encoding="utf-8")
+
+
+def add_wal(carrier: Path, name: str, payload: bytes) -> None:
+    directory = carrier / backup_catalog.CARRIER_WAL
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / name).write_bytes(payload)
+
+
+def standard_carrier(carrier: Path) -> None:
+    """Носитель, который признают обе программы: дампы трёх классов, основа, шифрованные WAL."""
+    add_dump(carrier, "tbot-20261207T070000Z-daily", b"ciph-daily-old" * 40)
+    add_dump(carrier, "tbot-20261208T072435Z-daily", b"ciph-daily-new" * 60)
+    add_dump(carrier, "tbot-20261208T132320Z-pre-deploy", b"ciph-pre-deploy" * 20)
+    add_dump(carrier, "tbot-20261206T030000Z-weekly", b"ciph-weekly" * 30)
+    add_base(carrier, "tbot-base-20261208T072719Z-full", b"ciph-base" * 90)
+    add_wal(carrier, "000000010000000000000001.gpg", b"wal-segment-one" * 30)
+    add_wal(carrier, "000000010000000000000002.gpg", b"wal-segment-two" * 50)
+    add_wal(carrier, "00000001.history.gpg", b"history-file")
+
+
+def _no_remount(_target: Path) -> tuple[bool, str]:
+    return False, "тест: перемонтаж не исполняется"
+
+
+def _fake_remount(_target: Path) -> tuple[bool, str]:
+    return True, "тест: перемонтировано"
+
+
+def transfer_run(fixt: Fixture, mounted: tuple[bool, str] = MOUNTED) -> None:
+    """Перенести на подставное хранилище и ничего не возвращать.
+
+    Поля доклада нужны двум проверкам — у них вызов `oc.execute` записан прямо: модуль носителя
+    загружен файлом, и его типы из теста не видны, а аннотировать возврат «любым типом» здесь
+    нечем.
+    """
+    oc.execute(
+        fixt.carrier,
+        fixt.store,
+        oc.TOOL_TRANSFER,
+        now=NOW,
+        mounted=mounted,
+        remount=_fake_remount,
+    )
+
+
+def _scans(root: Path) -> dict[str, Any]:
+    return {scan.label: scan for scan in oc.scan_side(root)}
+
+
+def _store_dump_sidecars(fixt: Fixture) -> list[Path]:
+    return sorted(fixt.store_category(backup_catalog.CARRIER_DUMPS).glob("*.dump.sha256"))
+
+
+def _store_dump_ciphers(fixt: Fixture) -> list[Path]:
+    return sorted(fixt.store_category(backup_catalog.CARRIER_DUMPS).glob("*.dump.gpg"))
+
+
+# ─── 1. ключи, значения и чужие каталоги ───────────────────────────────────────────────────────
+
+
+def test_переносчик_не_содержит_путей_к_ключам_и_секретам() -> None:
+    """Ни одного абсолютного пути и ни одного имени чужого каталога в тексте модуля (`ADR-085` п. 2).
+
+    Проверка держится текстом модуля, а не доверием к функции: переносчик обязан оперировать только
+    носителями, переданными аргументами. Достаточно одного `Path("/etc/tbot/keys")` в файле — и
+    «ключи не читаются» становится строкой комментария, а не свойством программы.
+
+    Имена проверяются по константам **кода**: объяснение границы обязано называть запрещённое,
+    иначе читатель не узнает, что именно модуль не читает. Поэтому у проверки есть зеркало —
+    требование произнести границу в тексте объяснения, а не только промолчать в коде.
+    """
+    tree = _tree()
+    documented = _docstring_nodes(tree)
+    code = [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and id(node) not in documented
+    ]
+
+    absolute = sorted(
+        {value for value in code if value.startswith("/") and PATH_LITERAL.fullmatch(value)}
+        - ALLOWED_ABSOLUTE_LITERALS
+    )
+    assert not absolute, f"литералы путей вне закрытого перечня: {absolute}"
+
+    lowered = [value.lower() for value in code]
+    hits = sorted({bad for bad in FORBIDDEN_NAMES for value in lowered if bad in value})
+    assert not hits, f"имена чужих каталогов и файлов ключей в коде модуля: {hits}"
+
+    prose = "\n".join(
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) in documented
+    ).lower()
+    missing = [word for word in BOUNDARY_WORDS if word not in prose]
+    assert not missing, (
+        "объяснение модуля обязано назвать границу словами — какие носители он не читает; "
+        f"молчаливый запрет неотличим от молчаливого дозвола; не названо {missing} (`ADR-085` п. 2)"
+    )
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            roots = [alias.name.split(".")[0] for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            roots = [(node.module or "").split(".")[0]]
+        else:
+            continue
+        bad = [root for root in roots if root in FORBIDDEN_IMPORTS]
+        assert not bad, f"модуль импортирует запрещённое: {bad}"
+
+    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    assert not names & {"subprocess", "shutil"}, "имена запрещённых модулей в коде"
+
+
+# ─── 2. коды возврата и вердикты ───────────────────────────────────────────────────────────────
+
+
+def test_коды_возврата_приходят_из_модуля_носителя_и_без_единицы() -> None:
+    """Набор `{0, 2, 3, 4}` замкнут, и держит его одна программа (`ADR-029` п. 8).
+
+    `1` занят `scripts/audit_verify.py`, пятого кода не заводилось. Объяви переносчик свои числа
+    литералами — и правка одного набора не красила бы другой: оператор получил бы «успех» там, где
+    инструмент целости назвал бы отказ.
+    """
+    codes = {oc.EXIT_OK, oc.EXIT_USAGE, oc.EXIT_ALERT, oc.EXIT_UNEXPECTED}
+    assert codes == {0, 2, 3, 4}, f"набор кодов разошёлся: {sorted(codes)}"
+    assert oc.EXIT_ALERT == backup_catalog.EXIT_ALERT
+    assert oc.EXIT_USAGE == backup_catalog.EXIT_USAGE
+    assert oc.EXIT_UNEXPECTED == backup_catalog.EXIT_UNEXPECTED
+    assert oc.EXIT_OK == backup_catalog.EXIT_OK
+
+    tree = _tree()
+    declared: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            value: ast.expr | None = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            targets = [node.target.id]
+            value = node.value
+        else:
+            continue
+        names = [name for name in targets if name.startswith("EXIT_")]
+        if not names:
+            continue
+        declared.extend(names)
+        assert isinstance(
+            value, ast.Attribute
+        ), f"{names}: код возврата обязан приходить из модуля носителя, а не из литерала"
+        assert isinstance(value.value, ast.Name), f"{names}: код возврата читается не из модуля"
+        assert value.value.id == "backup_catalog", f"{names}: числа объявляет не тот модуль"
+    assert set(declared) == {"EXIT_OK", "EXIT_USAGE", "EXIT_ALERT", "EXIT_UNEXPECTED"}, declared
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        direct = isinstance(func, ast.Name) and func.id in {"SystemExit", "exit", "quit"}
+        via_sys = (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "sys"
+            and func.attr == "exit"
+        )
+        if not (direct or via_sys):
+            continue
+        args = [arg.value for arg in node.args if isinstance(arg, ast.Constant)]
+        assert all(arg in codes for arg in args), f"выход с кодом вне набора: {args}"
+
+
+def test_вердикты_замкнуты_и_произносятся_константами() -> None:
+    """Набор вердиктов замкнут, и в коде нет их текстовыми литералами.
+
+    Вердикт — машинная строка: её ищут шаги CI и строка гейта (`OFFSITE_ROW_*` — другой набор тех
+    же состояний). Литерал вне собственного объявления означал бы, что переименование вердикта
+    молча рассинхронит переносчик и гейт, а репетиция красноты перестанет что-либо значит.
+    """
+    assert set(oc.OFFSITE_VERDICTS) == {
+        "OFFSITE_MISSING",
+        "OFFSITE_THINNER",
+        "OFFSITE_UNVERIFIED",
+        "OFFSITE_WRITE_FAILED",
+        "OFFSITE_UNMEASURED",
+        "OFFSITE_PLAIN_WAL",
+    }
+    assert len(oc.OFFSITE_VERDICTS) == len(set(oc.OFFSITE_VERDICTS)) == 6
+    assert set(oc.ROW_OUTCOMES) == {
+        "совпадает",
+        "нет_на_хранилище",
+        "запись_не_состоялась",
+        "хэш_разошёлся",
+        "не_переносится",
+    }
+    assert len({oc.LEG_NO_SIDECAR, oc.LEG_UNREADABLE, oc.LEG_NOT_MEASURED}) == 3
+    assert len({oc.SRC_SIDECAR, oc.SRC_COMPUTED}) == 2
+
+    tree = _tree()
+    declared_values = {
+        node.value.value
+        for node in tree.body
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+        and str(node.value.value).startswith("OFFSITE_")
+    }
+    declared_nodes = {
+        id(node.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AnnAssign) and isinstance(node.value, ast.Constant)
+    }
+    strays = sorted(
+        {
+            node.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and node.value in declared_values
+            and id(node) not in declared_nodes
+        }
+    )
+    assert not strays, f"вердикт произнесён литералом вне объявления: {strays}"
+
+    used = {
+        node.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and node.id.startswith(("OFFSITE_", "ROW_", "LEG_", "SRC_"))
+    }
+    for token in oc.OFFSITE_VERDICTS:
+        name = next(n for n in dir(oc) if n.startswith("OFFSITE_") and getattr(oc, n) == token)
+        assert name in used, f"вердикт {token} не произносится константой — он мёртвый"
+
+
+# ─── 3. удаление ───────────────────────────────────────────────────────────────────────────────
+
+
+def test_на_хранилище_ничего_не_удаляется_кроме_пробы_записи() -> None:
+    """Единственное удаление в модуле — снятие файла пробы (`ADR-085` п. 2).
+
+    Лишние и чужие копии на хранилище докладываются числом, именами и объёмом. Удаление на чужом
+    носителе — отдельное решение заказчика: off-site существует ровно для случая «локальный
+    носитель погиб вместе с машиной», и молча урезать историю там означает «единственная копия
+    стала короче».
+    """
+    tree = _tree()
+    owner = _enclosing_functions(tree)
+    removers = [
+        (owner.get(id(node), "<module>"), node.func.attr)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in {"unlink", "remove", "rmdir", "removedirs", "rmtree"}
+    ]
+    assert removers, "проба обязана снимать свой файл: иначе хранилище замусорено"
+    offenders = sorted(
+        {where for where, _ in removers if where not in {"write_probe", "write_chunks"}}
+    )
+    assert not offenders, f"удаление вне пробы записи и уборки временного файла: {offenders}"
+
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "unlink"
+            and owner.get(id(node)) == "write_chunks"
+        ):
+            target = node.func.value
+            assert isinstance(target, ast.Name), "снимается не временный файл записи"
+            assert target.id.startswith("tmp"), "снимается не временный файл: копия на хранилище"
+
+
+# ─── 4. грамматику имён берёт у носителя ───────────────────────────────────────────────────────
+
+
+def test_грамматику_имён_и_категории_берёт_у_модулей_носителя() -> None:
+    """Ни одной собственной грамматики имён копий (`ADR-031`: правило в двух местах расходится).
+
+    Последствие здесь конкретное: расхождение двух грамматики означает «перенесли не ту копию» или
+    «назвали лишним файл, который ретенция считает копией».
+    """
+    assert tuple(oc.STORE_DIRS) == tuple(backup_catalog.CARRIER_DIRS)
+    assert {
+        wal_catalog.KIND_SEGMENT,
+        wal_catalog.KIND_BACKUP,
+        wal_catalog.KIND_HISTORY,
+        wal_catalog.KIND_HISTORY_BACKUP,
+        wal_catalog.KIND_LABEL,
+    } <= oc.WAL_TRANSFER_KINDS
+    assert wal_catalog.KIND_PLAIN not in oc.WAL_TRANSFER_KINDS
+    assert wal_catalog.KIND_TMP not in oc.WAL_TRANSFER_KINDS
+    assert wal_catalog.KIND_UNKNOWN not in oc.WAL_TRANSFER_KINDS
+
+    tree = _tree()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import) and any(alias.name == "re" for alias in node.names):
+            raise AssertionError("переносчик завёл собственный разбор имён (модуль `re`)")
+        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "re":
+            raise AssertionError("переносчик завёл собственный разбор имён (модуль `re`)")
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "re"
+        ):
+            raise AssertionError(f"переносчик зовёт `re.{node.func.attr}`")
+    grammars = [
+        value
+        for value in _constants(tree)
+        if isinstance(value, str) and ("[0-9a-f]" in value or "{24}" in value)
+    ]
+    assert not grammars, f"собственная грамматика имён WAL: {grammars}"
+
+
+# ─── 5. открытый сегмент WAL и незавершённая запись ───────────────────────────────────────────
+
+
+def test_открытый_сегмент_WAL_не_уезжает_на_хранилище(fix: Fixture) -> None:
+    """`<24 hex>` без `.gpg` — нарушение `ADR-029` п. 3 на локальном носителе.
+
+    Вынести такое на off-site — значит завести долговременную копию открытого журнала на чужом
+    носителе, то есть умножить утечку там, где её ожидают меньше. Открытый сегмент докладывается
+    вердиктом, но не переносится (`ADR-085` п. 4)."""
+    standard_carrier(fix.carrier)
+    plain = "000000010000000000000003"
+    add_wal(fix.carrier, plain, b"plain-wal-leak")
+
+    census = oc.offsite_census(fix.carrier, fix.store, now=NOW, mounted=MOUNTED)
+    assert oc.OFFSITE_PLAIN_WAL in census.verdicts, census.findings
+    assert any(plain in line for line in census.findings), census.findings
+
+    report = oc.execute(
+        fix.carrier,
+        fix.store,
+        oc.TOOL_TRANSFER,
+        now=NOW,
+        mounted=MOUNTED,
+        remount=_fake_remount,
+    )
+    assert oc.OFFSITE_PLAIN_WAL in report.verdicts, report.findings
+    assert not (
+        fix.store_category(backup_catalog.CARRIER_WAL) / plain
+    ).exists(), "открытый сегмент перенесён на хранилище"
+    assert (
+        fix.category(backup_catalog.CARRIER_WAL) / plain
+    ).exists(), "переносчик изменил локальный носитель"
+    assert report.exit_code == oc.EXIT_ALERT
+
+
+def test_временный_файл_архиватора_тоже_не_переносится(fix: Fixture) -> None:
+    """`.tmp.…` — незавершённая запись архиватора: перенести её значит перенести оборванный сегмент."""
+    standard_carrier(fix.carrier)
+    tmp_name = ".tmp.000000010000000000000004.AAAAAAAA"
+    add_wal(fix.carrier, tmp_name, b"inprogress")
+
+    census = oc.offsite_census(fix.carrier, fix.store, now=NOW, mounted=MOUNTED)
+    assert any(tmp_name in note for note in census.notes), census.notes
+    wal_units = [unit.cipher for unit in _scans(fix.carrier)[backup_catalog.CARRIER_WAL].units]
+    assert tmp_name not in wal_units
+
+    transfer_run(fix)
+    assert not (fix.store_category(backup_catalog.CARRIER_WAL) / tmp_name).exists()
+    assert not list(fix.store_category(backup_catalog.CARRIER_WAL).glob(f"{oc.TMP_PREFIX}*"))
+
+
+# ─── 6. глубина и лишние копии ─────────────────────────────────────────────────────────────────
+
+
+def test_покрытие_тоньше_локального_отказывается(fix: Fixture) -> None:
+    """Глубина off-site не обязана быть тоньше локальной (`ADR-085` п. 4).
+
+    Переносчик не чинит расписание: отказ обязан называть класс, по которому хранилище короче, —
+    именно так выглядит пропущенная неделя ручного переноса (`ADR-003`).
+    """
+    standard_carrier(fix.carrier)
+    transfer_run(fix)
+    census = oc.offsite_census(fix.carrier, fix.store, now=NOW, mounted=MOUNTED)
+    assert oc.OFFSITE_THINNER not in census.verdicts, census.findings
+    assert oc.OFFSITE_MISSING not in census.verdicts, census.findings
+
+    victim = next(p for p in _store_dump_ciphers(fix) if f"-{backup_catalog.KIND_DAILY}" in p.name)
+    stem = victim.name.removesuffix(".dump.gpg")
+    for suffix in (".dump.gpg", ".dump.sha256", ".dump.meta"):
+        (victim.parent / f"{stem}{suffix}").unlink()
+
+    census = oc.offsite_census(fix.carrier, fix.store, now=NOW, mounted=MOUNTED)
+    assert oc.OFFSITE_THINNER in census.verdicts, census.notes
+    assert any("daily" in line for line in census.findings), census.findings
+    assert oc.OFFSITE_MISSING in census.verdicts, census.findings
+
+
+def test_лишние_копии_на_хранилище_не_вырезаются(fix: Fixture) -> None:
+    """Более глубокая история на хранилище — заметка с именами, а не повод удалять (`ADR-085` п. 4)."""
+    standard_carrier(fix.carrier)
+    transfer_run(fix)
+    extra = "tbot-20261101T030000Z-weekly"
+    add_dump(fix.store, extra, b"ciph-store-only" * 25)
+
+    census = oc.offsite_census(fix.carrier, fix.store, now=NOW, mounted=MOUNTED)
+    assert oc.OFFSITE_MISSING not in census.verdicts, census.findings
+    assert oc.OFFSITE_THINNER not in census.verdicts, census.findings
+    assert any(extra in note for note in census.notes), census.notes
+
+    transfer_run(fix)
+    assert (
+        fix.store_category(backup_catalog.CARRIER_DUMPS) / f"{extra}.dump.gpg"
+    ).exists(), "переносчик удалил лишнюю копию на хранилище"
+    again = oc.execute(
+        fix.carrier,
+        fix.store,
+        oc.TOOL_TRANSFER,
+        now=NOW,
+        mounted=MOUNTED,
+        remount=_fake_remount,
+    )
+    assert again.written_bytes == 0, "переносчик пишет заново то, что уже на хранилище"
+
+
+# ─── 7. хэши ───────────────────────────────────────────────────────────────────────────────────
+
+
+def test_режим_report_отвечает_за_наличие_а_не_за_тот_же_шифртекст(fix: Fixture) -> None:
+    """Зелёный `report` не есть доказательство «тот же шифртекст» — и обязан это называть.
+
+    Разделение смыслов принципиально: `report` не читает шифртексты, поэтому его зелёный ответ —
+    про наличие и размер. Не назови модуль границу отдельной строкой, и «покрытие полное» читают
+    как «копии проверены».
+    """
+    standard_carrier(fix.carrier)
+    transfer_run(fix)
+    victim = _store_dump_ciphers(fix)[0]
+    size = victim.stat().st_size
+    victim.write_bytes(b"X" * size)  # размер тот же: заметен только хэшем
+
+    report = oc.execute(fix.carrier, fix.store, oc.TOOL_REPORT, now=NOW, mounted=MOUNTED)
+    assert oc.OFFSITE_UNVERIFIED not in report.verdicts, report.findings
+    assert any("report" in note and "хэш" in note for note in report.notes), report.notes
+    assert report.legs == (), "в отчёте считаются хэши: режим отвечает за наличие и размер"
+
+    verify = oc.execute(fix.carrier, fix.store, oc.TOOL_VERIFY, now=NOW, mounted=MOUNTED)
+    assert oc.OFFSITE_UNVERIFIED in verify.verdicts, verify.notes
+    assert any(leg.outcome == oc.ROW_HASH_DIFFERS for leg in verify.legs), verify.notes
+
+
+def test_подмена_бокового_файла_тоже_красная(fix: Fixture) -> None:
+    """Шифртекст цел, а `.sha256` на хранилище называет другое значение — сверка отказывает.
+
+    Боковой файл — часть тройки: именно он отделяет «копию дописывали» от «копию перечитали
+    неправильно», и на хранилище он переезжает вместе с шифртекстом.
+    """
+    standard_carrier(fix.carrier)
+    transfer_run(fix)
+    verify = oc.execute(fix.carrier, fix.store, oc.TOOL_VERIFY, now=NOW, mounted=MOUNTED)
+    assert verify.verdicts == (), verify.findings
+
+    sidecar = _store_dump_sidecars(fix)[0]
+    name = sidecar.name.removesuffix(".sha256") + ".gpg"
+    sidecar.write_text(f"{'0' * 64}  {name}\n", encoding="utf-8")
+
+    verify = oc.execute(fix.carrier, fix.store, oc.TOOL_VERIFY, now=NOW, mounted=MOUNTED)
+    assert oc.OFFSITE_UNVERIFIED in verify.verdicts, verify.notes
+    broken = [leg for leg in verify.legs if leg.outcome == oc.ROW_HASH_DIFFERS]
+    assert broken, [leg.note for leg in verify.legs]
+    assert broken[0].sidecar == "0" * 64, broken[0].note
+    assert broken[0].source != broken[0].sidecar, broken[0].note
+
+
+def test_боковой_файл_с_чужим_именем_не_принимается(fix: Fixture) -> None:
+    """Чек-сумма, которая называет другой файл, проверяла бы не ту копию."""
+    standard_carrier(fix.carrier)
+    transfer_run(fix)
+    sidecar = sorted((fix.carrier / backup_catalog.CARRIER_DUMPS).glob("*.dump.sha256"))[0]
+    sidecar.write_text(
+        "0000000000000000000000000000000000000000000000000000000000000000  chuzhoj.dump.gpg\n",
+        encoding="utf-8",
+    )
+
+    report = oc.execute(fix.carrier, fix.store, oc.TOOL_VERIFY, now=NOW, mounted=MOUNTED)
+    assert any(leg.source == oc.LEG_UNREADABLE for leg in report.legs), [
+        (leg.stem, leg.source) for leg in report.legs
+    ]
+    assert oc.OFFSITE_UNVERIFIED in report.verdicts, report.notes
+
+
+def test_три_разных_слова_об_отсутствующем_хэше(fix: Fixture) -> None:
+    """«Бокового файла нет», «файл не читается» и «не измерялось» — три разных ответа.
+
+    Свести их к одному значению значит позже прочитать отсутствие проверки как отсутствие
+    проблемы: у сегментов WAL бокового файла не бывает, отсутствующий на хранилище файл — отказ
+    ввода, а `report` хэшей не считает вовсе.
+    """
+    standard_carrier(fix.carrier)
+    transfer_run(fix)
+    local = _scans(fix.carrier)
+    store = _scans(fix.store)
+
+    wal_scan = local[backup_catalog.CARRIER_WAL]
+    wal_unit = wal_scan.units[0]
+    legs = oc.verify_unit(
+        wal_unit,
+        wal_scan,
+        store[backup_catalog.CARRIER_WAL].path,
+        remounted_hashes=None,
+    )
+    assert legs.sidecar == oc.LEG_NO_SIDECAR, legs.note
+    assert legs.source_how == oc.SRC_COMPUTED, "у WAL источник обязан вычисляться локально"
+    assert legs.outcome == oc.ROW_MATCHED, legs.note
+
+    dumps_scan = local[backup_catalog.CARRIER_DUMPS]
+    dump_unit = dumps_scan.units[0]
+    (store[backup_catalog.CARRIER_DUMPS].path / dump_unit.sidecar_sha).unlink()
+    legs = oc.verify_unit(
+        dump_unit,
+        dumps_scan,
+        store[backup_catalog.CARRIER_DUMPS].path,
+        remounted_hashes=None,
+    )
+    assert legs.sidecar == oc.LEG_UNREADABLE, legs.note
+    assert legs.outcome == oc.ROW_HASH_DIFFERS, legs.note
+
+    report = oc.execute(fix.carrier, fix.store, oc.TOOL_REPORT, now=NOW, mounted=MOUNTED)
+    assert report.legs == (), "в отчёте считаются хэши"
+    assert legs.remounted == oc.LEG_NOT_MEASURED, legs.note
+
+
+def test_сирота_без_боковых_файлов_не_переносится_и_не_исчезает_из_доклада(fix: Fixture) -> None:
+    """Копия без `.sha256` — брак носителя (`ADR-035`): её нельзя ни проверить, ни сверить.
+
+    Молча пропустить её — значит доложить полное покрытие там, где копии нет.
+    """
+    standard_carrier(fix.carrier)
+    orphan_dir = fix.carrier / backup_catalog.CARRIER_DUMPS
+    (orphan_dir / "tbot-20261205T070000Z-daily.dump.gpg").write_bytes(b"orphan" * 30)
+
+    census = oc.offsite_census(fix.carrier, fix.store, now=NOW, mounted=MOUNTED)
+    assert any("tbot-20261205T070000Z-daily" in note for note in census.notes), census.notes
+
+    transfer_run(fix)
+    assert not (
+        fix.store_category(backup_catalog.CARRIER_DUMPS) / "tbot-20261205T070000Z-daily.dump.gpg"
+    ).exists()
+
+
+# ─── 8. монтаж ─────────────────────────────────────────────────────────────────────────────────
+
+
+def test_несмонтированное_хранилище_не_бывает_зелёным_и_перенос_не_пишет(
+    fix: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """«Off-site не подключён» обязан читаться строкой, а не зелёной пустотой (`ADR-034`).
+
+    Перенос на несмонтированный путь не исполняется вовсе: иначе каталог точки монтирования стал бы
+    обычным каталогом на корне, а следующая сверка приняла бы его за хранилище.
+    """
+    standard_carrier(fix.carrier)
+    monkeypatch.setattr(oc, "_mount_lines", lambda: (("proc", "proc"), ("/", "ext4")))
+    mounted, note = oc.mount_state(fix.store)
+    assert not mounted
+    assert "нет ни записи об этом пути" in note, note
+
+    report = oc.execute(
+        fix.carrier,
+        fix.store,
+        oc.TOOL_TRANSFER,
+        now=NOW,
+        mounted=(False, note),
+        remount=_no_remount,
+    )
+    assert oc.OFFSITE_UNMEASURED in report.verdicts, report.notes
+    assert report.exit_code == oc.EXIT_ALERT
+    assert report.written_bytes == 0
+    assert not list(fix.store.glob("**/*.gpg")), "запись на несмонтированный путь состоялась"
+
+    census = oc.offsite_census(fix.carrier, fix.store, now=NOW, mounted=(False, note))
+    assert not census.ok
+    assert not census.mounted
+    assert "нет ни записи об этом пути" in census.mount_note
+
+
+def test_заглушка_автомонтирования_не_есть_хранилище(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Тип `autofs` у точки — «триггер жив, хранилища нет».
+
+    Точка `/mnt/offsite` существует и тогда, когда `davfs2` не поднят: принять заглушку за
+    смонтированный носитель — значит доложить зелёным пустой каталог (`ADR-085` п. 6).
+    """
+
+    point = str(Path("/mnt/offsite"))
+
+    def fake_lines() -> tuple[tuple[str, str], ...]:
+        return (("proc", "proc"), ("/", "ext4"), (point, "autofs"))
+
+    monkeypatch.setattr(oc, "_mount_lines", fake_lines)
+    mounted, note = oc.mount_state(Path(point))
+    assert not mounted, "автомонтирование принято за смонтированное хранилище"
+    assert "autofs" in note, note
+
+    monkeypatch.setattr(oc, "_mount_lines", lambda: (("proc", "proc"), (point, "fuse.davfs2")))
+    mounted, note = oc.mount_state(Path(point))
+    assert mounted, note
+
+
+# ─── 9. проба записи ───────────────────────────────────────────────────────────────────────────
+
+
+def test_проба_записи_пишет_перечитывает_и_снимает_файл(fix: Fixture) -> None:
+    """Ёмкость у `davfs2` изнутри не читается (`df` даёт `16E`): «пишет ли» измеримо только
+    фактом записи (`ADR-085` п. 5)."""
+    standard_carrier(fix.carrier)
+    assert oc.PROBE_DIR not in oc.STORE_DIRS, "проба попала бы в перечни копий"
+    ok, detail = oc.write_probe(fix.store)
+    assert ok, detail
+    assert f"записано {oc.PROBE_BYTES} Б" in detail, detail
+    assert not list((fix.store / oc.PROBE_DIR).glob("*")), "проба оставила файлы на хранилище"
+
+    census = oc.offsite_census(fix.carrier, fix.store, now=NOW, mounted=MOUNTED)
+    assert census.probes_left == 0, census.notes
+
+
+def test_остаток_проб_на_хранилище_называется(fix: Fixture) -> None:
+    """Не снятая проба — заметка доклада: зелёная строка не обязана прятать мусор проверки."""
+    standard_carrier(fix.carrier)
+    leftovers = fix.store / oc.PROBE_DIR
+    leftovers.mkdir(parents=True)
+    (leftovers / oc.PROBE_NAME_FMT.format(utc="20261208T000000Z")).write_bytes(b"x")
+    census = oc.offsite_census(fix.carrier, fix.store, now=NOW, mounted=MOUNTED)
+    assert census.probes_left == 1, census.notes
+    assert any(oc.PROBE_DIR in note for note in census.notes), census.notes
+
+
+def test_проба_на_неписущем_хранилище_отказывается(fix: Fixture) -> None:
+    """Отказ записи — содержательный ответ строки, а не исключение прогона."""
+    blocked = fix.store / "not-a-directory"
+    blocked.parent.mkdir(parents=True, exist_ok=True)
+    blocked.write_text("это файл, каталог проб здесь не создать\n", encoding="utf-8")
+    ok, detail = oc.write_probe(blocked)
+    assert not ok, detail
+    assert "не создан" in detail, detail
+
+
+def test_запись_атомарна_и_не_оставляет_временных_имён(fix: Fixture) -> None:
+    """Пишем во временное имя и переименовываем: оборванной копии с итоговым именем на хранилище
+    быть не должно (`ADR-029` п. 15)."""
+    fix.store.mkdir(parents=True, exist_ok=True)
+    target = fix.store / "sample.bin"
+
+    written, failure = oc.write_chunks((b"abcd",), target, 999)
+    assert written == 4, written
+    assert failure is not None, failure
+    assert "ожидалось 999" in failure, failure
+    assert not [p.name for p in fix.store.glob(f"{oc.TMP_PREFIX}*")], "временное имя осталось"
+
+    written, failure = oc.write_chunks((b"abcd",), target, 4)
+    assert failure is None, failure
+    assert written == 4, written
+    assert target.read_bytes() == b"abcd"
+
+
+# ─── 10. мера строки гейта ─────────────────────────────────────────────────────────────────────
+
+
+def test_строка_гейта_мерит_по_одной_свежайшей_копии_на_класс(fix: Fixture) -> None:
+    """Строка гейта не обязана читать сотни мегабайт перед каждым деплоем, но обязана отвечать за
+    актуальность: по одному объекту на класс и на категорию (`ADR-085` п. 7)."""
+    standard_carrier(fix.carrier)
+    transfer_run(fix)
+    local = oc.scan_side(fix.carrier)
+    newest = oc.newest_units(local)
+    classes = {(unit.category, unit.kind) for unit in newest}
+    assert len(newest) == len(classes), "свежайшая копия обязана быть одна на класс"
+    assert len(classes) == 6, sorted(classes)
+
+    daily = next(unit for unit in newest if unit.kind == backup_catalog.KIND_DAILY)
+    assert daily.cipher == "tbot-20261208T072435Z-daily.dump.gpg", daily.cipher
+
+    legs = oc.newest_legs(local, oc.scan_side(fix.store))
+    assert len(legs) == len(newest)
+    assert all(leg.outcome == oc.ROW_MATCHED for leg in legs), [leg.note for leg in legs]
+    assert all(
+        leg.remounted == oc.LEG_NOT_MEASURED for leg in legs
+    ), "гелт монтаж не снимает: нога «после перемонтажа» здесь замерена быть не может"
+
+
+def test_несовпадение_свежайшей_копии_видится_ногой_гейта(fix: Fixture) -> None:
+    """Актуальность проверяется хэшем, а не именем файла: копия с тем же именем, но другим
+    содержимым — отказ, а не «двойник есть»."""
+    standard_carrier(fix.carrier)
+    transfer_run(fix)
+    newest_store = _store_dump_ciphers(fix)[-1]
+    newest_store.write_bytes(b"replaced-fresh-copy" * 20)
+
+    local = oc.scan_side(fix.carrier)
+    legs = oc.newest_legs(local, oc.scan_side(fix.store))
+    differs = [leg for leg in legs if leg.outcome != oc.ROW_MATCHED]
+    assert differs, [leg.note for leg in legs]
+    assert differs[0].kind == backup_catalog.KIND_PRE_DEPLOY, [
+        (leg.stem, leg.kind, leg.note) for leg in differs
+    ]
+
+
+# ─── 11. планировщика нет ──────────────────────────────────────────────────────────────────────
+
+
+def test_планировщика_и_расписания_у_переносчика_нет() -> None:
+    """Расписание заводит только заказчик (`ADR-003`): модуль не просыпается сам и ничего не
+    настраивает. Проверка текстом: планировщик, добавленный «для удобства», красит CI."""
+    tree = _tree()
+    identifiers = {node.id.lower() for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    identifiers |= {node.attr.lower() for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+    identifiers |= {node.arg.lower() for node in ast.walk(tree) if isinstance(node, ast.arg)}
+    forbidden = ("cron", "schedule", "timer", "systemctl", "apscheduler", "crontab")
+    hits = sorted({word for word in forbidden for name in identifiers if word in name})
+    assert not hits, f"в переносчике появился планировщик: {hits}"
+
+    docstring = ast.get_docstring(tree) or ""
+    assert "планировщика нет" in docstring, "модуль обязан называть свою границу словами"
+    assert "OFFSITE_PLAIN_WAL" in docstring
+
+
+# ─── 12. coupling с политикой гейта ────────────────────────────────────────────────────────────
+
+
+def test_строка_гейта_использует_тот_же_разбор_что_и_переносчик() -> None:
+    """Политика не пересчитывает покрытие сама: она читает тот же модуль (`ADR-031`).
+
+    Иначе «копии на хранилище есть» для гейта и для переносчика — два разных ответа, и расхождение
+    между ними не красит ничего.
+    """
+    tree = ast.parse(POLICY_PATH.read_text(encoding="utf-8"))
+    imported = {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    }
+    assert "offsite_carrier" in imported, "политика обязана звать модуль переносчика"
+
+    accesses = {
+        node.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "offsite_carrier"
+    }
+    assert {"offsite_census", "write_probe", "newest_legs"} <= accesses, accesses
+
+    functions = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    own_scanners = {
+        name for name in functions if "offsite" in name.lower() and "scan" in name.lower()
+    }
+    assert not own_scanners, f"у политики появился собственный сканер хранилища: {own_scanners}"
