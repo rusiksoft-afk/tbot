@@ -28,7 +28,7 @@ import os
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Final
 
 import pytest
@@ -849,8 +849,9 @@ def test_первый_способ_отказывается_пробуется_�
 
     monkeypatch.setattr(oc, "umount_backends", lambda: (first, second))
     monkeypatch.setattr(oc, "_is_mount_point", lambda _path: True)
+    monkeypatch.setattr(oc, "automount_armed", lambda _path: True)
     monkeypatch.setattr(oc, "REMOUNT_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(oc, "_await_automount", lambda _path: (True, "фикстура: перемонтировано"))
+    monkeypatch.setattr(oc, "await_automount", lambda _path: (True, "фикстура: перемонтировано"))
 
     ok, note = oc.remount_store(Path("/mnt/offsite"))
     assert ok, note
@@ -868,9 +869,10 @@ def test_способы_отказывают_сверка_после_переч�
 
     monkeypatch.setattr(oc, "umount_backends", lambda: (failing,))
     monkeypatch.setattr(oc, "_is_mount_point", lambda _path: True)
+    monkeypatch.setattr(oc, "automount_armed", lambda _path: True)
     monkeypatch.setattr(oc, "REMOUNT_TRIES", 2)
     monkeypatch.setattr(oc, "REMOUNT_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(oc, "_await_automount", lambda _path: (True, "не должен вызываться"))
+    monkeypatch.setattr(oc, "await_automount", lambda _path: (True, "не должен вызываться"))
 
     ok, note = oc.remount_store(Path("/mnt/offsite"))
     assert not ok
@@ -887,10 +889,136 @@ def test_ни_одного_способа_прогон_называется_не
     """
     monkeypatch.setattr(oc, "umount_backends", lambda: ())
     monkeypatch.setattr(oc, "_is_mount_point", lambda _path: True)
+    monkeypatch.setattr(oc, "automount_armed", lambda _path: True)
 
     ok, note = oc.remount_store(Path("/mnt/offsite"))
     assert not ok
     assert "ни один способ" in note, note
+
+
+# ─── 8.2 снятие монтажа безопасно только под automount-триггером ───────────────────────────────
+#
+# Живой прогон на площадке 2026-12-08: после `--tool transfer` хранилище не вернулось само,
+# юниты `mnt-offsite.automount` и `mnt-offsite.mount` перешли в `failed`
+# (`mount-start-limit-hit`), а каталог точки выглядел пустым. Причина — цикл ожидания, который
+# стучался в точку при каждой проверке: каждый неудачный доступ к autofs-точке — новый запрос
+# монтирования. Отсюда два правила: точка обязана состоять под automount-триггером (иначе снятие
+# оставляет хранилище недоступным, а монтирование — не дело переносчика), и обращение к точке
+# ровно одно.
+
+
+def test_priznak_automount_chitaetsya_iz_perechnya_monrirovaniya(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Признак берётся из перечня монтирования, а не из существования каталога точки.
+
+    Фикстуры различают три состояния: точка под триггером, точка поднята напрямую и триггер у
+    другого пути — плюс нечитаемый перечень. На Linux `/proc/mounts` раннера ничего из этого не
+    даёт, поэтому перечень подменяется: проверка относится к правилу, а не к платформе прогона.
+    """
+    # Путь задан posix-формой: на Windows `Path("/mnt/offsite")` разворачивает разделители,
+    # и сравнение со строкой перечня монтирования разошлось бы не по правилу, а по платформе.
+    point = PurePosixPath("/mnt/offsite")
+    monkeypatch.setattr(
+        oc,
+        "_mount_lines",
+        lambda: (("/mnt/offsite", "autofs"), ("/mnt/offsite", "fuse")),
+    )
+    assert oc.automount_armed(point) is True
+
+    monkeypatch.setattr(oc, "_mount_lines", lambda: (("/mnt/offsite", "fuse"),))
+    assert (
+        oc.automount_armed(point) is False
+    ), "точка поднята напрямую: снятия монтажа переносчик допускать не должен"
+
+    monkeypatch.setattr(oc, "_mount_lines", lambda: (("/mnt/drugoe", "autofs"),))
+    assert oc.automount_armed(point) is False, "триггер другого пути не отвечает за это хранилище"
+
+    def broken() -> tuple[tuple[str, str], ...]:
+        raise OSError(2, "перечня нет")
+
+    monkeypatch.setattr(oc, "_mount_lines", broken)
+    assert (
+        oc.automount_armed(point) is False
+    ), "нечитаемый перечень не должен выглядеть разрешением снять монтаж"
+
+
+def test_bez_automount_triggera_snimayut_ne_snimaya(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Способ есть, точка смонтирована, но триггера нет: монтаж не снимается вовсе.
+
+    Ручной `mount /mnt/offsite` по fstab поднимает точку без autofs-записи — ровно то состояние,
+    в котором площадка оказалась после восстановления. Снятие монтажа в нём оставило бы
+    хранилище недоступным до ручного вмешательства, а переносчик монтирование не исполняет.
+    """
+    touched: list[str] = []
+
+    def backend(target: str) -> None:
+        touched.append(target)
+
+    monkeypatch.setattr(oc, "umount_backends", lambda: (backend,))
+    monkeypatch.setattr(oc, "_is_mount_point", lambda _path: True)
+    monkeypatch.setattr(oc, "automount_armed", lambda _path: False)
+
+    ok, note = oc.remount_store(Path("/mnt/offsite"))
+    assert not ok
+    assert "automount" in note, note
+    assert touched == [], "монтаж пытались снять там, где его нечем вернуть"
+
+
+def test_ozhidanie_ne_stuchitsya_v_tochku_pri_vtoroy_trypke(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ожидание делает одно обращение к точке и дальше читает только перечень.
+
+    Проверяется и текстом разбора (обращение вне цикла, окно щедрое), и поведением: возврат по
+    строке перечня и отказ, который называет, чем поднять хранилище. Циклическое обращение к
+    точке — дефект живого прогона: он рождает запросы монтирования один за другим.
+    """
+    body = next(
+        node
+        for node in ast.walk(_tree())
+        if isinstance(node, ast.FunctionDef) and node.name == "await_automount"
+    )
+
+    def listdir_calls(node: ast.AST) -> list[ast.Call]:
+        return [
+            call
+            for call in ast.walk(node)
+            if isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Attribute)
+            and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == "os"
+            and call.func.attr == "listdir"
+        ]
+
+    assert len(listdir_calls(body)) == 1, "обращений к точке должно быть ровно одно"
+    in_loops = [
+        call
+        for loop in ast.walk(body)
+        if isinstance(loop, ast.For | ast.While)
+        for call in listdir_calls(loop)
+    ]
+    assert not in_loops, "обращение к точке внутри цикла: каждый проход рождает mount-запрос"
+    assert oc.AUTOMOUNT_WAIT_SECONDS >= 60, "окно ожидания короче, чем монтаж davfs2 через TLS"
+    assert oc.AUTOMOUNT_POLL_SECONDS >= 0.5, "перечень перечитывается слишком часто"
+
+    answers = iter([(False, "нет"), (False, "нет"), (True, "/mnt/offsite (fuse)")])
+    monkeypatch.setattr(oc, "mount_state", lambda _path: next(answers))
+    monkeypatch.setattr(oc, "AUTOMOUNT_WAIT_SECONDS", 5)
+    monkeypatch.setattr(oc, "AUTOMOUNT_POLL_SECONDS", 0)
+    ok, note = oc.await_automount(Path("/mnt/offsite"))
+    assert ok, note
+    assert "перемонтировано" in note, note
+
+    monkeypatch.setattr(oc, "mount_state", lambda _path: (False, "только autofs"))
+    monkeypatch.setattr(oc, "AUTOMOUNT_WAIT_SECONDS", 0)
+    monkeypatch.setattr(oc, "AUTOMOUNT_POLL_SECONDS", 0)
+    ok, note = oc.await_automount(Path("/mnt/offsite"))
+    assert not ok
+    assert "не появилось снова" in note, note
+    assert "mount" in note, "отказ обязан называть, чем поднять хранилище"
 
 
 # ─── 9. проба записи ───────────────────────────────────────────────────────────────────────────
