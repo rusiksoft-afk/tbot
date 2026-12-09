@@ -35,10 +35,11 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Final
+from typing import Any, Final, Protocol, cast
 
 import pytest
 
@@ -2231,26 +2232,73 @@ def test_заметки_о_чужих_именах_и_о_хвосте_переч
 # называется каждый отказ, и куда подъёму писать нельзя.
 
 
+class PullLegView(Protocol):
+    """Ноги подъёма — ровно те поля, которые читает этот файл проверок.
+
+    Модуль носителя загружен файлом (`load_script`), поэтому его класс из теста не виден; протокол
+    нужен, чтобы helper подъёма был аннотирован, и описывает он только читаемое — ни одного лишнего
+    поля.
+    """
+
+    category: str
+    stem: str
+    cipher: str
+    kind: str
+    source: str
+    source_how: str
+    store: str
+    staged: str
+    after_remount: str
+    size_expected: int
+    size_staged: int
+    outcome: str
+    note: str
+
+
+class ReportView(Protocol):
+    """Доклад одного прогона — ровно те поля, которые читает этот файл проверок."""
+
+    tool: str
+    remounted: bool
+    remount_note: str
+    verdicts: tuple[str, ...]
+    findings: tuple[str, ...]
+    notes: tuple[str, ...]
+    pulls: tuple[PullLegView, ...]
+    pulled_bytes: int
+    pulled_files: int
+    staging: Path | None
+
+    @property
+    def exit_code(self) -> int: ...
+
+    @property
+    def verdict_line(self) -> str: ...
+
+
 def retrieve_run(
     fixt: Fixture,
     staging: Path,
     mounted: tuple[bool, str] = MOUNTED,
-    remount=_fake_remount,
-):
+    remount: Callable[[Path], tuple[bool, str]] = _fake_remount,
+) -> ReportView:
     """Поднять копии в каталог `staging`.
 
-    Возврат не аннотирован по той же причине, что у `transfer_run`: модуль носителя загружен
-    файлом, и его типы из теста не видны.
+    Возврат приводится к протоколу `cast`ом (тот же приём, что у `cast("Callable…", …)` в других
+    контрактах): типы модуля, загруженного файлом, из теста не видны.
     """
-    return oc.execute(
-        fixt.carrier,
-        fixt.store,
-        oc.TOOL_RETRIEVE,
-        now=NOW,
-        mounted=mounted,
-        ask_remount=False,
-        remount=remount,
-        staging=staging,
+    return cast(
+        "ReportView",
+        oc.execute(
+            fixt.carrier,
+            fixt.store,
+            oc.TOOL_RETRIEVE,
+            now=NOW,
+            mounted=mounted,
+            ask_remount=False,
+            remount=remount,
+            staging=staging,
+        ),
     )
 
 
@@ -2535,7 +2583,16 @@ def test_подъём_не_пишет_ни_в_перечень_копий_нос
     with pytest.raises(oc.CatalogError) as over_carrier:
         oc.check_staging(fix.carrier, fix.store, fix.root)
     assert over_carrier.value.code == oc.EXIT_USAGE, over_carrier.value.detail
-    assert "накрывает" in over_carrier.value.detail, over_carrier.value.detail
+    assert "поверх перечня" in over_carrier.value.detail, over_carrier.value.detail
+
+    # Каталог поднятых копий нельзя и создать: отказ произносится до подъёма и называется
+    # отдельным кодом, потому что это предпосылка машины, а не отказ оператора в пути.
+    file_parent = fix.root / "файл-поднимать-поверх-него-нельзя"
+    file_parent.write_text("данные\n", encoding="utf-8")
+    with pytest.raises(oc.CatalogError) as uncreatable:
+        oc.check_staging(fix.carrier, fix.store, file_parent / "поднятое")
+    assert uncreatable.value.code == oc.EXIT_UNEXPECTED, uncreatable.value.detail
+    assert "не создан" in uncreatable.value.detail, uncreatable.value.detail
 
     with pytest.raises(oc.CatalogError) as covered:
         oc.check_staging(fix.carrier, fix.store / "вложенное", fix.store)
@@ -2757,3 +2814,121 @@ def test_подъём_не_монтирует_и_не_расшифровывае
     )
     flat = {token for group in leg_groups for token in group}
     assert not flat & set(oc.PULL_OUTCOMES), "рода подъёма получили уровень без решения заказчика"
+
+
+def test_пустой_класс_копий_не_вызывает_тревоги_а_отсутствующий_каталог_не_выдумывает_ног(
+    fix: Fixture,
+) -> None:
+    """Пустой класс и отсутствующий каталог: программа называет состояние, а не тревогу.
+
+    Оба случая закрывают по границе, у которой иначе нет наблюдаемой разницы.
+
+    * Класс пуст с обеих сторон (каталог есть, копий нет). Глубина считается парой чисел, и
+      «тоньше» обязано означать «на хранилище меньше, чем на носителе, причём на носителе есть
+      что терять»: при нуле с обеих сторон тревога была бы выдумана, и именно поэтому в мере
+      стоит отдельное условие про ненулевой локальный класс. Сняв его — и пустой класс становится
+      `OFFSITE_THINNER`, то есть прогон требует действия там, где ничего не менялось.
+    * Каталога класса у носителя нет вовсе. Подъём обязан не выдумывать ног по этому классу и
+      не падать: у отсутствующего каталога пустой перечень единиц, поэтому снятый guard ветви
+      «каталога нет или метка вне закрытого перечня» наблюдаемо ничего не меняет — это
+      названная эквивалентность, и держится она именно этими двумя фактами: `present is False`
+      и пустой перечень единиц. Метка категории приходит из самого закрытого перечня
+      (`scan_side`), поэтому второй её половины условия в каталоге носителя встретиться не может.
+    """
+    _prepared(fix)
+    for side in (fix.carrier, fix.store):
+        for path in sorted((side / backup_catalog.CARRIER_BASES).iterdir()):
+            path.unlink()
+
+    empty = oc.execute(fix.carrier, fix.store, oc.TOOL_REPORT, now=NOW, mounted=MOUNTED)
+    assert empty.verdicts == (), empty.verdict_line
+    assert oc.OFFSITE_THINNER not in empty.verdicts, empty.verdict_line
+    assert empty.exit_code == oc.EXIT_OK, empty.exit_code
+
+    empty_pull = retrieve_run(fix, fix.root / "поднятое")
+    assert empty_pull.exit_code == oc.EXIT_OK, empty_pull.verdict_line
+    assert {leg.category for leg in empty_pull.pulls} == {
+        backup_catalog.CARRIER_DUMPS,
+        backup_catalog.CARRIER_WAL,
+    }, empty_pull.pulls
+    assert not any(leg.kind == "full" for leg in empty_pull.pulls), empty_pull.pulls
+
+    # Теперь каталога bases у носителя нет вовсе: подъём по нему молчит, доклад называет границу.
+    (fix.carrier / backup_catalog.CARRIER_BASES).rmdir()
+    missing = oc.scan_category(backup_catalog.CARRIER_BASES, fix.carrier)
+    assert missing.present is False, missing.reason
+    assert missing.units == (), missing.units
+    assert [scan.label for scan in oc.scan_side(fix.carrier)] == list(oc.STORE_DIRS), oc.STORE_DIRS
+
+    report = retrieve_run(fix, fix.root / "поднятое-2")
+    assert not any(
+        leg.category == backup_catalog.CARRIER_BASES for leg in report.pulls
+    ), report.pulls
+    assert {leg.category for leg in report.pulls} == {
+        backup_catalog.CARRIER_DUMPS,
+        backup_catalog.CARRIER_WAL,
+    }, report.pulls
+    assert any("bases" in note and "каталога нет" in note for note in report.notes), report.notes
+    assert oc.OFFSITE_THINNER not in report.verdicts, report.verdict_line
+
+
+def test_свежайшая_копия_класса_выбирается_по_имени_и_порядок_внутри_класса_строгий(
+    fix: Fixture,
+) -> None:
+    """Отбор свежайшей копии пересчитывается вторым счётом, а ничьей внутри класса не бывает.
+
+    Здесь держится база, на которой стоят и подъём, и строка гейта: `newest_units` выбирает
+    максимум по `order` внутри одной пары «каталог + класс», и этот максимум обязан быть
+    единственным. Проверка пересчитывает победителя вторым независимым счётом — `max` по тому же
+    порядку, — и требует, чтобы внутри одного класса порядки не повторялись. Порядок даёт имя
+    шифртекста (`ADR-029` п. 4), а имена в каталоге уникальны, поэтому равных порядков у копий
+    одного класса не бывает и выбор не зависит от порядка обхода каталога: два подъёма одного и
+    того же носителя обязаны поднимать одни и те же файлы.
+
+    Копии **разных** классов, снятые в одну секунду, остаются разными ключами и поднимаются обе:
+    это названо отдельной пробой, потому что совпадает у них метка времени, а не порядок.
+    """
+    _prepared(fix)
+    same_instant = "tbot-20261209T060000Z"
+    add_dump(fix.carrier, f"{same_instant}-daily", b"ciph-tie-daily" * 12)
+    add_dump(fix.carrier, f"{same_instant}-weekly", b"ciph-tie-weekly" * 12)
+    transfer_run(fix)
+
+    scans = oc.scan_side(fix.carrier)
+    chosen = oc.newest_units(scans)
+    assert len(chosen) == 6, [(unit.category, unit.kind) for unit in chosen]
+    by_class = {(unit.category, unit.kind): unit for unit in chosen}
+    dumps = next(scan for scan in scans if scan.label == backup_catalog.CARRIER_DUMPS)
+
+    # Второй счёт: победитель каждого класса — максимум по тому же порядку, без второго разбора.
+    for kind in ("daily", "weekly", "pre-deploy"):
+        units = [unit for unit in dumps.units if unit.kind == kind]
+        assert by_class[(backup_catalog.CARRIER_DUMPS, kind)] is max(
+            units, key=lambda u: u.order
+        ), (kind,)
+        orders = [unit.order for unit in units]
+        assert len(set(orders)) == len(orders), (kind, orders)
+
+    assert (
+        by_class[(backup_catalog.CARRIER_DUMPS, "daily")].stem == f"{same_instant}-daily"
+    ), by_class
+    assert (
+        by_class[(backup_catalog.CARRIER_DUMPS, "weekly")].stem == f"{same_instant}-weekly"
+    ), by_class
+    assert by_class[(backup_catalog.CARRIER_DUMPS, "pre-deploy")].stem == (
+        "tbot-20261208T132320Z-pre-deploy"
+    ), by_class
+
+    # Одна секунда у двух классов: метка времени совпадает, ключи и порядки — разные.
+    daily = by_class[(backup_catalog.CARRIER_DUMPS, "daily")]
+    weekly = by_class[(backup_catalog.CARRIER_DUMPS, "weekly")]
+    assert daily.when == weekly.when, (daily.when, weekly.when)
+    assert daily.order != weekly.order, (daily.order, weekly.order)
+
+    report = retrieve_run(fix, fix.root / "поднятое")
+    assert {leg.outcome for leg in report.pulls} == {oc.PULL_MATCHED}, report.pulls
+    assert {leg.stem for leg in report.pulls if leg.category == backup_catalog.CARRIER_DUMPS} == {
+        f"{same_instant}-daily",
+        f"{same_instant}-weekly",
+        "tbot-20261208T132320Z-pre-deploy",
+    }, report.pulls
