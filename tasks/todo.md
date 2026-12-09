@@ -1537,7 +1537,9 @@
     версий конфигурации с публикацией один раз и чтением каталога целиком с перечнем находок, носитель
     ничего не удаляет; повторный ключ JSON, `NaN`, `Infinity`, `float` для денег и процентов
     (`TZ` §15), неизвестный параметр и чужая версия схемы отвергаются (`docs/HANDOFF.md §1.170`,
-    `docs/adr/ADR-087-strategy-params-registry-and-carrier-gate.md`). Проверки: 76 оффлайн
+    `docs/adr/ADR-087-strategy-params-registry-and-carrier-gate.md`, кодовая голова `22c362f`,
+    CI `48208075140` и Image `48208076607` — success, полный офлайн-набор 6674 passed /
+    252 skipped, `mypy --strict` чистый, подавлений 14). Проверки: 76 оффлайн
     (`tests/unit/test_strategy_params.py`, 149 прогонов) и 14 контрактных
     (`tests/contract/test_strategy_params_contract.py`, свёртка реестра с `§5.2` и `§3.7` в обе
     стороны); прежние 54 прогона контракта `ADR-057`/`ADR-077` не менялись. Чувствительность
