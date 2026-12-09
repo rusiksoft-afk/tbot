@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import socket
@@ -1545,12 +1546,15 @@ def test_тонкое_покрытие_хранилища_это_замечан�
     assert deploy_policy.OFFSITE_ROW_BOUNDARY in verdict.detail
 
 
-def test_свежайшая_копия_на_хранилище_расходится_и_это_названо(tmp_path: Path) -> None:
-    """Имена и размеры совпали, а шифртекст на хранилище — другой: сверка обязана это произнести.
+def test_свежайшая_копия_на_хранилище_расходится_и_это_блокирует(tmp_path: Path) -> None:
+    """Имена и размеры совпали, а шифртекст на хранилище — другой: копия испорчена, а не «пробел».
 
     Сводка покрытия (имена и размеры) такую подмену не видит. Отдельно мерится отпечаток
     свежайшей копии каждого класса — ровно то, что не следует из зелёной `backup_copies`
-    (`ADR-085` п. 3).
+    (`ADR-085` п. 3). Уровень — `fatal` по решению заказчика от 2026-12-09 (ask
+    `3a0d8e9a-ce08-4670-a5a3-2493e780a5e9`, ответ `split_levels`, поправка 1 к `ADR-085`): до него
+    оба рода находок держались одной константой `warn`, и расхождение шифртекста читалось как
+    «проверку копии можно отложить», хотя восстанавливать будет нечем (`ADR-029`).
     """
     carrier = _rehash_off(_carrier(tmp_path / "carrier"))
     store = _offsite_store(carrier, tmp_path)
@@ -1559,9 +1563,130 @@ def test_свежайшая_копия_на_хранилище_расходит�
 
     verdict = _offsite_row(carrier, store)
     assert verdict.ok is False
-    assert deploy_policy.OFFSITE_ROW_COVERAGE in verdict.detail, verdict.detail
+    assert verdict.detail.startswith(deploy_policy.OFFSITE_ROW_CIPHER_DIFFERS), verdict.detail
     assert "свежайшие копии:" in verdict.detail, verdict.detail
-    assert verdict.failure_severity == deploy_policy.WARN
+    assert "хэш_разошёлся" in verdict.detail, verdict.detail
+    assert verdict.failure_severity == deploy_policy.FATAL
+    assert deploy_policy.OFFSITE_ROW_COVERAGE not in verdict.detail, (
+        "расхождение шифртекста не обязано прятаться под общим словом о покрытии: у родов "
+        "разные уровни (`split_levels`)"
+    )
+
+
+def test_тонкое_покрытие_и_расхождение_шифртекста_получают_разные_уровни(tmp_path: Path) -> None:
+    """Разделение родов — решение заказчика: пробел ручного расписания доживается, порча — нет.
+
+    Две пробы сняты с одинаковых фикстур и различаются только родом порчи: снятая копия против
+    подменённого содержимого при том же размере. Сведи кто-то оба уровня к одной константе —
+    вторая проба покраснеет, и наоборот.
+    """
+    thin_carrier = _rehash_off(_carrier(tmp_path / "thin" / "carrier"))
+    thin_store = _offsite_store(thin_carrier, tmp_path / "thin")
+    removed = next((thin_store / backup_catalog.CARRIER_DUMPS).glob("*weekly*.dump.gpg"))
+    stem = removed.name.removesuffix(".dump.gpg")
+    for suffix in (".dump.gpg", ".dump.sha256", ".dump.meta"):
+        (removed.parent / f"{stem}{suffix}").unlink()
+
+    thin = _offsite_row(thin_carrier, thin_store)
+    assert thin.failure_severity == deploy_policy.OFFSITE_COVERAGE_SEVERITY
+    assert thin.failure_severity == deploy_policy.WARN, thin.detail
+    assert deploy_policy.OFFSITE_ROW_COVERAGE in thin.detail, thin.detail
+
+    bad_carrier = _rehash_off(_carrier(tmp_path / "bad" / "carrier"))
+    bad_store = _offsite_store(bad_carrier, tmp_path / "bad")
+    replaced = max(
+        (bad_store / backup_catalog.CARRIER_DUMPS).glob("*.dump.gpg"), key=lambda p: p.name
+    )
+    replaced.write_bytes(b"y" * replaced.stat().st_size)
+
+    bad = _offsite_row(bad_carrier, bad_store)
+    assert bad.failure_severity == deploy_policy.OFFSITE_CIPHER_MISMATCH_SEVERITY
+    assert bad.failure_severity == deploy_policy.FATAL, bad.detail
+    assert deploy_policy.OFFSITE_ROW_CIPHER_DIFFERS in bad.detail, bad.detail
+
+
+def test_пробел_покрытия_и_расхождение_шифртекста_вместе_не_тонут_в_замечании(
+    tmp_path: Path,
+) -> None:
+    """Строка получает самый строгий из уровней своих родов (`SEVERITY_STRICTNESS`).
+
+    Здесь одновременно снята еженедельная копия (род тонкого покрытия) и подменён шифртекст
+    свежайшей дневной копии (род расхождения): если бы уровень решала одна ветка «блокирует / нет»,
+    замечание о пробеле съело бы блокировку, и наоборот. Нога сверки мерит свежайшую копию класса,
+    поэтому порча берёт ровно её, а не любую строку фикстуры.
+    """
+    carrier = _rehash_off(_carrier(tmp_path / "carrier"))
+    store = _offsite_store(carrier, tmp_path)
+    removed = next((store / backup_catalog.CARRIER_DUMPS).glob("*weekly*.dump.gpg"))
+    stem = removed.name.removesuffix(".dump.gpg")
+    for suffix in (".dump.gpg", ".dump.sha256", ".dump.meta"):
+        (removed.parent / f"{stem}{suffix}").unlink()
+    replaced = max(
+        (store / backup_catalog.CARRIER_DUMPS).glob("*daily*.dump.gpg"), key=lambda p: p.name
+    )
+    replaced.write_bytes(b"z" * replaced.stat().st_size)
+
+    verdict = _offsite_row(carrier, store)
+    assert verdict.failure_severity == deploy_policy.FATAL, verdict.detail
+    assert deploy_policy.OFFSITE_ROW_CIPHER_DIFFERS in verdict.detail, verdict.detail
+    assert deploy_policy.OFFSITE_ROW_COVERAGE in verdict.detail, verdict.detail
+    # Порядок слов строки задаёт закрытый перечень `OFFSITE_ROW_VERDICTS`, а не сортировка
+    # найденных токенов: иначе вывод переставляется молча, и разбор строки человеком
+    # разошёлся бы с порядком, который называет политика.
+    assert verdict.detail.index(deploy_policy.OFFSITE_ROW_COVERAGE) < verdict.detail.index(
+        deploy_policy.OFFSITE_ROW_CIPHER_DIFFERS
+    ), "порядок слов строки задаёт сортировка, а не закрытый перечень токенов"
+
+
+def test_уровень_берётся_из_порядка_строгости_а_не_из_значения_по_умолчанию() -> None:
+    """`strictest_severity`: `fatal` строже `warn`, пустой набор и чужой уровень — отказ."""
+    assert deploy_policy.SEVERITY_STRICTNESS == (deploy_policy.WARN, deploy_policy.FATAL)
+    assert deploy_policy.strictest_severity((deploy_policy.WARN,)) == deploy_policy.WARN
+    assert (
+        deploy_policy.strictest_severity((deploy_policy.WARN, deploy_policy.FATAL))
+        == deploy_policy.FATAL
+    )
+
+    with pytest.raises(ValueError, match="пустой набор уровней"):
+        deploy_policy.strictest_severity(())
+    with pytest.raises(ValueError, match="уровень вне перечня"):
+        deploy_policy.strictest_severity(("attention",))
+
+
+def test_рода_находок_покрывают_слова_переносчика_и_исходы_ног_без_дыр() -> None:
+    """Ни один вердикт переносчика и ни один исход ноги не получают уровень по умолчанию.
+
+    Новый вердикт `scripts/offsite_carrier.py`, не внесённый в род, обязан красить CI: иначе он
+    молча получил бы уровень самой мягкой группы (`ADR-085` поправка 1, приём усохших перечней
+    `ADR-054`).
+    """
+    verdict_groups = (
+        deploy_policy.OFFSITE_THIN_COVERAGE_VERDICTS,
+        deploy_policy.OFFSITE_CIPHER_VERDICTS,
+        deploy_policy.OFFSITE_PRECONDITION_VERDICTS,
+    )
+    flat_verdicts = [token for group in verdict_groups for token in group]
+    assert len(flat_verdicts) == len(
+        set(flat_verdicts)
+    ), "пересечение родов: у одной находки два разных уровня"
+    assert set(flat_verdicts) == set(offsite_carrier.OFFSITE_VERDICTS) - {
+        offsite_carrier.OFFSITE_OK
+    }, sorted(flat_verdicts)
+
+    leg_groups = (
+        deploy_policy.OFFSITE_THIN_COVERAGE_LEGS,
+        deploy_policy.OFFSITE_CIPHER_LEGS,
+        deploy_policy.OFFSITE_PRECONDITION_LEGS,
+    )
+    flat_legs = [token for group in leg_groups for token in group]
+    assert len(flat_legs) == len(set(flat_legs)), "пересечение родов ног сверки"
+    assert set(flat_legs) == set(offsite_carrier.ROW_OUTCOMES) - {
+        offsite_carrier.ROW_MATCHED
+    }, sorted(flat_legs)
+
+    # Токены самой строки остаются закрытым перечнем без дублей: порядок перечня — порядок вывода.
+    assert len(deploy_policy.OFFSITE_ROW_VERDICTS) == len(set(deploy_policy.OFFSITE_ROW_VERDICTS))
+    assert deploy_policy.OFFSITE_ROW_CIPHER_DIFFERS in deploy_policy.OFFSITE_ROW_VERDICTS
 
 
 def test_открытый_сегмент_wal_на_носителе_называется_строкой(tmp_path: Path) -> None:
@@ -1655,7 +1780,7 @@ def test_строка_off_site_есть_даже_при_двух_пропуск�
     assert row["ok"] is True, row["detail"]
     assert deploy_policy.OFFSITE_ROW_OK in row["detail"]
     # Сам прогон на тестовой машине закономерно красный другими строками (секретов, Docker API
-    # и证书的 на ней нет) — здесь важно, что off-site строка зелёная и не уехала из доклада.
+    # и сертификата на ней нет) — здесь важно, что off-site строка зелёная и не уехала из доклада.
     assert code != 2, payload
     names = {item["name"] for item in payload["out_of_scope"]}
     assert deploy_policy.OFFSITE_ROW not in names, "строка уехала в список вне зоны"
@@ -1710,3 +1835,112 @@ def test_путь_хранилища_без_флага_мерится_путём
     row = {item["name"]: item for item in payload["checks"]}[deploy_policy.OFFSITE_ROW]
     assert str(target) in row["detail"], row["detail"]
     assert row["ok"] is False, row["detail"]
+
+
+def test_вердикт_вне_закрытых_перечней_родов_блокирует_и_называет_род(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Вердикт, которого нет ни в одном роде, получает строгость предпосылки.
+
+    Разбор родов закрыт тремя перечнями, и их тотальность помогает только пока переносчик не
+    добавил новый вердикт. Если новый вердикт попадёт в мягкое «замечание», строгость упадёт молча
+    (`ADR-054`: новый случай обязан попадать в ветку отказа, а не в ветку по умолчанию). Здесь
+    ветка вызывается настоящим поведением: в покрытие подставлен вердикт, которого в перечнях
+    родов нет, и строка обязана назвать род находки словами разбора.
+    """
+    carrier = _rehash_off(_carrier(tmp_path / "carrier"))
+    store = _offsite_store(carrier, tmp_path)
+    real_census = offsite_carrier.offsite_census
+
+    def fake_census(carrier_dir: Path, store_dir: Path, *, now: object, mounted: bool) -> object:
+        census = real_census(carrier_dir, store_dir, now=now, mounted=mounted)
+        return dataclasses.replace(census, verdicts=(*census.verdicts, "OFFSITE_NOVOE_PRAVILO"))
+
+    monkeypatch.setattr(deploy_policy.offsite_carrier, "offsite_census", fake_census)
+
+    verdict = _offsite_row(carrier, store)
+    assert verdict.ok is False, verdict.detail
+    assert (
+        "род находки OFFSITE_NOVOE_PRAVILO вне закрытого перечня" in verdict.detail
+    ), f"ветка не назвала род находки: {verdict.detail}"
+    assert deploy_policy.OFFSITE_UNKNOWN_ROD_ROW_TOKEN in verdict.detail, verdict.detail
+    assert (
+        deploy_policy.OFFSITE_ROW_COVERAGE not in verdict.detail
+    ), f"нераспознанный род назван словом покрытия: {verdict.detail}"
+    assert (
+        deploy_policy.OFFSITE_ROW_CIPHER_DIFFERS not in verdict.detail
+    ), f"нераспознанный род назван словом расхождения: {verdict.detail}"
+    assert (
+        verdict.failure_severity == deploy_policy.FATAL
+    ), f"новый вердикт получил мягкий уровень: {verdict.detail}"
+
+
+def test_вердикт_предпосылки_называется_словом_своего_рода_а_не_покрытия(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Вердикт рода «предпосылка машины» не имеет права прятаться за словом покрытия.
+
+    Таблица `docs/runbook/offsite-store.md §6` читает `OFFSITE_ROW_COVERAGE` как «замечание». Если
+    вердикт предпосылки (`OFFSITE_WRITE_FAILED`, `OFFSITE_UNMEASURED`) назовётся этим словом,
+    оператор прочитает блокирующую строку как мягкую, хотя уровень строки решает род. Отображение
+    рода в слово держит `OFFSITE_PRECONDITION_VERDICT_ROWS`; проба подаёт настоящий вердикт
+    переносчика и смотрит, каким словом строки он назван.
+    """
+    carrier = _rehash_off(_carrier(tmp_path / "carrier"))
+    store = _offsite_store(carrier, tmp_path)
+    real_census = offsite_carrier.offsite_census
+
+    def fake_census(carrier_dir: Path, store_dir: Path, *, now: object, mounted: bool) -> object:
+        census = real_census(carrier_dir, store_dir, now=now, mounted=mounted)
+        return dataclasses.replace(
+            census,
+            verdicts=(offsite_carrier.OFFSITE_WRITE_FAILED,),
+            findings=(*census.findings, "проба: перенос не принял запись"),
+        )
+
+    monkeypatch.setattr(deploy_policy.offsite_carrier, "offsite_census", fake_census)
+
+    verdict = _offsite_row(carrier, store)
+    assert verdict.ok is False, verdict.detail
+    assert deploy_policy.OFFSITE_ROW_NOT_WRITABLE in verdict.detail, verdict.detail
+    assert (
+        deploy_policy.OFFSITE_ROW_COVERAGE not in verdict.detail
+    ), f"предпосылка названа словом покрытия: {verdict.detail}"
+    assert (
+        verdict.failure_severity == deploy_policy.FATAL
+    ), f"предпосылка получила мягкий уровень: {verdict.detail}"
+
+
+def test_исход_ноги_вне_закрытых_перечней_родов_блокирует_и_называет_исход(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Исход ноги сверки вне перечней родов — то же консервативное правило.
+
+    У второй ветви свой домен: исходы ног (`ROW_*`), а не вердикты переносчика. Снять её — значит
+    оставить новый исход без уровня; поэтому ветка проверяется отдельно, подстановкой ноги с
+    исходом, которого в закрытых перечнях нет.
+    """
+    carrier = _rehash_off(_carrier(tmp_path / "carrier"))
+    store = _offsite_store(carrier, tmp_path)
+    real_legs = offsite_carrier.newest_legs
+
+    def fake_legs(local: object, store_scan: object) -> object:
+        legs = tuple(real_legs(local, store_scan))
+        assert legs, "нет ни одной ноги сверки: нечего подставлять"
+        strange = dataclasses.replace(legs[0], outcome="ROW_NOVOE_ZNACHENIE")
+        return (strange,) + legs[1:]
+
+    monkeypatch.setattr(deploy_policy.offsite_carrier, "newest_legs", fake_legs)
+
+    verdict = _offsite_row(carrier, store)
+    assert verdict.ok is False, verdict.detail
+    assert (
+        "исход ноги ROW_NOVOE_ZNACHENIE вне закрытого перечня" in verdict.detail
+    ), f"ветка не назвала исход ноги: {verdict.detail}"
+    assert deploy_policy.OFFSITE_UNKNOWN_ROD_ROW_TOKEN in verdict.detail, verdict.detail
+    assert (
+        deploy_policy.OFFSITE_ROW_COVERAGE not in verdict.detail
+    ), f"нераспознанный исход ноги назван словом покрытия: {verdict.detail}"
+    assert (
+        verdict.failure_severity == deploy_policy.FATAL
+    ), f"новый исход ноги получил мягкий уровень: {verdict.detail}"

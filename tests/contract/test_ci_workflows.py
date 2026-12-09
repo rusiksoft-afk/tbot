@@ -1667,3 +1667,50 @@ def test_guard_живости_оформлен_и_назван_в_докумен
         "ранбук потерял названный отсутствующий канал доставки ботом: отказ guard'а приняли бы за "
         "доставленное сообщение оператору (`ADR-037`)"
     )
+
+
+def test_шаг_off_site_читает_слова_и_уровни_у_политики_а_не_переписывает_их() -> None:
+    """Ожидание шага берёт слово строки и уровень у `deploy_policy`, а не литералом.
+
+    Шаг `deploy-check` сверяет доклад гейта с решённым родом находок. Если слово и уровень
+    переписаны в workflow, переименование токена или пересъёмка уровня (`OFFSITE_COVERAGE_SEVERITY`,
+    `OFFSITE_CIPHER_MISMATCH_SEVERITY`, `ADR-085` поправка 1, решение заказчика `split_levels`)
+    оставит шаг проверяющим прежний доклад: CI будет зелёным при расхождении политики и ожидания.
+    Тот же приём, что у пробы периметра (`ADR-036`, `ADR-081`): значения читаются у политики,
+    литералов в исполняемом шаге нет.
+    """
+    steps = _load(CI_FILE)["jobs"]["deploy-check"]["steps"]
+    cipher_steps = [
+        step
+        for step in steps
+        if "расхождение шифртекста" in str(step.get("name", ""))
+        and "offsite_store" in str(step.get("run", ""))
+    ]
+    assert cipher_steps, (
+        "в job'е `deploy-check` нет шага, который сверяет строку `offsite_store` "
+        "с расхождением шифртекста свежайшей копии"
+    )
+    body = "\n".join(str(step.get("run", "")) for step in cipher_steps)
+
+    policy = load_script("deploy_policy")
+    for reference in (
+        "import deploy_policy as policy",
+        "policy.OFFSITE_ROW_CIPHER_DIFFERS",
+        "policy.OFFSITE_ROW_COVERAGE",
+        "policy.OFFSITE_CIPHER_MISMATCH_SEVERITY",
+        "policy.FATAL",
+    ):
+        assert (
+            reference in body
+        ), f"шаг не спрашивает у политики {reference!r}: значение вписано руками"
+
+    for token in (policy.OFFSITE_ROW_CIPHER_DIFFERS, policy.OFFSITE_ROW_COVERAGE):
+        assert f'"{token}"' not in body, (
+            f"слово строки {token} переписано в шаг литералом: его единственный источник — "
+            "deploy_policy"
+        )
+    for level in (policy.FATAL, policy.WARN):
+        assert f'"{level}"' not in body, (
+            f"уровень {level} переписан в шаг литералом: единственный источник — "
+            "константа рода `deploy_policy.OFFSITE_CIPHER_MISMATCH_SEVERITY`"
+        )

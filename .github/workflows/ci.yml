@@ -4377,7 +4377,7 @@ jobs:
       # привносится отдельно, и после него восстанавливается
       # эталонное зеркало: тогда отказ нельзя объяснить остатком
       # предыдущей порчи.
-      - name: 'off-site контроль: без монтажа и с мировыми правами — отказ, пробел покрытия — замечание (ADR-085)'
+      - name: 'off-site контроль: без монтажа и с мировыми правами — отказ, пробел покрытия — замечание, расхождение шифртекста — отказ (ADR-085)'
         run: |
           set -euo pipefail
           logs=$(mktemp -d /tmp/tbot-offsite-XXXXXX)
@@ -4462,7 +4462,11 @@ jobs:
           gate_off "$carrier" "$offsite" "$davfs" "$logs/thin.json"
           python3 - "$logs/thin.json" "$logs/unmounted.json" "$logs/secret.json" <<'PYOFF'
           import json
+          import os
           import sys
+
+          sys.path.insert(0, os.environ.get("GITHUB_WORKSPACE", ".") + "/scripts")
+          import deploy_policy as policy
 
           thin, unmounted, secret = (json.load(open(p, encoding="utf-8")) for p in sys.argv[1:4])
           problems: list[str] = []
@@ -4474,17 +4478,17 @@ jobs:
               return {
                   item["name"]
                   for item in report["checks"]
-                  if item.get("ok") is not True and item.get("severity") == "fatal"
+                  if item.get("ok") is not True and item.get("severity") == policy.FATAL
               }
 
           thin_row = row(thin, "offsite_store")
           detail = str(thin_row.get("detail", ""))
-          if "OFFSITE_ROW_COVERAGE" not in detail:
+          if policy.OFFSITE_ROW_COVERAGE not in detail:
               problems.append(
                   "без свежей недельной копии на хранилище "
                   "нет вердикта OFFSITE_ROW_COVERAGE: " + detail[:250]
               )
-          if thin_row.get("severity") != "warn":
+          if thin_row.get("severity") != policy.OFFSITE_COVERAGE_SEVERITY:
               problems.append(
                   "offsite_store: пробел переносов обязан быть "
                   "замечанием (ADR-003: расписание ручное), "
@@ -4524,6 +4528,81 @@ jobs:
               "пробел переносов — замечание вне набора блокирующих"
           )
           PYOFF
+
+          # Дефект 4: шифртекст свежайшей копии на хранилище подменён при
+          # том же размере — сводка покрытия (имена и размеры) этого не
+          # видит, а восстановлению такой файл не подлежит (`ADR-085` п. 3).
+          # Род расхождения обязан блокировать боевой контур: если бы он ждал
+          # ручного запуска процедуры, о порче копии узнали бы в самый
+          # худший момент — при восстановлении; решение заказчика от 2026-12-09
+          # (ask `3a0d8e9a-ce08-4670-a5a3-2493e780a5e9`, ответ `split_levels`,
+          # поправка 1 к `ADR-085`). Порча кладётся поверх дефекта 3: строка
+          # обязана назвать оба рода находок и не потерять блокировку из-за
+          # соседнего замечания.
+          sudo python3 - "$offsite" <<'CIPHERFIX'
+          from pathlib import Path
+          import sys
+
+          store = Path(sys.argv[1]) / "dumps"
+          copies = sorted(store.glob("*.dump.gpg"), key=lambda p: p.name)
+          if not copies:
+              raise SystemExit("на зеркале нет ни одной копии-шифртекста в dumps")
+          victim = copies[-1]
+          data = victim.read_bytes()
+          victim.write_bytes(bytes(b ^ 0x2A for b in data))
+          print(f"подменён шифртекст: {victim.name}, размер не менялся ({len(data)} Б)")
+          CIPHERFIX
+          printf '%s\n' '--- после порчи: шифртекст свежайшей копии другой при том же размере ---'
+          sudo ls -l "$offsite/dumps" || true
+          gate_off "$carrier" "$offsite" "$davfs" "$logs/cipher.json"
+          python3 - "$logs/cipher.json" <<'PYCIP'
+          import json
+          import os
+          import sys
+
+          sys.path.insert(0, os.environ.get("GITHUB_WORKSPACE", ".") + "/scripts")
+          import deploy_policy as policy
+
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          row = {item["name"]: item for item in report["checks"]}.get("offsite_store", {})
+          detail = str(row.get("detail", ""))
+          problems: list[str] = []
+
+          if policy.OFFSITE_ROW_CIPHER_DIFFERS not in detail:
+              problems.append(
+                  "подмена шифртекста на хранилище не названа отдельным вердиктом: " + detail[:250]
+              )
+          if row.get("ok") is True:
+              problems.append("подменённый шифртекст принят зелёной строкой")
+          if row.get("severity") != policy.OFFSITE_CIPHER_MISMATCH_SEVERITY:
+              problems.append(
+                  "offsite_store: расхождение шифртекста обязано блокировать боевой контур "
+                  "(решение заказчика `split_levels`, поправка 1 к ADR-085: уровень меняет "
+                  f"только заказчик), получено severity={row.get('severity')!r}"
+              )
+          blocking = {
+              item["name"]
+              for item in report["checks"]
+              if item.get("ok") is not True and item.get("severity") == policy.FATAL
+          }
+          if "offsite_store" not in blocking:
+              problems.append(
+                  "offsite_store с расхождением шифртекста вне набора блокирующих строк: "
+                  "уровень одного рода не должен теряться рядом с замечанием другого рода"
+              )
+          if policy.OFFSITE_ROW_COVERAGE not in detail:
+              problems.append(
+                  "слово о покрытии пропало из строки, хотя снятая недельная копия не "
+                  "возвращена: два рода находок обязаны называться двумя словами"
+              )
+          if problems:
+              print("; ".join(problems), file=sys.stderr)
+              raise SystemExit(1)
+          print(
+              "OK: расхождение шифртекста блокирует отдельным вердиктом, пробел переносов "
+              "назван своим словом и остаётся замечанием"
+          )
+          PYCIP
 
           # Возврат эталона и последний прогон: отказ после
           # порчи не должен объясняться остатком порчи, а

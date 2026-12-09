@@ -989,13 +989,29 @@ DAVFS_SECRETS_MODE: Final = 0o600
 DAVFS_SECRETS_UID: Final = 0
 DAVFS_SECRETS_GID: Final = 0
 
-#: Уровень находок покрытия: двойника нет, глубина off-site тоньше локальной, хэш свежайшей копии
-#: разошёлся, на локальном носителе открытый сегмент WAL. `warn` — по аналогии с
-#: `COPIES_INCOMPLETE`/`COPIES_MISSING` (`ADR-035`): переносчик запускает человек (планировщик —
-#  решение заказчика, `ADR-003`), и блокировать окно из-за пробела ручного расписания — значит
-#: завести порог, которого в контракте нет. Перевод в `fatal` — отдельное решение заказчика и
-#: правка этой одной константы.
+#: Уровень **тонкого покрытия**: двойника нет, глубина off-site тоньше локальной, на локальном
+#: носителе открытый сегмент WAL. `warn` — по аналогии с `COPIES_INCOMPLETE`/`COPIES_MISSING`
+#: (`ADR-035`): переносчик запускает человек (планировщик — решение заказчика, `ADR-003`), и
+#: блокировать окно из-за пробела ручного расписания — значит завести порог, которого в контракте
+#: нет. Прежняя единая константа на оба рода находок была выбором агента по образцу `ADR-078`;
+#: роды разделены решением заказчика от 2026-12-09 (ask `3a0d8e9a-ce08-4670-a5a3-2493e780a5e9`,
+#: ответ `split_levels`, поправка 1 к `ADR-085`). Уровень каждого рода держит своя константа, и
+#: перевод любого из них — отдельное решение заказчика и правка ровно одной константы.
 OFFSITE_COVERAGE_SEVERITY: Final = WARN
+
+#: Уровень **расхождения шифртекста** свежайшей копии: на хранилище лежит объект с тем же именем и
+#: тем же размером, но с другим отпечатком (вердикт переносчика `OFFSITE_UNVERIFIED`, исход ноги
+#: сверки `ROW_HASH_DIFFERS`). Это не пробел ручного расписания, а испорченная половина набора
+#: восстановления: копия, которая не совпадает с оригиналом, базу не восстанавливает (`ADR-029`,
+#: `deploy/backup/restore-verify.sh`), а «замечание» здесь означало бы «проверку копии можно
+#: отложить». Уровень назначен заказчиком (`split_levels`); перевод в `warn` — тоже отдельное
+#: решение заказчика и правка ровно этой константы.
+OFFSITE_CIPHER_MISMATCH_SEVERITY: Final = FATAL
+
+#: Порядок строгости уровней: `fatal` строже `warn`. Строка получает самый строгий из уровней тех
+#: родов находок, которые в ней есть: расхождение шифртекста, случившееся вместе с пробелом
+#: покрытия, не должно тонуть в замечании.
+SEVERITY_STRICTNESS: Final[tuple[str, ...]] = (WARN, FATAL)
 
 #: Зелёный токен строки.
 OFFSITE_ROW_OK: Final = "OFFSITE_ROW_OK"
@@ -1005,8 +1021,14 @@ OFFSITE_ROW_DAVFS_FILE: Final = "OFFSITE_ROW_DAVFS_FILE"
 OFFSITE_ROW_NOT_MOUNTED: Final = "OFFSITE_ROW_NOT_MOUNTED"
 #: Смонтировано, но запись не принимается: off-site копий не будет, а ёмкость изнутри не читается.
 OFFSITE_ROW_NOT_WRITABLE: Final = "OFFSITE_ROW_NOT_WRITABLE"
-#: Что-то из покрытия, глубины или сверки хэшей требует действия человека.
+#: Покрытие тоньше плана (двойника нет, глубина тоньше, открытый сегмент WAL): требует действия
+#: человека, но окно не блокирует — расписание переносов заводит только заказчик (`ADR-003`).
 OFFSITE_ROW_COVERAGE: Final = "OFFSITE_ROW_COVERAGE"
+
+#: Отпечаток свежайшей копии на хранилище разошёлся с локальным: шифртекст на чужом носителе не тот.
+#: Отдельный токен, а не общий «покрытие»: род находки решает уровень (`split_levels`), а два рода
+#: в одном слове читались бы как одно правило с одним уровнем.
+OFFSITE_ROW_CIPHER_DIFFERS: Final = "OFFSITE_ROW_CIPHER_DIFFERS"
 #: Локальный носитель или хранилище не прочитаны: спрашивать не о чём.
 OFFSITE_ROW_UNMEASURED: Final = "OFFSITE_ROW_UNMEASURED"
 
@@ -1019,8 +1041,73 @@ OFFSITE_ROW_VERDICTS: Final[tuple[str, ...]] = (
     OFFSITE_ROW_NOT_MOUNTED,
     OFFSITE_ROW_NOT_WRITABLE,
     OFFSITE_ROW_COVERAGE,
+    OFFSITE_ROW_CIPHER_DIFFERS,
     OFFSITE_ROW_UNMEASURED,
 )
+
+#: Разбор находок переносчика по родам. Род решает уровень, а не уровень по месту: закрытые перечни
+#: обязаны покрывать `offsite_carrier.OFFSITE_VERDICTS` целиком без пересечения (кроме `OFFSITE_OK`
+#: — это отсутствие находок), иначе новый вердикт переносчика получит уровень «по умолчанию» и
+#: строгость упадёт молча. Тотальность в обе стороны проверяет
+#: `tests/contract/test_offsite_carrier_contract.py`.
+OFFSITE_THIN_COVERAGE_VERDICTS: Final[tuple[str, ...]] = (
+    offsite_carrier.OFFSITE_MISSING,
+    offsite_carrier.OFFSITE_THINNER,
+    offsite_carrier.OFFSITE_PLAIN_WAL,
+)
+#: Слово переносчика о несовпадении отпечатка — тот же род, что `ROW_HASH_DIFFERS` у ноги сверки.
+OFFSITE_CIPHER_VERDICTS: Final[tuple[str, ...]] = (offsite_carrier.OFFSITE_UNVERIFIED,)
+#: «Замер не состоялся» и «объект хранилища не прочитан»: сломанная предпосылка машины, а не пробел
+#: расписания — тот же класс, что `COPIES_UNMEASURED` (`ADR-035`).
+OFFSITE_PRECONDITION_VERDICTS: Final[tuple[str, ...]] = (
+    offsite_carrier.OFFSITE_UNMEASURED,
+    offsite_carrier.OFFSITE_WRITE_FAILED,
+)
+
+#: Те же три рода для ног сверки свежайших копий: `offsite_carrier.ROW_OUTCOMES` без `ROW_MATCHED`.
+#: Токены строки здесь собственные (`OFFSITE_ROW_*`): строка обязана называть своё решение об
+#: уровне, а не перекладывать слова инструмента.
+OFFSITE_THIN_COVERAGE_LEGS: Final[tuple[str, ...]] = (
+    offsite_carrier.ROW_ABSENT,
+    offsite_carrier.ROW_REFUSED,
+)
+OFFSITE_CIPHER_LEGS: Final[tuple[str, ...]] = (offsite_carrier.ROW_HASH_DIFFERS,)
+OFFSITE_PRECONDITION_LEGS: Final[tuple[str, ...]] = (offsite_carrier.ROW_WRITE_FAILED,)
+
+#: Слово строки, которым называется род «предпосылка машины». Вердикт предпосылки не может
+#: называться словом тонкого покрытия (`OFFSITE_ROW_COVERAGE`): по таблице
+#: `docs/runbook/offsite-store.md §6` то слово читается как «замечание», а уровень решает род, и
+#: оператор прочитал бы блокирующую строку как мягкую. Ключи отображения — ровно
+#: `OFFSITE_PRECONDITION_VERDICTS`, значения — слова того же рода из той же таблицы; равенство
+#: проверяет `tests/contract/test_offsite_carrier_contract.py`.
+OFFSITE_PRECONDITION_VERDICT_ROWS: Final[dict[str, str]] = {
+    offsite_carrier.OFFSITE_UNMEASURED: OFFSITE_ROW_UNMEASURED,
+    offsite_carrier.OFFSITE_WRITE_FAILED: OFFSITE_ROW_NOT_WRITABLE,
+}
+#: Те же слова для исходов ног сверки: нога «объект не прочитан» — тоже предпосылка.
+OFFSITE_PRECONDITION_LEGS_ROWS: Final[dict[str, str]] = {
+    offsite_carrier.ROW_WRITE_FAILED: OFFSITE_ROW_NOT_WRITABLE,
+}
+#: Консервативная ветвь: род находки вне закрытых перечней — это нераспознанный замер, поэтому
+#: строка называет его родом предпосылки, а не тонким покрытием (уровень у обеих ветвей
+#: блокирующий, а слово покрытия обещало бы «замечание»).
+OFFSITE_UNKNOWN_ROD_ROW_TOKEN: Final = OFFSITE_ROW_UNMEASURED
+
+
+def strictest_severity(levels: tuple[str, ...]) -> str:
+    """Самый строгий уровень из названных родов находок (`SEVERITY_STRICTNESS`).
+
+    Пустой набор и уровень вне перечня — отказ, а не значение по умолчанию: у вызывающего слоя нет
+    права придумывать уровень, которого политика не называла. Уровня два, и их порядок — константа,
+    а не сравнение строк по месту.
+    """
+    if not levels:
+        raise ValueError("strictest_severity: пустой набор уровней — уровня по умолчанию нет")
+    unknown = [level for level in levels if level not in SEVERITY_STRICTNESS]
+    if unknown:
+        raise ValueError(f"strictest_severity: уровень вне перечня: {unknown}")
+    return FATAL if FATAL in levels else WARN
+
 
 #: Граница, которую строка обязана произнести при любом вердикте, включая зелёный: этот вход не
 #: переносит копии и не снимает монтаж. Без фразы зелёная строка читалась бы как «off-site
@@ -1116,13 +1203,26 @@ def evaluate_offsite_store(
     * файл учётных данных, монтаж и запись — `context.failure_severity` (на бою блокирующий): это
       сломанная предпосылка машины, а не пробел расписания. Мировые права на файл, выдающий доступ
       ко всему хранилищу, — утечка, а не замечание (`ADR-005`, `ADR-041`);
-    * покрытие, глубина, расхождение хэшей и открытый сегмент WAL — `OFFSITE_COVERAGE_SEVERITY`
-      (сейчас `warn`): переносчик запускает человек, и красить окно деплой-гейтом из-за пропущенной
-      недели ручного расписания — значит подменять отсутствующий порог (`ADR-035`). Уровень
-      открытого сегмента WAL (`OFFSITE_PLAIN_WAL`) — не решение этого среза: нарушение правила
-      «открытого сегмента на носителе не бывает» (`ADR-029`) называет строкой, а решает заказчик;
-    * «носитель или хранилище не прочитаны» — отказ замера той же строгости, что `COPIES_UNMEASURED`
-      (`ADR-035`): «не смотрели» неотлично от «всё в порядке».
+    * покрытие тоньше плана (двойника нет, глубина off-site тоньше локальной, открытый сегмент WAL
+      на носителе) — `OFFSITE_COVERAGE_SEVERITY` (`warn`): переносчик запускает человек, и красить
+      окно деплой-гейтом из-за пропущенной недели ручного расписания — значит подменять
+      отсутствующий порог (`ADR-035`);
+    * расхождение отпечатка свежайшей копии — токен `OFFSITE_ROW_CIPHER_DIFFERS` с уровнем
+      `OFFSITE_CIPHER_MISMATCH_SEVERITY` (`fatal`). Разделение этих двух родов — решение заказчика
+      от 2026-12-09 (ask `3a0d8e9a-ce08-4670-a5a3-2493e780a5e9`, ответ `split_levels`, поправка 1 к
+      `ADR-085`): пробел ручного расписания доживается до следующего переноса, а испорченный
+      шифртекст копии — нет, потому что восстанавливать будет нечем (`ADR-029`). Прежний единый
+      `warn` на оба рода был выбором агента по образцу `ADR-078` и остаётся названным основанием
+      поправки;
+    * уровень открытого сегмента WAL (`OFFSITE_PLAIN_WAL`) заказчик этим пакетом не назначал: он
+      остаётся в роду тонкого покрытия (`warn`), а нарушение правила «открытого сегмента на
+      носителе не бывает» (`ADR-029`) по-прежнему называет строкой и решается заказчиком отдельно;
+    * «носитель или хранилище не прочитаны» (`OFFSITE_UNMEASURED`, `OFFSITE_WRITE_FAILED`) и нога
+      «объект не прочитан» (`ROW_WRITE_FAILED`) — отказ замера той же строгости, что
+      `COPIES_UNMEASURED` (`ADR-035`): «не смотрели» неотлично от «всё в порядке»;
+    * вердикт переносчика или исход ноги вне закрытых перечней родов получает строгость
+      предпосылки (блокирует): понизить уровень нового правила молча — тот же дефект, что усохший
+      перечень (`ADR-054`).
 
     `mounted`, `probe` и `davfs_check` — швы для служебных прогонов и репетиций (тот же приём, что
     `now` у срока листа): фактического монтирования `davfs2` в репетиции нет, прав файла у
@@ -1166,18 +1266,48 @@ def evaluate_offsite_store(
             tokens.append(OFFSITE_ROW_NOT_WRITABLE)
             blocking = True
 
+    levels: list[str] = []
+
     if census.verdicts:
-        tokens.append(OFFSITE_ROW_COVERAGE)
         facts.append("покрытие: " + "; ".join(census.verdicts))
         facts.extend(census.findings)
+        for verdict_token in census.verdicts:
+            if verdict_token in OFFSITE_CIPHER_VERDICTS:
+                tokens.append(OFFSITE_ROW_CIPHER_DIFFERS)
+                levels.append(OFFSITE_CIPHER_MISMATCH_SEVERITY)
+            elif verdict_token in OFFSITE_THIN_COVERAGE_VERDICTS:
+                tokens.append(OFFSITE_ROW_COVERAGE)
+                levels.append(OFFSITE_COVERAGE_SEVERITY)
+            elif verdict_token in OFFSITE_PRECONDITION_VERDICTS:
+                tokens.append(OFFSITE_PRECONDITION_VERDICT_ROWS[verdict_token])
+                blocking = True
+            else:
+                # Род находки вне закрытого перечня: консервативно считаем предпосылкой, потому что
+                # выдать новому вердикту уровень «по умолчанию» — значит уронить строгость молча.
+                tokens.append(OFFSITE_UNKNOWN_ROD_ROW_TOKEN)
+                facts.append(f"род находки {verdict_token} вне закрытого перечня — блокируем")
+                blocking = True
 
     legs = offsite_carrier.newest_legs(census.local, census.store_scan)
     differs = [leg for leg in legs if leg.outcome != offsite_carrier.ROW_MATCHED]
     if differs:
-        tokens.append(OFFSITE_ROW_COVERAGE)
+        for leg in differs:
+            if leg.outcome in OFFSITE_CIPHER_LEGS:
+                tokens.append(OFFSITE_ROW_CIPHER_DIFFERS)
+                levels.append(OFFSITE_CIPHER_MISMATCH_SEVERITY)
+            elif leg.outcome in OFFSITE_THIN_COVERAGE_LEGS:
+                tokens.append(OFFSITE_ROW_COVERAGE)
+                levels.append(OFFSITE_COVERAGE_SEVERITY)
+            elif leg.outcome in OFFSITE_PRECONDITION_LEGS:
+                tokens.append(OFFSITE_PRECONDITION_LEGS_ROWS[leg.outcome])
+                blocking = True
+            else:
+                tokens.append(OFFSITE_UNKNOWN_ROD_ROW_TOKEN)
+                facts.append(f"исход ноги {leg.outcome} вне закрытого перечня — блокируем")
+                blocking = True
         facts.append(
             "свежайшие копии: "
-            + ", ".join(f"{leg.category}/{leg.stem} ({leg.note})" for leg in differs)
+            + ", ".join(f"{leg.category}/{leg.stem} ({leg.outcome}: {leg.note})" for leg in differs)
         )
     else:
         facts.append(
@@ -1199,7 +1329,9 @@ def evaluate_offsite_store(
         )
 
     order = [token for token in OFFSITE_ROW_VERDICTS if token in set(tokens)]
-    severity = context.failure_severity if blocking else OFFSITE_COVERAGE_SEVERITY
+    if blocking:
+        levels.append(context.failure_severity)
+    severity = strictest_severity(tuple(levels))
     return GateVerdict(
         ok=False,
         detail=" ".join(order) + ": " + "; ".join(facts) + OFFSITE_ROW_BOUNDARY,
