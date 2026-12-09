@@ -226,7 +226,13 @@ PACKAGE_FILES: Final[dict[Path, set[str]]] = {
         "run_catalog.py",
         "warnings.py",
     },
-    STRATEGY_PACKAGE: {"__init__.py", "contract.py"},
+    #: `params.py` заведён срезом `R1` задачи `T-402` (`ADR-087`) и держит закрытый реестр
+    #: параметров `§5.2`, разбор конфигурации с отказом на неизвестное имя и отпечаток версии
+    #: `params`, а также файловый носитель этой версии. У него нет словаря правил входа `§5.2`
+    #: (это `T-405` и новая версия схемы), таблиц `strategy_instances`/`strategy_events` (слоты
+    #: Alembic `0009`/`0010` забронированы `ADR-051`), контуров `sandbox`/`paper`/`production`
+    #: и жизненного цикла экземпляра с отказом `409` на правку в `running`.
+    STRATEGY_PACKAGE: {"__init__.py", "contract.py", "params.py"},
 }
 
 #: Исходники, которым правила модели запрещены вовсе: движок, слово фаз, метрики, оптимизатор,
@@ -237,7 +243,11 @@ PACKAGE_FILES: Final[dict[Path, set[str]]] = {
 #: (`ADR-062` п. 6). `run_catalog.py` входит: он переносит значения модели исполнения как набор
 #: полей, а не как правила, — второй копии таблицы `§11.2` в носителе нет (`ADR-080` п. 5).
 #: `datasets.py` входит: он измеряет поданный ряд и переносит его отпечаток, правил модели
-#: исполнения у него нет (`ADR-086` п. 6).
+#: исполнения у него нет (`ADR-086` п. 6). `params.py` входит: он разбирает значения `§5.2` и
+#: проверяет их по границам той же строки ТЗ, а правил модели не называет; тариф, доля объёма
+#: бара и проскальзывание в закрытом реестре параметров отсутствуют физически: реестр сверяется с
+#: абзацем параметров `§5.2` в обе стороны (`ADR-087` п. 3), и потому `params.py` в `MODEL_RULE_FREE_SOURCES` **не**
+#: входит: ему законно называть числа `§5.2` (`Decimal("0.5")` — объявленное значение ТЗ).
 RULE_FREE_SOURCES: Final[tuple[Path, ...]] = (
     BACKTEST_PACKAGE / "datasets.py",
     BACKTEST_PACKAGE / "engine.py",
@@ -248,6 +258,7 @@ RULE_FREE_SOURCES: Final[tuple[Path, ...]] = (
     BACKTEST_PACKAGE / "warnings.py",
     STRATEGY_PACKAGE / "__init__.py",
     STRATEGY_PACKAGE / "contract.py",
+    STRATEGY_PACKAGE / "params.py",
 )
 
 #: Исходники, где написаний и чисел таблицы «Модель исполнения» не должно быть ни в каком виде:
@@ -321,6 +332,13 @@ DATASET_CARRIER_SOURCE: Final = BACKTEST_PACKAGE / "datasets.py"
 #: Оба носителя имеют право на `hashlib`, `json` и `pathlib`; перечень закрыт, и новый файл с
 #: поблажкой обязан быть назван здесь же.
 CARRIER_SOURCES: Final[tuple[Path, ...]] = (CARRIER_SOURCE, DATASET_CARRIER_SOURCE)
+#: Файловый носитель версии `params` срез `R1` задачи `T-402` заводит в **другом** пакете
+#: (`ADR-087`). Прежняя закрытая пара `CARRIER_SOURCES` при этом не расширяется: поблажка
+#: читается по пакетам, и проба обязана назвать оба перечня — молча «забыть» новый файл так же
+#: опасно, как и молча завести четвёртый носитель в `backtest`.
+STRATEGY_CARRIER_SOURCE: Final[Path] = STRATEGY_PACKAGE / "params.py"
+STRATEGY_CARRIER_SOURCES: Final[tuple[Path, ...]] = (STRATEGY_CARRIER_SOURCE,)
+ALL_CARRIER_SOURCES: Final[tuple[Path, ...]] = CARRIER_SOURCES + STRATEGY_CARRIER_SOURCES
 CARRIER_ONLY_ROOTS: Final[frozenset[str]] = frozenset({"hashlib", "json", "pathlib"})
 ALLOWED_PROJECT_ROOTS: Final[dict[Path, frozenset[str]]] = {
     BACKTEST_PACKAGE: frozenset(
@@ -537,6 +555,58 @@ PACKAGE_CONSTANTS: Final[frozenset[str]] = frozenset(
         "MANIFEST_COMPLETENESS_KEYS",
         "MANIFEST_TOTALS_KEYS",
         "MIN_UNIFORM_GRID_ROWS",
+        # --- имена `strategy_engine/params.py` (`T-402` `R1`, `ADR-087`). Реестр параметров
+        # читается из строки `§5.2` в обе стороны, поэтому его границы — написания ТЗ, а не выбор
+        # автора: `TIMEFRAME_SCOPE_*` и `RISK_PCT_*` сверяются с текстом `TZ`, окна индикаторов —
+        # с `packages.indicators.WINDOW_PARAMS` (`ADR-056` п. 4), а значений модели исполнения
+        # среди этих имён нет ни в каком виде.
+        "BAR_COUNT_MIN",
+        "CANONICAL_FORBIDDEN_MARKS",
+        "CANONICAL_FORM",
+        "CLOSED_CANDLE_ONLY",
+        "CONFIG_FILE_PREFIX",
+        "CONFIG_FILE_SUFFIX",
+        "CONFIG_IDENTITY_KEYS",
+        "CONFIG_KEYS",
+        "CONFIG_PARAMS_KEYS",
+        "CONFIG_PART_SUFFIX",
+        "CONFIG_SCHEMA",
+        "DECLARED_ENTRY_KEYS",
+        "EXECUTION_TIMEFRAME_PARAM",
+        "FORBIDDEN_UID_MARKS",
+        "INDICATOR_PARAM_NAMES",
+        "MACD_ORDER_BASIS",
+        "MACD_PART_NAMES",
+        "MAX_OPEN_POSITIONS_DECLARED",
+        "MULTIPLIER_MIN",
+        "PARAMS_SCHEMA",
+        "PARAM_KINDS",
+        "PARAM_KIND_BARS",
+        "PARAM_KIND_BAR_SET",
+        "PARAM_KIND_COUNT",
+        "PARAM_KIND_DOMAIN",
+        "PARAM_KIND_FLAG",
+        "PARAM_KIND_MULTIPLIER",
+        "PARAM_KIND_PERCENT",
+        "PARAM_KIND_TIMEFRAME",
+        "PARAM_SPECS",
+        "PERCENT_MIN_EXCLUSIVE",
+        "RISK_PCT_CEILING",
+        "RISK_PCT_DECLARED",
+        "SIGNAL_TIMEFRAME_PARAM",
+        "STOP_EXECUTION_MODES",
+        "STRATEGY_KINDS",
+        "STRATEGY_MODES",
+        "STRATEGY_UID_ALPHABET",
+        "STRATEGY_UID_EDGE_ALPHABET",
+        "STRATEGY_UID_MAX_CHARS",
+        "STRATEGY_UID_MIN_CHARS",
+        "TIMEFRAME_TOKEN_MAX_CHARS",
+        "TIMEFRAME_TOKEN_MIN_CHARS",
+        "TIMEFRAME_TZ_NAMES",
+        "TZ_DECLARED_PARAMS",
+        "UNSUPPORTED_KINDS",
+        "VALUE_KINDS",
     }
 )
 
@@ -803,6 +873,16 @@ SLICE_TEST_FILES: Final[tuple[Path, ...]] = (
     ROOT / "tests" / "unit" / "test_backtest_dataset_manifest.py",
 )
 ROWS_SUPPORT: Final = ROOT / "tests" / "unit" / "backtest_rows.py"
+
+#: Проверки конфигурации стратегии (`T-402` `R1`, `ADR-087`): другой ряд проверок — они не читают
+#: ряд свечей, поэтому общий носитель рядов (`ROWS_SUPPORT`) от них не требуется и в общий список
+#: `SLICE_TEST_FILES` они не вписаны: та проба требует от каждого своего файла импортировать
+#: `tests.unit.backtest_rows`, и конфигурация под это требование не подпадает. Закрытость их
+#: носителя и отсутствие подавлений держит `tests/contract/test_strategy_params_contract.py`.
+STRATEGY_CHECK_FILES: Final = (
+    ROOT / "tests" / "unit" / "test_strategy_params.py",
+    ROOT / "tests" / "contract" / "test_strategy_params_contract.py",
+)
 
 
 # --- разбор текста ТЗ ---------------------------------------------------------------------
@@ -1174,7 +1254,7 @@ def test_импорты_пакетов_замкнуты_стандартной_�
     offenders: list[str] = []
     for package, allowed_project in ALLOWED_PROJECT_ROOTS.items():
         for path in package_files(package):
-            extra = CARRIER_ONLY_ROOTS if path in CARRIER_SOURCES else frozenset()
+            extra = CARRIER_ONLY_ROOTS if path in ALL_CARRIER_SOURCES else frozenset()
             for name in imported_names(path):
                 root = name.split(".")[0]
                 if root in ALLOWED_IMPORT_ROOTS or root in extra:
@@ -1201,8 +1281,15 @@ def test_файловой_половиной_пакета_остаются_дв�
     (`ADR-080`). Срез `R1` задачи `T-501` завёл второй носитель — манифест датасета (`ADR-086`),
     поэтому проба переименована и ведёт счёт по закрытой паре `CARRIER_SOURCES`; требование не
     ослаблено: список закрыт, а новый файл с поблажкой обязан появиться в нём же, где и пара.
+
+    Срез `R1` задачи `T-402` добавил **третий** файл с поблажкой — в другом пакете: это
+    `params.py` (`ADR-087`). Проба ведёт счёт по `ALL_CARRIER_SOURCES`, то есть по обоим
+    перечням; четвёртого файла с `hashlib`/`json`/`pathlib` в срезе по-прежнему нет, и у
+    носителя параметров те же три корня без расширения (`re`, `os`, `tempfile` ему не
+    потребовались: грамматика имени строится методами строки, а атомарная публикация —
+    `Path.replace`).
     """
-    for carrier in CARRIER_SOURCES:
+    for carrier in ALL_CARRIER_SOURCES:
         assert (
             carrier.exists()
         ), f"носитель {carrier.name} пропал из пакета, а контракт о нём говорит"
@@ -1217,9 +1304,13 @@ def test_файловой_половиной_пакета_остаются_дв�
         assert (
             checks in SLICE_TEST_FILES
         ), f"проверки {checks.name} выпали из ряда проверок среза и общего носителя рядов"
+    for checks in STRATEGY_CHECK_FILES:
+        assert (
+            checks.exists()
+        ), f"проверки конфигурации носителя `{checks.name}` пропали, а контракт о носителе говорит"
     offenders: list[str] = []
     for path in slice_sources():
-        if path in CARRIER_SOURCES:
+        if path in ALL_CARRIER_SOURCES:
             continue
         offenders.extend(
             f"{path.relative_to(ROOT)}: {name}"

@@ -1,15 +1,26 @@
-"""`strategy-engine` (`CAPABILITY_MAP` №13) — пока только типизированный контракт стратегии.
+"""`strategy-engine` (`CAPABILITY_MAP` №13): контракт стратегии и конфигурация её параметров.
 
-Срез `T-502` `R1` (событийный движок бэктеста, `ADR-057`) завёл от этого модуля ровно
-**половину `REQ-arch-03`**: вход и выход, через которые стратегия общается с миром, — чтобы у бэктеста и боя был
-один код стратегии (`TZ` §11.2 п. 3: «движок предоставляет тот же `StrategyContext`»).
+Два среза завели от этого модуля по половине модуля №13:
+
+- срез `T-502` `R1` (событийный движок бэктеста, `ADR-057`) — **половину `REQ-arch-03`**: вход и
+  выход, через которые стратегия общается с миром (`contract.py`), чтобы у бэктеста и боя был один
+  код стратегии (`TZ` §11.2 п. 3: «движок предоставляет тот же `StrategyContext`»);
+- срез `T-402` `R1` (`ADR-087`) — **носитель `params`** (`params.py`): закрытый реестр параметров и
+  окон `§5.2`, разбор и проверка (`REQ-strategy-engine-03`: неизвестный параметр — ошибка создания,
+  а не «игнорируем»), отпечаток версии `params_hash` (`REQ-strategy-engine-01`,
+  `R29 PARAMS_HASH_MISMATCH`) и файловый носитель этой версии. Именно этого носителя не хватало
+  индикаторному слою: `ADR-056` п. 4 запретил значения по умолчанию, сказав, что «окна берутся из
+  конфигурации стратегии, а носитель `params` появляется с `T-402`».
 
 Остальное от модуля №13 не заведено и не изображается сделанным: жизненный цикл экземпляра,
-контуры `sandbox`/`paper`/`production`, реестр стратегий (plugin registry), схема
-событий стратегии,
-загрузка состояния и носитель `params` — это задача `T-402` (её приёмка — `REQ-strategy-engine-01…03`,
-`REQ-arch-05…07`, `AC-arch-07`), а отношения схемы требуют ревизии Alembic, слоты которой
-забронированы (`ADR-051`: голова `0008`, `0009`/`0010` не занимать).
+контуры `sandbox`/`paper`/`production`, реестр экземпляров и плагинов (`REQ-strategy-engine-02`,
+`REQ-arch-05…07`, `AC-arch-07`), таблица событий стратегии, загрузка состояния,
+перевод в `paused` при правке параметров и отказ `409` на правку в `running`
+(`REQ-strategy-engine-01`, `AC-strategy-engine-01`) — это следующая половина `T-402`, а отношения
+схемы требуют ревизии Alembic, слоты которой забронированы (`ADR-051`: голова `0008`, `0009`/`0010`
+не занимать). Словаря правил входа `§5.2` («логическая комбинация условий») в схеме v1 нет: его
+заводит `strategy-ta` (`T-405`), и приход правил — новая версия схемы, а не тихое расширение
+перечня.
 """
 
 from packages.strategy_engine.contract import (
@@ -39,31 +50,99 @@ from packages.strategy_engine.contract import (
     require_price,
     require_text,
 )
+from packages.strategy_engine.params import (
+    CONFIG_KEYS,
+    CONFIG_PARAMS_KEYS,
+    CONFIG_SCHEMA,
+    INDICATOR_PARAM_NAMES,
+    MACD_PART_NAMES,
+    PARAM_SPECS,
+    PARAMS_SCHEMA,
+    RISK_PCT_CEILING,
+    RISK_PCT_DECLARED,
+    STOP_EXECUTION_MODES,
+    STRATEGY_KINDS,
+    STRATEGY_MODES,
+    TIMEFRAME_TZ_NAMES,
+    TZ_DECLARED_PARAMS,
+    ParamSpec,
+    StrategyConfig,
+    StrategyParams,
+    StrategyParamsDocumentError,
+    StrategyParamsError,
+    StrategyParamsSetupError,
+    canonical_params,
+    catalog_configs,
+    catalog_stats,
+    config_path,
+    config_text,
+    config_versions,
+    params_hash,
+    parse_config_text,
+    parse_params,
+    read_config,
+    require_params_hash,
+    require_strategy_uid,
+    write_config,
+)
 
 __all__ = [
+    "CONFIG_KEYS",
+    "CONFIG_PARAMS_KEYS",
+    "CONFIG_SCHEMA",
     "ENGINE_ASSIGNED_INTENT_FIELDS",
+    "INDICATOR_PARAM_NAMES",
+    "MACD_PART_NAMES",
     "ORDER_TYPES",
+    "PARAMS_SCHEMA",
+    "PARAM_SPECS",
     "PRICE_TYPES",
+    "RISK_PCT_CEILING",
+    "RISK_PCT_DECLARED",
     "SIDES",
+    "STOP_EXECUTION_MODES",
     "STRATEGY_INPUT_KINDS",
+    "STRATEGY_KINDS",
+    "STRATEGY_MODES",
     "STRATEGY_OUTPUT_KINDS",
+    "TIMEFRAME_TZ_NAMES",
     "TIME_IN_FORCE_VALUES",
+    "TZ_DECLARED_PARAMS",
     "CancelRequest",
     "CurrentBarFacts",
     "Explanation",
     "Intent",
     "MarketSnapshot",
     "Nothing",
+    "ParamSpec",
     "PendingOrder",
     "PortfolioSnapshot",
+    "StrategyConfig",
     "StrategyContext",
     "StrategyContractError",
     "StrategyDecision",
     "StrategyOutput",
+    "StrategyParams",
+    "StrategyParamsDocumentError",
+    "StrategyParamsError",
+    "StrategyParamsSetupError",
+    "canonical_params",
+    "catalog_configs",
+    "catalog_stats",
+    "config_path",
+    "config_text",
+    "config_versions",
     "decision_kind",
+    "params_hash",
+    "parse_config_text",
+    "parse_params",
+    "read_config",
     "require_aware_moment",
     "require_known_value",
     "require_lots",
+    "require_params_hash",
     "require_price",
+    "require_strategy_uid",
     "require_text",
+    "write_config",
 ]
