@@ -24,8 +24,11 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import io
 import os
 import re
+import subprocess
+import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -39,6 +42,7 @@ MODULE_PATH: Final = ROOT / "scripts" / "offsite_carrier.py"
 POLICY_PATH: Final = ROOT / "scripts" / "deploy_policy.py"
 HOST_PATH: Final = ROOT / "scripts" / "deploy_check_host.py"
 RUNBOOK_PATH: Final = ROOT / "docs" / "runbook" / "offsite-store.md"
+ADR_PATH: Final = ROOT / "docs" / "adr" / "ADR-085-offsite-copy-carrier-and-host-gate-row.md"
 
 #: Грамматика слова строки `offsite_store` в тексте ранбука: обратные кавычки и префикс
 #: `OFFSITE_ROW_` (`ADR-085` поправка 1).
@@ -1600,3 +1604,579 @@ def test_текст_хозяйского_входа_называет_основ�
 
     missing = [claim for claim in HOST_DOCSTRING_CLAIMS if claim not in docstring]
     assert not missing, f"текст хозяйского входа перестал называть: {missing}"
+
+
+# ─── 14. ряды матрицы подмен, которые остались зелёными без починки ─────────────────────────────
+
+
+def _symlink_or_skip(link: Path, target: Path) -> None:
+    """Создать симлинк или снять проверку: на Windows право на симлинк выдаётся не всякой файловой
+    системой, и проверка, построенная на нём, обязана честно объявлять неохваченную половину
+    (`ADR-085` п. 12, тот же приём, что у POSIX-скипов про снятие монтирования)."""
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        pytest.skip("файловая система не даёт создать симлинк каталога")
+
+
+def test_локальный_носитель_обязан_существовать_и_не_быть_симлинком(fix: Fixture) -> None:
+    """Корень носителя — предпосылка прогона: её отсутствие и есть код `2`, а не вердикт.
+
+    Матрица подмен показала зелёными две ветви: снятый отказ «носителя нет» и снятая ветвь
+    «корень — симлинк» (и снятая же проверка `carrier.is_symlink()`): прогон молча уходил в
+    разбор пустого дерева и докладывал `OFFSITE_MISSING` там, где спрашивать было не о чём.
+    Симлинк-корень опаснее: он переводит переносчик на чужой каталог, а `ADR-005` требует,
+    чтобы носитель копий наружу не вёл.
+    """
+    absent = fix.root / "носителя-здесь-нет"
+    with pytest.raises(oc.CatalogError) as got:
+        oc.offsite_census(absent, fix.store, now=NOW, mounted=MOUNTED)
+    assert got.value.code == oc.EXIT_USAGE, got.value.code
+    assert "не существует" in got.value.detail, got.value.detail
+
+    real = fix.root / "настоящий-носитель"
+    standard_carrier(real)
+    link = fix.root / "носитель-через-симлинк"
+    _symlink_or_skip(link, real)
+    with pytest.raises(oc.CatalogError) as raised:
+        oc.offsite_census(link, fix.store, now=NOW, mounted=MOUNTED)
+    assert raised.value.code == oc.EXIT_USAGE, raised.value.detail
+    assert "симлинк" in raised.value.detail, raised.value.detail
+
+    fix.store.mkdir(parents=True, exist_ok=True)
+    (fix.store / backup_catalog.CARRIER_WAL).symlink_to(fix.root, target_is_directory=True)
+    scan = oc.scan_category(backup_catalog.CARRIER_WAL, fix.store)
+    assert not scan.present, "категория через симлинк считается доступной"
+    assert "симлинк" in scan.reason, scan.reason
+
+
+def test_копия_без_meta_файла_не_полна_и_не_уезжает_на_хранилище(fix: Fixture) -> None:
+    """Тройка копии — это три файла: сиротой считается и копия без `.meta`.
+
+    Прежняя проба брала копию без обоих боковых файлов, и подмена `and` → `or` в правиле
+    полноты оставалась зелёной: копия с `.sha256`, но без `.meta` объявлялась полной,
+    переносилась на хранилище и сверялась — а `.meta` это носитель класса копии
+    (`ADR-029` п. 4), без него хранилище теряет то, что делает копию еженедельной или
+    pre-deploy.
+    """
+    standard_carrier(fix.carrier)
+    name = "tbot-20261204T070000Z-daily"
+    add_dump(fix.carrier, name, b"ciph-bez-meta" * 25)
+    (fix.carrier / backup_catalog.CARRIER_DUMPS / f"{name}.dump.meta").unlink()
+
+    census = oc.offsite_census(fix.carrier, fix.store, now=NOW, mounted=MOUNTED)
+    row = next((item for item in census.pairings if item.stem == name), None)
+    assert row is not None, census.pairings
+    assert row.outcome == oc.ROW_REFUSED, census.pairings
+
+    transfer_run(fix)
+    store_dumps = fix.store_category(backup_catalog.CARRIER_DUMPS)
+    for suffix in (".dump.gpg", ".dump.sha256", ".dump.meta"):
+        assert not (store_dumps / f"{name}{suffix}").exists(), f"{suffix} уехал на хранилище"
+
+
+def test_перенос_снимает_монтаж_без_флага_а_verify_называет_отказ_ноги(fix: Fixture) -> None:
+    """Перемонтаж у `transfer` обязателен и не выключается ничем; у `verify` он запрашивается.
+
+     Матрица оставила зелёными три ряды в одной строке `need_remount = tool in
+     REMOUNT_FORCED_TOOLS or ask_remount` (подмена `in` → `not in`, `or` → `and`) и снятие
+     единственного элемента `REMOUNT_FORCED_TOOLS`: перенос переставал снимать монтаж и
+     доказывать, что копия ушла за пределы кэша `davfs2`, а доклад всё равно выглядел бы
+    зелёным, потому что ни одна проба не требовала самого факта перемонтажа при
+     `--tool transfer` без `--remount`. Отдельно держатся две границы режима `verify`:
+     неудачный перемонтаж называется заметкой (вердикт `OFFSITE_UNMEASURED` — цена
+     обязательной сверки переноса), а не заданная нога — словом «не измерялась».
+    """
+    standard_carrier(fix.carrier)
+    calls: list[str] = []
+
+    def ok_remount(target: Path) -> tuple[bool, str]:
+        calls.append(str(target))
+        return True, "тест: перемонтировано"
+
+    report = oc.execute(
+        fix.carrier,
+        fix.store,
+        oc.TOOL_TRANSFER,
+        now=NOW,
+        mounted=MOUNTED,
+        ask_remount=False,
+        remount=ok_remount,
+    )
+    assert calls == [str(fix.store)], "перенос обязан снимать монтаж сам, без всякого флага"
+    assert report.remounted is True, report.remount_note
+    assert report.exit_code == oc.EXIT_OK, report.verdict_line
+    assert report.legs, "после переноса ноги сверки обязаны существовать"
+    for leg in report.legs:
+        assert leg.remounted not in (oc.LEG_NOT_MEASURED, oc.LEG_UNREADABLE), leg
+        assert leg.remounted == _sha(fix.store / leg.category / leg.cipher), leg
+
+    unmounted = oc.execute(
+        fix.carrier,
+        fix.store,
+        oc.TOOL_TRANSFER,
+        now=NOW,
+        mounted=(False, "тест: точка поднята, но davfs2 не отвечает"),
+        ask_remount=False,
+        remount=ok_remount,
+    )
+    assert unmounted.written_bytes == 0, unmounted.written_bytes
+    assert oc.OFFSITE_UNMEASURED in unmounted.verdicts, unmounted.verdicts
+    assert any(
+        "перенос не исполнялся" in finding for finding in unmounted.findings
+    ), unmounted.findings
+
+    failed = oc.execute(
+        fix.carrier,
+        fix.store,
+        oc.TOOL_VERIFY,
+        now=NOW,
+        mounted=MOUNTED,
+        ask_remount=True,
+        remount=_no_remount,
+    )
+    assert oc.OFFSITE_UNMEASURED not in failed.verdicts, failed.verdicts
+    assert any("перемонтаж" in note for note in failed.notes), failed.notes
+
+    quiet = oc.execute(
+        fix.carrier, fix.store, oc.TOOL_VERIFY, now=NOW, mounted=MOUNTED, remount=_no_remount
+    )
+    assert all(leg.remounted == oc.LEG_NOT_MEASURED for leg in quiet.legs), quiet.legs
+    assert any("не измерялась" in note for note in quiet.notes), quiet.notes
+
+
+def test_сверка_после_перемонтажа_перечитывает_шифртексты_хранилища() -> None:
+    """Четвёртая нога меряется, а не подставляется: её снимает та же `digest_of`.
+
+    Снятый вызов `digest_of()` в `remounted_digests` оставлял CI зелёным: словарь оставался
+    пустым, каждая нога становилась `не_читается`, и расхождение пряталось за вердиктом,
+    который вызывается и по другой причине. Проба обязана видеть именно совпавшие
+    перечитанные значения.
+    """
+    tree = _tree()
+    body = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "remounted_digests"
+    ]
+    assert body, "у переносчика пропала функция перечитывания хэшей"
+    called = {ast.unparse(node.func) for node in ast.walk(body[0]) if isinstance(node, ast.Call)}
+    assert "digest_of" in called, sorted(called)
+
+
+def test_снятие_монтажа_сбрасывает_буферы_а_ожидание_делает_паузу() -> None:
+    """Порядок снятия монтажа и темп ожидания возвращения — часть правила, а не деталь.
+
+    Два зелёных ряда матрицы (`sync()` и `time.sleep()` в `remount_store`) и один в
+    `await_automount` означали бы: буферы не сброшены перед снятием (нога «после перемонтажа»
+    ловит кэш, а не сервер) и опрос перечня в тесном цикле. Второй дефект уже был живым
+    инцидентом площадки 2026-12-08: черёда обращений к точке рождала череду запросов
+    монтирования, `systemd` обрывал юнит по потолку запусков, и хранилище оставалось
+    недоступным до ручного `mount`.
+    """
+    tree = _tree()
+    functions = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    remount = functions["remount_store"]
+    calls = [ast.unparse(node) for node in ast.walk(remount) if isinstance(node, ast.Call)]
+    assert any(call == "sync()" for call in calls), sorted(calls)
+    loops = [
+        node
+        for node in ast.walk(remount)
+        if isinstance(node, ast.For)
+        and any(
+            ast.unparse(c.func) == "time.sleep" for c in ast.walk(node) if isinstance(c, ast.Call)
+        )
+    ]
+    assert loops, "пауза обязана стоять внутри цикла попыток снятия, а не до и после него"
+
+    await_automount = functions["await_automount"]
+    waits = [
+        node
+        for node in ast.walk(await_automount)
+        if isinstance(node, ast.While)
+        and any(
+            ast.unparse(c.func) == "time.sleep" for c in ast.walk(node) if isinstance(c, ast.Call)
+        )
+    ]
+    assert (
+        waits
+    ), "перечень монтирования перечитывается с паузой: тесный цикл рождает запросы монтажа"
+
+
+def test_числа_пробы_и_ожидания_названы_оформлением_и_не_едут() -> None:
+    """Границы переносчика живут таблицей `ADR-085` п. 4: сдвиг числа требует правки оформления.
+
+    Девять рядов матрицы (сдвиг `PROBE_BYTES`, `REMOUNT_TRIES`, `REMOUNT_PAUSE_SECONDS`,
+    `AUTOMOUNT_WAIT_SECONDS`, `AUTOMOUNT_POLL_SECONDS`, `_EXTRA_NAMES_SHOWN` на единицу)
+    оставались зелёными: число свободно уезжало на единицу, оставаясь «в коридоре». Проверка
+    сверяет значение константы со значением из той же строки оформления, где оно названо, —
+    так правка числа без правки документа красит CI.
+    """
+    adr = ADR_PATH.read_text(encoding="utf-8")
+    numbers: tuple[tuple[str, Any, str], ...] = (
+        ("PROBE_BYTES", 4096, "4096"),
+        ("REMOUNT_TRIES", 10, "10"),
+        ("REMOUNT_PAUSE_SECONDS", 3.0, "3.0"),
+        ("AUTOMOUNT_WAIT_SECONDS", 90, "90"),
+        ("AUTOMOUNT_POLL_SECONDS", 2.0, "2.0"),
+        ("_EXTRA_NAMES_SHOWN", 8, "8"),
+    )
+    assert oc.PROBE_DIR == "probes", oc.PROBE_DIR
+    probe_row = next((line for line in adr.splitlines() if "`PROBE_DIR`" in line), "")
+    assert "`probes`" in probe_row, probe_row
+
+    for name, value, spelled in numbers:
+        assert getattr(oc, name) == value, f"{name} уехал: {getattr(oc, name)}"
+        row = next((line for line in adr.splitlines() if f"`{name}`" in line), "")
+        assert row, f"оформление не называет константу `{name}`"
+        assert spelled in row, f"оформление обязано назвать {name} = {spelled}: {row}"
+
+
+def test_запись_сбрасывает_буфер_и_вызывает_fsync_до_перемещения_имени() -> None:
+    """Атомарность записи держится порядком вызовов, а не ссылкой на неё в объяснении.
+
+    Матрица зелёными оставила снятие `writer.flush()`, снятие `os.fsync()` и снятие `unlink()`
+    в обоих обработчиках отказа. `ADR-085` п. 3 и `ADR-029` п. 15 требуют и сброса (у `davfs2`
+    локальный кэш: без сброса «лежит» означает «лежит в кэше»), и временного имени
+    (оборванный файл с итоговым именем следующая сверка приняла бы за копию), и снятия
+    временного файла при отказе (иначе хранилище зарастает мусором, который грамматика
+    носителя читает как незавершённую запись).
+    """
+    tree = _tree()
+    write_chunks = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "write_chunks"
+    )
+    calls = [ast.unparse(node) for node in ast.walk(write_chunks) if isinstance(node, ast.Call)]
+    assert "writer.flush()" in calls, sorted(calls)
+    assert any(call.startswith("os.fsync(") for call in calls), sorted(calls)
+    assert any(call.startswith("tmp.replace(") for call in calls), sorted(calls)
+
+    def first_line(spelling: str) -> int:
+        return min(
+            (
+                node.lineno
+                for node in ast.walk(write_chunks)
+                if isinstance(node, ast.Call) and ast.unparse(node).startswith(spelling)
+            ),
+            default=10**6,
+        )
+
+    assert first_line("writer.flush()") < first_line("os.fsync(") < first_line("tmp.replace("), (
+        first_line("writer.flush()"),
+        first_line("os.fsync("),
+        first_line("tmp.replace("),
+    )
+
+    unlinks = [
+        node
+        for node in ast.walk(write_chunks)
+        if isinstance(node, ast.Call) and ast.unparse(node.func).endswith(".unlink")
+    ]
+    assert len(unlinks) >= 2, (
+        "временное имя обязано сниматься и при отказе записи, и при отказе перемещения: "
+        f"найдено {len(unlinks)}"
+    )
+
+
+def test_слова_об_отсутствующей_ноге_об_источнике_и_вердикты_заперты_значениями() -> None:
+    """Слова колонок доклада — закрытые значения, а не тексты внутри ветвей.
+
+    Семь зелёных рядов матрицы (подмена `LEG_NO_SIDECAR`, `LEG_UNREADABLE`, `LEG_NOT_MEASURED`,
+    `SRC_SIDECAR`, `SRC_COMPUTED` и `OFFSITE_OK` чужим литералом) показывали дыру того же
+    рода, что уже закрыта для слов строки гейта: вердикт и колонки доклада обязаны читаться
+    константами, иначе правка слова делает машинный разбор прогона молчаливым, а ранбук
+    начинает называть состояние, которого программа не выдаёт.
+    """
+    words = {
+        "LEG_NO_SIDECAR": "нет_бокового_файла",
+        "LEG_UNREADABLE": "не_читается",
+        "LEG_NOT_MEASURED": "не_измеряется",
+        "SRC_SIDECAR": "боковой_файл",
+        "SRC_COMPUTED": "вычислено_локально",
+    }
+    for name, value in words.items():
+        assert getattr(oc, name) == value, f"{name} уехал: {getattr(oc, name)}"
+    assert len(set(words.values())) == len(words), "слова разных смыслов совпали"
+
+    verdict_words = {
+        oc.OFFSITE_OK,
+        oc.OFFSITE_MISSING,
+        oc.OFFSITE_THINNER,
+        oc.OFFSITE_UNVERIFIED,
+        oc.OFFSITE_WRITE_FAILED,
+        oc.OFFSITE_UNMEASURED,
+        oc.OFFSITE_PLAIN_WAL,
+    }
+    assert verdict_words == {
+        "OFFSITE_OK",
+        "OFFSITE_MISSING",
+        "OFFSITE_THINNER",
+        "OFFSITE_UNVERIFIED",
+        "OFFSITE_WRITE_FAILED",
+        "OFFSITE_UNMEASURED",
+        "OFFSITE_PLAIN_WAL",
+    }, sorted(verdict_words)
+
+    runbook = RUNBOOK_PATH.read_text(encoding="utf-8")
+    named = ("нет_бокового_файла", "не_читается", "не_измеряется")
+    absent = [word for word in named if f"`{word}`" not in runbook]
+    assert not absent, f"ранбук обязан называть слова колонок доклада: {absent}"
+
+
+def test_набор_инструментов_замкнут_а_перемонтаж_обязателен_у_transfer() -> None:
+    """Инструмента ровно три, и держат их значения, а не догадка о выборе.
+
+    Матрица зелёными оставила подмену значений `TOOL_REPORT`/`TOOL_VERIFY`/`TOOL_TRANSFER` и
+    удаление любого из трёх элементов `TOOLS`: у программы появляется четвертый режим или
+    пропадает нужный, а CLI принимает только то, что записано в `choices`. Пустой
+    `REMOUNT_FORCED_TOOLS` — это снятая обязательность перемонтажа у переноса (`ADR-085` п. 3).
+    """
+    assert (oc.TOOL_REPORT, oc.TOOL_VERIFY, oc.TOOL_TRANSFER) == ("report", "verify", "transfer")
+    assert oc.TOOLS == (oc.TOOL_REPORT, oc.TOOL_VERIFY, oc.TOOL_TRANSFER), oc.TOOLS
+    assert set(oc.REMOUNT_FORCED_TOOLS) == {oc.TOOL_TRANSFER}, oc.REMOUNT_FORCED_TOOLS
+
+    parser = oc.build_parser()
+    for tool in oc.TOOLS:
+        parsed = parser.parse_args(["--tool", tool, "--carrier-dir", "x", "--offsite-dir", "y"])
+        assert parsed.tool == tool
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--tool", "rehearse", "--carrier-dir", "x", "--offsite-dir", "y"])
+
+
+def _child_env() -> dict[str, str]:
+    """Среду потомка без хвостов покрытия: прогон отдельно запущенного процесса не должен
+    оставлять в рабочем дереве файлы `.coverage.<хост>.pid<pid>`."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("COVERAGE_")}
+    env["PYTHONUTF8"] = "1"
+    return env
+
+
+def test_программа_отвечает_кодом_и_последней_строкой_вердикта(fix: Fixture) -> None:
+    """Точки входа `run`/`main` исполняются как программа: офлайн их никто не звал.
+
+    Три зелёных ряда матрицы (`argv is None` в `run`, `raise SystemExit(main())`, поиск
+    каталога по `label != label` в `print_report`) относились к коду, который проверки не
+    вызывают вовсе: шага CI и живой прогон это не отменяет, но офлайн переносчик мог
+    перестать запускаться вообще, а CI остался бы зелёным. Проверка зовёт модуль так же, как
+    зовёт его шаг `deploy-check`: отдельным процессом штатного интерпретатора. Третья проба
+    держит честность самого CLI: на машине без перечня монтирования (`/proc/mounts` нет) он
+    обязан докладывать `OFFSITE_UNMEASURED`, а не код 0, даже когда перенос уже исполнен.
+    """
+    standard_carrier(fix.carrier)
+    fix.store.mkdir(parents=True, exist_ok=True)
+
+    def call(carrier: Path, store: Path, tool: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                str(MODULE_PATH),
+                "--tool",
+                tool,
+                "--carrier-dir",
+                str(carrier),
+                "--offsite-dir",
+                str(store),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=_child_env(),
+            cwd=str(fix.root),
+            check=False,
+        )
+
+    empty = call(fix.carrier, fix.store, oc.TOOL_REPORT)
+    assert empty.returncode == oc.EXIT_ALERT, (empty.returncode, empty.stdout, empty.stderr)
+    lines = [line for line in empty.stdout.splitlines() if line.strip()]
+    assert lines[0].startswith("хранилище\t"), lines[:3]
+    assert any(line.startswith("глубина\t") for line in lines), lines
+    assert any(line.startswith("пара\t") for line in lines), (
+        "копия без двойника обязана печататься строкой `пара`: иначе «нет двойника» "
+        "не отличить от «двойник есть» формой строки"
+    )
+    counts: dict[tuple[str, str], int] = {}
+    for line in lines:
+        if line.startswith("каталог\t"):
+            parts = line.split("\t")
+            counts[(parts[1], parts[2])] = int(parts[4])
+    for label, expected in {
+        scan.label: len(scan.units) for scan in oc.scan_side(fix.carrier)
+    }.items():
+        assert counts.get((label, "носитель")) == expected, (label, expected, counts)
+        assert counts.get((label, "хранилище")) == 0, (label, counts)
+    assert lines[-1].startswith("вердикт "), lines[-1]
+    assert oc.OFFSITE_MISSING in lines[-1], lines[-1]
+
+    broken = call(fix.root / "носителя-нет", fix.store, oc.TOOL_REPORT)
+    assert broken.returncode == oc.EXIT_USAGE, (broken.returncode, broken.stderr)
+    assert "отказ:" in broken.stderr, broken.stderr
+
+    transfer_run(fix)
+    covered = call(fix.carrier, fix.store, oc.TOOL_REPORT)
+    last = covered.stdout.splitlines()[-1]
+    assert covered.returncode == oc.EXIT_ALERT, last
+    assert oc.OFFSITE_UNMEASURED in last, last
+    assert oc.OFFSITE_MISSING not in last, last
+
+
+def test_доклад_печатает_ноги_а_числа_заметки_согласуются_с_исходами(fix: Fixture) -> None:
+    """Форма доклада — машинный разбор: `awk 'END {print}'` достаёт вердикт последней строкой.
+
+    Матрица зелёными оставила подмену поиска каталога по метке в `print_report` (разбор
+    напечатался бы отказом) и связку в условии печати строк `пара` (доклад начал бы печатать
+    совпавшие копии, и «нет двойника» перестал бы различаться формой строки). Проверка
+    печатает доклад целиком и сверяет числа заметки с исходами ног.
+    """
+    standard_carrier(fix.carrier)
+    transfer_run(fix)
+    victim = _store_dump_ciphers(fix)[0]
+    victim.write_bytes(victim.read_bytes() + b"tampered")
+
+    report = oc.execute(
+        fix.carrier, fix.store, oc.TOOL_VERIFY, now=NOW, mounted=MOUNTED, remount=_no_remount
+    )
+    buffer = io.StringIO()
+    oc.print_report(report, buffer)
+    lines = [line for line in buffer.getvalue().splitlines() if line.strip()]
+
+    assert lines[-1].startswith("вердикт "), lines[-1]
+    assert oc.OFFSITE_UNVERIFIED in lines[-1], lines[-1]
+    assert sum(1 for line in lines if line.startswith("сверка\t")) == len(report.legs), lines
+    assert not any(line.startswith("пара\t") for line in lines), (
+        "совпавшие копии печатаются строкой `пара`: отсутствие двойника перестаёт "
+        "отличаться формой строки"
+    )
+
+    store_counts = {scan.label: len(scan.units) for scan in oc.scan_side(fix.store)}
+    rows: dict[tuple[str, str], int] = {}
+    for line in lines:
+        if line.startswith("каталог\t"):
+            parts = line.split("\t")
+            rows[(parts[1], parts[2])] = int(parts[4])
+    for label, expected in store_counts.items():
+        assert rows.get((label, "хранилище")) == expected, (label, expected, rows)
+
+    matched = sum(1 for leg in report.legs if leg.outcome == oc.ROW_MATCHED)
+    differs = sum(1 for leg in report.legs if leg.outcome == oc.ROW_HASH_DIFFERS)
+    missing = sum(1 for leg in report.legs if leg.outcome == oc.ROW_ABSENT)
+    note = next((line for line in lines if "сверка хэшей:" in line), "")
+    assert f"подтверждено {matched}, разошлось {differs}, без двойника {missing}" in note, note
+
+
+def test_момент_доклада_подаётся_извне_и_не_подменяется_часами_процесса(fix: Fixture) -> None:
+    """`now` прогона — параметр: доклад обязан хранить поданное значение.
+
+    Подмена `now is not None` на `now is None` делала момент доклада «сейчас» процесса, и
+    офлайн это не красило ничего: два прогона одного состояния получали разные отметки, а
+    имя пробы и сверка по календарю копий (`ADR-029` п. 4) живут одной меткой UTC.
+    """
+    standard_carrier(fix.carrier)
+    census = oc.offsite_census(fix.carrier, fix.store, now=NOW, mounted=MOUNTED)
+    assert census.now == NOW, census.now
+
+    report = oc.execute(fix.carrier, fix.store, oc.TOOL_REPORT, now=NOW, mounted=MOUNTED)
+    assert report.census.now == NOW, report.census.now
+
+
+def test_проба_записи_не_попадает_в_перечни_копий_а_её_временное_имя_читается_грамматикой(
+    fix: Fixture,
+) -> None:
+    """Каталог проб, форма имени пробы и префикс временного файла заперты.
+
+    Матрица зелёными оставила подмену `PROBE_DIR`, `PROBE_NAME_FMT`, `PROBE_UTC_FMT` и
+    `TMP_PREFIX`: проба уезжала в `dumps` и попадала в перечень имён вне грамматики
+    (`ADR-029` п. 4), а временное имя переносчика переставало читаться грамматикой носителя
+    как незавершённая запись — и тогда остаток полускопированного файла выглядел бы мусором,
+    а не признаком оборванной записи.
+    """
+    assert oc.PROBE_DIR not in oc.STORE_DIRS, "каталог проб стал категорией копий"
+    assert oc.PROBE_NAME_FMT == "tbot-gate-probe-{utc}.bin", oc.PROBE_NAME_FMT
+    assert oc.PROBE_UTC_FMT == "%Y%m%dT%H%M%SZ", oc.PROBE_UTC_FMT
+    assert oc.TMP_PREFIX == ".tmp.", oc.TMP_PREFIX
+
+    standard_carrier(fix.carrier)
+    ok, detail = oc.write_probe(fix.store)
+    assert ok, detail
+    scans = _scans(fix.store)
+    for label in oc.STORE_DIRS:
+        assert scans[label].units == (), (label, scans[label].units)
+        assert scans[label].unknown == (), (label, scans[label].unknown)
+
+    wal_dir = fix.store / backup_catalog.CARRIER_WAL
+    wal_dir.mkdir(parents=True, exist_ok=True)
+    leftover = f"{oc.TMP_PREFIX}000000010000000000000004.AAAAAAAA"
+    (wal_dir / leftover).write_bytes(b"unfinished")
+    scan = oc.scan_category(backup_catalog.CARRIER_WAL, fix.store)
+    assert scan.tmp_wal == (leftover,), (scan.tmp_wal, scan.unknown)
+
+
+def test_короткая_форма_отпечатка_не_съедает_слова_об_отсутствующем_значении() -> None:
+    """Колонка хэша печатается короткой формой, но только для настоящего отпечатка.
+
+    Зелёный ряд матрицы (`len(value) == 64` → `!= 64`) означал, что короткая форма применяется к
+    словам «не_измеряется» и «нет_бокового_файла»: оператор читал бы в колонке обрезанное слово
+    вместо названного состояния, а сравнение полных значений при этом оставалось бы верным.
+    """
+    digest = "a" * 64
+    assert oc.short(digest) == digest[:12], oc.short(digest)
+    for word in (oc.LEG_NOT_MEASURED, oc.LEG_NO_SIDECAR, oc.LEG_UNREADABLE):
+        assert oc.short(word) == word, oc.short(word)
+
+
+def test_в_report_ног_нет_и_пустую_сводку_ног_не_печатается(fix: Fixture) -> None:
+    """Граница режима держится отсутствием ног, а не напечатанным нулём.
+
+    Зелёный ряд матрицы (`tool == TOOL_REPORT or not legs` → `and`) отличался только одним: при
+    `verify` по носителю, где все копии — сироты, доклад начинал печатать строку «сверка хэшей:
+    подтверждено 0, разошлось 0, без двойника 0». Ноль без проверки неотличим от проверки,
+    которая ничего не нашла, — тот же смысл, что у трёх разных слов об отсутствующем хэше.
+    """
+    orphan = "tbot-20261203T070000Z-daily"
+    add_dump(fix.carrier, orphan, b"ciph-sirota" * 20)
+    dumps = fix.carrier / backup_catalog.CARRIER_DUMPS
+    (dumps / f"{orphan}.dump.sha256").unlink()
+    (dumps / f"{orphan}.dump.meta").unlink()
+
+    report = oc.execute(fix.carrier, fix.store, oc.TOOL_REPORT, now=NOW, mounted=MOUNTED)
+    assert report.legs == (), report.legs
+    assert not any("сверка хэшей:" in note for note in report.notes), report.notes
+    assert any(orphan in note for note in report.notes), report.notes
+
+    verify = oc.execute(fix.carrier, fix.store, oc.TOOL_VERIFY, now=NOW, mounted=MOUNTED)
+    assert verify.legs == (), verify.legs
+    assert not any("сверка хэшей:" in note for note in verify.notes), verify.notes
+
+
+def test_заметки_о_чужих_именах_и_о_хвосте_перечня_печатаются_только_по_делу(fix: Fixture) -> None:
+    """Заметка про имена вне грамматики не печатается там, где таких имён нет.
+
+    Зелёный ряд матрицы (`scan.present and scan.unknown` → `or`) добавлял докладу строку «имён
+    вне грамматики 0 — переносчик их не трогает» к каждому чистому каталогу хранилища: пустое
+    замечание рядом с перечнем настоящих находок читается как находка. Второй ряд того же
+    участка (`len(extra) <= _EXTRA_NAMES_SHOWN` → `<`) резал перечень лишних копий на единицу
+    раньше: хвост «… ещё N» обязан появляться ровно тогда, когда что-то не напечатано.
+    """
+    standard_carrier(fix.carrier)
+    transfer_run(fix)
+    clean = oc.offsite_census(fix.carrier, fix.store, now=NOW, mounted=MOUNTED)
+    assert not any("вне грамматики" in note for note in clean.notes), clean.notes
+    assert not any("ещё " in note for note in clean.notes), clean.notes
+
+    store_dumps = fix.store_category(backup_catalog.CARRIER_DUMPS)
+    for index in range(8):
+        add_dump(fix.store, f"tbot-202612{10 + index:02d}T090000Z-daily", b"ciph-extra" * 10)
+    eight = oc.offsite_census(fix.carrier, fix.store, now=NOW, mounted=MOUNTED)
+    deep = [note for note in eight.notes if "глубже, чем на носителе" in note]
+    assert len(deep) == 1, eight.notes
+    assert "ещё" not in deep[0], deep[0]
+    assert deep[0].count("tbot-") == 8, deep[0]
+
+    add_dump(fix.store, "tbot-20261209T090000Z-daily", b"ciph-extra-ninth" * 10)
+    (store_dumps / "совершенно-чужое-имя.bin").write_bytes(b"junk")
+    ninth = oc.offsite_census(fix.carrier, fix.store, now=NOW, mounted=MOUNTED)
+    deep9 = [note for note in ninth.notes if "глубже, чем на носителе" in note]
+    assert len(deep9) == 1, ninth.notes
+    assert "ещё 1" in deep9[0], deep9[0]
+    assert any("имён вне грамматики 1" in note for note in ninth.notes), ninth.notes
