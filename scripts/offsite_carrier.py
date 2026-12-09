@@ -3,7 +3,9 @@
 `ADR-083`, `ADR-085`, хвост `T-702`).
 
 Модуль отвечает на один вопрос: **лежит ли на хранилище вне машины тот же шифртекст, что лежит на
-носителе площадки, и тот ли это шифртекст.** Всё остальное — снятие дампа, шифрование, уборку WAL,
+носителе площадки, и тот ли это шифртекст.** Вторая половина вопроса снята срезом 2026-12-10:
+**поднимается ли копия с хранилища обратно** (`ADR-085` раздел 14, ответ заказчика `check_on_host`)
+— её измеряет `--tool retrieve`, и отвечает за неё не отпечаток на сервере, а четыре счёта подъёма. Всё остальное — снятие дампа, шифрование, уборку WAL,
 восстановление — делают другие программы (`deploy/backup/backup.sh`,
 `deploy/postgres/wal-archive-command.sh`, `scripts/wal_catalog.py`,
 `deploy/backup/restore-verify.sh`), и имена файлов, грамматику имён и границы ретенции этот модуль
@@ -11,7 +13,7 @@
 же, что у `ADR-031`: правило, продублированное в двух местах, расходится при первой же правке, а
 расхождение здесь означает «перенесли не ту копию» или «назвали совпадением то, что разошлось».
 
-Три инструмента одного модуля:
+Четыре инструмента одного модуля:
 
 * `--tool report` — только перечни и размеры: есть ли у каждой локальной копии off-site двойник,
   хватает ли на хранилище копий каждого класса, сколько весят обе стороны. Содержимое не читается,
@@ -23,7 +25,20 @@
 * `--tool transfer` — переносит то, чего на хранилище нет или что на хранилище не целое, и после
   записи исполняет ту же сверку. Запись атомарная (`.tmp.…` → `os.replace`), объём записанного
   измеряется, а не берётся из `df`: у `davfs2` ёмкость изнутри выглядит как `16E` (число FUSE), и
-  доверять ей нельзя (`ADR-085` п. 5).
+  доверять ей нельзя (`ADR-085` п. 5);
+* `--tool retrieve` — **обратное направление**: поднимает свежайшую полную копию каждого класса
+  каждого каталога с хранилища в отдельный каталог (`--staging-dir`) и доказывает подъём **четырьмя**
+  счётами: что утверждает локальный носитель, что прочитано с хранилища до подъёма, что легло в
+  каталог поднятых копий и что лежит на сервере после снятия и повторного монтирования. Перемонтаж
+  здесь обязателен и не отключается флагом, как у переноса: без четвёртого счёта поднятый файл мог
+  быть прочитан из локального кэша `davfs2`, а не с сервера. Это оффлайн-половина проверки «копию с
+  хранилища можно поднять» (`ADR-085` раздел 14, ответ заказчика `check_on_host`); поднятая тройка
+  — вход для `deploy/backup/restore-verify.sh`, а расшифровку и подъём базы этот модуль не исполняет
+  и не изображает: ключи не читает (граница ниже).
+
+Поднятые копии **не стираются**: программа пишет в каталог, который назван аргументом, и ничего там
+не удаляет — каталог снимает оператор (`docs/runbook/offsite-store.md`), как и решение о стирании
+копии вне машины принадлежит только заказчику (`ADR-085` п. 2.3).
 
 Границы, которые этот модуль сознательно не переступает (все четыре держатся проверками
 `tests/contract/test_offsite_carrier_contract.py`, а не комментарием):
@@ -169,6 +184,32 @@ ROW_OUTCOMES: Final[tuple[str, ...]] = (
     ROW_WRITE_FAILED,
     ROW_HASH_DIFFERS,
     ROW_REFUSED,
+)
+
+#: Исход одного подъёма копии с хранилища (закрытый набор). Ноги подъёма — **другой домен**, чем
+#: ноги сверки: сверка отвечает на вопрос «тот же ли шифртекст лежит на сервере», подъём — на
+#: вопрос «тот же ли шифртекст оказался у нас в руках». Зелёный исход здесь собственный, и он не
+#: имеет права совпасть со словом `совпадает`: склеить два домена в один набор значит прочитать
+#: «сверено» как «поднято».
+PULL_MATCHED: Final = "поднято_совпало"
+#: На хранилище нет шифртекста или нет одного из боковых файлов тройки — поднимать нечего.
+PULL_ABSENT: Final = "не_поднимается"
+#: Поднятое не записалось в каталог поднятых копий: отказ записи или оборванный удалённый файл.
+#: Расхождение размера с тем, что утверждает носитель, — не здесь, а у расхождения отпечатков:
+#: род «запись не состоялась» и род «копия расходится» отвечают за разные решения человека.
+PULL_WRITE_FAILED: Final = "не_записывается"
+#: Четыре счёта подъёма не сошлись, либо один из них не является отпечатком (`не_читается`).
+PULL_DIFFERS: Final = "поднятое_разошлось"
+#: Копия поднята, но счёт «после перемонтажа» не измерен: доказано лишь то, что мог дать локальный
+#: кэш `davfs2`. Для подъёма это не зелёный исход: четвёртый счёт здесь обязателен (`ADR-085` п. 3).
+PULL_STALE: Final = "поднято_без_сверки_после_перемонтажа"
+
+PULL_OUTCOMES: Final[tuple[str, ...]] = (
+    PULL_MATCHED,
+    PULL_ABSENT,
+    PULL_WRITE_FAILED,
+    PULL_DIFFERS,
+    PULL_STALE,
 )
 
 #: Что печатается в колонке хэша, когда хэша нет или он не измерялся. Три разных «нет» держатся
@@ -1380,18 +1421,345 @@ def remounted_digests(store: Sequence[CatScan]) -> dict[str, str]:
     return digests
 
 
+# ─── подъём копии с хранилища (обратное направление, `ADR-085` раздел 14) ──────────────────────
+
+
+@dataclass(frozen=True)
+class PullLeg:
+    """Один подъём копии: четыре счёта и два размера.
+
+    Счёты названы разными полями, потому что отвечают на разные вопросы: `source` — что утверждает
+    локальный носитель (значение из `.sha256` носителя или хэш, вычисленный по локальному
+    шифртексту), `store` — что прочитано с хранилища **до** подъёма, `staged` — что легло в каталог
+    поднятых копий, `after_remount` — что лежит на сервере **после** снятия и поднятия монтажа.
+    Последний счёт — единственный, который отличает «прочитали из кэша `davfs2`» от «прочитали с
+    сервера» (`ADR-085` п. 3); у подъёма он обязателен, как у переноса.
+
+    Пара размеров держится числами, а не словом: расхождение объёма при совпадении отпечатка
+    физически невозможно, поэтому отдельного слова о размере нет — есть неравенство двух чисел,
+    которое обязан показать разбор: `size_expected` — размер шифртекста, который утверждает
+    локальный носитель, `size_staged` — размер поднятого шифртекста.
+    """
+
+    category: str
+    stem: str
+    cipher: str
+    kind: str
+    source: str
+    source_how: str
+    store: str
+    staged: str
+    after_remount: str
+    size_expected: int
+    size_staged: int
+    outcome: str
+    note: str
+
+
+def _inside(inner: Path, outer: Path) -> bool:
+    """Лежит ли путь внутри другого пути (или совпадает с ним).
+
+    Сверка по `resolve()`, а не по строке: `../` и повторные разделители делают строковое сравнение
+    бесполезным, а здесь на кону вопрос, не пишет ли подъём в перечень копий носителя.
+    """
+    return inner == outer or inner.is_relative_to(outer)
+
+
+def check_staging(carrier: Path, store: Path, staging: Path | None) -> Path:
+    """Проверить каталог, куда поднимают копию, и вернуть его разрешение.
+
+    Каталог обязан назвать человек: ровно так же переносчик не подставляет путей носителя и
+    хранилища (`ADR-085` п. 2). Два запрета держатся словами:
+
+    * поднятая копия не должна попасть в перечень копий локального носителя: `backup_catalog` и
+      строка `backup_copies` (`ADR-035`) считают копии в `dumps`/`bases`/`wal`, и второй экземпляр
+      той же копии начал бы выглядеть как «глубина больше плана», а при давлении потолка ретенция
+      сняла бы не тот файл;
+    * подъём не должен писать на само хранилище: «подняли» и «лежит там же» значат разные вещи, а
+      второй экземпляр на чужом носителе переносчик сам доложил бы как лишнюю копию.
+
+    Симлинк отказывает отдельно (`ADR-005`): поднятая копия не обязана читаться из чужого места.
+    Несуществующий каталог создаётся: оператор обязан назвать пустое место, а не заранее
+    подготовленное.
+    """
+    if staging is None:
+        raise CatalogError(
+            EXIT_USAGE,
+            "для --tool retrieve обязателен --staging-dir: поднимать копию некуда, а путь «по "
+            "умолчанию» — это способ положить шифртекст не туда",
+        )
+    if not STORE_DIRS:
+        raise CatalogError(EXIT_UNEXPECTED, "нет ни одного каталога носителя: поднимать нечего")
+    if staging.is_symlink():
+        raise CatalogError(
+            EXIT_USAGE,
+            f"{staging} — симлинк: поднятая копия не должна читаться из чужого места (ADR-005)",
+        )
+    carrier_resolved = carrier.resolve()
+    store_resolved = store.resolve()
+    resolved = staging.resolve()
+    if _inside(resolved, carrier_resolved):
+        raise CatalogError(
+            EXIT_USAGE,
+            f"каталог поднятых копий {staging} лежит внутри локального носителя {carrier}: "
+            "поднятая копия попала бы в перечень копий носителя и под уборку ретенции (ADR-035)",
+        )
+    if _inside(resolved, store_resolved):
+        raise CatalogError(
+            EXIT_USAGE,
+            f"каталог поднятых копий {staging} лежит внутри хранилища {store}: поднимать копию "
+            "на то же хранилище нельзя — «подняли» и «лежит там же» значат разные вещи",
+        )
+    if _inside(carrier_resolved, resolved):
+        raise CatalogError(
+            EXIT_USAGE,
+            f"каталог поднятых копий {staging} накрывает локальный носитель {carrier}: подъём "
+            "писал бы поверх перечня копий носителя",
+        )
+    if _inside(store_resolved, resolved):
+        raise CatalogError(
+            EXIT_USAGE,
+            f"каталог поднятых копий {staging} накрывает точку монтирования хранилища {store}",
+        )
+    if staging.exists() and not staging.is_dir():
+        raise CatalogError(EXIT_USAGE, f"{staging} — не каталог: поднятые копии пишутся файлами")
+    if not staging.exists():
+        try:
+            staging.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise CatalogError(
+                EXIT_UNEXPECTED, f"каталог поднятых копий {staging} не создан: {error}"
+            ) from error
+    return resolved
+
+
+def _pull_fold(leg: PullLeg, after: str) -> PullLeg:
+    """Достроить исход ноги подъёма по хэшу хранилища после перемонтажа.
+
+    Правило одно для всех ног: совпадением считается равенство **полных** значений всех четырёх
+    счётов плюс равенство размеров. Несовпадением покрывается и случай, когда один из счётов
+    оказался не отпечатком, а словом (`не_читается`): «измерить оказалось нечем» обязано читаться
+    находкой, а не зелёной пустотой, поэтому отдельного шестого исхода под «не измерено» здесь нет —
+    нога называется `поднятое_разошлось` с заметкой о том, какой счёт не измерен.
+    """
+    if leg.outcome in (PULL_ABSENT, PULL_WRITE_FAILED):
+        return leg
+    if after == LEG_NOT_MEASURED:
+        return replace(
+            leg,
+            after_remount=after,
+            outcome=PULL_STALE,
+            note="счёт «после перемонтажа» не измерен: поднятое могло быть прочитано из кэша davfs2",
+        )
+    counts = (leg.source, leg.store, leg.staged, after)
+    words = ("носитель", "хранилище", "поднятое", "после перемонтажа")
+    unmeasured = [name for name, value in zip(words, counts, strict=True) if len(value) != 64]
+    if unmeasured:
+        return replace(
+            leg,
+            after_remount=after,
+            outcome=PULL_DIFFERS,
+            note="не все четыре счёта подъёма измерены: " + ", ".join(unmeasured),
+        )
+    if len(set(counts)) != 1:
+        return replace(
+            leg,
+            after_remount=after,
+            outcome=PULL_DIFFERS,
+            note="четыре счёта подъёма разошлись: "
+            + ", ".join(
+                f"{name}={short(value)}" for name, value in zip(words, counts, strict=True)
+            ),
+        )
+    if leg.size_staged != leg.size_expected:
+        return replace(
+            leg,
+            after_remount=after,
+            outcome=PULL_DIFFERS,
+            note=f"размер поднятого шифртекста {leg.size_staged} Б, носитель утверждает "
+            f"{leg.size_expected} Б",
+        )
+    return replace(leg, after_remount=after, outcome=PULL_MATCHED, note="")
+
+
+def pull_units(
+    local: Sequence[CatScan],
+    store: Sequence[CatScan],
+    staging: Path,
+) -> tuple[tuple[PullLeg, ...], int, int]:
+    """Поднять свежайшую полную копию каждого класса каждого каталога с хранилища.
+
+    Отбор тот же, что у строки гейта и у переноса: `newest_units` (`ADR-085` п. 3). Второй
+    грамматики отбора здесь нет намеренно: «свежайшая копия» не обязана значить разное в двух
+    местах одного прогона. Имена файлов берутся из разбора носителя (`unit.files`), а не из
+    аргумента оператора: подъём не получает имён от человека.
+
+    Запись идёт тем же `write_chunks`, что и перенос: временное имя, `flush`, `fsync`, затем
+    переименование. Ожиданием размера служит размер самого файла хранилища: запись обязана
+    ответить на вопрос «весь ли удалённый файл лёг», а не «совпадает ли он с локальным» — второе
+    считают отпечатки и пара размеров ноги. То, что запись не состоялась, и то, что отпечатки
+    разошлись, — разные исходы и разные роды находки (`ADR-085` поправка 1): отказ записи — это
+    предпосылка, а расхождение шифртекста — расхождение копии.
+    """
+    chosen = {id(unit) for unit in newest_units(local)}
+    legs: list[PullLeg] = []
+    pulled_bytes = 0
+    pulled_files = 0
+    for left, right in zip(local, store, strict=True):
+        if not left.present or left.label not in STORE_DIRS:
+            continue
+        target_dir = staging / left.label
+        for unit in left.units:
+            if id(unit) not in chosen or not unit.complete:
+                continue
+            source, source_how = _source_leg(unit, left)
+            absent = [name for name in unit.files if not (right.path / name).is_file()]
+            if absent:
+                legs.append(
+                    PullLeg(
+                        category=unit.category,
+                        stem=unit.stem,
+                        cipher=unit.cipher,
+                        kind=unit.kind,
+                        source=source,
+                        source_how=source_how,
+                        store=LEG_UNREADABLE,
+                        staged=LEG_NOT_MEASURED,
+                        after_remount=LEG_NOT_MEASURED,
+                        size_expected=unit.cipher_size,
+                        size_staged=0,
+                        outcome=PULL_ABSENT,
+                        note="на хранилище нет: " + ", ".join(absent),
+                    )
+                )
+                continue
+            failures: list[str] = []
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as error:
+                failures.append(f"каталог {target_dir} не создан: {error}")
+            for name in unit.files:
+                try:
+                    remote_bytes = (right.path / name).stat().st_size
+                except OSError as error:
+                    failures.append(f"{name}: размер на хранилище не читается ({error})")
+                    break
+                written, failure = write_chunks(
+                    _chunks(right.path / name), target_dir / name, remote_bytes
+                )
+                if failure is not None:
+                    failures.append(f"{name}: {failure}")
+                    break
+                pulled_bytes += written
+                pulled_files += 1
+            staged_digest = digest_or_token(target_dir / unit.cipher)
+            try:
+                staged_size = (target_dir / unit.cipher).stat().st_size
+            except OSError:
+                staged_size = 0
+            legs.append(
+                PullLeg(
+                    category=unit.category,
+                    stem=unit.stem,
+                    cipher=unit.cipher,
+                    kind=unit.kind,
+                    source=source,
+                    source_how=source_how,
+                    store=digest_or_token(right.path / unit.cipher),
+                    staged=staged_digest,
+                    after_remount=LEG_NOT_MEASURED,
+                    size_expected=unit.cipher_size,
+                    size_staged=staged_size,
+                    outcome=PULL_WRITE_FAILED if failures else PULL_MATCHED,
+                    note="; ".join(failures),
+                )
+            )
+    return tuple(legs), pulled_bytes, pulled_files
+
+
+def _fold_pull(
+    pulls: Sequence[PullLeg], tool: str, attempted: bool
+) -> tuple[set[str], list[str], list[str]]:
+    """Превратить исходы подъёма в вердикты доклада.
+
+    Пустой перечень ног в `retrieve` — не зелёный ответ, а «замер не состоялся»: если на носителе
+    нет ни одной полной копии, подъём ничего не доказал, а молчаливый ноль читался бы как «копии
+    поднимаются». Другая пустая подборка — подъём, которого не было (`attempted` ложно при
+    несмонтированной точке): там находку называет режим, и врать про перечень копий этот разбор не
+    вправе. В остальных режимах ног подъёма нет вовсе, и граница режима названа отсутствием
+    строк, а не словом в колонке (тот же приём, что у `_fold_legs`). Род находки — не здесь:
+    вердикты эти попадают в разбор хозяйского входа теми же родами, что и вердикты сверки
+    (`ADR-085` поправка 1), и уровни им назначает политика, а не этот модуль.
+    """
+    verdicts: set[str] = set()
+    findings: list[str] = []
+    notes: list[str] = []
+    if tool != TOOL_RETRIEVE:
+        return verdicts, findings, notes
+    if attempted and not pulls:
+        verdicts.add(OFFSITE_UNMEASURED)
+        findings.append(
+            "поднимать оказалось нечего: полных копий ни в одном каталоге носителя нет — проверка "
+            "«копию с хранилища можно поднять» не состоялась, а не прошла"
+        )
+        return verdicts, findings, notes
+    differs = [leg for leg in pulls if leg.outcome == PULL_DIFFERS]
+    absent = [leg for leg in pulls if leg.outcome == PULL_ABSENT]
+    failed = [leg for leg in pulls if leg.outcome == PULL_WRITE_FAILED]
+    stale = [leg for leg in pulls if leg.outcome == PULL_STALE]
+    if differs:
+        verdicts.add(OFFSITE_UNVERIFIED)
+        findings.append(
+            "поднятое с хранилища не равно тому, что лежит на носителе: "
+            + ", ".join(f"{leg.category}/{leg.stem} ({leg.note})" for leg in differs)
+        )
+    if absent:
+        verdicts.add(OFFSITE_MISSING)
+        findings.append(
+            "поднимать нечего: "
+            + ", ".join(f"{leg.category}/{leg.stem} ({leg.note})" for leg in absent)
+        )
+    if failed:
+        verdicts.add(OFFSITE_WRITE_FAILED)
+        findings.append(
+            "поднятое не записалось в каталог поднятых копий: "
+            + ", ".join(f"{leg.category}/{leg.stem} ({leg.note})" for leg in failed)
+        )
+    if stale:
+        verdicts.add(OFFSITE_UNMEASURED)
+        findings.append(
+            "поднято без счёта «после перемонтажа»: "
+            + ", ".join(f"{leg.category}/{leg.stem}" for leg in stale)
+        )
+    matched = sum(1 for leg in pulls if leg.outcome == PULL_MATCHED)
+    notes.append(
+        f"подъём копий: совпало {matched}, разошлось {len(differs)}, не поднимается {len(absent)}, "
+        f"не записывается {len(failed)}, без четвёртого счёта {len(stale)}"
+    )
+    return verdicts, findings, notes
+
+
 # ─── прогон ────────────────────────────────────────────────────────────────────────────────────
 
 TOOL_REPORT: Final = "report"
 TOOL_VERIFY: Final = "verify"
 TOOL_TRANSFER: Final = "transfer"
-TOOLS: Final[tuple[str, ...]] = (TOOL_REPORT, TOOL_VERIFY, TOOL_TRANSFER)
+#: Обратное направление: поднять копию с хранилища и доказать подъём четырьмя счётами
+#: (`ADR-085` раздел 14, ответ заказчика `check_on_host`).
+TOOL_RETRIEVE: Final = "retrieve"
+TOOLS: Final[tuple[str, ...]] = (
+    TOOL_REPORT,
+    TOOL_VERIFY,
+    TOOL_TRANSFER,
+    TOOL_RETRIEVE,
+)
 
-#: Перемонтаж обязателен именно в переносе и не отключается ни одним флагом: `davfs2` пишет через
-#: локальный кэш, и без снятия монтажа нельзя отличить «записано на сервер» от «записано в кэш».
-#: Для `verify` перемонтаж запрашивается separately флагом, потому что офлайн-репетиции и CI-стенд
-#: монтирования не имеют, и тогда нога честно называется `не_измеряется`.
-REMOUNT_FORCED_TOOLS: Final[frozenset[str]] = frozenset({TOOL_TRANSFER})
+#: Перемонтаж обязателен именно в переносе и в подъёме и не отключается ни одним флагом: `davfs2`
+#: пишет и читает через локальный кэш, и без снятия монтажа нельзя отличить «записано на сервер»
+#: от «записано в кэш» и «прочитано с сервера» от «прочитано из кэша». Для `verify` перемонтаж
+#: запрашивается отдельно флагом, потому что офлайн-репетиции и CI-стенд монтирования не имеют, и
+#: тогда нога честно называется `не_измеряется`.
+REMOUNT_FORCED_TOOLS: Final[frozenset[str]] = frozenset({TOOL_TRANSFER, TOOL_RETRIEVE})
 
 
 def execute(
@@ -1403,8 +1771,9 @@ def execute(
     ask_remount: bool = False,
     mounted: tuple[bool, str] | None = None,
     remount: Callable[[Path], tuple[bool, str]] = remount_store,
+    staging: Path | None = None,
 ) -> RunReport:
-    """Один прогон: сводка покрытия, при необходимости перенос, затем сверка хэшей.
+    """Один прогон: сводка покрытия, при необходимости перенос или подъём, затем сверка хэшей.
 
     Порядок ног важен: шифртексты перечитываются **до** перемонтажа (это нога «перечитано», тёплое
     чтение из кэша) и **после** него (нога «после перемонтажа» — то, что реально лежит на сервере).
@@ -1421,6 +1790,10 @@ def execute(
     legs: tuple[Legs, ...] = ()
     transfer_notes: tuple[str, ...] = ()
     transfer_failures: tuple[str, ...] = ()
+    pulls: tuple[PullLeg, ...] = ()
+    pulled_bytes = 0
+    pulled_files = 0
+    staging_dir: Path | None = None
 
     if tool == TOOL_TRANSFER:
         if not is_mounted:
@@ -1449,6 +1822,33 @@ def execute(
     if tool == TOOL_TRANSFER and not is_mounted:
         verdicts.add(OFFSITE_UNMEASURED)
         findings.append(f"хранилище {store}: {mount_note} — перенос не исполнялся")
+
+    if tool == TOOL_RETRIEVE:
+        # Каталог поднятых копий проверяется до всякого чтения хранилища и до первой записанной
+        # пары файлов: отказ по аргументам обязан произноситься до побочных эффектов.
+        staging_dir = check_staging(carrier, store, staging)
+        if not is_mounted:
+            remount_note = "хранилище не смонтировано — подъём не исполнялся, перемонтаж невозможен"
+            verdicts.add(OFFSITE_UNMEASURED)
+            findings.append(f"хранилище {store}: {mount_note} — копии не поднимались")
+        else:
+            # Тот же порядок, что у переноса со сверкой: подъём, затем снятие и повторный подъём
+            # монтажа, затем четвёртый счёт по тому, что читается с сервера заново.
+            pulls, pulled_bytes, pulled_files = pull_units(local, store_scan, staging_dir)
+            ok, note = remount(store)
+            remount_note = note
+            if ok:
+                remounted_done = True
+                digests = remounted_digests(scan_side(store))
+                pulls = tuple(
+                    _pull_fold(leg, digests.get(leg.cipher, LEG_UNREADABLE)) for leg in pulls
+                )
+            else:
+                pulls = tuple(_pull_fold(leg, LEG_NOT_MEASURED) for leg in pulls)
+        notes.append(
+            "ноги подъёма не сверяют тройки и не расшифровывают копию: содержимое .meta, перечень "
+            "контрольных значений и подъём базы проверяет deploy/backup/restore-verify.sh (`ADR-029`)"
+        )
 
     if tool in (TOOL_VERIFY, TOOL_TRANSFER):
         legs = _legs_pass(local, store_scan, remounted_hashes=None)
@@ -1482,6 +1882,12 @@ def execute(
     verdicts |= leg_verdicts
     findings.extend(leg_findings)
     notes.extend(leg_notes)
+    pull_verdicts, pull_findings, pull_notes = _fold_pull(
+        pulls, tool, attempted=bool(tool == TOOL_RETRIEVE and is_mounted)
+    )
+    verdicts |= pull_verdicts
+    findings.extend(pull_findings)
+    notes.extend(pull_notes)
     findings = list(dict.fromkeys(findings))
 
     if tool == TOOL_REPORT:
@@ -1503,6 +1909,10 @@ def execute(
         verdicts=tuple(order),
         findings=tuple(findings),
         notes=tuple(notes),
+        pulls=pulls,
+        pulled_bytes=pulled_bytes,
+        pulled_files=pulled_files,
+        staging=staging_dir,
     )
 
 
@@ -1583,6 +1993,12 @@ class RunReport:
     verdicts: tuple[str, ...]
     findings: tuple[str, ...]
     notes: tuple[str, ...]
+    #: Ноги подъёма (`--tool retrieve`): четыре счёта на одну свежайшую копию класса. В других
+    #: режимах их нет вовсе — граница режима держится отсутствием строк, а не словом в колонке.
+    pulls: tuple[PullLeg, ...] = ()
+    pulled_bytes: int = 0
+    pulled_files: int = 0
+    staging: Path | None = None
 
     @property
     def ok(self) -> bool:
@@ -1596,18 +2012,24 @@ class RunReport:
     def verdict_line(self) -> str:
         local_bytes = sum(scan.bytes_total for scan in self.census.local)
         store_bytes = sum(scan.bytes_total for scan in self.store_scan)
+        pulled = (
+            f", поднято {self.pulled_bytes} Б ({self.pulled_files} файлов) в {self.staging}"
+            if self.tool == TOOL_RETRIEVE
+            else ""
+        )
         if not self.verdicts:
             return (
                 f"вердикт {OFFSITE_OK}: режим {self.tool}, покрытие полное, глубина off-site не "
                 f"тоньше локальной, носитель {local_bytes} Б, хранилище {store_bytes} Б, "
-                f"перенесено {self.written_bytes} Б, {self.remount_note}; код 0"
+                f"перенесено {self.written_bytes} Б{pulled}, {self.remount_note}; код 0"
             )
         return (
             "вердикт "
             + " ".join(self.verdicts)
             + ": "
             + "; ".join(self.findings)
-            + f"; режим {self.tool}, {self.remount_note}; код {EXIT_ALERT}"
+            + f"; режим {self.tool}, поднято {self.pulled_bytes} Б, {self.remount_note}; "
+            f"код {EXIT_ALERT}"
         )
 
 
@@ -1657,6 +2079,19 @@ def print_report(report: RunReport, out: TextIO, prefix: str = "") -> None:
             f"{short(leg.remounted)}",
             file=out,
         )
+    for pull in report.pulls:
+        print(
+            f"{prefix}подъём\t{pull.category}\t{pull.stem}\t{pull.kind}\t{pull.outcome}\t"
+            f"{pull.source_how}\t{short(pull.source)}\t{short(pull.store)}\t{short(pull.staged)}\t"
+            f"{short(pull.after_remount)}\t{pull.size_expected}\t{pull.size_staged}",
+            file=out,
+        )
+    if report.staging is not None:
+        print(
+            f"{prefix}поднято\t{report.tool}\tбайт={report.pulled_bytes}\t"
+            f"файлов={report.pulled_files}\tкуда={report.staging}",
+            file=out,
+        )
     print(
         f"{prefix}перенос\t{report.tool}\tзаписано={report.written_bytes}\t"
         f"ожидалось={report.expected_bytes}\tперемонтировано={int(report.remounted)}",
@@ -1674,7 +2109,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "переносчик шифрованных копий на off-site хранилище (ADR-085): перечень, сверка "
-            "хэшей после перемонтажа, глубина off-site и вердикт"
+            "хэшей после перемонтажа, глубина off-site, подъём свежайших копий и вердикт"
         )
     )
     parser.add_argument("--tool", choices=TOOLS, required=True)
@@ -1696,8 +2131,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--remount",
         action="store_true",
         help=(
-            "снять и повторно поднять монтаж ради ноги «после перемонтажа»; у --tool transfer "
-            "эта сверка обязательна и отключить её нельзя"
+            "снять и повторно поднять монтаж ради ноги «после перемонтажа»; у --tool transfer и "
+            "у --tool retrieve эта сверка обязательна и отключить её нельзя"
+        ),
+    )
+    parser.add_argument(
+        "--staging-dir",
+        type=Path,
+        help=(
+            "каталог поднятых копий (обязателен у --tool retrieve): состав такой же, как у "
+            "носителя (dumps/bases/wal), чтобы deploy/backup/restore-verify.sh принял его через "
+            "TBOT_BACKUP_DIR; внутрь носителя и внутрь хранилища подъём не пишет"
         ),
     )
     return parser
@@ -1706,12 +2150,23 @@ def build_parser() -> argparse.ArgumentParser:
 def run(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.staging_dir is not None and args.tool != TOOL_RETRIEVE:
+        # Лишний каталог без подъёма: оператор мог описаться в `--tool`, а молчаливое
+        # игнорирование прочиталось бы как «копии куда-то легли». Отказ — код 2, как у всех
+        # остальных отказов по аргументам.
+        print(
+            "отказ: --staging-dir принимается только вместе с --tool retrieve: каталог поднятых "
+            "копий без подъёма — это способ положить шифртекст в нечаянное место",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
     try:
         report = execute(
             carrier=args.carrier_dir,
             store=args.offsite_dir,
             tool=args.tool,
             ask_remount=bool(args.remount),
+            staging=args.staging_dir,
         )
     except CatalogError as error:
         print(f"отказ: {error.detail}", file=sys.stderr)

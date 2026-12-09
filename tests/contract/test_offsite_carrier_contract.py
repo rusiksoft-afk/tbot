@@ -12,7 +12,13 @@
 * поведенческие пробы на подставных каталогах — что именно отвечает переносчик: тоньше ли покрытие,
   уехал ли открытый сегмент, различает ли он «бокового файла нет», «не читается» и «не
   измерялось», бывает ли зелёным несмонтированное хранилище, мерит ли гейт по одной свежайшей
-  копии на класс.
+  копии на класс;
+* пробы подъёма копии с хранилища (`--tool retrieve`, раздел 15) — что подъём берёт ровно то же
+  поднимаемое множество, что и строка гейта, что четыре счёта подъёма измеряются независимо и
+  расходятся на подменённом шифртексте сервера, что без счёта «после перемонтажа» подъём не
+  зелёный, и что каталог поднятых копий не может попасть ни в перечень копий носителя, ни на само
+  хранилище. Это оффлайн-половина проверки «копию с хранилища можно поднять» (`ADR-085` раздел 14,
+  ответ заказчика `check_on_host`); живая половина гоняется на площадке в окне обновления.
 
 Отдельного прогона с настоящим `davfs2` здесь не заведено: раннер CI не поднимает WebDAV, а
 предмет проверки — разбор таблицы монтирования и факт записи, а не протокол. Живая половина —
@@ -1926,21 +1932,41 @@ def test_слова_об_отсутствующей_ноге_об_источни
 
 
 def test_набор_инструментов_замкнут_а_перемонтаж_обязателен_у_transfer() -> None:
-    """Инструмента ровно три, и держат их значения, а не догадка о выборе.
+    """Инструментов ровно четыре, и держат их значения, а не догадка о выборе.
 
     Матрица зелёными оставила подмену значений `TOOL_REPORT`/`TOOL_VERIFY`/`TOOL_TRANSFER` и
     удаление любого из трёх элементов `TOOLS`: у программы появляется четвертый режим или
     пропадает нужный, а CLI принимает только то, что записано в `choices`. Пустой
     `REMOUNT_FORCED_TOOLS` — это снятая обязательность перемонтажа у переноса (`ADR-085` п. 3).
+
+    Срезом 2026-12-10 к набору добавлен `retrieve`, а обязательность перемонтажа перешла на оба
+    направления: у подъёма четвёртый счёт — единственный, который отличает «прочитали с сервера»
+    от «прочитали из кэша `davfs2`». Имя проверки прежнее намеренно: его цитирует датированная
+    таблица матрицы `ADR-085` п. 13, и переписывать её под новое имя — это правка замера.
     """
-    assert (oc.TOOL_REPORT, oc.TOOL_VERIFY, oc.TOOL_TRANSFER) == ("report", "verify", "transfer")
-    assert oc.TOOLS == (oc.TOOL_REPORT, oc.TOOL_VERIFY, oc.TOOL_TRANSFER), oc.TOOLS
-    assert set(oc.REMOUNT_FORCED_TOOLS) == {oc.TOOL_TRANSFER}, oc.REMOUNT_FORCED_TOOLS
+    assert (oc.TOOL_REPORT, oc.TOOL_VERIFY, oc.TOOL_TRANSFER, oc.TOOL_RETRIEVE) == (
+        "report",
+        "verify",
+        "transfer",
+        "retrieve",
+    )
+    assert oc.TOOLS == (
+        oc.TOOL_REPORT,
+        oc.TOOL_VERIFY,
+        oc.TOOL_TRANSFER,
+        oc.TOOL_RETRIEVE,
+    ), oc.TOOLS
+    assert len(oc.TOOLS) == len(set(oc.TOOLS)) == 4, oc.TOOLS
+    assert set(oc.REMOUNT_FORCED_TOOLS) == {
+        oc.TOOL_TRANSFER,
+        oc.TOOL_RETRIEVE,
+    }, oc.REMOUNT_FORCED_TOOLS
 
     parser = oc.build_parser()
     for tool in oc.TOOLS:
         parsed = parser.parse_args(["--tool", tool, "--carrier-dir", "x", "--offsite-dir", "y"])
         assert parsed.tool == tool
+        assert parsed.staging_dir is None, "каталог поднятых копий подставлен по умолчанию"
     with pytest.raises(SystemExit):
         parser.parse_args(["--tool", "rehearse", "--carrier-dir", "x", "--offsite-dir", "y"])
 
@@ -2190,3 +2216,544 @@ def test_заметки_о_чужих_именах_и_о_хвосте_переч
     assert len(deep9) == 1, ninth.notes
     assert "ещё 1" in deep9[0], deep9[0]
     assert any("имён вне грамматики 1" in note for note in ninth.notes), ninth.notes
+
+
+# ─── 15. оффлайн-половина `check_on_host`: подъём копии с хранилища (`ADR-085` раздел 14) ───────
+
+# Решение заказчика (ask `3a0d8e9a-ce08-4670-a5a3-2493e780a5e9`, ответ `check_on_host`): проверка
+# «копию с хранилища можно поднять» заводится отдельно от сверки отпечатков. Причина в том, что
+# у этой проверки появился бы собственный способ врать: на WebDAV файл есть, его имя и размер
+# подходят, а шифртекст на сервере другой. Локальные отпечатки и `.sha256` самой копии этого не
+# видят — видит только сравнение четырёх независимых счётов подъёма.
+#
+# Живая половина проверки гоняется на площадке в окне обновления (тот же ask, ответ `not_now`:
+# окно не назначено), поэтому здесь измеряется правило офлайн: какие счёта считаются, чем
+# называется каждый отказ, и куда подъёму писать нельзя.
+
+
+def retrieve_run(
+    fixt: Fixture,
+    staging: Path,
+    mounted: tuple[bool, str] = MOUNTED,
+    remount=_fake_remount,
+):
+    """Поднять копии в каталог `staging`.
+
+    Возврат не аннотирован по той же причине, что у `transfer_run`: модуль носителя загружен
+    файлом, и его типы из теста не видны.
+    """
+    return oc.execute(
+        fixt.carrier,
+        fixt.store,
+        oc.TOOL_RETRIEVE,
+        now=NOW,
+        mounted=mounted,
+        ask_remount=False,
+        remount=remount,
+        staging=staging,
+    )
+
+
+def _prepared(fix: Fixture) -> None:
+    """Носитель со стандарными копиями и хранилище, куда эти копии уже перенесены."""
+    standard_carrier(fix.carrier)
+    transfer_run(fix)
+
+
+def _staged_ciphers(staging: Path) -> dict[str, Path]:
+    return {
+        path.name: path for path in staging.rglob("*") if path.is_file() and path.suffix == ".gpg"
+    }
+
+
+def _store_state(fix: Fixture) -> dict[str, str]:
+    """Отпечатки всех файлов хранилища: снимок «до» для проверки, что подъём ничего не снимает."""
+    state: dict[str, str] = {}
+    for path in sorted(fix.store.rglob("*")):
+        if path.is_file():
+            state[path.relative_to(fix.store).as_posix()] = _sha(path)
+    return state
+
+
+def test_исходы_подъёма_замкнуты_и_не_пересекаются_с_исходами_сверки() -> None:
+    """У подъёма свой закрытый набор исходов, и он не склеен с набором сверки.
+
+    Два домена склеить — значит прочитать «сверено» как «поднято»: `совпало` у сверки означает
+    «отпечатки сходятся на сервере», а у подъёма — «тот же шифртекст оказался у нас в руках».
+    Поэтому значения заперты буквально, пересечение с `ROW_OUTCOMES` запрещено, и каждый исход
+    обязан и выставляться, и читаться в модуле: константа, которую никто не выставляет, — это
+    дыра, а не закрытый набор.
+    """
+    assert (
+        oc.PULL_MATCHED,
+        oc.PULL_ABSENT,
+        oc.PULL_WRITE_FAILED,
+        oc.PULL_DIFFERS,
+        oc.PULL_STALE,
+    ) == (
+        "поднято_совпало",
+        "не_поднимается",
+        "не_записывается",
+        "поднятое_разошлось",
+        "поднято_без_сверки_после_перемонтажа",
+    )
+    assert set(oc.PULL_OUTCOMES) == {
+        oc.PULL_MATCHED,
+        oc.PULL_ABSENT,
+        oc.PULL_WRITE_FAILED,
+        oc.PULL_DIFFERS,
+        oc.PULL_STALE,
+    }, oc.PULL_OUTCOMES
+    assert len(oc.PULL_OUTCOMES) == len(set(oc.PULL_OUTCOMES)) == 5, oc.PULL_OUTCOMES
+    overlap = set(oc.PULL_OUTCOMES) & set(oc.ROW_OUTCOMES)
+    assert not overlap, f"домены сверки и подъёма склеились: {sorted(overlap)}"
+
+    tree = _tree()
+    assigned = {
+        sub.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.keyword) and node.arg == "outcome"
+        for sub in ast.walk(node.value)
+        if isinstance(sub, ast.Name)
+    }
+    read = {
+        node.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and node.id.startswith("PULL_")
+    }
+    for name, token in (
+        ("PULL_MATCHED", oc.PULL_MATCHED),
+        ("PULL_ABSENT", oc.PULL_ABSENT),
+        ("PULL_WRITE_FAILED", oc.PULL_WRITE_FAILED),
+        ("PULL_DIFFERS", oc.PULL_DIFFERS),
+        ("PULL_STALE", oc.PULL_STALE),
+    ):
+        assert name in assigned, f"исход {token} никто не выставляет: он недостижим"
+        assert name in read, f"исход {token} никто не читает: разбор его теряет"
+
+
+def test_подъём_берёт_по_одной_свежайшей_копии_класса_и_кладёт_их_как_носитель(
+    fix: Fixture,
+) -> None:
+    """Поднимаемое множество — то же, что у строки гейта, а раскладка — раскладка носителя.
+
+    Второй грамматики отбора быть не должно: «свежайшая копия» не обязана значить разное в двух
+    местах одного прогона. Раскладка — каталоги `dumps`/`bases`/`wal` с тройками целиком:
+    `deploy/backup/restore-verify.sh` принимает каталог через `TBOT_BACKUP_DIR`, и каталог,
+    где у копии нет `.meta`, перестал бы быть входом восстановления. И подъём ничего не стирает:
+    ни на хранилище, ни в самом каталоге.
+    """
+    _prepared(fix)
+    before = _store_state(fix)
+    wanted = oc.newest_units(oc.scan_side(fix.carrier))
+    assert len(wanted) == 6, [(unit.category, unit.kind) for unit in wanted]
+
+    staging = fix.root / "поднятое"
+    report = retrieve_run(fix, staging)
+    assert report.exit_code == oc.EXIT_OK, report.verdict_line
+    assert {(leg.category, leg.kind, leg.stem) for leg in report.pulls} == {
+        (unit.category, unit.kind, unit.stem) for unit in wanted
+    }, report.pulls
+
+    written = 0
+    staged_units = {
+        (scan.label, unit.stem): unit for scan in oc.scan_side(staging) for unit in scan.units
+    }
+    for leg in report.pulls:
+        staged = staging / leg.category / leg.cipher
+        remote = fix.store / leg.category / leg.cipher
+        assert staged.is_file(), staged
+        assert staged.read_bytes() == remote.read_bytes(), leg
+        assert leg.size_expected == staged.stat().st_size == remote.stat().st_size, leg
+        unit = staged_units[(leg.category, leg.stem)]
+        assert unit.cipher == leg.cipher, (leg, unit)
+        written += sum((staging / leg.category / name).stat().st_size for name in unit.files)
+        for name in unit.files:
+            assert (staging / leg.category / name).is_file(), name
+    assert report.pulled_bytes == written, (report.pulled_bytes, written)
+    assert report.pulled_files == sum(len(unit.files) for unit in staged_units.values()), (
+        report.pulled_files,
+        sorted(staged_units),
+    )
+
+    # Поднятый каталог читается грамматикой носителя: имена те же, тройки полные, брака нет.
+    for label in oc.STORE_DIRS:
+        scan = oc.scan_category(label, staging)
+        assert scan.present, (label, scan.reason)
+        assert (scan.unknown, scan.tmp_wal) == ((), ()), (label, scan.unknown, scan.tmp_wal)
+        expected = sorted(unit.stem for unit in wanted if unit.category == label)
+        assert sorted(unit.stem for unit in scan.units) == expected, (label, scan.units)
+        assert all(unit.complete for unit in scan.units), (label, scan.units)
+
+    # Хранилище после подъёма не изменилось ни на файл, и поднятое не стирается при повторе.
+    sentinel = staging / backup_catalog.CARRIER_DUMPS / "сторож.txt"
+    sentinel.write_text("не трогать\n", encoding="utf-8")
+    again = retrieve_run(fix, staging)
+    assert again.exit_code == oc.EXIT_OK, again.verdict_line
+    assert sentinel.is_file(), "повторный подъём снял чужой файл в каталоге поднятых копий"
+    assert _store_state(fix) == before, "подъём изменил хранилище: он обязан только читать"
+    assert len(_staged_ciphers(staging)) == len(report.pulls), sorted(_staged_ciphers(staging))
+
+
+def test_четыре_счёта_подъёма_разойдутся_если_на_сервере_другой_шифртекст(
+    fix: Fixture,
+) -> None:
+    """Смысл проверки: файл есть, размер тот же, а шифртекст другой — и это видно только подъёму.
+
+    Локальный `.sha256` носителя, боковой файл самой копии на хранилище и размер — три места,
+    которые такое расхождение молча принимают: подменённый шифртекст на сервере остаётся копией
+    «нормальной формы». Отчётливость держат четыре независимых счёта: значение из `.sha256`
+    носителя, отпечаток прочитанного с хранилища, отпечаток поднятого файла и отпечаток с
+    хранилища после перемонтажа. Третий счёт обязан измеряться по поднятому файлу, а не
+    копироваться из первого, иначе «подняли» и «положили рядом то же, что ожидали» неразличимы.
+    """
+    _prepared(fix)
+    daily = next(
+        unit for unit in oc.newest_units(oc.scan_side(fix.carrier)) if unit.kind == "daily"
+    )
+    healthy = retrieve_run(fix, fix.root / "поднятое")
+    good = next(leg for leg in healthy.pulls if leg.stem == daily.stem)
+    assert good.outcome == oc.PULL_MATCHED, good
+    assert tuple(
+        len(value) for value in (good.source, good.store, good.staged, good.after_remount)
+    ) == (64, 64, 64, 64), good
+    assert good.source == good.store == good.staged == good.after_remount, good
+    sidecar_text = (
+        fix.carrier / backup_catalog.CARRIER_DUMPS / f"{daily.stem}.dump.sha256"
+    ).read_text(encoding="utf-8")
+    assert good.source == sidecar_text.split()[0], good
+    assert good.source_how == oc.SRC_SIDECAR, good
+
+    victim = fix.store / backup_catalog.CARRIER_DUMPS / daily.cipher
+    payload = victim.read_bytes()
+    victim.write_bytes(b"X" + payload[1:])
+    assert victim.stat().st_size == len(payload), "подмена обязана сохранять размер"
+
+    bad = retrieve_run(fix, fix.root / "поднятое-2")
+    leg = next(item for item in bad.pulls if item.stem == daily.stem)
+    assert leg.outcome == oc.PULL_DIFFERS, leg
+    assert leg.store == leg.staged == leg.after_remount, leg
+    assert leg.source != leg.staged, leg
+    staged = fix.root / "поднятое-2" / backup_catalog.CARRIER_DUMPS / daily.cipher
+    assert _sha(staged) == leg.store, "третий счёт не измерен по поднятому файлу"
+
+    # Переписанный шифртекст при сохранённом размере не замечает ни один прежний счёт: вердикт
+    # вынесен единственно из четырёх счётов подъёма, и других вердиктов у прогона нет.
+    assert bad.verdicts == (oc.OFFSITE_UNVERIFIED,), bad.verdict_line
+    assert bad.exit_code == oc.EXIT_ALERT, bad.exit_code
+    assert any(
+        "поднятое с хранилища не равно тому, что лежит на носителе" in finding
+        for finding in bad.findings
+    ), bad.findings
+    summary = next(note for note in bad.notes if "подъём копий:" in note)
+    assert "разошлось 1" in summary, summary
+    assert "совпало 5" in summary, summary
+
+
+def test_подъём_без_счёта_после_перемонтажа_не_бывает_зелёным(fix: Fixture) -> None:
+    """Перемонтаж у подъёма обязателен и не выключается флагом; без него подъём не доказан.
+
+    `davfs2` читает через локальный кэш: три счёта могут сойтись на кэшированных байтах, и
+    «подняли» означало бы «прочитали из кэша этой же машины». Поэтому нога `поднято_без_сверки_после_
+    перемонтажа` — не зелёная и не отсутствующая: она называется, и прогон с ней отвечает кодом `3`.
+    """
+    _prepared(fix)
+    calls: list[str] = []
+
+    def ok_remount(target: Path) -> tuple[bool, str]:
+        calls.append(str(target))
+        return True, "тест: перемонтировано"
+
+    green = retrieve_run(fix, fix.root / "поднятое", remount=ok_remount)
+    assert calls == [str(fix.store)], "подъём обязан снимать монтаж сам, без всякого флага"
+    assert green.remounted is True, green.remount_note
+    assert all(leg.after_remount != oc.LEG_NOT_MEASURED for leg in green.pulls), green.pulls
+
+    calls.clear()
+
+    def failing_remount(target: Path) -> tuple[bool, str]:
+        calls.append(str(target))
+        return False, "тест: монтаж не сняли"
+
+    stale = oc.execute(
+        fix.carrier,
+        fix.store,
+        oc.TOOL_RETRIEVE,
+        now=NOW,
+        mounted=MOUNTED,
+        ask_remount=False,
+        remount=failing_remount,
+        staging=fix.root / "поднятое-2",
+    )
+    assert calls == [str(fix.store)], "попытка снять монтаж обязана делаться и при отказе"
+    assert stale.remounted is False, stale.remount_note
+    assert stale.pulls, stale.pulls
+    assert all(leg.outcome == oc.PULL_STALE for leg in stale.pulls), stale.pulls
+    assert all(leg.after_remount == oc.LEG_NOT_MEASURED for leg in stale.pulls), stale.pulls
+    assert oc.OFFSITE_UNMEASURED in stale.verdicts, stale.verdict_line
+    assert stale.exit_code == oc.EXIT_ALERT, stale.exit_code
+    assert "поднято без счёта «после перемонтажа»" in stale.verdict_line, stale.verdict_line
+
+
+def test_подъём_не_пишет_ни_в_перечень_копий_носителя_ни_на_хранилище(fix: Fixture) -> None:
+    """Каталог поднятых копий называет человек, и называет так, чтобы не попасть в перечень копий.
+
+    `backup_catalog`, `--tool copies` (`ADR-035`) и уборка ретенции считают копии в
+    `dumps`/`bases`/`wal` локального носителя: поднятая копия, попавшая туда же, выглядела бы
+    «глубина больше плана», а при давлении потолка ретенция сняла бы не тот файл. Подъём на само
+    хранилище врёт иначе: «подняли» и «лежит там же» — разные утверждения. Оба отказа произносятся
+    **до** первой записи: полуподнятый каталог оператор разбирал бы руками.
+    """
+    _prepared(fix)
+    with pytest.raises(oc.CatalogError) as none:
+        oc.execute(
+            fix.carrier, fix.store, oc.TOOL_RETRIEVE, now=NOW, mounted=MOUNTED, remount=_no_remount
+        )
+    assert none.value.code == oc.EXIT_USAGE, none.value.detail
+    assert "--staging-dir" in none.value.detail, none.value.detail
+
+    inside_carrier = fix.carrier / "поднятое"
+    with pytest.raises(oc.CatalogError) as inner:
+        oc.execute(
+            fix.carrier,
+            fix.store,
+            oc.TOOL_RETRIEVE,
+            now=NOW,
+            mounted=MOUNTED,
+            remount=_no_remount,
+            staging=inside_carrier,
+        )
+    assert inner.value.code == oc.EXIT_USAGE, inner.value.detail
+    assert "носителя" in inner.value.detail, inner.value.detail
+    assert not inside_carrier.exists(), "отказ прозвучал после записи"
+
+    with pytest.raises(oc.CatalogError) as on_store:
+        oc.check_staging(fix.carrier, fix.store, fix.store / "поднятое")
+    assert on_store.value.code == oc.EXIT_USAGE, on_store.value.detail
+    assert "хранилища" in on_store.value.detail, on_store.value.detail
+
+    with pytest.raises(oc.CatalogError) as over_carrier:
+        oc.check_staging(fix.carrier, fix.store, fix.root)
+    assert over_carrier.value.code == oc.EXIT_USAGE, over_carrier.value.detail
+    assert "накрывает" in over_carrier.value.detail, over_carrier.value.detail
+
+    with pytest.raises(oc.CatalogError) as covered:
+        oc.check_staging(fix.carrier, fix.store / "вложенное", fix.store)
+    assert covered.value.code == oc.EXIT_USAGE, covered.value.detail
+    assert "монтирования" in covered.value.detail, covered.value.detail
+
+    not_a_dir = fix.root / "файл-а-не-каталог"
+    not_a_dir.write_text("не каталог\n", encoding="utf-8")
+    with pytest.raises(oc.CatalogError) as wrong:
+        oc.check_staging(fix.carrier, fix.store, not_a_dir)
+    assert wrong.value.code == oc.EXIT_USAGE, wrong.value.detail
+    assert "не каталог" in wrong.value.detail, wrong.value.detail
+
+    link = fix.root / "поднятое-через-симлинк"
+    _symlink_or_skip(link, fix.carrier)
+    with pytest.raises(oc.CatalogError) as symlink:
+        oc.check_staging(fix.carrier, fix.store, link)
+    assert symlink.value.code == oc.EXIT_USAGE, symlink.value.detail
+    assert "симлинк" in symlink.value.detail, symlink.value.detail
+
+    # Каталог, которого нет, создаётся: оператор обязан назвать пустое место.
+    created = fix.root / "впервые-созданный" / "глубже"
+    resolved = oc.check_staging(fix.carrier, fix.store, created)
+    assert created.is_dir(), created
+    assert resolved == created.resolve(), resolved
+
+
+def test_несмонтированное_хранилище_и_пустой_носитель_называются_по_разному(
+    fix: Fixture,
+) -> None:
+    """Две пустые подборки подъёма — две разные находки, и обе не зелёные.
+
+    «Хранилище не отвечает» и «поднимать нечего, потому что на носителе нет полных копий» — разные
+    ответы на один пустой перечень ног. Смешав их, программа стала бы врать про перечень копий
+    там, где она ничего не читала, и наоборот.
+    """
+    _prepared(fix)
+    unmounted = retrieve_run(
+        fix, fix.root / "поднятое", mounted=(False, "тест: davfs2 не отвечает"), remount=_no_remount
+    )
+    assert unmounted.pulls == (), unmounted.pulls
+    assert oc.OFFSITE_UNMEASURED in unmounted.verdicts, unmounted.verdict_line
+    assert any(
+        "копии не поднимались" in finding for finding in unmounted.findings
+    ), unmounted.findings
+    assert not any(
+        "поднимать оказалось нечего" in finding for finding in unmounted.findings
+    ), unmounted.findings
+
+    orphan = "tbot-20261203T070000Z-daily"
+    empty = fix.root / "носитель-без-полных-копий"
+    add_dump(empty, orphan, b"ciph-sirota" * 20)
+    (empty / backup_catalog.CARRIER_DUMPS / f"{orphan}.dump.sha256").unlink()
+    (empty / backup_catalog.CARRIER_DUMPS / f"{orphan}.dump.meta").unlink()
+    barren = oc.execute(
+        empty,
+        fix.store,
+        oc.TOOL_RETRIEVE,
+        now=NOW,
+        mounted=MOUNTED,
+        ask_remount=False,
+        remount=_fake_remount,
+        staging=fix.root / "поднятое-2",
+    )
+    assert barren.pulls == (), barren.pulls
+    assert oc.OFFSITE_UNMEASURED in barren.verdicts, barren.verdict_line
+    assert any(
+        "поднимать оказалось нечего" in finding for finding in barren.findings
+    ), barren.findings
+
+
+def test_строк_подъёма_нет_там_где_подъёма_не_было_а_в_retrieve_они_полные(fix: Fixture) -> None:
+    """Граница режима держится отсутствием строк доклада, а не напечатанным нулём.
+
+    Тот же приём, что у трёх разных слов об отсутствующем хэше: ноль без проверки неотличим от
+    проверки, которая ничего не нашла. В `report` и `verify` строк `подъём` нет вовсе, а в
+    `retrieve` их ровно по одной на свежайшую копию класса, и все четыре счёта в них напечатаны.
+    """
+    _prepared(fix)
+    for tool in (oc.TOOL_REPORT, oc.TOOL_VERIFY, oc.TOOL_TRANSFER):
+        other = oc.execute(
+            fix.carrier,
+            fix.store,
+            tool,
+            now=NOW,
+            mounted=MOUNTED,
+            ask_remount=False,
+            remount=_fake_remount,
+        )
+        assert other.pulls == (), (tool, other.pulls)
+        assert other.staging is None, (tool, other.staging)
+        buffer = io.StringIO()
+        oc.print_report(other, buffer)
+        rows = [line for line in buffer.getvalue().splitlines() if line.strip()]
+        assert not any(line.startswith("подъём\t") for line in rows), (tool, rows)
+        assert not any(line.startswith("поднято\t") for line in rows), (tool, rows)
+
+    staging = fix.root / "поднятое"
+    report = retrieve_run(fix, staging)
+    buffer = io.StringIO()
+    oc.print_report(report, buffer)
+    rows = [line for line in buffer.getvalue().splitlines() if line.strip()]
+    pulled_rows = [line for line in rows if line.startswith("подъём\t")]
+    assert len(pulled_rows) == len(report.pulls), (len(pulled_rows), len(report.pulls))
+    for line in pulled_rows:
+        assert len(line.split("\t")) == 12, line
+    summary = [line for line in rows if line.startswith("поднято\t")]
+    assert len(summary) == 1, rows
+    assert f"байт={report.pulled_bytes}" in summary[0], summary
+    assert f"файлов={report.pulled_files}" in summary[0], summary
+    assert f"куда={staging}" in summary[0], summary
+    assert any("подъём копий:" in line for line in rows), rows
+    assert f"совпало {len(report.pulls)}" in next(
+        line for line in rows if "подъём копий:" in line
+    ), rows
+    assert "поднято" in report.verdict_line, report.verdict_line
+    assert rows[-1].startswith("вердикт "), rows[-1]
+
+
+def test_cli_с_retrieve_отвечает_кодом_и_не_пишет_без_каталога_поднятых_копий(
+    fix: Fixture,
+) -> None:
+    """CLI вызывается как программа: три отказа по аргументам и один честный вердикт.
+
+    `--staging-dir` без `--tool retrieve` — оператор мог описаться в инструменте, а молчаливое
+    игнорирование прочиталось бы как «копии куда-то легли». `--tool retrieve` без `--staging-dir`
+    — код `2` до всякого чтения. И третья проба держит честность на машине без перечня
+    монтирования (её и исполняет CI): вердикт `OFFSITE_UNMEASURED`, код `3`, каталог создан, но
+    пуст — то есть подъём не исполнился и не прикинулся зелёным.
+    """
+    _prepared(fix)
+
+    def call(*extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                str(MODULE_PATH),
+                "--carrier-dir",
+                str(fix.carrier),
+                "--offsite-dir",
+                str(fix.store),
+                *extra,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=_child_env(),
+            cwd=str(fix.root),
+            check=False,
+        )
+
+    missing = call("--tool", oc.TOOL_RETRIEVE)
+    assert missing.returncode == oc.EXIT_USAGE, (missing.returncode, missing.stderr)
+    assert "--staging-dir" in missing.stderr, missing.stderr
+
+    surplus = call("--tool", oc.TOOL_REPORT, "--staging-dir", str(fix.root / "поднятое"))
+    assert surplus.returncode == oc.EXIT_USAGE, (surplus.returncode, surplus.stderr)
+    assert "retrieve" in surplus.stderr, surplus.stderr
+    assert not (fix.root / "поднятое").exists(), "отказ прозвучал после записи"
+
+    staging = fix.root / "поднятое-3"
+    unmounted = call("--tool", oc.TOOL_RETRIEVE, "--staging-dir", str(staging))
+    assert unmounted.returncode == oc.EXIT_ALERT, (unmounted.returncode, unmounted.stdout)
+    lines = [line for line in unmounted.stdout.splitlines() if line.strip()]
+    assert lines[-1].startswith("вердикт "), lines[-1]
+    assert oc.OFFSITE_UNMEASURED in lines[-1], lines[-1]
+    assert staging.is_dir(), "каталог поднятых копий обязан быть назван и создан"
+    assert not any(line.startswith("подъём\t") for line in lines), lines
+
+
+def test_подъём_не_монтирует_и_не_расшифровывает_сам_а_уровней_у_него_нет() -> None:
+    """Подъём читает и пишет файлы; монтаж ему подаёт вызывающий слой, а уровни — не его дело.
+
+    Второй реализации перемонтажа быть не должно: порядок «снять, дождаться autofs, перечитать
+    перечень» заперт за `remount_store`, и у подъёма он тот же, что у переноса. Расшифровки и
+    подъёма базы в модуле нет — это `deploy/backup/restore-verify.sh`. И у политик гейта нет
+    родов для исходов подъёма: строка `offsite_store` подъём не печатает, а уровни для новой
+    строки назначает только заказчик (`ADR-085` поправка 1), поэтому проверка краснеет, если
+    кто-то проведёт подъём через гейт без решения заказчика.
+    """
+    tree = _tree()
+    pull_functions = ("pull_units", "check_staging", "_pull_fold", "_fold_pull")
+    for name in pull_functions:
+        function = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == name
+        )
+        called = {
+            (node.func.id if isinstance(node.func, ast.Name) else node.func.attr)
+            for node in ast.walk(function)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name | ast.Attribute)
+        }
+        forbidden = {
+            "remount_store",
+            "umount_backends",
+            "libc_umount2",
+            "await_automount",
+            "_mount_lines",
+            "automount_armed",
+            "write_probe",
+        }
+        assert not (called & forbidden), f"{name} сама снимает монтаж: {sorted(called & forbidden)}"
+        assert "write_chunks" in called or name != "pull_units", "запись идёт не общим примитивом"
+
+    lowered = MODULE_PATH.read_text(encoding="utf-8").lower()
+    for token in ("pg_restore", "pg_dump", "--decrypt", "gpg ", "otp", "passphrase"):
+        assert token not in lowered, f"модуль перестал быть только переносчиком байтов: {token}"
+
+    policy_text = POLICY_PATH.read_text(encoding="utf-8")
+    assert (
+        "PULL_" not in policy_text
+    ), "исходы подъёма попали в разбор строки гейта: уровни для них назначает только заказчик"
+    policy = load_script("deploy_policy")
+    leg_groups = (
+        policy.OFFSITE_THIN_COVERAGE_LEGS,
+        policy.OFFSITE_CIPHER_LEGS,
+        policy.OFFSITE_PRECONDITION_LEGS,
+    )
+    flat = {token for group in leg_groups for token in group}
+    assert not flat & set(oc.PULL_OUTCOMES), "рода подъёма получили уровень без решения заказчика"
