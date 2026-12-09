@@ -103,6 +103,15 @@ from packages.backtest.optimizer import (
     WINDOW_AGGREGATIONS,
     WINDOW_ROLES,
 )
+from packages.backtest.run_planner import (
+    GRID_REFUSAL_REASONS,
+    LABEL_DELIMITERS,
+    PLAN_TIME_NOTE,
+    SEGMENT_ROLE_STRESS,
+    SEGMENT_ROLES,
+    SEGMENT_SUMMARY_KEYS,
+    PlanBudgetUse,
+)
 from packages.backtest.warnings import (
     PRODUCTION_USE_BLOCKED,
     PRODUCTION_USE_BOUNDARY,
@@ -168,6 +177,12 @@ ADR_080: Final = ROOT / "docs" / "adr" / "ADR-080-backtest-run-record-file-carri
 ADR_086: Final = (
     ROOT / "docs" / "adr" / "ADR-086-backtest-dataset-manifest-checksum-and-gaps-gate.md"
 )
+ADR_088: Final = (
+    ROOT
+    / "docs"
+    / "adr"
+    / ("ADR-088-backtest-run-planner-row-reversal-boundary-gaps-and-budget-gate.md")
+)
 #: Ядро оформления среза обязано называться не реже этого числа раз: одиночное упоминание
 #: стирается вместе с абзацем, и оформление перестаёт отвечать за прочтение, оставаясь зелёным
 #: (тот же приём, что `MIN_MARKER_MENTIONS` гейта ссылок на строки).
@@ -184,6 +199,7 @@ SLICE_ADR_TEXTS: Final = (
     ADR_063,
     ADR_080,
     ADR_086,
+    ADR_088,
 )
 #: Путь к проверке, названный текстом оформления (тот же приём реальности ссылок, что
 #: `tests/contract/test_runbook_procedures.py` для текстов оператора).
@@ -208,6 +224,11 @@ STRATEGY_PACKAGE: Final = ROOT / "packages" / "strategy_engine"
 #: «закрытые», не имеет состояния «подтверждено оператором» и не знает про страницы консоли.
 #: «закрытые», а не «замкнутые»: имена читаются `dataclasses.fields` (`ADR-080` п. 5).
 #
+#: `run_planner.py` заведён срезом `R3` задачи `T-505` (`ADR-088`) и держит план прогонов:
+#: развёрнутый ряд покрытия, окна «обучение → проверка» и отрезки стресс-периодов с разрывами
+#: внутри и **на границе**, сводку покрытия по ролям и предпосылки бюджетов `§11.3`. Он не
+#: исполняет прогонов (порта стратегии и порта модели здесь нет), не пишет значение прогона
+#: (`ADR-080`), не показывает страницу (`T-506`) и не измеряет время — часов у слоя нет.
 #: `datasets.py` заведён срезом `R1` задачи `T-501` (`ADR-086`) и держит манифест датасета
 #: (`§11.1`: `datasets.manifest`): покрытие рядом, контрольную сумму данных по канонической
 #: сортировке, записями о разрывах (`history_gaps`) и файловый носитель манифеста. У него нет
@@ -224,6 +245,7 @@ PACKAGE_FILES: Final[dict[Path, set[str]]] = {
         "optimizer.py",
         "phases.py",
         "run_catalog.py",
+        "run_planner.py",
         "warnings.py",
     },
     #: `params.py` заведён срезом `R1` задачи `T-402` (`ADR-087`) и держит закрытый реестр
@@ -255,6 +277,7 @@ RULE_FREE_SOURCES: Final[tuple[Path, ...]] = (
     BACKTEST_PACKAGE / "optimizer.py",
     BACKTEST_PACKAGE / "phases.py",
     BACKTEST_PACKAGE / "run_catalog.py",
+    BACKTEST_PACKAGE / "run_planner.py",
     BACKTEST_PACKAGE / "warnings.py",
     STRATEGY_PACKAGE / "__init__.py",
     STRATEGY_PACKAGE / "contract.py",
@@ -272,12 +295,16 @@ RULE_FREE_SOURCES: Final[tuple[Path, ...]] = (
 #: `test_ADR_080_значения_модели_исполнения_переносятся_без_правил` — имён полей модели в его
 #: исходнике нет, а имена читаются `dataclasses.fields` (`ADR-080` п. 5). `datasets.py` в набор
 #: **входит**: написаний таблицы `§11.2` у него нет ни в каком виде — он измеряет геометрию ряда,
-#: а не правила её получения (`ADR-086` п. 6).
+#: а не правила её получения (`ADR-086` п. 6). `run_planner.py` входит: он описывает **геометрию**
+#: ряда и окна под прогоны, а правил модели не называет; числа `§11.3` он держит именами из
+#: `optimizer.py` и значениями `SearchBudget` вызывающего слоя, а не своими литералами
+#: (`ADR-088` п. 6).
 MODEL_RULE_FREE_SOURCES: Final[tuple[Path, ...]] = (
     BACKTEST_PACKAGE / "datasets.py",
     BACKTEST_PACKAGE / "engine.py",
     BACKTEST_PACKAGE / "phases.py",
     BACKTEST_PACKAGE / "optimizer.py",
+    BACKTEST_PACKAGE / "run_planner.py",
     BACKTEST_PACKAGE / "warnings.py",
 )
 
@@ -340,6 +367,361 @@ STRATEGY_CARRIER_SOURCE: Final[Path] = STRATEGY_PACKAGE / "params.py"
 STRATEGY_CARRIER_SOURCES: Final[tuple[Path, ...]] = (STRATEGY_CARRIER_SOURCE,)
 ALL_CARRIER_SOURCES: Final[tuple[Path, ...]] = CARRIER_SOURCES + STRATEGY_CARRIER_SOURCES
 CARRIER_ONLY_ROOTS: Final[frozenset[str]] = frozenset({"hashlib", "json", "pathlib"})
+#: Слой плана прогонов (срез `R3` задачи `T-505`, `ADR-088`). Он **не** файловый носитель: права на
+#: `hashlib`, `json` и `pathlib` у него нет, и держит это отдельный запрет имён ниже, а не молчание
+#: пробы о носителях. Слой не знает и свечей: ряд он читает манифестом (`ADR-086`), поэтому
+#: `packages.indicators` ему тоже запрещён — план строится по покрытию, а не по свечам.
+PLANNER_SOURCE: Final = BACKTEST_PACKAGE / "run_planner.py"
+#: Что планировщик обязан брать у оптимизатора: разделение ряда и точки. Второй грамматики сетки
+#: и второго разделения слоя нет (`ADR-061` п. 3, п. 4).
+PLANNER_OPTIMIZER_CALLS: Final[tuple[str, ...]] = (
+    "walk_forward_split",
+    "grid_points",
+    "random_points",
+)
+#: Имена импортов, которые планировщику запрещены: файловая система и хэши (носитель — не он),
+#: движок, метрики, модель, предупреждения и носитель записи прогона (план не исполняет и ничего не
+#: пишет), база и метрология, индикаторы и веб-слой.
+PLANNER_BANNED_IMPORT_ROOTS: Final[tuple[str, ...]] = (
+    "hashlib",
+    "json",
+    "pathlib",
+    "os",
+    "subprocess",
+    "time",
+    "packages.backtest.engine",
+    "packages.backtest.metrics",
+    "packages.backtest.fill_model",
+    "packages.backtest.warnings",
+    "packages.backtest.run_catalog",
+    "packages.indicators",
+    "packages.common",
+    "packages.storage",
+    "apps",
+)
+#: Что планировщик не вызывает: ни прогона, ни записи, ни замера времени. `require_run_time` в
+#: списке стоит потому, что лимит `§11.3` мерит **вызывающий слой**, и план не вправе прикинуться
+#: измерившим (`ADR-088` п. 6).
+PLANNER_FORBIDDEN_CALLS: Final[frozenset[str]] = frozenset(
+    {
+        "run_bars",
+        "run_metrics",
+        "require_run_time",
+        "sma",
+        "ema",
+        "rsi_value",
+        "macd",
+        "atr",
+        "bollinger_bands",
+        "read_record",
+        "write_record",
+        "publish_record",
+        "read_manifest",
+        "write_manifest",
+    }
+)
+#: Имён `optimizer.py`, чьё число планировщик не имеет права держать сам: потолок сетки, лимит
+#: времени и разрешённые воркеры приходят значениями `SearchBudget` вызывающего слоя, а минимум
+#: окон держит `walk_forward_split` — единственный владелец числа (`ADR-061` п. 8).
+PLANNER_NUMBER_OWNERS: Final[tuple[str, ...]] = (
+    "MAX_GRID_POINTS_DEFAULT",
+    "RUN_TIME_LIMIT_MINUTES",
+    "MAX_WORKERS_BY_CONTOUR",
+    "MIN_WALK_FORWARD_WINDOWS",
+)
+#: Числа-литералы, которые планировщику разрешены: ноль и единица — границы позиций и шагов
+#: перебора. Ни одного числа `§11.3` среди них нет (`ADR-088` п. 6).
+PLANNER_ALLOWED_INT_LITERALS: Final[frozenset[int]] = frozenset({0, 1})
+#: Где планировщику разрешено отказывать `DeclaredGridError`: единственная точка с причиной —
+#: `_refuse_grid`, плюс внутренний контроль **вручную** собранного ряда (`DeclaredGrid`
+#: сверяет свои позиции с моментами). Граница названа `ADR-088` п. 4: перечень причин держит
+#: развёртку манифеста, а не ручную сборку значения, и вторая точка обязана быть названа, а не
+#: появляться молча.
+PLANNER_GRID_REFUSAL_OWNERS: Final[frozenset[str]] = frozenset(
+    {"_refuse_grid", "DeclaredGrid.__post_init__"}
+)
+
+#: эталонные составы запретительных перечней гейта. Сами перечни **перечисляют** то, чего в слое
+#: быть не может; если перечень усохнет на один элемент, проверка «такого импорта (вызова, имени)
+#: в слое нет» становится мягче, а не красной. Поэтому состав сверяется эталоном в обе стороны —
+#: тот же приём, что `SEGMENT_SUMMARY_KEYS_EXPECTED`.
+PLANNER_BANNED_IMPORT_ROOTS_EXPECTED: Final[tuple[str, ...]] = (
+    "hashlib",
+    "json",
+    "pathlib",
+    "os",
+    "subprocess",
+    "time",
+    "packages.backtest.engine",
+    "packages.backtest.metrics",
+    "packages.backtest.fill_model",
+    "packages.backtest.warnings",
+    "packages.backtest.run_catalog",
+    "packages.indicators",
+    "packages.common",
+    "packages.storage",
+    "apps",
+)
+PLANNER_FORBIDDEN_CALLS_EXPECTED: Final[tuple[str, ...]] = (
+    "run_bars",
+    "run_metrics",
+    "require_run_time",
+    "sma",
+    "ema",
+    "rsi_value",
+    "macd",
+    "atr",
+    "bollinger_bands",
+    "read_record",
+    "write_record",
+    "publish_record",
+    "read_manifest",
+    "write_manifest",
+)
+PLANNER_OPTIMIZER_CALLS_EXPECTED: Final[tuple[str, ...]] = (
+    "walk_forward_split",
+    "grid_points",
+    "random_points",
+)
+PLANNER_NUMBER_OWNERS_EXPECTED: Final[tuple[str, ...]] = (
+    "MAX_GRID_POINTS_DEFAULT",
+    "RUN_TIME_LIMIT_MINUTES",
+    "MAX_WORKERS_BY_CONTOUR",
+    "MIN_WALK_FORWARD_WINDOWS",
+)
+
+#: Ветви отказа планировщика: **число** держится полом вниз, а **состав** — закрытым перечнем
+#: условий. Пока пробы устроены как «этой ветви в слое нет», снятая ветвь выглядела бы порядком:
+#: недостижимую извне ветвь поведением не покраснить (её и держит реестр слов п. 7), но само её
+#: существование обязан называть гейт. Условия записаны той же грамматикой, которой их печатает
+#: `ast.unparse`, — иначе проба сравнивает текст разбора с текстом исходника.
+MIN_PLANNER_RAISES: Final[int] = 83
+MIN_PLANNER_GUARD_MARKS: Final[int] = 36
+PLANNER_GUARD_MARKS: Final[tuple[str, ...]] = (
+    "reason not in GRID_REFUSAL_REASONS",
+    "method not in SEARCH_METHODS",
+    "method == 'random' and seed is None",
+    "method == 'grid' and seed is not None",
+    "not axes",
+    "whole_total > budget.max_grid_points",
+    "len(points) > budget.max_grid_points",
+    "len(periods) < MIN_STRESS_PERIODS",
+    "len(labels) != len(set(labels))",
+    "period.until <= period.since",
+    "self.role not in SEGMENT_ROLES",
+    "self.rows != self.last_bar_index - self.first_bar_index + 1",
+    "span <= timedelta(0)",
+    "span_positions - missing != self.rows",
+    "self.boundary_gap.before_bar_ts != self.last_bar_ts",
+    "self.boundary_gap.after_bar_ts <= self.last_bar_ts",
+    "not self.moments",
+    "len(self.gaps) != len(self.gap_bars)",
+    "start >= stop or stop > len(self.moments)",
+    "gap.instrument_uid != self.instrument_uid or gap.interval != self.interval",
+    "not self.first_bar_ts <= gap.before_bar_ts < gap.after_bar_ts <= self.last_bar_ts",
+    "previous_after is not None and gap.before_bar_ts < previous_after",
+    "later <= earlier",
+    "self.moments[left] != gap.before_bar_ts or self.moments[right] != gap.after_bar_ts",
+    "self.points_planned > self.grid_points_total",
+    "self.workers_planned > self.workers_allowed",
+    "not self.dataset_rows_sha256",
+    "(self.method == 'random') != (self.seed is not None)",
+    "not self.points",
+    "len(self.stress_segments) != len(self.periods)",
+    "self.runs_per_point != expected_runs",
+    "self.runs_planned != expected_total",
+    "pairs != sorted(pairs)",
+    "set(pairs) != expected",
+    "any((segment.role != SEGMENT_ROLE_STRESS for segment in self.stress_segments))",
+    "(segment.first_bar_index, segment.last_bar_index + 1) != (start, stop)",
+    "covered != blocks",
+    "self.split.row_count != self.grid.rows",
+    "covered + self.uncovered_trailing_bars != self.split.row_count",
+    "foreign",
+    "key in attributed",
+)
+PLANNER_GUARD_MARKS_COUNT: Final = len(PLANNER_GUARD_MARKS)
+
+ADR_088_TABLE_EXCLUSIVE_ROWS: Final = (
+    "MIN_WALK_FORWARD_WINDOWS",
+    "MIN_STRESS_PERIODS",
+    "MAX_GRID_POINTS_DEFAULT",
+    "RUN_TIME_LIMIT_MINUTES",
+    "LAYER_CONCURRENCY",
+)
+
+#: Заголовок раздела оформления, который держит таблицу границ. Строки читаются только внутри
+#: этого раздела: строка с именем, которого нет ни в коде, ни в закрытом перечне строк
+#: оформления, обязана быть названа, а не спрятана грамматикой разбора (тот же приём, что у
+#: гейта `ADR-087`).
+ADR_088_BOUNDARY_SECTION: Final = "Границы этого среза"
+#: Ядро оформления обязано называться не реже этого числа раз (тот же приём, что
+#: `ADR_086_MARKER_MENTIONS`).
+ADR_088_MARKER_MENTIONS: Final = 2
+#: Ключи сводки покрытия по ролям и ключи объяснения разрывов — **две разные меры**: первая считает
+#: отрезки, вторая объясняет пробелы ряда. Второй словарь о том же свойстве запрещён, и пересечения
+#: ключей у них быть не может (`ADR-062` п. 3 — приём «пустого ответа нет»).
+SEGMENT_SUMMARY_KEYS_EXPECTED: Final[tuple[str, ...]] = (
+    "segments",
+    "bars",
+    "holes",
+    "missing_bars",
+)
+HOLE_COUNT_KEYS_EXPECTED: Final[tuple[str, ...]] = (
+    "row_holes",
+    "inside_segments",
+    "on_boundaries",
+    "uncovered_tail",
+)
+#: Слова, которыми говорит **каждая** контролирующая ветвь планировщика (`ADR-088` п. 7). Реестр
+#: читается по AST: фраза обязана входить ровно в одно сообщение `raise ...Error(...)` или
+#: `_refuse_grid(...)`. Смысл реестра — в защитных ветвях: их значение нельзя собрать поведением
+#: (ни `DeclaredGrid`, ни `PlannedSegment` не пропускают такое значение в конструкторе), и без
+#: реестра снятие такого контроля было бы зелёным. Фраза обязана быть различимой: ни одна фраза
+#: реестра не имеет права быть подстрокой другой, иначе снятый контроль прятался бы за соседним
+#: текстом.
+PLANNER_CONTROL_WORDS: Final[tuple[str, ...]] = (
+    "ряд манифеста пуст",
+    "моменты ряда идут не по порядку",
+    "а позиций у них",
+    "стоит на позициях {left}..{right} вне ряда",
+    "стоят другие моменты",
+    "не является следующей свечой",
+    "свечей {len(self.moments)}",
+    "назван моментом, которого нет среди свечей",
+    "объявлен шагом",
+    "стоит вне сетки интервала",
+    "претендуют на одну и ту же свечу",
+    "покрытие называет строк",
+    "кончается не теми свечами",
+    "не совпал с объявленным покрытием по форме свечей",
+    "покрытие называет одну свечу",
+    "последняя свеча {coverage.last_bar_ts.isoformat()} не позже",
+    "содержит записей покрытия",
+    "разброс моментов {span} не кратен",
+    "разброс моментов покрытия",
+    "отрезок {self.label!r} не содержит ни одной свечи",
+    "первая позиция {self.first_bar_index} позже последней",
+    "счёт по позициям и счёт по числу свечей разошлись",
+    "объявленные разрывы не объясняют отрезок",
+    "выходит за границы отрезка",
+    "перекрываются или идут не по порядку",
+    "а отрезок принадлежит",
+    "разрыв на границе отрезка {self.label!r} начинается",
+    "обязан вести вперёд",
+    "роль отрезка {self.role!r} вне закрытого перечня",
+    "не построены формой",
+    "не называет ни номера окна",
+    "не должна содержать перевода строки",
+    "не должно быть окна",
+    "обязан быть номер окна от нуля",
+    "не содержит ни одной свечи ряда",
+    "отрезок [{start}, {stop}) вне ряда",
+    "отрезки окон идут не по порядку",
+    "не равен набору окон",
+    "роли {role!r}: план берёт",
+    "подписи отрезков не уникальны",
+    "раньше самой ранней свечи окон плана",
+    "свечей в отрезках окон {covered}",
+    "окно плана читалось бы из ряда, которого у датасета нет",
+    "а в ряду манифеста",
+    "приписан двум отрезкам окон сразу",
+    "приписан ему же дважды",
+    "которых в ряду манифеста",
+    "план проглотил пробел",
+    "прогонов на точку {self.runs_per_point}",
+    "второй счёт",
+    "точек запланировано {self.points_planned}, а вся сетка",
+    "вся сетка — {whole_total}",
+    "не усекает сетку",
+    "чем их есть на осях",
+    "разрешено",
+    "{len(self.periods)}, а `TZ`",
+    "{len(periods)}, а `TZ`",
+    "свой отрезок",
+    "такого периода в плане нет",
+    "без точек сетки",
+    "отпечаток канонической формы ряда",
+    "план случайного выбора без семени невоспроизводим",
+    "без семени два плана одного входа разошлись бы",
+    "сетка не принимает семя",
+    "обязан получать число точек выборки",
+    "метки стресс-периодов повторяются",
+    "причина отказа ряда",
+    "идентификатор инструмента прогона обязан быть непустой",
+    "метка интервала обязана быть непустой строкой",
+)
+#: Пол вниз реестру слов: реестр обязан расти вместе со слоем, а не усохать молча при правке
+#: гейта (`ADR-088` п. 7).
+MIN_PLANNER_CONTROL_WORDS: Final[int] = 60
+
+#: Числа закрытых перечней планировщика. Каждое выводится из самого перечня: перечень усохнет на
+#: один элемент — и строка таблицы границ `ADR-088` разойдётся с кодом, а не промолчит.
+PLANNER_CONTROL_WORDS_COUNT: Final = len(PLANNER_CONTROL_WORDS)
+GRID_REFUSAL_REASON_COUNT: Final = len(GRID_REFUSAL_REASONS)
+SEGMENT_ROLE_COUNT: Final = len(SEGMENT_ROLES)
+SEGMENT_SUMMARY_KEY_COUNT: Final = len(SEGMENT_SUMMARY_KEYS)
+HOLE_COUNT_KEY_COUNT: Final = len(HOLE_COUNT_KEYS_EXPECTED)
+LABEL_DELIMITER_COUNT: Final = len(LABEL_DELIMITERS)
+BANNED_IMPORT_ROOT_COUNT: Final = len(PLANNER_BANNED_IMPORT_ROOTS)
+FORBIDDEN_CALL_COUNT: Final = len(PLANNER_FORBIDDEN_CALLS)
+OPTIMIZER_CALL_COUNT: Final = len(PLANNER_OPTIMIZER_CALLS)
+NUMBER_OWNER_COUNT: Final = len(PLANNER_NUMBER_OWNERS)
+GRID_REFUSAL_OWNER_COUNT: Final = len(PLANNER_GRID_REFUSAL_OWNERS)
+ALLOWED_LITERAL_COUNT: Final = len(PLANNER_ALLOWED_INT_LITERALS)
+
+SLICE_TEST_FILES: Final[tuple[Path, ...]] = (
+    ROOT / "tests" / "unit" / "test_backtest_event_order.py",
+    ROOT / "tests" / "unit" / "test_backtest_no_lookahead.py",
+    ROOT / "tests" / "unit" / "test_backtest_fill_rules.py",
+    ROOT / "tests" / "unit" / "test_backtest_forced_exit.py",
+    ROOT / "tests" / "unit" / "test_metrics_reference.py",
+    ROOT / "tests" / "unit" / "test_metrics_degenerate.py",
+    ROOT / "tests" / "unit" / "test_backtest_optimizer.py",
+    ROOT / "tests" / "unit" / "test_backtest_warnings.py",
+    ROOT / "tests" / "unit" / "test_backtest_run_catalog.py",
+    ROOT / "tests" / "unit" / "test_backtest_dataset_manifest.py",
+    ROOT / "tests" / "unit" / "test_backtest_run_planner.py",
+)
+ROWS_SUPPORT: Final = ROOT / "tests" / "unit" / "backtest_rows.py"
+
+#: Число файлов проверок срезов `backtest` держится и полом, и составом. Поведенческая проверка,
+#: снятая с глаз долой, не красит CI сама по себе — это названная граница (`ADR-088` п. 9 и матрица
+#: п. 11, ряд `Z02`). Поэтому хотя бы перечень файлов-носителей обязан быть названным числом, а
+#: выпавший из перечня файл — красить CI ещё и тем, что «проверок стало меньше» перестаёт быть
+#: незаметным.
+MIN_SLICE_TEST_FILES: Final[int] = 11
+SLICE_TEST_FILES_COUNT: Final = len(SLICE_TEST_FILES)
+#: Имя файла проверок плана прогонов (`ADR-088`) обязано оставаться в перечне: без него слой плана
+#: остаётся без поведенческого носителя, а запретительные перечни гейта остаются единственной
+#: проверкой его правил.
+PLANNER_TEST_FILE: Final = "test_backtest_run_planner.py"
+
+#: Таблица границ `ADR-088`; литералы в кортеже запрещены AST-пробой.
+FLOOR_FORMS_088: Final = (
+    MIN_PLANNER_CONTROL_WORDS,
+    PLANNER_CONTROL_WORDS_COUNT,
+    MIN_PLANNER_RAISES,
+    MIN_PLANNER_GUARD_MARKS,
+    PLANNER_GUARD_MARKS_COUNT,
+    GRID_REFUSAL_REASON_COUNT,
+    SEGMENT_ROLE_COUNT,
+    SEGMENT_SUMMARY_KEY_COUNT,
+    HOLE_COUNT_KEY_COUNT,
+    LABEL_DELIMITER_COUNT,
+    BANNED_IMPORT_ROOT_COUNT,
+    FORBIDDEN_CALL_COUNT,
+    OPTIMIZER_CALL_COUNT,
+    NUMBER_OWNER_COUNT,
+    GRID_REFUSAL_OWNER_COUNT,
+    ALLOWED_LITERAL_COUNT,
+    MIN_SLICE_TEST_FILES,
+    SLICE_TEST_FILES_COUNT,
+)
+
+#: Строки таблицы границ `ADR-088`, которые называют числа не проверки, а чужого слоя
+#: (`optimizer.py`): они обязаны быть названы, потому что планировщик обязан оставаться их
+#: слепым, и это граница среза, а не число гейта.
 ALLOWED_PROJECT_ROOTS: Final[dict[Path, frozenset[str]]] = {
     BACKTEST_PACKAGE: frozenset(
         {"packages.backtest", "packages.indicators", "packages.strategy_engine"}
@@ -405,6 +787,18 @@ PACKAGE_CONSTANTS: Final[frozenset[str]] = frozenset(
         # --- имена `metrics.py` (`T-504`, `ADR-060`). Чисел оператора здесь нет: шаг
         # стресс-среза и доверительная вероятность — написания строк `§11.2`, а тариф,
         # доля объёма бара и проскальзывание остаются у модели (`ADR-059` п. 5).
+        # --- имена `run_planner.py` (срез `R3` задачи `T-505`, `ADR-088`). Чисел `§11.3` здесь
+        # нет: единственный держатель чисел — `optimizer.py`, а сами значения бюджетов приходят
+        # `SearchBudget` вызывающего слоя. `MIN_WALK_FORWARD_WINDOWS`, `MIN_STRESS_PERIODS`,
+        # `MAX_GRID_POINTS_DEFAULT` и `RUN_TIME_LIMIT_MINUTES` в этом перечне появиться не могут:
+        # число уже названо именем `optimizer.py`, а второй держатель красен (`ADR-061` п. 8).
+        "SEGMENT_ROLE_STRESS",
+        "SEGMENT_ROLES",
+        "SEGMENT_SUMMARY_KEYS",
+        "GRID_REFUSAL_REASONS",
+        "LABEL_DELIMITERS",
+        "_SEGMENT_LABEL_FORMS",
+        "PLAN_TIME_NOTE",
         # --- имена `run_catalog.py` (срез `R2a` задачи `T-506`, `ADR-080`). Чисел модели,
         # стратегии и метрик здесь нет: носитель держит форму записи, грамматику имени прогона,
         # закрытые наборы ключей и длину отпечатка.
@@ -860,19 +1254,6 @@ FORCED_EXIT_REFUSALS: Final = ("при нулевой позиции", "не о�
 #: `phases.py`, а не печататься написаниями в исходнике.
 PHASE_NAMES_USED: Final = ("ORDER_EXECUTION", "POSITION_AND_CASH_UPDATE")
 
-SLICE_TEST_FILES: Final[tuple[Path, ...]] = (
-    ROOT / "tests" / "unit" / "test_backtest_event_order.py",
-    ROOT / "tests" / "unit" / "test_backtest_no_lookahead.py",
-    ROOT / "tests" / "unit" / "test_backtest_fill_rules.py",
-    ROOT / "tests" / "unit" / "test_backtest_forced_exit.py",
-    ROOT / "tests" / "unit" / "test_metrics_reference.py",
-    ROOT / "tests" / "unit" / "test_metrics_degenerate.py",
-    ROOT / "tests" / "unit" / "test_backtest_optimizer.py",
-    ROOT / "tests" / "unit" / "test_backtest_warnings.py",
-    ROOT / "tests" / "unit" / "test_backtest_run_catalog.py",
-    ROOT / "tests" / "unit" / "test_backtest_dataset_manifest.py",
-)
-ROWS_SUPPORT: Final = ROOT / "tests" / "unit" / "backtest_rows.py"
 
 #: Проверки конфигурации стратегии (`T-402` `R1`, `ADR-087`): другой ряд проверок — они не читают
 #: ряд свечей, поэтому общий носитель рядов (`ROWS_SUPPORT`) от них не требуется и в общий список
@@ -2587,7 +2968,579 @@ def test_реестры_пакетов_неизменяемы_и_полны() ->
         assert hasattr(strategy_engine, name), f"в `__all__` `strategy_engine` нет {name}"
 
 
+# --- планировщик прогонов (`T-505` `R3`, `ADR-088`) -----------------------------------------
+
+
+def test_планировщик_берёт_ряд_и_точки_у_слоя_а_не_заводит_второй_грамматики() -> None:
+    """План строится поверх манифеста и оптимизатора: своей грамматики ряда, сетки и покрытия нет.
+
+    Смысл среза — в проверяемом утверждении «окно плана построено на том ряде, который у датасета».
+    Если планировщик выводит разделение или точки заново, совпадение с тем, что оптимизатор
+    действительно переберёт, держится только совпадением текстов (`ADR-061` п. 3, п. 4). Если он
+    описывает покрытие вторым набором полей, сверка `grid()` перестаёт отвечать за обратимость ряда
+    (`ADR-086` п. 9, `ADR-088` п. 3). И ничего из этого не исполняется: порта стратегии, порта
+    модели и записи прогона в слое нет — план нельзя принять за результат (`ADR-088` п. 9).
+    """
+    assert PLANNER_SOURCE.exists(), "слоя плана прогонов нет"
+    module = tree(PLANNER_SOURCE)
+    imported = {
+        node.module for node in ast.walk(module) if isinstance(node, ast.ImportFrom) and node.module
+    } | {
+        alias.name
+        for node in ast.walk(module)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    }
+    banned = sorted(
+        root
+        for root in imported
+        if any(root == stop or root.startswith(stop + ".") for stop in PLANNER_BANNED_IMPORT_ROOTS)
+    )
+    assert not banned, f"планировщик получил запретный импорт: {banned}"
+
+    names = {
+        call.func.id
+        for call in ast.walk(module)
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+    }
+    attr_names = {
+        call.func.attr
+        for call in ast.walk(module)
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+    }
+    for name in PLANNER_OPTIMIZER_CALLS:
+        assert name in names, f"планировщик перестал звать `{name}` оптимизатора"
+    executing = sorted((names | attr_names) & PLANNER_FORBIDDEN_CALLS)
+    assert not executing, f"планировщик исполняет, пишет или мерит время: {executing}"
+
+    built = [
+        node
+        for node in ast.walk(module)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "DatasetRange"
+    ]
+    assert len(built) == 1, (
+        f"покрытие описано {len(built)} местами: прямое чтение манифеста, обратное сжатие ряда и"
+        " описание отрезка обязаны строить одну и ту же форму (`ADR-088` п. 3)"
+    )
+    methods = [
+        node
+        for node in ast.walk(module)
+        if isinstance(node, ast.FunctionDef) and node.name == "declared_range"
+    ]
+    assert len(methods) == 2, "описателей покрытия должно быть два: ряд и отрезок"
+    for method in methods:
+        called = {call.func.id for call in direct_calls(method) if isinstance(call.func, ast.Name)}
+        assert (
+            "declared_range_of" in called
+        ), f"`declared_range` больше не зовёт `declared_range_of`: {method.lineno}"
+
+    text = body_of(PLANNER_SOURCE)
+    for needle in (
+        "row_count_diverged_from_grid",
+        "span_not_multiple_of_interval",
+        "gap_step_diverged_from_moments",
+        "gap_endpoint_outside_coverage",
+    ):
+        assert needle in text, f"планировщик перестал называть причину отказа ряда {needle!r}"
+    assert "history_gaps" not in text, (
+        "планировщик выводит разрывы рядом свечей: разрывы приходят записями манифеста (`ADR-086`"
+        " п. 5), а не домыслом по интервалам"
+    )
+
+
+def test_закрытые_перечни_планировщика_сходятся_и_каждая_причина_достижима() -> None:
+    """Роли, ключи сводки и причины отказа ряда — закрытые перечни, а не свободные строки.
+
+    «Ряд не сошёлся» неотличимо от «ряд короткий», а роль `stress` от роли `stress_period` — от
+    опечатки. Поэтому перечень причин сверяется с вызовами `_refuse_grid` **в обе стороны**: и
+    причина вне перечня красна, и объявленная причина, которую никто не вызывает, красна (её
+    нельзя проверить поведением). Две меры покрытия не имеют права склеиваться в один словарь:
+    первая считает отрезки, вторая объясняет пробелы, и общее слово сделало бы сводку
+    неоднозначной (`ADR-088` п. 4, п. 5).
+    """
+    assert tuple(SEGMENT_ROLES) == (
+        ROLE_IN_SAMPLE,
+        ROLE_OUT_OF_SAMPLE,
+        SEGMENT_ROLE_STRESS,
+    ), f"роли отрезков уехали: {SEGMENT_ROLES}"
+    assert (
+        SEGMENT_ROLE_STRESS not in WINDOW_ROLES
+    ), "роль стресс-периода совпала с ролью окна: отрезки перестали различаться"
+    assert len(set(SEGMENT_ROLES)) == len(SEGMENT_ROLES), "роли повторяются"
+    assert LABEL_DELIMITERS == ("[", "]"), "разделители меток отрезков уехали"
+    assert (
+        tuple(SEGMENT_SUMMARY_KEYS) == SEGMENT_SUMMARY_KEYS_EXPECTED
+    ), f"ключи сводки покрытия уехали: {SEGMENT_SUMMARY_KEYS}"
+    assert not set(SEGMENT_SUMMARY_KEYS) & set(
+        HOLE_COUNT_KEYS_EXPECTED
+    ), "две меры покрытия склеиваются в один словарь ключей"
+
+    module = tree(PLANNER_SOURCE)
+    used: set[str] = set()
+    for node in ast.walk(module):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_refuse_grid"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            used.add(node.args[0].value)
+    assert used == set(GRID_REFUSAL_REASONS), (
+        "причина отказа ряда разошлась с перечнем: "
+        f"вне перечня {sorted(used - set(GRID_REFUSAL_REASONS))},"
+        f" не вызвана {sorted(set(GRID_REFUSAL_REASONS) - used)}"
+    )
+    owners: list[str] = []
+
+    def collect(node: ast.AST, owner: str) -> None:
+        for child in ast.walk(node):
+            if (
+                isinstance(child, ast.Raise)
+                and isinstance(child.exc, ast.Call)
+                and isinstance(child.exc.func, ast.Name)
+                and child.exc.func.id == "DeclaredGridError"
+            ):
+                owners.append(owner)
+
+    for node in module.body:
+        if isinstance(node, ast.FunctionDef):
+            collect(node, node.name)
+        elif isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef):
+                    collect(item, f"{node.name}.{item.name}")
+    stray = sorted(set(owners) - PLANNER_GRID_REFUSAL_OWNERS)
+    assert not stray, (
+        f"отказ ряда без причины появился в новом месте: {stray} — причина обязана идти через"
+        " `_refuse_grid` (`ADR-088` п. 4)"
+    )
+    assert "_refuse_grid" in owners, "единственной точки с причиной не стало"
+
+    # мера объяснённости разрывов обязана оставаться пересчётом, а не полем плана
+    measures = {
+        node.name: node
+        for node in ast.walk(module)
+        if isinstance(node, ast.FunctionDef) and node.name in {"_hole_counts", "hole_explanation"}
+    }
+    assert set(measures) == {"_hole_counts", "hole_explanation"}, "меры объяснённости разъехались"
+    called = {
+        call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id
+        for call in direct_calls(measures["hole_explanation"])
+        if isinstance(call.func, ast.Attribute | ast.Name)
+    }
+    assert "_hole_counts" in called, (
+        "`hole_explanation` перестал пересчитывать меру: значение стало полем, которое можно"
+        " переписать при сборке плана (`ADR-088` п. 5)"
+    )
+    body = measures["_hole_counts"]
+    keys = [
+        item.value
+        for node in ast.walk(body)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "MappingProxyType"
+        for arg in node.args
+        if isinstance(arg, ast.Dict)
+        for item in arg.keys
+        if isinstance(item, ast.Constant)
+    ]
+    assert tuple(keys) == HOLE_COUNT_KEYS_EXPECTED, f"ключи объяснения разрывов уехали: {keys}"
+
+
+def test_планировщик_не_знает_чисел_бюджета_и_не_обещает_соблюдение_лимита_времени() -> None:
+    """Числа `§11.3` держит `optimizer.py` и `SearchBudget` вызывающего слоя, а не план.
+
+    Потолок сетки, лимит времени и число воркеров — предпосылки плана: если планировщик назовёт их
+    сам, в репозитории появится второй держатель числа, и правка одного оставит второе живым
+    (`ADR-061` п. 8). Лимит времени план **не** подтверждает: часов у слоя нет, факт мерит
+    `optimizer.require_run_time`, а план называет только число запланированных прогонов и строку
+    границы (`ADR-088` п. 6).
+    """
+    module = tree(PLANNER_SOURCE)
+    ints = {
+        node.value
+        for node in ast.walk(module)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, int)
+        and not isinstance(node.value, bool)
+    }
+    outside = sorted(ints - PLANNER_ALLOWED_INT_LITERALS)
+    assert not outside, f"у планировщика появилось число правила: {outside}"
+    assert not any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Decimal"
+        for node in ast.walk(module)
+    ), "планировщик заводит своё число бюджетного лимита"
+
+    text = body_of(PLANNER_SOURCE)
+    owned = [name for name in PLANNER_NUMBER_OWNERS if name in text]
+    assert not owned, f"планировщик держит число оптимизатора: {owned}"
+    for field in ("max_grid_points", "time_limit_minutes", "workers_limit", "contour"):
+        assert field in text, f"план перестал читать значение бюджета {field!r}"
+    assert "LAYER_CONCURRENCY" in text, "план перестал читать фактическую параллельность слоя"
+    assert "MIN_STRESS_PERIODS" in text, "минимум стресс-периодов план читает именем оптимизатора"
+
+    assert "§11.3" in PLAN_TIME_NOTE, "строка плана больше не называет лимит `§11.3`"
+    assert "30" in PLAN_TIME_NOTE, "лимит времени назван без числа строки `§11.3`"
+    for needle in ("require_run_time", "источника времени", "ничего не говорит"):
+        assert needle in PLAN_TIME_NOTE, f"строка плана не называет границу времени: {needle!r}"
+    assert "MEMORY_BUDGET_NOTE" in text, (
+        "план перестал переносить единственную строку оптимизатора о памяти — второй текст границы"
+        " план придумал бы сам (`ADR-061` п. 6)"
+    )
+    squeezed = "".join(text.split())
+    assert (
+        "memory_note=MEMORY_BUDGET_NOTE" in squeezed
+    ), "план подаёт свою строку о памяти вместо единственной строки оптимизатора"
+    assert "time_note=PLAN_TIME_NOTE" in squeezed, "план подаёт свою строку о времени"
+    budget_fields = {field.name for field in fields(PlanBudgetUse)}
+    assert {
+        "time_note",
+        "memory_note",
+        "time_limit_minutes",
+        "workers_allowed",
+    } <= budget_fields, f"у сводки бюджета плана уехали поля: {sorted(budget_fields)}"
+
+
 # --- проверки и оформление ---------------------------------------------------------------
+
+
+def test_каждая_контролирующая_ветвь_планировщика_названа_своим_словом() -> None:
+    """Защитные ветви планировщика не снимаются зелёным: каждая названа различимой фразой.
+
+    Часть контролей слоя нельзя вызвать поведением: `DeclaredGrid` и `PlannedSegment` не пропускают
+    дефектное значение в собственный конструктор, поэтому «отрезок пуст», «разрыв на границе ведёт
+    назад», «разрыв приписан двум отрезкам» и «правая граница разрыва отделена лишней свечой»
+    недоступны снаружи — и снятие такого контроля осталось бы зелёным. Реестр слов закрывает ровно
+    эту половину: фраза обязана входить **ровно в одно** сообщение отказа (`raise …Error(…)` или
+    `_refuse_grid(…)`), фразы не имеют права быть подстроками друг друга, иначе снятый контроль
+    прятался бы за соседним текстом, а число реестра держится полом вниз (`ADR-088` п. 7).
+    """
+    assert len(PLANNER_CONTROL_WORDS) >= MIN_PLANNER_CONTROL_WORDS, (
+        f"реестр слов планировщика усох до {len(PLANNER_CONTROL_WORDS)}"
+        f" при поле {MIN_PLANNER_CONTROL_WORDS}"
+    )
+    assert len(set(PLANNER_CONTROL_WORDS)) == len(
+        PLANNER_CONTROL_WORDS
+    ), "в реестре слов появилась повторная фраза"
+    nested = sorted(
+        first
+        for first in PLANNER_CONTROL_WORDS
+        for second in PLANNER_CONTROL_WORDS
+        if first != second and first in second
+    )
+    assert not nested, f"фраза реестра тонет в другой фразе реестра: {nested}"
+
+    module = tree(PLANNER_SOURCE)
+    messages: list[str] = []
+    for node in ast.walk(module):
+        if (isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call)) or (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_refuse_grid"
+        ):
+            messages.append(ast.unparse(node))
+    assert messages, "у планировщика не осталось ни одного сообщения отказа"
+
+    for word in PLANNER_CONTROL_WORDS:
+        hits = sum(1 for message in messages if word in message)
+        assert hits == 1, (
+            f"контролирующая ветвь названа не одним словом ({hits} совпадений): {word!r} —"
+            " снятие или перенос контроля не должен прятаться за соседним текстом"
+        )
+
+
+def test_запретительные_перечни_гейта_не_усыхают_а_сверяются_эталоном() -> None:
+    """Состав запретительных перечней гейта замкнут эталоном: снять элемент — красить голову.
+
+    Половина проб планировщика устроена как «такого импорта (вызова, имени числа) в слое нет».
+    Сама по себе такая проба безразлична к тому, что кто-то вычеркнет элемент из перечня: мягкость
+    контроля неотличима от порядка, а дыра — именно в мягкости. Поэтому состав каждого перечня
+    сверяется отдельным эталоном в обе стороны, а число стоит строкой таблицы границ п. 8.3.
+    """
+    for name, actual, expected in (
+        (
+            "PLANNER_BANNED_IMPORT_ROOTS",
+            PLANNER_BANNED_IMPORT_ROOTS,
+            PLANNER_BANNED_IMPORT_ROOTS_EXPECTED,
+        ),
+        ("PLANNER_FORBIDDEN_CALLS", PLANNER_FORBIDDEN_CALLS, PLANNER_FORBIDDEN_CALLS_EXPECTED),
+        ("PLANNER_OPTIMIZER_CALLS", PLANNER_OPTIMIZER_CALLS, PLANNER_OPTIMIZER_CALLS_EXPECTED),
+        ("PLANNER_NUMBER_OWNERS", PLANNER_NUMBER_OWNERS, PLANNER_NUMBER_OWNERS_EXPECTED),
+    ):
+        assert set(actual) == set(expected), (
+            f"перечень {name} разошёлся с эталоном: "
+            f"лишнее {sorted(set(actual) - set(expected))}, снятое {sorted(set(expected) - set(actual))}"
+        )
+        assert len(actual) == len(expected), f"перечень {name} содержит дубль элемента"
+
+
+def planner_guard_conditions() -> set[str]:
+    """Условия ветвей, внутри которых планировщик отказывает (`ast.unparse`)."""
+    tree = ast.parse(PLANNER_SOURCE.read_text(encoding="utf-8"), filename=str(PLANNER_SOURCE))
+    conditions: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.If):
+            continue
+        if any(isinstance(statement, ast.Raise) for statement in ast.walk(node)):
+            conditions.add(ast.unparse(node.test))
+    return conditions
+
+
+def test_ветвей_отказа_планировщика_меньше_чем_сейчас_не_становится() -> None:
+    """Число ветвей отказа держится полом, а состав важных ветвей — закрытым перечнем условий.
+
+    Проба отвечает на вопрос «а была ли проверка»: снятая ветвь (или ветвь, у которой отказ
+    заменён молчанием) уменьшает число `raise` и выбивает условие из перечня знаков. Это тот же
+    класс контроля, что реестр слов п. 7, но держит он **ветвь**, а не **текст**: текст можно
+    перенести, а ветвь — нет.
+    """
+    tree = ast.parse(PLANNER_SOURCE.read_text(encoding="utf-8"), filename=str(PLANNER_SOURCE))
+    refusals = sum(1 for node in ast.walk(tree) if isinstance(node, ast.Raise))
+    assert refusals >= MIN_PLANNER_RAISES, (
+        f"ветвей отказа в слое {refusals}, а гейт ждёт не меньше {MIN_PLANNER_RAISES}: отказ или "
+        "объединён, или заменён молчанием — недостижимую поведением ветвь это прячет полностью"
+    )
+    conditions = planner_guard_conditions()
+    assert len(PLANNER_GUARD_MARKS) >= MIN_PLANNER_GUARD_MARKS, (
+        f"перечень знаков ветвей усох до {len(PLANNER_GUARD_MARKS)} при поле "
+        f"{MIN_PLANNER_GUARD_MARKS}"
+    )
+    assert len(set(PLANNER_GUARD_MARKS)) == len(
+        PLANNER_GUARD_MARKS
+    ), "в перечне знаков ветвей появился дубль: один знак отвечает за две ветви"
+    absent = [mark for mark in PLANNER_GUARD_MARKS if mark not in conditions]
+    assert not absent, (
+        "важной ветви отказа в слое больше нет (условие исчезло вместе с отказом): " f"{absent}"
+    )
+
+
+def test_файлов_проверок_срезов_backtest_меньше_чем_сейчас_не_становится() -> None:
+    """Перечень файлов проверок срезов держится и полом, и составом: снятая проверка носителя не имеет.
+
+    Поведенческая проверка, снятая с глаз долой, не красит CI сама по себе — это названная граница
+    (`ADR-088` п. 9, матрица п. 11 ряд `Z02`): у неё нет второго носителя, и снимать её нельзя
+    приёмом, которого в репозитории нет. Поэтому по крайней мере **число** файлов-носителей
+    проверок срезов названо числом, каждый файл обязан лежать на диске, дубль красен, а имя файла
+    проверок плана прогонов обязано оставаться в перечне: иначе «проверок стало меньше» прячется
+    молча, а вместе с ним исчезает и поведенческая половина правил планировщика.
+    """
+    assert len(SLICE_TEST_FILES) >= MIN_SLICE_TEST_FILES, (
+        f"файлов проверок срезов {len(SLICE_TEST_FILES)}, а граница {MIN_SLICE_TEST_FILES}: снятый"
+        " файл проверок красит CI ещё и числом (`ADR-088` п. 8)"
+    )
+    unique_files = set(SLICE_TEST_FILES)
+    assert (
+        len(unique_files) == SLICE_TEST_FILES_COUNT
+    ), "перечень файлов проверок срезов содержит дубль"
+    absent = sorted(str(path.relative_to(ROOT)) for path in SLICE_TEST_FILES if not path.exists())
+    assert not absent, f"файла проверок среза нет на диске: {absent}"
+    assert PLANNER_TEST_FILE in {
+        path.name for path in SLICE_TEST_FILES
+    }, f"файл проверок плана прогонов `{PLANNER_TEST_FILE}` выпал из перечня файлов среза"
+
+
+def adr_088_boundary_section_lines() -> list[str]:
+    """Строки раздела границ `ADR-088`: от его заголовка до следующего заголовка."""
+    lines = ADR_088.read_text(encoding="utf-8").splitlines()
+    start: int | None = None
+    for number, line in enumerate(lines):
+        if line.startswith("## ") and ADR_088_BOUNDARY_SECTION in line:
+            start = number + 1
+            break
+    if start is None:
+        raise AssertionError(
+            f"в оформлении `ADR-088` нет раздела `{ADR_088_BOUNDARY_SECTION}` с таблицей границ"
+        )
+    for number in range(start, len(lines)):
+        if lines[number].startswith("## "):
+            return lines[start:number]
+    return lines[start:]
+
+
+def adr_088_boundary_rows() -> dict[str, int]:
+    """Строки таблицы границ вида ``| `ИМЯ` | ЧИСЛО | … |`` — только внутри своего раздела."""
+    rows: dict[str, int] = {}
+    for line in adr_088_boundary_section_lines():
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) < 2:
+            continue
+        name = cells[0].strip("`")
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", name):
+            continue
+        try:
+            rows[name] = int(cells[1])
+        except ValueError:
+            continue
+    return rows
+
+
+def floor_names_088_in_probe() -> set[str]:
+    """Имена границ, перечисленные в `FLOOR_FORMS_088` (AST: граница литералом — отказ)."""
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=str(__file__))
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        targets: list[ast.expr]
+        value: ast.expr | None
+        if isinstance(node, ast.Assign):
+            targets, value = list(node.targets), node.value
+        elif isinstance(node, ast.AnnAssign):
+            targets, value = [node.target], node.value
+        else:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name) and target.id == "FLOOR_FORMS_088":
+                if not isinstance(value, ast.Tuple):
+                    raise AssertionError("FLOOR_FORMS_088 обязан быть кортежем")
+                for element in value.elts:
+                    assert isinstance(element, ast.Name), (
+                        "граница в FLOOR_FORMS_088 записана литералом: проверка перестала читать "
+                        "число из имени"
+                    )
+                    found.add(element.id)
+    return found
+
+
+def test_границы_планировщика_сверяются_с_таблицей_оформления_без_литералов() -> None:
+    """Число каждой границы читается таблицей `ADR-088`; литералы границы запрещены.
+
+    Приём тот же, что у гейта `ADR-087`: строка снята, число в строке подменено, имя строки
+    выдумано — всё это красит голову. Числа закрытых перечней выводятся из самих перечней,
+    поэтому усохший перечень (например `GRID_REFUSAL_REASONS` без одной причины) расходится с
+    оформлением и красит ещё и пробу достижимости.
+    """
+    rows = adr_088_boundary_rows()
+    expected = {
+        "MIN_PLANNER_CONTROL_WORDS": MIN_PLANNER_CONTROL_WORDS,
+        "PLANNER_CONTROL_WORDS_COUNT": PLANNER_CONTROL_WORDS_COUNT,
+        "MIN_PLANNER_RAISES": MIN_PLANNER_RAISES,
+        "MIN_PLANNER_GUARD_MARKS": MIN_PLANNER_GUARD_MARKS,
+        "PLANNER_GUARD_MARKS_COUNT": PLANNER_GUARD_MARKS_COUNT,
+        "GRID_REFUSAL_REASON_COUNT": GRID_REFUSAL_REASON_COUNT,
+        "SEGMENT_ROLE_COUNT": SEGMENT_ROLE_COUNT,
+        "SEGMENT_SUMMARY_KEY_COUNT": SEGMENT_SUMMARY_KEY_COUNT,
+        "HOLE_COUNT_KEY_COUNT": HOLE_COUNT_KEY_COUNT,
+        "LABEL_DELIMITER_COUNT": LABEL_DELIMITER_COUNT,
+        "BANNED_IMPORT_ROOT_COUNT": BANNED_IMPORT_ROOT_COUNT,
+        "FORBIDDEN_CALL_COUNT": FORBIDDEN_CALL_COUNT,
+        "OPTIMIZER_CALL_COUNT": OPTIMIZER_CALL_COUNT,
+        "NUMBER_OWNER_COUNT": NUMBER_OWNER_COUNT,
+        "GRID_REFUSAL_OWNER_COUNT": GRID_REFUSAL_OWNER_COUNT,
+        "ALLOWED_LITERAL_COUNT": ALLOWED_LITERAL_COUNT,
+        "MIN_SLICE_TEST_FILES": MIN_SLICE_TEST_FILES,
+        "SLICE_TEST_FILES_COUNT": SLICE_TEST_FILES_COUNT,
+    }
+    missing = sorted(set(expected) - set(rows))
+    assert not missing, f"строки границ пропали из таблицы оформления: {missing}"
+    for name, value in expected.items():
+        assert (
+            rows[name] == value
+        ), f"строка `{name}`: оформление ждёт {rows[name]}, а код даёт {value}"
+    extra = set(rows) - set(expected)
+    assert extra <= set(ADR_088_TABLE_EXCLUSIVE_ROWS), (
+        "строки таблицы границ назвать нечем: "
+        f"{sorted(extra - set(ADR_088_TABLE_EXCLUSIVE_ROWS))}"
+    )
+    assert set(rows) == set(expected) | set(ADR_088_TABLE_EXCLUSIVE_ROWS), (
+        "таблица границ разошлась с закрытым перечнем строк: "
+        f"{sorted(set(rows) ^ (set(expected) | set(ADR_088_TABLE_EXCLUSIVE_ROWS)))}"
+    )
+    assert len(rows) == len(expected) + len(ADR_088_TABLE_EXCLUSIVE_ROWS)
+    assert floor_names_088_in_probe() == set(expected)
+    assert len(FLOOR_FORMS_088) == len(expected)
+
+
+def test_ADR_088_называет_прочтения_и_границы_этого_среЗА() -> None:  # рифма с гейтами 057…063
+    """Оформление обязано назвать каждое прочтение среза и не объявлять лишнего носителя."""
+    assert ADR_088.exists(), "оформление среза `T-505 R3` не найдено"
+    text = ADR_088.read_text(encoding="utf-8")
+    marks = (
+        "ADR-088",
+        "T-505",
+        "`R3`",
+        "ADR-086",
+        "ADR-080",
+        "ADR-061",
+        "ADR-056",
+        "ADR-051",
+        "ADR-077",
+        "§11.3",
+        "packages/backtest/run_planner.py",
+        "tests/unit/test_backtest_run_planner.py",
+        "tests/contract/test_backtest_engine_contract.py",
+        "tests/unit/backtest_rows.py",
+        "coverage_range_absent",
+        "span_not_multiple_of_interval",
+        "row_count_diverged_from_grid",
+        "gap_endpoint_outside_coverage",
+        "gap_step_diverged_from_moments",
+        "gaps_overlap",
+        "gap_after_is_not_next_bar",
+        "GRID_REFUSAL_REASONS",
+        "PLANNER_CONTROL_WORDS",
+        "declared_range_of",
+        "DeclaredGrid",
+        "PlannedSegment",
+        "boundary_gap",
+        "gaps_inside",
+        "hole_explanation",
+        "row_holes",
+        "inside_segments",
+        "on_boundaries",
+        "uncovered_tail",
+        "PLAN_TIME_NOTE",
+        "MEMORY_BUDGET_NOTE",
+        "MIN_STRESS_PERIODS",
+        "MIN_WALK_FORWARD_WINDOWS",
+        "walk_forward_split",
+        "grid_points",
+        "random_points",
+        "SearchBudget",
+        "StressPeriod",
+        "WINDOW_ROLES",
+        "LAYER_CONCURRENCY",
+        "run_bars",
+        "T-205",
+        "T-206",
+        "0008",
+        "0009",
+    )
+    absent = [mark for mark in marks if mark not in text]
+    assert not absent, f"ADR-088 не называет: {absent}"
+
+    thin = [
+        mark
+        for mark in (
+            "packages/backtest/run_planner.py",
+            "tests/unit/test_backtest_run_planner.py",
+            "tests/contract/test_backtest_engine_contract.py",
+            "GRID_REFUSAL_REASONS",
+            "PLANNER_CONTROL_WORDS",
+            "declared_range_of",
+            "boundary_gap",
+            "hole_explanation",
+            "PLAN_TIME_NOTE",
+            "MEMORY_BUDGET_NOTE",
+            "MIN_STRESS_PERIODS",
+            "ADR-086",
+            "ADR-080",
+            "ADR-088",
+            "§11.3",
+        )
+        if text.count(mark) < ADR_088_MARKER_MENTIONS
+    ]
+    assert not thin, (
+        f"ADR-088 называет ядро реже, чем {ADR_088_MARKER_MENTIONS} раза: {thin} — прочтение или "
+        "граница среза держатся одним абзацем, который можно снять без отказа"
+    )
+
+    # Планировщик не объявляет ни таблицы, ни ревизии, ни страницы: оформление вправе назвать
+    # остаток словами, но не вправе объявить носитель сделанным (`ADR-080` п. 9, `ADR-086` п. 9).
+    for forbidden in ("таблица `run_plans`", "ревизия `0009` заведена", "страница заведена"):
+        assert forbidden not in text, f"оформление объявляет несделанный носитель: {forbidden}"
 
 
 def test_проверка_отравленного_бара_не_подменена_пустой() -> None:
