@@ -41,7 +41,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Final, Protocol, cast
+from typing import Any, Final, NoReturn, Protocol, cast
 
 import pytest
 
@@ -3889,3 +3889,1579 @@ def test_поправка_2_названа_оформлением_и_ранбу�
     assert "не обоими счётцами" in adr, "оформление не называет правило двух счётов"
     assert "umount" in runbook, "ранбук не называет способ снять монтирование"
     assert "mount /mnt/offsite" in runbook, "ранбук не называет порядок восстановления точки"
+
+
+# ─── 18. находки пересъёмки матрицы подмен исходного кода ─────────────────────────────────────
+#
+# Матрица подмен исходного кода носителя переснята после поправки 2 (`ADR-085` раздел 15 и
+# п. 14). Зелёная строка матрицы — не дефект сама по себе: она обязана быть названа либо базой
+# измерения, либо законным значением внутри объявленного интервала, либо снятым контролем.
+# Ниже заведены проверки, которые закрывают те зелёные строки, где основанием было «контроля не
+# было»: каждая из них правит поведение, которое переносчик называет словами (`ADR-085` раздел 15,
+# `docs/runbook/offsite-store.md` §6 и §10), но не измерлял.
+
+#: Пары «ответ первого счёта + ответ второго счёта → слово меры». Таблица держит и согласованные
+#: ответы, и расхождение: свести два разных случая к одному слову — значит оставить следующую
+#: попытку на догадке об имени pid-файла.
+HELPER_PAIR_VERDICTS: Final = (
+    (oc.HELPER_PIDFILE_LIVES, oc.HELPER_SCAN_FOUND, oc.HELPER_LIVES),
+    (oc.HELPER_PIDFILE_LIVES, oc.HELPER_SCAN_NONE, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_LIVES, oc.HELPER_SCAN_NO_DIR, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_LIVES, oc.HELPER_SCAN_UNREADABLE, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_DEAD, oc.HELPER_SCAN_FOUND, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_DEAD, oc.HELPER_SCAN_NONE, oc.HELPER_NONE),
+    (oc.HELPER_PIDFILE_DEAD, oc.HELPER_SCAN_NO_DIR, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_DEAD, oc.HELPER_SCAN_UNREADABLE, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_ABSENT, oc.HELPER_SCAN_FOUND, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_ABSENT, oc.HELPER_SCAN_NONE, oc.HELPER_NONE),
+    (oc.HELPER_PIDFILE_ABSENT, oc.HELPER_SCAN_NO_DIR, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_ABSENT, oc.HELPER_SCAN_UNREADABLE, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_NO_DIR, oc.HELPER_SCAN_FOUND, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_NO_DIR, oc.HELPER_SCAN_NONE, oc.HELPER_NONE),
+    (oc.HELPER_PIDFILE_NO_DIR, oc.HELPER_SCAN_NO_DIR, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_NO_DIR, oc.HELPER_SCAN_UNREADABLE, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_UNPARSED, oc.HELPER_SCAN_FOUND, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_UNPARSED, oc.HELPER_SCAN_NONE, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_UNPARSED, oc.HELPER_SCAN_NO_DIR, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_UNPARSED, oc.HELPER_SCAN_UNREADABLE, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_UNREADABLE, oc.HELPER_SCAN_FOUND, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_UNREADABLE, oc.HELPER_SCAN_NONE, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_UNREADABLE, oc.HELPER_SCAN_NO_DIR, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_UNREADABLE, oc.HELPER_SCAN_UNREADABLE, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_FOREIGN, oc.HELPER_SCAN_FOUND, oc.HELPER_FOREIGN),
+    (oc.HELPER_PIDFILE_FOREIGN, oc.HELPER_SCAN_NONE, oc.HELPER_FOREIGN),
+    (oc.HELPER_PIDFILE_FOREIGN, oc.HELPER_SCAN_NO_DIR, oc.HELPER_FOREIGN),
+    (oc.HELPER_PIDFILE_FOREIGN, oc.HELPER_SCAN_UNREADABLE, oc.HELPER_FOREIGN),
+    (oc.HELPER_PIDFILE_UNCONFIRMED, oc.HELPER_SCAN_FOUND, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_UNCONFIRMED, oc.HELPER_SCAN_NONE, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_UNCONFIRMED, oc.HELPER_SCAN_NO_DIR, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_UNCONFIRMED, oc.HELPER_SCAN_UNREADABLE, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_NO_LIVENESS, oc.HELPER_SCAN_FOUND, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_NO_LIVENESS, oc.HELPER_SCAN_NONE, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_NO_LIVENESS, oc.HELPER_SCAN_NO_DIR, oc.HELPER_UNMEASURED),
+    (oc.HELPER_PIDFILE_NO_LIVENESS, oc.HELPER_SCAN_UNREADABLE, oc.HELPER_UNMEASURED),
+)
+
+
+def test_слова_счётцев_демона_и_меры_прав_заперты_значениями() -> None:
+    """Значения слов, которыми переносчик отвечает про демона и про права, названы числом.
+
+    Закрытые перечни держат состав, но не значения: подменить слово на имя самого перечня или на
+    слово соседнего рода — значит переписать доклад, оставив перечни зелёными. Формулировки
+    держит ранбук (`docs/runbook/offsite-store.md` §6, §10), поэтому проверка сверяет ровно эти
+    строки, а не выдумывает новые.
+    """
+    assert oc.HELPER_PIDFILE_LIVES == "pid-файл: демон жив"
+    assert oc.HELPER_PIDFILE_NO_LIVENESS == "живость процесса не измеряется"
+    assert oc.HELPER_PIDFILE_UNCONFIRMED == "pid жив, но аргументы процесса не читаются"
+    assert oc.HELPER_SCAN_FOUND == "перечень процессов: демон найден"
+    assert oc.HELPER_SCAN_NONE == "перечень процессов: демона нет"
+    assert oc.HELPER_SCAN_NO_DIR == "каталога процессов нет"
+    assert oc.HELPER_SCAN_UNREADABLE == "перечень процессов не читается"
+    assert oc.HELPER_UNMEASURED == "демон не измерен"
+    assert oc.HELPER_FOREIGN == "демон не наш"
+    assert oc.HELPER_NONE == "демона нет"
+    assert oc.HELPER_STUCK == "демон пережил SIGKILL"
+    assert oc.HELPER_DENIED == "сигнал запрещён правами"
+    assert oc.STAGING_MODE_UNSUPPORTED == "этот носитель не выставляет POSIX-бит прав каталога"
+    assert oc.STAGING_MODE_PARTIAL == "права изменены, но остались вне пары 700/750"
+    assert oc.STAGING_MODE_OTHER == "режим каталога вне пары 700/750"
+    assert oc.POSIX_NAMES == ("posix",)
+    assert max(oc.STAGING_MODE_PAIR) == oc.STAGING_DIR_MODE
+    windows = oc.HELPER_WAIT_WINDOWS
+    assert windows == (oc.HELPER_TERM_WAIT_SECONDS, oc.HELPER_KILL_WAIT_SECONDS), windows
+
+
+def test_пересечение_двух_счётов_демона_называется_слово_меры() -> None:
+    """Правило «обоими счётами или ничем» — таблица, а не рассуждение по месту вызова.
+
+    Слово `демон не измерен` дают несколько разных причин, и подмена любого условия (`==` на `!=`,
+    `and` на `or`) меняла смысл строки, оставаясь внутри закрытого перечня. Отдельная строка —
+    чужой процесс при нечитаемом перечне: там ответ первого счёта сильнее, и это правило, а не
+    случайность. Незнакомое слово любого счёта обязано давать «не измерено», а не «демона нет».
+    """
+    for pidfile, scan, expected in HELPER_PAIR_VERDICTS:
+        assert oc.helper_verdict(pidfile, scan) == expected, (pidfile, scan)
+    assert oc.helper_verdict("вне_закрытого_перечня", oc.HELPER_SCAN_NONE) == oc.HELPER_UNMEASURED
+    assert oc.helper_verdict(oc.HELPER_PIDFILE_FOREIGN, "вне_закрытого_перечня") == (
+        oc.HELPER_UNMEASURED
+    )
+    assert len(HELPER_PAIR_VERDICTS) == len(oc.HELPER_PIDFILE_COUNTS) * len(oc.HELPER_SCAN_COUNTS)
+    assert {(item[0], item[1]) for item in HELPER_PAIR_VERDICTS} == {
+        (pidfile, scan) for pidfile in oc.HELPER_PIDFILE_COUNTS for scan in oc.HELPER_SCAN_COUNTS
+    }
+
+
+def _proc_argv(root: Path, pid: str, argv: tuple[str, ...]) -> None:
+    """Кладёт подставной `/proc/<pid>/cmdline` с нулевыми разделителями."""
+    entry = root / pid
+    entry.mkdir(parents=True, exist_ok=True)
+    payload = b"\0".join(word.encode("utf-8") for word in argv) + b"\0"
+    with (entry / "cmdline").open("wb") as stream:
+        stream.write(payload)
+
+
+def _tmp_point(tmp_path: Path) -> Path:
+    """Точка монтирования внутри каталога прогона: её написание читает и модуль, и тест."""
+    point = tmp_path / "точка монтирования"
+    point.mkdir(parents=True, exist_ok=True)
+    return point
+
+
+def _empty_proc(tmp_path: Path) -> Path:
+    """Пустой перечень процессов: каталог есть, записей в нём нет."""
+    proc = tmp_path / "proc-пусто"
+    proc.mkdir(parents=True, exist_ok=True)
+    return proc
+
+
+class ProcListingFails(Path):
+    """Каталог процессов, перечисление которого отказывает.
+
+    На этой машине нельзя легально отнять у каталога право списка, а проверяемое свойство —
+    реакция переносчика на `OSError` из перечисления: тот же исход, что даёт отказ `readdir` на
+    настоящем `/proc`. Отказ подаётся тем же способом, которым его даёт файловая система.
+    """
+
+    def iterdir(self) -> NoReturn:
+        raise PermissionError(13, "перечень процессов не читается", str(self))
+
+
+def _helper_pair(
+    tmp_path: Path,
+    *,
+    point_name: str = "точка монтирования",
+    argv: tuple[str, ...] | None = ("/sbin/mount.davfs", "-o", "uid=0", "-o", "gid=999"),
+    pidfile_text: str | None = f"{FAKE_PID}\n",
+    proc_pid: int = FAKE_PID,
+) -> tuple[Path, Path, Path]:
+    """Точка, каталог pid-файлов и каталог процессов, где демон назван обоими счётами.
+
+    Точка лежит внутри каталога прогона: `davfs2` выводит имя pid-файла из написания точки, а на
+    Windows `Path` печатает обратные слэши, поэтому написание «/mnt/offsite» уводило бы pid-файл за
+    пределы прогона. Оба счёта собираются из файлов, а не подаются словами: иначе проверка держала
+    бы разбор, но не связь разбора с pid-файлом и перечнем процессов.
+    """
+    point = tmp_path / point_name
+    point.mkdir(parents=True, exist_ok=True)
+    run_dir = tmp_path / "run" / "mount.davfs"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    if pidfile_text is not None:
+        for name in oc.davfs_pid_names(point):
+            (run_dir / name).write_text(pidfile_text, encoding="utf-8")
+            break
+    proc_dir = tmp_path / "proc"
+    proc_dir.mkdir(parents=True, exist_ok=True)
+    if argv is not None:
+        entry = proc_dir / str(proc_pid)
+        entry.mkdir(parents=True, exist_ok=True)
+        blob = b"\0".join(word.encode("utf-8") for word in (*argv, str(point))) + b"\0"
+        (entry / "cmdline").write_bytes(blob)
+    return point, run_dir, proc_dir
+
+
+def test_состояние_демона_собирается_из_двух_счётов_и_называет_оба(
+    tmp_path: Path,
+) -> None:
+    """Заметка состояния называет pid из файла, pid из перечня, имя файла и оба ответа.
+
+    Восстановление после живого инцидента (`docs/runbook/offsite-store.md` §6) идёт по этой
+    строке: по ней человек видит, какое имя вывела грамматика и какой pid назвал перечень. Потеря
+    любого из четырёх фрагментов — доклад, по которому ничего не восстановить.
+    """
+    point, run_dir, proc_dir = _helper_pair(tmp_path)
+    state = oc.helper_state(point, run_dir=run_dir, proc_dir=proc_dir, alive=lambda _pid: True)
+    assert state.point == str(point), state
+    assert state.verdict == oc.HELPER_LIVES, state.note
+    assert state.targets == (FAKE_PID,), state
+    assert state.pidfile == oc.HELPER_PIDFILE_LIVES, state.note
+    assert state.scan == oc.HELPER_SCAN_FOUND, state.note
+    assert state.pid == FAKE_PID, state
+    assert state.scan_pids == (FAKE_PID,), state
+    assert f"pid-файл называет pid {FAKE_PID}" in state.note, state.note
+    assert f"перечень называет {FAKE_PID}" in state.note, state.note
+    assert "имя pid-файла: " + oc.davfs_pid_names(point)[0] in state.note, state.note
+    assert state.pidfile_names == oc.davfs_pid_names(point), state
+    assert "счётцы разошлись" not in state.note, state.note
+
+
+def test_расхождение_двух_счётов_демона_называется_в_обе_стороны(tmp_path: Path) -> None:
+    """«Pid-файл жив, а перечень его не видит» и «перечень видит, а pid-файл молчит» — две фразы.
+
+    Обе находки — про грамматику имени pid-файла, и за одним вердиктом они прячутся. Различить их
+    обязан текст: ранбук §6 для первой требует проверить написание точки, для второй — искать
+    демона, чьё имя файла никто не выводил. Третья проба обязана доказать, что при согласованных
+    ответах фразы расхождения нет вовсе.
+    """
+    point, run_dir, proc_dir = _helper_pair(tmp_path)
+    (proc_dir / "прочие-имена").mkdir(exist_ok=True)
+
+    left = oc.helper_state(
+        point, run_dir=run_dir, proc_dir=tmp_path / "нет-такого-каталога", alive=lambda _p: True
+    )
+    assert left.verdict == oc.HELPER_UNMEASURED, left.note
+    assert oc.HELPER_PIDFILE_UNCONFIRMED in left.note, left.note
+    assert "перечень назвал демона" not in left.note, left.note
+
+    other = tmp_path / "proc2"
+    _proc_argv(other, "707", ("/usr/sbin/mount.davfs", str(point)))
+    right = oc.helper_state(
+        point, run_dir=tmp_path / "run" / "пусто", proc_dir=other, alive=lambda _p: True
+    )
+    assert right.pidfile == oc.HELPER_PIDFILE_NO_DIR, right.note
+    assert right.verdict == oc.HELPER_UNMEASURED, right.note
+    assert "перечень назвал демона" in right.note, right.note
+    assert "707" in right.note, right.note
+    assert "pid-файл назвал процесс живым" not in right.note, right.note
+
+    both = oc.helper_state(point, run_dir=run_dir, proc_dir=proc_dir, alive=lambda _p: True)
+    assert both.verdict == oc.HELPER_LIVES, both.note
+    assert "счётцы разошлись" not in both.note, both.note
+
+
+def test_несуществующий_каталог_pid_файлов_перечисляет_имена_которые_искал(
+    tmp_path: Path,
+) -> None:
+    """Имена, выведенные грамматикой, печатаются и тогда, когда pid-файла нет.
+
+    Именно по этому перечислению человек проверяет написание точки: снять его — значит оставить
+    находку без объяснения, какое имя переносчик искал.
+    """
+    point, _run_dir, proc_dir = _helper_pair(tmp_path, pidfile_text=None)
+    state = oc.helper_state(
+        point, run_dir=tmp_path / "нет-каталога", proc_dir=proc_dir, alive=lambda _p: True
+    )
+    assert state.pidfile == oc.HELPER_PIDFILE_NO_DIR, state.note
+    assert oc.HELPER_PIDFILE_NO_DIR in state.note, state.note
+
+
+def test_нечитаемый_и_неразобранный_pid_файл_называются_своими_словами(
+    tmp_path: Path,
+) -> None:
+    """«Не читается» и «не разобран» — два отказа, и оба с именем найденного файла.
+
+    Свести их к одному слову — значит не различить сбой чтения и чужой формат, а найденное имя
+    файла нужно человеку в обоих случаях.
+    """
+    point, run_dir, proc_dir = _helper_pair(tmp_path, pidfile_text="не число\n")
+    unparsed = oc.helper_state(point, run_dir=run_dir, proc_dir=proc_dir, alive=lambda _p: True)
+    assert unparsed.pidfile == oc.HELPER_PIDFILE_UNPARSED, unparsed.note
+    assert unparsed.pid is None, unparsed
+    assert oc.davfs_pid_names(point)[0] in unparsed.note, unparsed.note
+
+    binary = run_dir / oc.davfs_pid_names(point)[0]
+    with binary.open("wb") as stream:
+        stream.write(b"\xff\xfe\x00\x01")
+    unreadable = oc.helper_state(point, run_dir=run_dir, proc_dir=proc_dir, alive=lambda _p: True)
+    assert unreadable.pidfile == oc.HELPER_PIDFILE_UNREADABLE, unreadable.note
+    assert oc.davfs_pid_names(point)[0] in unreadable.note, unreadable.note
+
+
+def test_граница_положительного_pid_измерена_на_нуле_и_на_единице(tmp_path: Path) -> None:
+    """Pid обязан быть положительным: граница измерена на двух значениях сразу.
+
+    Сдвиг границы на единицу лишает разбора первого процесса машины (`pid 1`), а её снятие
+    превращает нулевой pid в процесс, которому можно послать сигнал. Нулевой pid к тому же
+    законное значение аргумента (`0` означает «процесс не назван»), поэтому проверка идёт и
+    отпечатком аргументов, и перечнем найденных процессов.
+    """
+    point = _tmp_point(tmp_path)
+    proc_dir = tmp_path / "proc-граница"
+    proc_dir.mkdir()
+    for pid in ("0", "1"):
+        _proc_argv(proc_dir, pid, ("/usr/sbin/mount.davfs", str(point)))
+    assert oc.proc_cmdline(0, proc_dir) is None
+    assert oc.proc_cmdline(1, proc_dir) is not None
+    scan, found = oc.helper_scan(point, proc_dir)
+    assert scan == oc.HELPER_SCAN_FOUND, (scan, found)
+    assert found == (1,), found
+    assert oc.pid_alive(0) is False, "нулевой pid — не процесс"
+
+
+def test_каталог_процессов_отказывается_двумя_словами_а_нечисловые_имена_пропускаются(
+    tmp_path: Path,
+) -> None:
+    """Нет каталога процессов и не перечислить его — два разных ответа второго счёта.
+
+    Оба ответа — «измерить нечем», но первый значит «здесь вообще нет перечня процессов» (не та
+    платформа), а второй — «перечень есть, но прочитать его не удалось». Свести их к одному —
+    значит потерять находку про живую машину. Нечисловые имена (`self`, `stat`) обязаны
+    пропускаться: иначе разбор падает на живой машине там, где демон есть.
+    """
+    point, _run, _proc = _helper_pair(tmp_path)
+    assert oc.helper_scan(point, tmp_path / "нет-каталога") == (oc.HELPER_SCAN_NO_DIR, ())
+
+    as_file = tmp_path / "proc-файлом"
+    as_file.write_text("не каталог", encoding="utf-8")
+    assert oc.helper_scan(point, as_file) == (oc.HELPER_SCAN_NO_DIR, ())
+    unreadable_proc = tmp_path / "proc-без-права-списка"
+    unreadable_proc.mkdir()
+    assert oc.helper_scan(point, ProcListingFails(str(unreadable_proc))) == (
+        oc.HELPER_SCAN_UNREADABLE,
+        (),
+    )
+
+    mixed = tmp_path / "proc-смешанный"
+    (mixed / "self").mkdir(parents=True)
+    (mixed / "статистика").mkdir(parents=True)
+    _proc_argv(mixed, "313", ("/usr/sbin/mount.davfs", str(point)))
+    scan, found = oc.helper_scan(point, mixed)
+    assert (scan, found) == (oc.HELPER_SCAN_FOUND, (313,)), (scan, found)
+
+
+def test_имя_программы_и_точка_требуются_обоими_признаками(tmp_path: Path) -> None:
+    """Второй счёт требует и имя программы, и точку аргументом: подстроки недостаточно.
+
+    Процесс, у которого `/mnt/offsite/secret` попал внутрь аргумента, завершать нельзя — иначе
+    второй счёт начнёт ловить чужие процессы, и пересечение счётов приведёт к чужому pid.
+    """
+    point = _tmp_point(tmp_path)
+    good = tmp_path / "g"
+    _proc_argv(good, "11", ("/usr/sbin/mount.davfs", str(point)))
+    assert oc.helper_scan(point, good) == (oc.HELPER_SCAN_FOUND, (11,))
+
+    substring = tmp_path / "s"
+    _proc_argv(substring, "12", ("/usr/bin/rsync", str(point) + "/secret"))
+    assert oc.helper_scan(point, substring) == (oc.HELPER_SCAN_NONE, ())
+
+    foreign_program = tmp_path / "f"
+    _proc_argv(foreign_program, "13", ("/usr/sbin/other.davfs", str(point)))
+    assert oc.helper_scan(point, foreign_program) == (oc.HELPER_SCAN_NONE, ())
+    assert oc.helper_scan(point, tmp_path / "порожняя-папка-не-существует") == (
+        oc.HELPER_SCAN_NO_DIR,
+        (),
+    )
+
+
+def test_окно_ожидания_поллит_цикл_дискретно_шагом_опроса(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Пауза цикла — `HELPER_POLL_SECONDS`, а число пауз следует из окна.
+
+    Проверка идёт на подставных часах: `time` модуля заменяется объектом, у которого `monotonic()`
+    ничего не прибавляет сама, а время двигает только `sleep()`. Граница окна измеряется числом
+    обращений, а не стенным временем: иначе подмена шага опроса или перехода сравнения с предельной
+    отметкой оставались бы невидимыми, а проверка зависла бы или ждала лишнее.
+    """
+
+    class FakeTime:
+        def __init__(self) -> None:
+            self.now = 1000.0
+            self.sleeps: list[float] = []
+
+        def monotonic(self) -> float:
+            return self.now
+
+        def sleep(self, seconds: float) -> None:
+            self.sleeps.append(seconds)
+            self.now += seconds
+
+    window = 5.0
+    first = FakeTime()
+    monkeypatch.setattr(oc, "time", first)
+    assert oc.wait_for_exit((4242,), window, lambda _pid: True) is False
+    assert set(first.sleeps) == {oc.HELPER_POLL_SECONDS}, first.sleeps
+    assert len(first.sleeps) == int(window // oc.HELPER_POLL_SECONDS), first.sleeps
+    assert first.now - 1000.0 <= window + oc.HELPER_POLL_SECONDS, first.now
+
+    second = FakeTime()
+    monkeypatch.setattr(oc, "time", second)
+    assert oc.wait_for_exit((4242,), 30.0, lambda _pid: False) is True
+    assert oc.wait_for_exit((4242,), 30.0, lambda _pid: None) is False
+    assert second.sleeps == [], "завершившийся или неизмеряемый процесс ждать не должен"
+    assert oc.wait_for_exit((), 0.0, lambda _pid: True) is True
+
+
+def test_ступени_завершения_демона_называют_каждый_из_семи_исходов(tmp_path: Path) -> None:
+    """Порядок ступеней и каждый исход закрытого набора достижимы отдельным прогоном.
+
+    Промежуток естественного завершения, первый сигнал и окно, второй сигнал и окно, переживший
+    демон, отказ по правам, отказ из-за неизмеряемой живости и отказ из-за отсутствия сигналов —
+    семь разных ответов. Соседние по смыслу из них нельзя свести к одному слову: «окно кончилось»
+    неотлично от «завершили сами», а отказ по правам неотличим от успеха, если исходы не
+    названы. Лишний шаг сигнала получает последнее окно и резервное слово: наборы разной длины —
+    состояние, которое обязано переживаться, а не тонуть в индексе.
+    """
+    point, run_dir, proc_dir = _helper_pair(tmp_path)
+    state = oc.helper_state(point, run_dir=run_dir, proc_dir=proc_dir, alive=alive_true)
+    assert state.verdict == oc.HELPER_LIVES, state.note
+    # Номера шагов подаёт проверка: `steps` и `send` свои, живому процессу сигнал не идёт.
+    term, kill = 1101, 1102
+    first_real = oc.shutdown_signals()[0]
+
+    class ExitsOnTerm:
+        def __init__(self) -> None:
+            self.sent: list[int] = []
+
+        def alive(self, _pid: int) -> bool:
+            return not self.sent
+
+        def send(self, _pid: int, sig: int) -> None:
+            self.sent.append(sig)
+
+    gentle = ExitsOnTerm()
+    outcome, note = oc.finish_davfs_helper(
+        point,
+        state=state,
+        alive=gentle.alive,
+        send=gentle.send,
+        grace=0.001,
+        windows=(0.5, 0.5),
+    )
+    assert outcome == oc.HELPER_TERMINATED, note
+    assert gentle.sent == [first_real], gentle.sent
+
+    stuck: list[int] = []
+    outcome, note = oc.finish_davfs_helper(
+        point,
+        state=state,
+        alive=lambda _pid: True,
+        send=lambda _pid, sig: stuck.append(sig),
+        grace=0.001,
+        windows=(0.001, 0.001),
+        steps=(term, kill),
+    )
+    assert outcome == oc.HELPER_STUCK, note
+    assert stuck == [term, kill], stuck
+    assert str(FAKE_PID) in note, note
+
+    outcome, note = oc.finish_davfs_helper(
+        point,
+        state=state,
+        alive=lambda _pid: True,
+        send=lambda _pid, _sig: None,
+        steps=(term, kill, term),
+        grace=0.001,
+        windows=(0.001, 0.001),
+    )
+    assert outcome == oc.HELPER_STUCK, note
+    assert oc.HELPER_STUCK in note, note
+    assert "окна" in note, note
+
+    outcome, note = oc.finish_davfs_helper(
+        point,
+        state=state,
+        alive=lambda _pid: True,
+        send=lambda _pid, _sig: None,
+        steps=(term,),
+        grace=0.001,
+        windows=(0.001, 0.001),
+    )
+    assert outcome == oc.HELPER_STUCK, note
+
+    outcome, note = oc.finish_davfs_helper(
+        point,
+        state=state,
+        alive=lambda _pid: True,
+        send=lambda _pid, _sig: None,
+        steps=(),
+        grace=0.001,
+        windows=(0.001, 0.001),
+    )
+    assert outcome == oc.HELPER_REFUSED, note
+    assert "не даёт ни одного сигнала" in note, note
+
+    outcome, note = oc.finish_davfs_helper(
+        point,
+        state=state,
+        alive=lambda _pid: True,
+        send=lambda _pid, _sig: None,
+        steps=(term, kill),
+        grace=0.001,
+        windows=(0.001,),
+    )
+    assert outcome == oc.HELPER_STUCK, note
+
+    outcome, note = oc.finish_davfs_helper(
+        point,
+        state=state,
+        alive=lambda _pid: True,
+        send=lambda _pid, _sig: None,
+        steps=(term, kill),
+        grace=0.001,
+        windows=(0.001, 0.001),
+    )
+    assert outcome == oc.HELPER_STUCK, note
+
+    outcome, note = oc.finish_davfs_helper(
+        point,
+        state=state,
+        alive=lambda _pid: True,
+        send=lambda _pid, _sig: (_ for _ in ()).throw(
+            PermissionError(1, "operation not permitted")
+        ),
+        grace=0.001,
+        windows=(0.001, 0.001),
+    )
+    assert outcome == oc.HELPER_DENIED, note
+    assert "4242" in note, note
+
+    outcome, note = oc.finish_davfs_helper(
+        point,
+        state=state,
+        alive=lambda _pid: None,
+        send=lambda _pid, _sig: None,
+        grace=0.001,
+        windows=(0.001, 0.001),
+    )
+    assert outcome == oc.HELPER_REFUSED, note
+    assert "не измеряется" in note, note
+
+    nobody = oc.helper_state(
+        point, run_dir=tmp_path / "не-каталог", proc_dir=proc_dir, alive=lambda _p: True
+    )
+    assert nobody.verdict == oc.HELPER_UNMEASURED, nobody.note
+    outcome, note = oc.finish_davfs_helper(point, state=nobody, grace=0.001)
+    assert outcome == oc.HELPER_REFUSED, note
+    assert "не обоими счётцами" in note, note
+
+    silent = oc.helper_state(
+        point,
+        run_dir=run_dir,
+        proc_dir=_empty_proc(tmp_path),
+        alive=lambda _p: False,
+    )
+    assert silent.verdict == oc.HELPER_NONE, silent.note
+    outcome, note = oc.finish_davfs_helper(point, state=silent, grace=0.001)
+    assert outcome == oc.HELPER_NOT_NEEDED, note
+
+
+def test_чужой_процесс_под_pid_файлом_называется_отказом_без_сигнала(tmp_path: Path) -> None:
+    """Pid переиспользуются: чужой процесс под записью — отказ, а не кандидат на завершение.
+
+    Разбор обязан остановиться до пересечения счётцев: у чужого процесса argv другой, и второй
+    счёт его не подтвердит. Отдельная ценность проверки в том, что сигнал не посылается вообще.
+    """
+    point, run_dir, proc_dir = _helper_pair(
+        tmp_path, argv=("C:\\Windows\\System32\\svchost.exe", "-k", "NetworkService")
+    )
+    state = oc.helper_state(point, run_dir=run_dir, proc_dir=proc_dir, alive=lambda _p: True)
+    assert state.pidfile == oc.HELPER_PIDFILE_FOREIGN, state.note
+    assert state.verdict == oc.HELPER_FOREIGN, state.note
+
+    sent: list[tuple[int, int]] = []
+    outcome, note = oc.finish_davfs_helper(
+        point,
+        state=state,
+        send=lambda pid, sig: sent.append((pid, sig)),
+        grace=0.001,
+        windows=(0.001, 0.001),
+    )
+    assert outcome == oc.HELPER_REFUSED, note
+    assert sent == [], sent
+    assert "не стирает" in note, note
+
+
+def test_сигналы_берутся_у_интерпретатора_а_исходы_сопоставлены_позиционно(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Порядок сигналов снимается по факту вызова у интерпретатора, а не переписывается руками.
+
+    Список сигналов обязан быть равным тому, что отдаёт сам интерпретатор по закрытым именам: на
+    машине, где второй ступени нет, переносчик обязан идти ровно одной ступенью и назвать это
+    словом исхода первой ступени, а не обещать `SIGKILL`. Проверка подменяет сам способ снятия
+    сигналов: так видно, что разбор читает ответ интерпретатора, а не держит числа у себя.
+    """
+    point, run_dir, proc_dir = _helper_pair(tmp_path)
+    state = oc.helper_state(point, run_dir=run_dir, proc_dir=proc_dir, alive=alive_true)
+    available = tuple(
+        int(getattr(signal, name)) for name in oc.HELPER_SIGNAL_NAMES if hasattr(signal, name)
+    )
+    assert oc.shutdown_signals() == available, oc.shutdown_signals()
+    assert available, "интерпретатор без сигналов — не боевая площадка"
+    assert len(oc.HELPER_SIGNAL_OUTCOMES) == len(oc.HELPER_SIGNAL_NAMES)
+    assert oc.HELPER_SIGNAL_OUTCOMES == (oc.HELPER_TERMINATED, oc.HELPER_KILLED)
+
+    class ExitsOnFirst:
+        def __init__(self) -> None:
+            self.sent: list[int] = []
+
+        def alive(self, _pid: int) -> bool:
+            return not self.sent
+
+        def send(self, _pid: int, sig: int) -> None:
+            self.sent.append(sig)
+
+    one_step = ExitsOnFirst()
+    monkeypatch.setattr(oc, "shutdown_signals", lambda: available[:1])
+    outcome, note = oc.finish_davfs_helper(
+        point,
+        state=state,
+        alive=one_step.alive,
+        send=one_step.send,
+        grace=0.001,
+        windows=(0.5, 0.5),
+    )
+    assert one_step.sent == [available[0]], one_step.sent
+    assert outcome == oc.HELPER_TERMINATED, note
+    assert oc.HELPER_TERMINATED in note, note
+
+    empty = ExitsOnFirst()
+    monkeypatch.setattr(oc, "shutdown_signals", lambda: ())
+    outcome, note = oc.finish_davfs_helper(
+        point,
+        state=state,
+        alive=empty.alive,
+        send=empty.send,
+        grace=0.001,
+        windows=(0.5, 0.5),
+    )
+    assert outcome == oc.HELPER_REFUSED, note
+    assert "не даёт ни одного сигнала" in note, note
+    # Возврат настоящих сигналов снимает `monkeypatch`: это делает фикстура, а не assert.
+
+
+def test_окна_ступени_и_шаг_опроса_держат_отношения_из_оформления() -> None:
+    """Отношения между окнами и шагом опроса измеримы: порядок строгости не перепутан.
+
+    Промежуток естественного завершения короче первого окна, второе окно не длиннее первого, а шаг
+    опроса короче любого окна — иначе цикл не сделал бы ни одной проверки внутри окна. Слова
+    исходов и состояний не пересекаются между собой: одно слово не может описывать два рода.
+    """
+    assert oc.HELPER_GRACE_SECONDS < oc.HELPER_TERM_WAIT_SECONDS
+    assert oc.HELPER_KILL_WAIT_SECONDS <= oc.HELPER_TERM_WAIT_SECONDS
+    assert oc.HELPER_POLL_SECONDS < oc.HELPER_KILL_WAIT_SECONDS
+    assert len(oc.HELPER_WAIT_WINDOWS) == len(oc.HELPER_SIGNAL_NAMES)
+    assert len(oc.HELPER_SIGNAL_OUTCOMES) == len(oc.HELPER_WAIT_WINDOWS)
+    assert set(oc.HELPER_PIDFILE_COUNTS).isdisjoint(oc.HELPER_SCAN_COUNTS)
+    assert set(oc.HELPER_VERDICTS).isdisjoint(oc.HELPER_SIGNAL_OUTCOMES)
+    assert set(oc.HELPER_OUTCOMES) >= set(oc.HELPER_SIGNAL_OUTCOMES) | {
+        oc.HELPER_NOT_NEEDED,
+        oc.HELPER_EXITED,
+        oc.HELPER_STUCK,
+        oc.HELPER_DENIED,
+        oc.HELPER_REFUSED,
+    }
+    assert set(oc.STAGING_MODE_PROBLEMS).isdisjoint(oc.STAGING_MODE_REFUSALS)
+    assert set(oc.STAGING_MODE_FINDINGS).isdisjoint(oc.STAGING_MODE_REFUSALS)
+
+
+def test_подъём_называет_четыре_счёта_и_пять_чисел_сводки_в_строках_доклада(
+    fix: Fixture,
+) -> None:
+    """Строка `подъём` печатает четыре коротких счёта и пару размеров, а не прочерк и не `None`.
+
+    Смысл проверки (`ADR-085` раздел 14) в четырёх независимых счётах: свернуть их в «совпало»
+    или напечатать прочерком — значит вернуть проверку к состоянию, где усечение и подмена
+    шифртекста не видны. Короткая форма (12 знаков) пересчитывается в проверке независимо: если
+    короткое значение подставлено не из того счёта, строка доклада теряет смысл, а вердикт
+    остаётся зелёным.
+    """
+    _prepared(fix)
+    staging = fix.root / "поднятое-доклад"
+    report = retrieve_run(fix, staging)
+    assert report.exit_code == oc.EXIT_OK, report.verdict_line
+    assert report.pulls, report.pulls
+    assert report.staging == staging, report.staging
+
+    buffer = io.StringIO()
+    oc.print_report(report, buffer)
+    lines = buffer.getvalue().splitlines()
+    rows = [line.split("\t") for line in lines if line.startswith("подъём\t")]
+    assert len(rows) == len(report.pulls), lines
+    for cells, leg in zip(rows, report.pulls, strict=True):
+        assert cells[1] == leg.category, cells
+        assert cells[2] == leg.stem, cells
+        assert cells[4] == leg.outcome, cells
+        assert cells[5] == leg.source_how, cells
+        for index, value in zip(
+            range(6, 10),
+            (leg.source, leg.store, leg.staged, leg.after_remount),
+            strict=True,
+        ):
+            assert cells[index] == (value[:12] if len(value) == 64 else value), (cells, value)
+        assert cells[10] == str(leg.size_expected), cells
+        assert cells[11] == str(leg.size_staged), cells
+        assert all(len(value) == 64 for value in (leg.source, leg.store, leg.staged)), leg.note
+        assert leg.source == leg.staged, leg.note
+        assert leg.after_remount == leg.store, leg.note
+    summary = [line for line in lines if line.startswith("поднято\t")]
+    assert summary, lines
+    assert f"байт={report.pulled_bytes}" in summary[0], summary
+    assert f"файлов={report.pulled_files}" in summary[0], summary
+    assert report.pulled_files > 0, report.pulled_files
+    assert report.pulled_bytes > 0, report.pulled_bytes
+    note = next((line for line in lines if "подъём копий:" in line), "")
+    assert f"совпало {len(report.pulls)}, разошлось 0, не поднимается 0" in note, note
+    assert "не записывается 0, без четвёртого счёта 0" in note, note
+    assert not any("None" in line for line in lines), lines
+
+
+def test_исходы_подъёма_называются_своими_строками_находок_и_заметок(fix: Fixture) -> None:
+    """Четыре неисправных состояния подъёма называются четырьмя разными строками находок.
+
+    «Не поднимается», «не записывается», «поднятое разошлось» и «поднято без четвёртого счёта» —
+    четыре разных действия человека (`docs/runbook/offsite-store.md §10`). Проверка собирает их
+    по очереди и читает именно находку и вердикт, а не только код возврата: подмена одной ветви
+    другой оставила бы вердикт зелёным в трёх случаях из четырёх.
+    """
+    _prepared(fix)
+    missing = _store_dump_ciphers(fix)[0]
+    missing.unlink()
+    report = retrieve_run(fix, fix.root / "поднятое-нет-двойника")
+    assert oc.PULL_ABSENT in {leg.outcome for leg in report.pulls}, report.pulls
+    assert any("поднимать нечего" in item for item in report.findings), report.findings
+    assert oc.OFFSITE_MISSING in report.verdicts, report.verdict_line
+    assert "на хранилище нет" in next(
+        leg.note for leg in report.pulls if leg.outcome == oc.PULL_ABSENT
+    ), report.pulls
+
+    _prepared(fix)
+    staging = fix.root / "поднятое-не-записывается"
+    for cipher in _store_dump_ciphers(fix):
+        (staging / backup_catalog.CARRIER_DUMPS / cipher.name).mkdir(parents=True, exist_ok=True)
+    report = retrieve_run(fix, staging)
+    assert oc.PULL_WRITE_FAILED in {leg.outcome for leg in report.pulls}, report.pulls
+    assert any(
+        "поднятое не записалось в каталог поднятых копий" in item for item in report.findings
+    ), report.findings
+    assert oc.OFFSITE_WRITE_FAILED in report.verdicts, report.verdict_line
+
+    _prepared(fix)
+    victim = _store_dump_ciphers(fix)[0]
+    with victim.open("ab") as stream:
+        stream.write(b"\0")
+    report = retrieve_run(fix, fix.root / "поднятое-разошлось")
+    differs = [leg for leg in report.pulls if leg.outcome == oc.PULL_DIFFERS]
+    assert differs, [leg.outcome for leg in report.pulls]
+    leg = differs[0]
+    assert len(leg.store) == 64, leg.note
+    assert len(leg.source) == 64, leg.note
+    assert leg.store != leg.source, leg.note
+    assert "четыре счёта подъёма разошлись" in leg.note, leg.note
+    for name, value in (
+        ("носитель", leg.source),
+        ("хранилище", leg.store),
+        ("поднятое", leg.staged),
+        ("после перемонтажа", leg.after_remount),
+    ):
+        assert f"{name}={value[:12]}" in leg.note, (leg.note, name, value)
+    assert any(
+        "поднятое с хранилища не равно тому, что лежит на носителе" in item
+        for item in report.findings
+    ), report.findings
+    assert oc.OFFSITE_UNVERIFIED in report.verdicts, report.verdict_line
+    assert f"{leg.category}/{leg.stem}" in "\n".join(report.findings), report.findings
+
+    _prepared(fix)
+    report = retrieve_run(fix, fix.root / "поднятое-без-перемонтажа", remount=_no_remount)
+    assert report.remounted is False, report.remount_note
+    assert {leg.outcome for leg in report.pulls} == {oc.PULL_STALE}, report.pulls
+    for leg in report.pulls:
+        assert leg.after_remount == oc.LEG_NOT_MEASURED, leg.note
+        assert "счёт «после перемонтажа» не измерен" in leg.note, leg.note
+    assert any(
+        "поднято без счёта «после перемонтажа»" in item for item in report.findings
+    ), report.findings
+    assert oc.OFFSITE_UNMEASURED in report.verdicts, report.verdict_line
+
+
+def test_подъём_теряет_счёт_после_перемонтажа_если_копия_исчезла_с_хранилища(
+    fix: Fixture,
+) -> None:
+    """Четвёртый счёт не выдумывается: исчезнувшую после чтения копию переносчик называет словами.
+
+    Перемонтаж есть, а прочитать нечего — нога обязана назаться нечитаемой, а подъём распасться в
+    «разошлось» с заметкой о неизмеренном счёте. Подмена «пропущенная копия даёт пустое значение»
+    превратила бы отсутствующее значение в ещё один отпечаток.
+    """
+
+    def drop_and_remount(target: Path) -> tuple[bool, str]:
+        for path in sorted(target.rglob("*.dump.gpg")):
+            path.unlink()
+        return True, "тест: перемонтировано, копии исчезли"
+
+    _prepared(fix)
+    report = retrieve_run(fix, fix.root / "поднятое-исчезло", remount=drop_and_remount)
+    assert report.remounted is True, report.remount_note
+    differs = [leg for leg in report.pulls if leg.outcome == oc.PULL_DIFFERS]
+    assert differs, [leg.outcome for leg in report.pulls]
+    for leg in differs:
+        assert "не все четыре счёта подъёма измерены" in leg.note, leg.note
+        assert "после перемонтажа" in leg.note, leg.note
+    assert oc.OFFSITE_UNVERIFIED in report.verdicts, report.verdict_line
+
+
+def test_строка_сверки_печатает_четыре_коротких_счёта_и_слово_об_отсутствии(
+    fix: Fixture,
+) -> None:
+    """Нога сверки различает «на хранилище нет» и «не читается» — и словом, и клеткой доклада.
+
+    Отсутствующий файл и файл, который не удалось прочитать, — два разных ответа хранилища:
+    первый чинит перенос, второй — сам сервер. Строка `сверка` печатает короткую форму каждого
+    счёта; проверке принадлежит независимый пересчёт короткой формы.
+    """
+    _prepared(fix)
+    _store_dump_ciphers(fix)[0].unlink()
+    report = oc.execute(
+        fix.carrier,
+        fix.store,
+        oc.TOOL_VERIFY,
+        now=NOW,
+        mounted=MOUNTED,
+        remount=_fake_remount,
+    )
+    absent = [leg for leg in report.legs if leg.outcome == oc.ROW_ABSENT]
+    assert absent, [leg.outcome for leg in report.legs]
+    leg = absent[0]
+    assert leg.source != leg.reread, leg.note
+    assert oc.OFFSITE_MISSING in report.verdicts, report.verdict_line
+    assert any(
+        "после переноса на хранилище нет" in item for item in report.findings
+    ), report.findings
+
+    buffer = io.StringIO()
+    oc.print_report(report, buffer)
+    rows = [
+        line.split("\t") for line in buffer.getvalue().splitlines() if line.startswith("сверка\t")
+    ]
+    assert len(rows) == len(report.legs), rows
+    for cells, item in zip(rows, report.legs, strict=True):
+        for index, value in enumerate((item.source, item.sidecar, item.reread, item.remounted), 6):
+            assert cells[index] == (value[:12] if len(value) == 64 else value), (cells, value)
+    absent_cells = [cells for cells in rows if cells[4] == oc.ROW_ABSENT]
+    assert absent_cells, rows
+    leg_words = {
+        value
+        for name, value in vars(oc).items()
+        if name.startswith("LEG_") and isinstance(value, str)
+    }
+    assert leg_words, "у переносчика нет слов об отсутствии ноги"
+    assert absent_cells[0][8] in leg_words, absent_cells[0]
+    assert len(absent_cells[0][8]) != 64, absent_cells[0]
+
+
+def test_сверка_подтверждается_и_расхождение_называется_находкой_с_именем_копии(
+    fix: Fixture,
+) -> None:
+    """Подтверждённая сверка не имеет находок, а расхождение названо копией и его исход.
+
+    Найденная находка обязана называть категорию и выпуск: без них строка «сверка не подтвердилась»
+    не отвечает на вопрос, какую копию разбирать. Проверка печатает обе половины — подтверждённую и
+    расходящуюся, — потому что зелёная половина тоже обязана быть измерена (иначе молчание
+    неотлично от «ноги не считались»).
+    """
+    standard_carrier(fix.carrier)
+    transfer_run(fix)
+    clean = oc.execute(
+        fix.carrier, fix.store, oc.TOOL_VERIFY, now=NOW, mounted=MOUNTED, remount=_fake_remount
+    )
+    assert clean.exit_code == oc.EXIT_OK, clean.verdict_line
+    assert clean.legs, "без ног сверки её граница неизмерима"
+    assert all(leg.outcome == oc.ROW_MATCHED for leg in clean.legs), [
+        leg.note for leg in clean.legs
+    ]
+    assert not any(
+        word in item
+        for item in clean.findings
+        for word in ("сверка хэшей не подтвердилась", "после переноса на хранилище нет")
+    ), clean.findings
+
+    victim = _store_dump_ciphers(fix)[0]
+    victim.write_bytes(victim.read_bytes() + b"tampered")
+    broken = oc.execute(
+        fix.carrier, fix.store, oc.TOOL_VERIFY, now=NOW, mounted=MOUNTED, remount=_fake_remount
+    )
+    differs = [leg for leg in broken.legs if leg.outcome == oc.ROW_HASH_DIFFERS]
+    assert differs, [leg.outcome for leg in broken.legs]
+    named = [item for item in broken.findings if "сверка хэшей не подтвердилась" in item]
+    assert named, broken.findings
+    assert f"{differs[0].category}/{differs[0].stem}" in named[0], named[0]
+
+
+def test_нарушенная_пара_размеров_называется_исходом_записи_а_не_совпадением(
+    fix: Fixture,
+) -> None:
+    """Размер копии на хранилище не совпал с локальным — это исход `запись не состоялась`.
+
+    Усечение на полпути (`davfs2` оборвал соединение) иначе выглядело бы копией, которую просто
+    не сверяли: вердикт `запись не состоялась` держится и строкой находки, и вердиктом прогона.
+    """
+    _prepared(fix)
+    victim = _store_dump_ciphers(fix)[0]
+    with victim.open("ab") as stream:
+        stream.write(b"\0")
+    report = oc.execute(
+        fix.carrier, fix.store, oc.TOOL_REPORT, now=NOW, mounted=MOUNTED, remount=_fake_remount
+    )
+    assert any(row.outcome == oc.ROW_WRITE_FAILED for row in report.census.pairings), [
+        (row.outcome, row.note) for row in report.census.pairings
+    ]
+    assert oc.OFFSITE_WRITE_FAILED in report.verdicts, report.verdict_line
+    assert any("размер" in item for item in report.findings), report.findings
+    broken = next(row for row in report.census.pairings if row.outcome == oc.ROW_WRITE_FAILED)
+    assert broken.store_size != broken.local_size, broken
+
+
+def test_тонкое_покрытие_называется_классом_видом_и_двумя_числами(fix: Fixture) -> None:
+    """Глубина off-site тоньше плана называется категорией, видом и обоими числами.
+
+    Наблюдение (`ADR-034`) уже умеет называть ярусы; здесь держится то же слово на переносчике:
+    «тоньше» обязано говорить, где именно не хватает копий, иначе ответ неотличим от «копий нет
+    вообще». Проверка сравнивает два прогона: полный комплект и комплект без одного выпуска.
+    """
+    standard_carrier(fix.carrier)
+    transfer_run(fix)
+    full = oc.execute(
+        fix.carrier, fix.store, oc.TOOL_REPORT, now=NOW, mounted=MOUNTED, remount=_no_remount
+    )
+    assert oc.OFFSITE_THINNER not in full.verdicts, full.verdict_line
+
+    for path in sorted(fix.store_category(backup_catalog.CARRIER_BASES).glob("*")):
+        path.unlink()
+    thin = oc.execute(
+        fix.carrier, fix.store, oc.TOOL_REPORT, now=NOW, mounted=MOUNTED, remount=_no_remount
+    )
+    assert oc.OFFSITE_THINNER in thin.verdicts, thin.verdict_line
+    named = [item for item in thin.findings if backup_catalog.CARRIER_BASES in item]
+    assert named, thin.findings
+    numbers = [
+        depth for depth in full.census.depths if depth.category == backup_catalog.CARRIER_BASES
+    ]
+    assert numbers, full.census.depths
+    assert any(f"{depth.local}" in item for item in named for depth in numbers), named
+
+
+def test_мера_прав_печатает_измеренное_число_и_норму_пары_a_отказ_называет_каталог(
+    fix: Fixture, tmp_path: Path
+) -> None:
+    """Находка о правах называет измеренные права и норму `700/750`; отказ — путь и категорию.
+
+    Норма живёт одной величиной у двух держателей (переносчик и `deploy/backup/restore-verify.sh`),
+    и обе половины обязаны печатать одни и те же числа: иначе оператор видит «вне пары», но не
+    видит, к чему приводить каталог руками. Число прав берётся из независимого замера теста, а не
+    из строки переносчика: так видна подмена маски, которой права снимаются.
+    """
+    _prepared(fix)
+    assert oc.mode_pair_text() == "700/750"
+    staging = fix.root / "поднятое-права"
+
+    def unmeasurable(directory: Path) -> ModeFixView:
+        directory.mkdir(parents=True, exist_ok=True)
+        return _mode_fix(
+            directory,
+            before=0o755,
+            after=0o755,
+            problem=oc.STAGING_MODE_WORLD,
+            finding=oc.STAGING_MODE_UNSUPPORTED,
+            note="тест: у " + directory.name + " было 755, здесь 750 не выставить",
+        )
+
+    report = retrieve_run(fix, staging, mode_gate=unmeasurable)
+    assert report.exit_code == oc.EXIT_OK, report.verdict_line
+    assert any(oc.STAGING_MODE_UNSUPPORTED in item for item in report.findings), report.findings
+    assert any("750 не выставить" in item for item in report.findings), report.findings
+
+    directory = tmp_path / "замер-права"
+    directory.mkdir()
+    fixed = oc.ensure_dir_mode(directory)
+    measured = directory.stat().st_mode & 0o777
+    assert fixed.refusal == "", fixed.note
+    assert format(measured, "o") in fixed.note, (fixed.note, oct(measured))
+    if fixed.finding == oc.STAGING_MODE_UNSUPPORTED:
+        assert "700/750" in fixed.note, fixed.note
+        assert measured not in oc.STAGING_MODE_PAIR, oct(measured)
+    else:
+        assert measured in oc.STAGING_MODE_PAIR, oct(measured)
+
+    labels = (backup_catalog.CARRIER_DUMPS,)
+
+    def partial(directory: Path) -> ModeFixView:
+        return _mode_fix(
+            directory,
+            before=0o755,
+            after=0o757,
+            problem=oc.STAGING_MODE_WORLD,
+            refusal=oc.STAGING_MODE_PARTIAL,
+            note="тест: после выставления получилось 757",
+        )
+
+    with pytest.raises(oc.CatalogError) as raised:
+        oc.prepare_staging_dirs(tmp_path / "поднятое-частично", labels, mode_gate=partial)
+    detail = raised.value.detail
+    assert oc.STAGING_MODE_PARTIAL in detail, detail
+    assert "700/750" in detail, detail
+    assert "получилось 757" in detail, detail
+    assert "restore-verify.sh" in detail, detail
+
+
+def test_заметки_и_находки_меры_прав_доходят_до_доклада_a_отказ_останавливает_подъём(
+    fix: Fixture,
+) -> None:
+    """Все три ответа меры прав доходят до человека, а отказ не оставляет половинчатого подъёма.
+
+    Теряя заметку, переносчик перестаёт отвечать за сделанное (он меняет права созданного им
+    каталога); теряя находку — теряет границу платформы; теряя отказ — пишет шифртекст в каталог,
+    который хозяйский вход не примет.
+    """
+    _prepared(fix)
+    staging = fix.root / "поднятое-заметки"
+
+    def noted(directory: Path) -> ModeFixView:
+        directory.mkdir(parents=True, exist_ok=True)
+        return _mode_fix(
+            directory,
+            before=0o755,
+            after=0o750,
+            problem=oc.STAGING_MODE_WORLD,
+            finding=oc.STAGING_MODE_UNSUPPORTED,
+            note=f"тест: у {directory.name} было 755, приведено к 750",
+        )
+
+    report = retrieve_run(fix, staging, mode_gate=noted)
+    assert any("приведено к 750" in item for item in report.findings), report.findings
+    assert any(oc.STAGING_MODE_UNSUPPORTED in item for item in report.findings), report.findings
+
+    def refusal_gate(directory: Path) -> ModeFixView:
+        return _mode_fix(
+            directory, refusal=oc.STAGING_MODE_UNSET, note="тест: выставить права не удалось"
+        )
+
+    store_before = _store_state(fix)
+    with pytest.raises(backup_catalog.CatalogError) as raised:
+        retrieve_run(fix, fix.root / "поднятое-отказ", mode_gate=refusal_gate)
+    assert raised.value.code == oc.EXIT_UNEXPECTED, raised.value.detail
+    assert oc.STAGING_MODE_UNSET in raised.value.detail, raised.value.detail
+    assert "700/750" in raised.value.detail, raised.value.detail
+    assert _store_state(fix) == store_before, "отказ по правам не трогает хранилище"
+
+
+def test_предпосылки_носителя_пустой_перечень_классов_и_корень_файлом_отказывают(
+    fix: Fixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ни одного каталога носителя — сломанная предпосылка, а не «копий нет, всё хорошо».
+
+    Пустой перечень классов означает, что переносчик ничего не измерял. Отдельно проверяется, что
+    пустой класс остаётся законным состоянием носителя: отказывать на нём нельзя, иначе пустой
+    каталог WAL выглядел бы поломкой. Третья проба — корень носителя, оказавшийся файлом: у пути
+    есть `is_file()`, и пустой обход такого «каталога» дал бы зелёный ответ.
+    """
+    monkeypatch.setattr(oc, "STORE_DIRS", ())
+    with pytest.raises(oc.CatalogError) as raised:
+        oc.check_staging(fix.carrier, fix.store, fix.root / "поднятое-пусто")
+    assert "ни одного каталога" in raised.value.detail, raised.value.detail
+    assert raised.value.code == oc.EXIT_UNEXPECTED, raised.value.detail
+
+    standard_carrier(fix.carrier)
+    for label in oc.STORE_DIRS:
+        for path in (fix.carrier / label).glob("*"):
+            if path.is_file():
+                path.unlink()
+    scanned = oc.scan_side(fix.carrier)
+    assert all(scan.present for scan in scanned), [(scan.label, scan.reason) for scan in scanned]
+    assert all(not scan.units for scan in scanned), scanned
+    empty = oc.execute(
+        fix.carrier, fix.store, oc.TOOL_REPORT, now=NOW, mounted=MOUNTED, remount=_no_remount
+    )
+    assert not any("ни одного каталога" in item for item in empty.findings), empty.findings
+
+    broken = fix.root / "носитель-файлом"
+    broken.write_text("это не каталог", encoding="utf-8")
+    with pytest.raises(oc.CatalogError) as raised:
+        oc.check_side(broken, fix.store, now=NOW, mounted=MOUNTED)
+    assert "не каталог" in raised.value.detail, raised.value.detail
+    assert "симлинк или не каталог" in raised.value.detail, raised.value.detail
+    missing = fix.root / "носителя-нет"
+    with pytest.raises(oc.CatalogError) as raised:
+        oc.check_side(missing, fix.store, now=NOW, mounted=MOUNTED)
+    assert "не существует" in raised.value.detail, raised.value.detail
+
+
+def test_чужие_имена_в_каталоге_WAL_и_отказ_обхода_называются_своими_словами(
+    fix: Fixture,
+) -> None:
+    """Имена вне грамматики докладываются, а причина отказа обхода — текст системной ошибки.
+
+    Для WAL молчание опаснее, чем для дампов: чужое имя может означать и испорченный архив, и
+    нешифрованный файл. Второе: у отказа предпосылки есть `detail`, у системной ошибки его нет —
+    подмена разбора причины падает здесь `AttributeError`, а молчание превращает поломанный
+    каталог в «копий нет».
+    """
+    standard_carrier(fix.carrier)
+    (fix.carrier / backup_catalog.CARRIER_WAL / "не-сегмент-вовсе").write_text(
+        "чужое имя", encoding="utf-8"
+    )
+    scanned = oc.scan_side(fix.carrier)
+    wal = next(item for item in scanned if item.label == backup_catalog.CARRIER_WAL)
+    assert wal.unknown, [(item.label, item.unknown) for item in scanned]
+    assert any("не-сегмент-вовсе" in item for item in wal.unknown), wal.unknown
+
+    store_wal = fix.store / backup_catalog.CARRIER_WAL
+    store_wal.mkdir(parents=True, exist_ok=True)
+    (store_wal / "чужое-имя-на-хранилище").write_bytes(b"z")
+    report = oc.execute(
+        fix.carrier, fix.store, oc.TOOL_TRANSFER, now=NOW, mounted=MOUNTED, remount=_fake_remount
+    )
+    assert any("имён вне грамматики 1" in item for item in report.notes), report.notes
+    assert (
+        store_wal / "чужое-имя-на-хранилище"
+    ).exists(), "чужие имена на хранилище не удаляются (`ADR-085` п. 4)"
+    wal_path = fix.carrier / backup_catalog.CARRIER_WAL
+    for path in wal_path.glob("*"):
+        path.unlink()
+    wal_path.rmdir()
+    wal_path.write_text("это не каталог", encoding="utf-8")
+    broken = oc.scan_category(backup_catalog.CARRIER_WAL, fix.carrier)
+    assert not broken.present, broken
+    assert broken.reason.strip(), broken.reason
+    assert "причина неизвестна" not in broken.reason, broken.reason
+
+
+def test_отсутствующий_двойник_на_хранилище_называется_своим_словом(fix: Fixture) -> None:
+    """Единица без двойника и единица с неполным двойником — два разных ответа сверки.
+
+    Перечни файлов строит грамматика носителя, а файлы ищет хранилище. Разойтись они могут по-
+    разному: на хранилище нет ни одного файла копии, или нет только бокового файла. Оба состояния
+    дают исход «на хранилище нет», но разные заметки и разные действия человека; свести их к одной
+    фразе — значит потерять находку про оборванный перенос.
+    """
+    _prepared(fix)
+    whole = oc.execute(
+        fix.carrier, fix.store, oc.TOOL_REPORT, now=NOW, mounted=MOUNTED, remount=_no_remount
+    )
+    assert all(row.outcome == oc.ROW_MATCHED for row in whole.census.pairings), [
+        (row.outcome, row.note) for row in whole.census.pairings
+    ]
+
+    store_bases = fix.store_category(backup_catalog.CARRIER_BASES)
+    victims = sorted(store_bases.iterdir())
+    assert victims, "подготовленное хранилище без основ"
+    for path in victims:
+        if path.is_file():
+            path.unlink()
+    empty = oc.execute(
+        fix.carrier, fix.store, oc.TOOL_REPORT, now=NOW, mounted=MOUNTED, remount=_no_remount
+    )
+    absent = [row for row in empty.census.pairings if row.outcome == oc.ROW_ABSENT]
+    assert len(absent) == 1, [(row.outcome, row.note) for row in empty.census.pairings]
+    assert "ни одного файла этой копии" in absent[0].note, absent[0].note
+    assert absent[0].store_size == 0, absent[0]
+    assert any("нет off-site двойника" in item for item in empty.findings), empty.findings
+    assert oc.OFFSITE_MISSING in empty.verdicts, empty.verdict_line
+
+    _prepared(fix)
+    cipher = sorted(fix.store_category(backup_catalog.CARRIER_DUMPS).rglob("*.dump.gpg"))[0]
+    payload = cipher.read_bytes()
+    cipher.write_bytes(payload[:-1])
+    partial = oc.execute(
+        fix.carrier, fix.store, oc.TOOL_REPORT, now=NOW, mounted=MOUNTED, remount=_no_remount
+    )
+    halves = [row for row in partial.census.pairings if row.outcome == oc.ROW_WRITE_FAILED]
+    assert len(halves) == 1, [(row.outcome, row.note) for row in partial.census.pairings]
+    assert "размер на хранилище" in halves[0].note, halves[0].note
+    assert "ни одного файла этой копии" not in halves[0].note, halves[0].note
+    assert halves[0].store_size == halves[0].local_size - 1, halves[0]
+    assert partial.exit_code == oc.EXIT_ALERT, partial.verdict_line
+
+
+def test_перенос_при_несостоявшейся_записи_называется_вердиктом_числами_и_заметкой(
+    fix: Fixture,
+) -> None:
+    """Сбой записи на хранилище — вердикт, находка с именем копии и заметка о перенесённом.
+
+    Отказ записи и успех обязан различаться и вердиктом, и числом байт: заметка о перенесённой
+    копии — единственный ответ на вопрос «сколько уехало», а находка — единственный ответ на
+    вопрос «какая копия не легла».
+    """
+    standard_carrier(fix.carrier)
+    store_dumps = fix.store_category(backup_catalog.CARRIER_DUMPS)
+    store_dumps.mkdir(parents=True, exist_ok=True)
+    first = sorted((fix.carrier / backup_catalog.CARRIER_DUMPS).glob("*.dump.gpg"))[0]
+    (store_dumps / first.name).mkdir(parents=True, exist_ok=True)
+
+    report = oc.execute(
+        fix.carrier, fix.store, oc.TOOL_TRANSFER, now=NOW, mounted=MOUNTED, remount=_fake_remount
+    )
+    assert oc.OFFSITE_WRITE_FAILED in report.verdicts, report.verdict_line
+    assert any(
+        "запись на хранилище не состоялась" in item for item in report.findings
+    ), report.findings
+    assert first.name in "\n".join(report.findings), report.findings
+    assert report.exit_code == oc.EXIT_ALERT, report.verdict_line
+    assert any("перенесено" in item or "перенесена" in item for item in report.notes), report.notes
+    assert report.written_bytes < report.expected_bytes, (
+        report.written_bytes,
+        report.expected_bytes,
+    )
+
+
+def test_несостоявшийся_перемонтаж_у_переноса_называется_отказом_замера(fix: Fixture) -> None:
+    """У переноса нога «после перемонтажа» обязательна: несостоявшийся перемонтаж — отказ замера.
+
+    `davfs2` пишет через локальный кэш, поэтому без снятия монтажа нельзя отличить «записано на
+    сервер» от «записано в кэш». Молчаливый ноль здесь означал бы, что копия уехала за пределы
+    машины, — этого переносчик доказать не может.
+    """
+    standard_carrier(fix.carrier)
+    report = oc.execute(
+        fix.carrier, fix.store, oc.TOOL_TRANSFER, now=NOW, mounted=MOUNTED, remount=_no_remount
+    )
+    assert report.remounted is False, report.remount_note
+    assert oc.OFFSITE_UNMEASURED in report.verdicts, report.verdict_line
+    assert any(
+        "сверка после перемонтажа не исполнена" in item for item in report.findings
+    ), report.findings
+    assert report.exit_code == oc.EXIT_ALERT, report.verdict_line
+    assert "код 3" in report.verdict_line, report.verdict_line
+
+    full = oc.execute(
+        fix.carrier, fix.store, oc.TOOL_TRANSFER, now=NOW, mounted=MOUNTED, remount=_fake_remount
+    )
+    assert full.remounted is True, full.remount_note
+    assert oc.OFFSITE_UNMEASURED not in full.verdicts, full.verdict_line
+
+
+def test_несмонтированное_хранилище_при_подъёме_называется_отказом_замера_с_путём(
+    fix: Fixture,
+) -> None:
+    """Подъём без смонтированного хранилища — находка с путём, а не пустой каталог поднятого.
+
+    Иначе пустой каталог подъёма выглядел бы как «копий на хранилище нет», и следующая попытка
+    `restore-verify` отказала бы без объяснения. Пустой носитель при смонтированном хранилище
+    называется другой строкой: «поднимать нечего» — это про носитель, а не про монтаж.
+    """
+    standard_carrier(fix.carrier)
+    report = retrieve_run(
+        fix, fix.root / "поднятое-без-монтажа", mounted=(False, "не смонтировано")
+    )
+    assert oc.OFFSITE_UNMEASURED in report.verdicts, report.verdict_line
+    assert report.exit_code == oc.EXIT_ALERT, report.verdict_line
+    assert "код 3" in report.verdict_line, report.verdict_line
+    assert any("копии не поднимались" in item for item in report.findings), report.findings
+    assert any(str(fix.store) in item for item in report.findings), report.findings
+    assert report.pulls == (), report.pulls
+
+    for label in oc.STORE_DIRS:
+        for path in (fix.carrier / label).glob("*"):
+            if path.is_file():
+                path.unlink()
+    empty = retrieve_run(fix, fix.root / "поднятое-пустой-носитель")
+    assert any("поднимать оказалось нечего" in item for item in empty.findings), empty.findings
+    assert oc.OFFSITE_UNMEASURED in empty.verdicts, empty.verdict_line
+    assert not any("копии не поднимались" in item for item in empty.findings), empty.findings
+
+
+def test_границы_каталога_поднятых_копий_называются_разными_словами(fix: Fixture) -> None:
+    """Пять запретов на каталог подъёма называются пятью разными причинами отказа.
+
+    Проверка держит слова, а не только коды: оператор обязан понять, какой именно путь он назвал
+    не туда. Отдельная проба — что заметка о том, что подъём не сверяет `.meta` и не расшифровывает
+    копию, печатается в докладе подъёма: без неё граница между этой проверкой и `restore-verify.sh`
+    исчезает.
+    """
+    _prepared(fix)
+    cases = [
+        (fix.carrier / "поднятое", "внутри локального носителя"),
+        (fix.store / "поднятое", "внутри хранилища"),
+    ]
+    for staging, expected in cases:
+        with pytest.raises(oc.CatalogError) as raised:
+            oc.check_staging(fix.carrier, fix.store, staging)
+        assert expected in raised.value.detail, raised.value.detail
+        assert raised.value.code == oc.EXIT_USAGE, raised.value.detail
+    with pytest.raises(oc.CatalogError) as raised:
+        oc.check_staging(fix.carrier, fix.store, None)
+    assert "staging-dir" in raised.value.detail, raised.value.detail
+
+    report = retrieve_run(fix, fix.root / "поднятое-граница")
+    assert any("restore-verify.sh" in item for item in report.notes), report.notes
+    assert any(".meta" in item for item in report.notes), report.notes
+
+
+def test_каждый_отказ_главного_входа_называется_своим_кодом_и_своим_текстом(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Штатный отказ, отказ переносчика и системная ошибка — три разных ответа входа.
+
+    Разница между ними — коды возврата гейта (`ADR-085` п. 4): у отказа предпосылки код `2`,
+    у неожиданного сбоя — `4`. Смешать их — значит потерять и «разбирается человек», и
+    «переносчик не смог измерить». Системный сбой вне разбора каталогов офлайн не собирается,
+    поэтому проверка подменяет тело прогона: вход обязан отреагировать на тип исключения, а не на
+    текст. Отдельно держится форма самого отказа: `str(OffsiteError)` обязан быть прочитан деталями,
+    иначе печать входа напечатала бы пустую строку.
+    """
+    carrier = tmp_path / "носитель"
+    store = tmp_path / "хранилище"
+    assert oc.CatalogError(oc.EXIT_ALERT, "детали").code == oc.EXIT_ALERT
+    assert oc.CatalogError(oc.EXIT_ALERT, "детали").detail == "детали"
+    assert str(oc.OffsiteError(oc.EXIT_ALERT, "свой отказ")) == "свой отказ"
+
+    code = oc.run(["--carrier-dir", str(carrier), "--offsite-dir", str(store), "--tool", "report"])
+    captured = capsys.readouterr()
+    assert code == oc.EXIT_USAGE, (code, captured.err)
+    assert captured.err.startswith("отказ: "), captured.err
+
+    for raiser, expected in (
+        (
+            lambda **_k: (_ for _ in ()).throw(oc.OffsiteError(oc.EXIT_ALERT, "свой отказ")),
+            oc.EXIT_ALERT,
+        ),
+        (
+            lambda **_k: (_ for _ in ()).throw(PermissionError(13, "сбой монтирования")),
+            oc.EXIT_UNEXPECTED,
+        ),
+    ):
+        monkeypatch.setattr(oc, "execute", raiser)
+        code = oc.run(
+            ["--carrier-dir", str(carrier), "--offsite-dir", str(store), "--tool", "verify"]
+        )
+        captured = capsys.readouterr()
+        assert code == expected, (expected, captured.err)
+        assert captured.err.startswith("отказ: "), captured.err
+
+    code = oc.run(
+        [
+            "--carrier-dir",
+            str(carrier),
+            "--offsite-dir",
+            str(store),
+            "--tool",
+            "report",
+            "--staging-dir",
+            str(tmp_path / "лишнее"),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == oc.EXIT_USAGE, (code, captured.err)
+    assert "staging-dir" in captured.err, captured.err
+
+
+def test_проба_записи_на_хранилище_называет_перечитанный_отпечаток(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Проба записи сверяет перечитанное значение и называет оба отпечатка коротко.
+
+    Хранилище, которое приняло запись, но перечитало её иначе, — ровно тот случай, из-за которого
+    у переносчика четыре счёта. Проба обязана это увидеть; подмена сравнения или снятие отпечатка
+    перечитанного оставили бы пробу зелёной на недоступном для чтения хранилище.
+    """
+    store = tmp_path / "хранилище"
+    store.mkdir()
+    ok, note = oc.write_probe(store)
+    assert ok is True, note
+    probe_dir = store / oc.PROBE_DIR
+    assert not probe_dir.exists() or not list(probe_dir.iterdir()), (
+        "проба обязана снять за собой свой файл",
+        sorted(item.name for item in probe_dir.iterdir()),
+    )
+    assert "не удалось" not in note, note
+
+    monkeypatch.setattr(oc, "digest_of", lambda _path: "0" * 64)
+    ok, note = oc.write_probe(store)
+    assert ok is False, note
+    assert "000000000000" in note, note
+
+
+class CountsView(Protocol):
+    """Взгляд на `HelperCounts` из теста: пересечение счётцев и слова двух счётов."""
+
+    pid: int | None
+    scan_pids: tuple[int, ...]
+    verdict: str
+    targets: tuple[int, ...]
+
+
+def test_пересечение_счётцев_демона_не_даёт_сигнала_на_противоречивой_паре() -> None:
+    """Pid, который назван только одним счётцем, в пересечение не попадает.
+
+    Пересечение — свойство замкнутого набора пар: при вердикте `демон жив` pid-файл обязан назвать
+    живой процесс, а перечень — того же pid. Заодно проверка держит сторож против противоречивой
+    пары (например «pid-файл не читался, а pid всё равно подставлен»): сигнал по такой паре
+    пошёл бы процессу, который ни один счётец демоном этой точки не назвал.
+    """
+
+    def counts(**changes: object) -> CountsView:
+        fields: dict[str, object] = {
+            "point": "/mnt/offsite",
+            "pidfile_names": oc.davfs_pid_names(Path("/mnt/offsite")),
+            "pidfile_found": "mnt-offsite.pid",
+            "pidfile": oc.HELPER_PIDFILE_LIVES,
+            "pid": FAKE_PID,
+            "scan": oc.HELPER_SCAN_FOUND,
+            "scan_pids": (FAKE_PID,),
+            "verdict": oc.HELPER_LIVES,
+            "note": "тест",
+        }
+        fields.update(changes)
+        return cast("CountsView", oc.HelperCounts(**fields))
+
+    agree = counts()
+    assert agree.targets == (FAKE_PID,), agree
+    for word in (oc.HELPER_PIDFILE_UNREADABLE, oc.HELPER_PIDFILE_ABSENT, oc.HELPER_PIDFILE_DEAD):
+        pair = counts(pidfile=word)
+        assert pair.verdict == oc.HELPER_LIVES, (word, pair.verdict)
+        assert pair.targets == (), (word, pair.targets)
+    missing = counts(pid=None)
+    assert missing.targets == (), missing
+    other = counts(scan_pids=(FAKE_PID + 1,))
+    assert other.targets == (), other
+    for word in (oc.HELPER_NONE, oc.HELPER_FOREIGN, oc.HELPER_UNMEASURED):
+        dead = counts(verdict=word)
+        assert dead.targets == (), (word, dead.targets)
+
+
+def test_написания_точки_держат_развёрнутый_путь_а_имена_pid_файлов_выведены_из_них(
+    tmp_path: Path,
+) -> None:
+    """Относительное написание точки обязано породить и развёрнутый путь, и имя pid-файла.
+
+    Утилита монтирования получает развёрнутый путь, а оператор — относительный: разбор читает
+    аргументы запуска, поэтому список написаний обязан покрывать оба. Снятый развёрнутый путь
+    означал бы, что живой демон, названный абсолютным путём, не найден ни одним счётцем, а вердикт
+    это скрыл бы. Имена pid-файла выводятся из того же набора — второй копией грамматики переносчик
+    обзавестись не может.
+    """
+    point = tmp_path / "точка монтирования"
+    point.mkdir()
+    relative = Path("точка-относительная")
+    spellings = oc.point_spellings(relative)
+    assert len(spellings) == 2, spellings
+    assert str(relative) in spellings, spellings
+    assert str(point) in oc.point_spellings(point), point
+    assert oc.point_spellings(Path(str(point) + "/")) == oc.point_spellings(
+        point
+    ), "конечный разделитель"
+    names = oc.davfs_pid_names(relative)
+    assert names, names
+    assert all(oc.DAVFS_PID_SUFFIX in word and "/" not in word for word in names), names
+    for word in names:
+        assert word not in oc.point_spellings(relative), names
+    if os.name in oc.POSIX_NAMES:
+        assert oc.davfs_pid_names(Path("/")) == (), "корень не имеет pid-файла"
+    else:
+        assert oc.davfs_pid_names(Path(os.sep)) != (), "написание корня этой машины отлично от «/»"
+
+
+def test_несмонтированный_путь_отказывается_снимать_монтаж_и_называет_путь(
+    tmp_path: Path,
+) -> None:
+    """Снимать монтаж с несмонтированного пути нельзя: ответ — отказ и названный путь.
+
+    `_is_mount_point` — тот же признак, что у проверки признака автомонтажа: подмена его на «смонти-
+    ровано» отправила бы переносчик снимать монтаж там, где ничего не смонтировано, и нога «после
+    перемонтажа» осталась бы зелёной при несостоявшемся перемонтаже.
+    """
+    elsewhere = tmp_path / "не-точка-монтирования"
+    elsewhere.mkdir()
+    ok, note = oc.remount_store(elsewhere)
+    assert ok is False, note
+    assert "снимать нечего" in note, note
+    assert "точкой монтирования" in note, note
+
+
+def test_подъём_готовит_каталоги_только_тех_классов_которые_что_то_дают(fix: Fixture) -> None:
+    """Ни каталога подъёма для пустого класса, ни каталога для отсутствующего каталога носителя.
+
+    Права каталога подъёма требует `restore-verify.sh`, и переносчик выставляет их на тех уровнях,
+    куда реально пишет. Лишний каталог — это обещание: «здесь будет поднятая копия», которого пустой
+    класс или отсутствующий каталог носителя не дают. Отсутствие каталога носителя и пустой класс —
+    разные состояния: первое называется заметкой об отказе обхода, второе — тишиной в переносе.
+    """
+    standard_carrier(fix.carrier)
+    (fix.carrier / backup_catalog.CARRIER_WAL / "000000010000000000000001.gpg").unlink()
+    for path in sorted((fix.carrier / backup_catalog.CARRIER_WAL).iterdir()):
+        path.unlink()
+    (fix.carrier / backup_catalog.CARRIER_WAL).rmdir()
+    for path in (fix.carrier / backup_catalog.CARRIER_BASES).iterdir():
+        path.unlink()
+    add_base(fix.carrier, "tbot-base-20261208T072719Z-full", b"ciph-base" * 90)
+    bases = fix.carrier / backup_catalog.CARRIER_BASES
+    (bases / "tbot-base-20261208T072719Z-full.base.tar.meta").unlink()
+    transfer_run(fix)
+
+    staging = fix.root / "поднятое-каталоги"
+    report = retrieve_run(fix, staging)
+    assert report.exit_code == oc.EXIT_ALERT, report.verdict_line
+    assert report.pulls, report.pulls
+    assert all(leg.outcome == oc.PULL_MATCHED for leg in report.pulls), [
+        (leg.category, leg.stem, leg.outcome, leg.note) for leg in report.pulls
+    ]
+    assert (staging / backup_catalog.CARRIER_DUMPS).is_dir(), report.staging
+    assert not (staging / backup_catalog.CARRIER_WAL).exists(), sorted(staging.iterdir())
+    assert not (staging / backup_catalog.CARRIER_BASES).exists(), sorted(staging.iterdir())
+    assert {leg.category for leg in report.pulls} == {backup_catalog.CARRIER_DUMPS}, [
+        (leg.category, leg.stem, leg.outcome) for leg in report.pulls
+    ]
+    assert any(
+        backup_catalog.CARRIER_WAL in item and "по нему сверки нет" in item for item in report.notes
+    ), report.notes
+    assert any("нет боковых файлов" in item for item in report.notes), report.notes
+    assert any("в перенос не идут" in item for item in report.notes), report.notes
+
+
+def test_симлинки_несмонтированное_хранилище_и_чужие_имена_называются_в_сводке(
+    fix: Fixture,
+) -> None:
+    """Три находки сводки называют путь и число: симлинки, несмонтированное хранилище, имена.
+
+    Симлинк внутри перечня копий — это дыра в `ADR-005` (копия может смотреть куда угодно), и ответ
+    переносчика обязан называть каталог и число, потому что он их ни переносит, ни удаляет.
+    Несмонтированное хранилище — отказ замера с названным путём: «покрытия нет» без пути неотлично
+    от «покрытия нет нигде». Имён вне грамматики на хранилище переносчик не трогает — и обязан
+    сказать, где именно он их увидел.
+    """
+    standard_carrier(fix.carrier)
+    link = fix.carrier / backup_catalog.CARRIER_DUMPS / "чужая-копия-ссылка.gpg"
+    _symlink_or_skip(link, fix.carrier / backup_catalog.CARRIER_DUMPS / "не-существует.gpg")
+    unmounted = oc.execute(
+        fix.carrier,
+        fix.store,
+        oc.TOOL_REPORT,
+        now=NOW,
+        mounted=(False, "тест: точка не смонтирована"),
+        remount=_no_remount,
+    )
+    assert oc.OFFSITE_UNMEASURED in unmounted.verdicts, unmounted.verdict_line
+    named_store = [item for item in unmounted.findings if "покрытие не измерялось" in item]
+    assert named_store, unmounted.findings
+    assert str(fix.store) in named_store[0], named_store
+    assert unmounted.exit_code != oc.EXIT_OK, unmounted.verdict_line
+
+    transfer_run(fix)
+    stranger = fix.store_category(backup_catalog.CARRIER_DUMPS) / "не-копия-вовсе.txt"
+    stranger.write_text("чужое имя", encoding="utf-8")
+    report = oc.execute(
+        fix.carrier, fix.store, oc.TOOL_REPORT, now=NOW, mounted=MOUNTED, remount=_no_remount
+    )
+    named = [item for item in report.notes if "имён вне грамматики" in item]
+    assert named, report.notes
+    assert str(fix.store_category(backup_catalog.CARRIER_DUMPS)) in named[0], named[0]
+    assert "1" in named[0], named[0]
+    if link.is_symlink():
+        local_links = [item for item in report.notes if "не переносятся и не удаляются" in item]
+        assert local_links, report.notes
+        assert "симлинков 1" in local_links[0], local_links[0]
+
+
+def test_строка_вердикта_называет_каждый_вердикт_и_каждую_находку_одной_строкой(
+    fix: Fixture,
+) -> None:
+    """Последняя строка доклада — одна строка: все вердикты и все находки.
+
+    Хозяйский вход гейта и шаг CI читают именно последнюю строку: если из неё пропадает склейка
+    вердиктов или склейка находок, находка перестаёт быть видимой для человека, который чинит
+    хранилище, а код возврата остаётся прежним.
+    """
+    _prepared(fix)
+    victim = _store_dump_ciphers(fix)[0]
+    victim.write_bytes(victim.read_bytes() + b"tampered")
+    report = oc.execute(
+        fix.carrier, fix.store, oc.TOOL_VERIFY, now=NOW, mounted=MOUNTED, remount=_fake_remount
+    )
+    assert report.verdicts, report.verdict_line
+    assert report.findings, report.verdict_line
+    line = report.verdict_line
+    assert line, line
+    assert line.splitlines() == [line], line
+    assert "None" not in line, line
+    assert "[" not in line, line
+    for word in report.verdicts:
+        assert word in line, (word, line)
+    for item in report.findings:
+        assert item[:24] in line, (item[:24], line)
+    assert line.count("; ") >= len(report.findings) - 1, line
