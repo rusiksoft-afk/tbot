@@ -173,6 +173,13 @@ DAVFS_RUN_DIR: Final = "/var/run/mount.davfs"
 #: выводит чужая программа, и полагаться на одну догадку о его грамматике нельзя.
 PROC_DIR: Final = "/proc"
 
+#: Перечень монтирований. Путь — константа, а не литерал внутри разбора, ровно ради одного:
+#: границы разбора (число полей строки, раскодировка `\040` и `\011`) обязаны измеряться офлайн
+#: подставным перечнём. Без константы их измерял бы только живой `/proc/mounts`, которого нет на
+#: машине разработчика, а подмена самой функции проверяла бы подмену, а не разбор.
+#: Значение не менялось: тот же путь, что читала боевая сборка.
+MOUNTS_PATH: Final = "/proc/mounts"
+
 #: Имя программы демона (замер площадки: снятие монтажа пережил именно `mount.davfs`).
 DAVFS_HELPER_NAME: Final = "mount.davfs"
 DAVFS_HELPER_NAMES: Final[tuple[str, ...]] = (DAVFS_HELPER_NAME,)
@@ -633,7 +640,7 @@ def _mount_lines() -> tuple[tuple[str, str], ...]:
     (`autofs`), а `davfs2` ещё не смонтирован. Считать такую заглушку смонтированным хранилищем
     значит получить зелёный ответ о недоступном носителе.
     """
-    text = Path("/proc/mounts").read_text(encoding="utf-8")
+    text = Path(MOUNTS_PATH).read_text(encoding="utf-8")
     lines: list[tuple[str, str]] = []
     for line in text.splitlines():
         parts = line.split()
