@@ -3148,17 +3148,33 @@ jobs:
           PLANCHECK
           echo "PLANCHECK: OK"
 
-      - name: 'Совместимость ревизий по Alembic: списки ревизий обоих пинов'
+      - name: 'Совместимость ревизий по Alembic: направление набора, а не совпадение'
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/rehearsal"
           . "$work/helpers.sh"
-          # Совпадение наборов ревизий между пинами — частный случай совместимости по замкнутому
-          # перечню операций (`--migrations` проверяет пары). Здесь сверяется сам список: если
-          # между пинами ни одной ревизии не добавлено и не убрано, прежнему образу нечего
-          # классифицировать, и база обязана остаться на той же позиции. Пустой список — отказ:
-          # «совпали два пустых» не обязан означать совместимость (`ADR-040` п. 12).
-          ls_tree() { # $1 = пин: список файлов ревизий одной строкой
+          # Правило направления (`ADR-040` поправка 4): набор ревизий пина отката обязан лежать
+          # внутри набора нынешнего пина, а набор нынешнего пина — внутри набора головы ветки.
+          # Обратное направление красное: образ отката принёс бы ревизию, о которой нынешний код
+          # ничего не знает, — это путь восстановления из копии, а не окно обновления. Ревизия,
+          # исчезнувшая из головы ветки после пина, — отдельный отказ: слоты Alembic не
+          # пересобираются (`ADR-022`). Из этих двух включений третье (пин отката внутри головы)
+          # следует автоматически, отдельной проверки у него нет — и это названо, чтобы
+          # следующий читатель не заводил недостижимую ветвь.
+          # Добавленное обязан назвать расширяющим носитель классификации
+          # (`scripts/update_window.py --migrations`, замкнутый перечень операций Alembic): шаг
+          # собирает документ фактов тем же сборщиком, что и dev-обёртка, зовёт политику сам,
+          # читает код отказа и сверяет с классификацией и число, и состав имён — **в том же
+          # домене, что и носитель** (голова ветки против пина отката). Иначе сверка краснела бы
+          # на легальном случае «ревизия вошла в ветку после последнего пина», а не на дефекте.
+          # Прежняя редакция требовала СОВПАДЕНИЯ списков и краснела на легальном окне, где между
+          # пинами вошла расширяющая ревизия: замер 2026-12-10, прогон CI 48508964498, этот же
+          # job, строка `FAIL: списки ревизий расходятся`, при том что `--migrations` в этом же
+          # job'е ответил «ревизии расширяющие». Пустой список — отказ: «совпали два пустых» не
+          # обязан означать совместимость (`ADR-040` п. 12). Голова ревизий пина отката
+          # печатается фактом доклада: её покрывает непустой список по грамматике слотов, и
+          # отдельной проверки у него нет (недостижимая ветвь хуже названной границы).
+          ls_tree() { # $1 = коммит: список файлов ревизий одной строкой
             git ls-tree -r --name-only "$1" -- migrations/versions | grep -E '(^|/)0[0-9]{3}_[^/]*[.]py$' | sed 's#.*/##' | sort | paste -sd' ' -
           }
           # Пины берутся из файлов шага «оба набора читаются из истории пинов»: переменные
@@ -3169,21 +3185,92 @@ jobs:
           test -n "$rb_pin" || { echo "файл пина отката пуст"; exit 1; }
           cur_list=$(ls_tree "$cur_pin")
           rb_list=$(ls_tree "$rb_pin")
+          head_list=$(ls_tree HEAD)
           test -n "$cur_list" || { echo "у нынешнего пина пустой список ревизий"; exit 1; }
           test -n "$rb_list" || { echo "у пина отката пустой список ревизий"; exit 1; }
-          # Сравнение ведётся по файлам: `same_text` читает именно файлы (пустой или
-          # отсутствующий файл для него — отказ). Сравнение строк этой же функцией молча дало бы
-          # «совпали два пустых» при сорванном замере — дефект пойман на локальной пробе и
-          # исправлен до первого прогона на раннере.
+          test -n "$head_list" || { echo "у головы ветки пустой список ревизий"; exit 1; }
           echo "$cur_list" > "$work/revisions-current.txt"
           echo "$rb_list" > "$work/revisions-rollback.txt"
-          same_text "$work/revisions-current.txt" "$work/revisions-rollback.txt" "списки ревизий"
-          # Голова ревизий пина отката обязана существовать: без неё откат схемы нечем исполнять
-          # (а это уже путь восстановления из копии, а не окно обновления).
+          echo "$head_list" > "$work/revisions-head.txt"
+          to_lines() { tr ' ' '\n' < "$1" | grep -v '^[[:space:]]*$' | sort > "$2"; }
+          to_lines "$work/revisions-current.txt" "$work/revisions-current.lines"
+          to_lines "$work/revisions-rollback.txt" "$work/revisions-rollback.lines"
+          to_lines "$work/revisions-head.txt" "$work/revisions-head.lines"
+          names() { printf '%s' "$1" | tr '\n' ' ' | sed 's/[[:space:]]*$//'; }
+          # Первое включение: пара образов. У пина отката не должно быть ревизии, которой нет у
+          # нынешнего пина.
+          extra_rollback=$(comm -13 "$work/revisions-current.lines" "$work/revisions-rollback.lines")
+          if [ -n "$extra_rollback" ]; then
+            echo "красное направление пары образов: у пина отката есть ревизии, которых нет у нынешнего пина: $(names "$extra_rollback")"
+            exit 1
+          fi
+          # Второе включение: нынешний пин внутри головы ветки. Ревизия не должна исчезать.
+          vanished_head=$(comm -13 "$work/revisions-head.lines" "$work/revisions-current.lines")
+          if [ -n "$vanished_head" ]; then
+            echo "ревизии нынешнего пина исчезли из головы ветки: $(names "$vanished_head")"
+            exit 1
+          fi
+          # Домен классификации носителя: голова ветки против пина отката — то же множество,
+          # которое классифицирует политика, иначе сверка с ней расходилась бы по построению.
+          added_head=$(comm -23 "$work/revisions-head.lines" "$work/revisions-rollback.lines")
+          added_count=0
+          added_names=''
+          if [ -n "$added_head" ]; then
+            added_count=$(printf '%s\n' "$added_head" | grep -c '[.]py$')
+            added_names=$(printf '%s\n' "$added_head" | paste -sd' ' -)
+          fi
+          # Классификацию несёт только носитель: второй перечень операций и второй скан истории
+          # пинов в шаге запрещены.
+          python3 - "$work/facts.json" <<'FACTS'
+          import json
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts")
+          import dev
+
+          Path(sys.argv[1]).write_text(json.dumps(dev.window_facts(), ensure_ascii=True), encoding="utf-8")
+          FACTS
+          carrier_code=0
+          carrier_out=$(python3 scripts/update_window.py --migrations --facts "$work/facts.json") || carrier_code=$?
+          printf '%s\n' "$carrier_out"
+          if [ "$carrier_code" -ne 0 ]; then
+            echo "носитель классификации отказал (код $carrier_code): откат по образам не подтверждён"
+            exit 1
+          fi
+          case "$carrier_out" in
+            *"ревизии расширяющие"*) ;;
+            *"не добавлено — схема совпадает"*) ;;
+            *)
+              echo "носитель не назвал ревизии расширяющими: откат по образам не подтверждён"
+              exit 1
+              ;;
+          esac
+          carrier_added=$(printf '%s\n' "$carrier_out" | grep -m1 '^ревизий добавлено: ' || true)
+          if [ -z "$carrier_added" ]; then
+            if [ "$added_count" -ne 0 ]; then
+              echo "носитель не назвал добавленных ревизий, а шаг насчитал $added_count: откат по образам не подтверждён"
+              exit 1
+            fi
+            carrier_count=0
+            carrier_names=''
+          else
+            claim=${carrier_added#ревизий добавлено: }
+            carrier_count=${claim%% (*}
+            carrier_names=${claim#*(}
+            carrier_names=${carrier_names%)}
+          fi
+          # Нормализация одинаковая с двух сторон: носитель перечисляет имена через запятую,
+          # шаг — через пробел; без этого сравнение расходилось бы на двух и более именах.
+          added_flat=$(printf '%s' "$added_names" | tr -d ' ,')
+          carrier_flat=$(printf '%s' "$carrier_names" | tr -d ' ,')
+          if [ "$carrier_count" != "$added_count" ] || [ "$carrier_flat" != "$added_flat" ]; then
+            echo "расхождение замера шага и классификации носителя: шаг — $added_count ($added_flat), носитель — $carrier_count ($carrier_flat)"
+            exit 1
+          fi
           head_rev=$(xargs -n1 < "$work/revisions-rollback.txt" | grep -E '[.]py$' | tail -1)
-          test -n "$head_rev" || { echo "у пина отката нет головы ревизий"; exit 1; }
           echo "голова ревизий пина отката: $head_rev"
-          echo "Совместимость по Alembic: OK"
+          echo "Совместимость по Alembic: OK: набор пина отката внутри нынешнего пина, нынешний пин внутри головы ветки, добавлено к голове $added_count ($added_flat), носитель назвал их расширяющими"
 
       - name: 'вход в реестр токеном прогона (packages: read)'
         # Токен прогона, а не хозяйский `ghcr_token` площадки: `packages: read` даёт чтение
