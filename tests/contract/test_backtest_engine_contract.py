@@ -4262,6 +4262,25 @@ def test_ряд_пишется_канонической_строкой_и_ато
             f" быть не может ({sorted(bypass)})"
         )
 
+    for name in ("rows_sha256", "write_rows_archive"):
+        sorts = [
+            call
+            for call in ast.walk(defs[name])
+            if isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id == "sorted"
+        ]
+        assert sorts, f"{name} не сортирует ряд: материал суммы и тело архива разошлись бы порядком"
+        for call in sorts:
+            key = next((kw.value for kw in call.keywords if kw.arg == "key"), None)
+            assert isinstance(
+                key, ast.Name
+            ), f"{name}: сортировка ряда в сумме и у писателя осталась бы без общего ключа"
+            assert key.id == "_row_sort_key", (
+                f"{name}: ряд сортируется не общим ключом `_row_sort_key` — счёт по байтам файла"
+                " перестал бы держать порядок строк, и переставленный ряд выглядел бы целым"
+            )
+
     writer = defs["write_rows_archive"]
     writes = [
         call
@@ -4600,7 +4619,7 @@ def test_ADR_089_называет_прочтения_и_границы_этог�
     untabled = sorted(set(archive_floor_rows()) - set(rows))
     assert not untabled, f"границы не читаются таблицей оформления: {untabled}"
 
-    for grammar in ("`rows-`", "`.jsonl`", "`rows.jsonl.part`", "`newline`"):
+    for grammar in ("`rows-`", "`.jsonl`", "`rows.jsonl.part`", "`newline`", "`_row_sort_key`"):
         assert grammar in text, f"оформление не называет грамматику носителя {grammar}"
     assert "Матрица чувствительности" not in text, (
         "оформление объявляет матрицу подмен, которой срез не снимал: находки матрицы выглядели бы"

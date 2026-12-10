@@ -1618,6 +1618,27 @@ def test_файл_переписан_а_значения_те_же_называ�
     assert "не каноническим потоком" in str(caught.value)
 
 
+def test_строки_архива_переставлены_значения_те_же_а_поток_другой(tmp_path: Path) -> None:
+    """Две строки местами: набор значений тот же, а поток байтов — другой (`ADR-089` п. 5).
+
+    Счёт по разобранным значениям считает сумму по сортировке, поэтому перестановка строк для него
+    не находка: порядок строк файла держит именно счёт по байтам, и он же держит тот факт, что файл
+    ряда — ровно материал суммы. Без этого слова переставленный ряд выглядел бы целым.
+    """
+    rows = _flat_rows(6)
+    manifest = _build(rows)
+    path = _publish(tmp_path, rows, manifest)
+    lines = path.read_bytes().splitlines(keepends=True)
+    lines[0], lines[1] = lines[1], lines[0]
+    path.write_bytes(b"".join(lines))
+
+    with pytest.raises(DatasetManifestError, match=ARCHIVE_STREAM_NOT_CANONICAL) as caught:
+        read_rows_archive(tmp_path, UID)
+    detail = str(caught.value)
+    assert "значения строк совпали с манифестом" in detail
+    assert ARCHIVE_VALUES_DIVERGED not in detail
+
+
 def test_файл_без_перевода_строки_в_конце_не_канонический(tmp_path: Path) -> None:
     """Последняя строка и разделитель не должны склеиваться: поток обязан кончаться переводом."""
     rows = _flat_rows(6)
