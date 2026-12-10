@@ -1375,7 +1375,7 @@ def write_manifest(catalog_dir: Path, manifest: DatasetManifest) -> Path:
     part = dataset_dir / MANIFEST_PART_FILE_NAME
     final = dataset_dir / MANIFEST_FILE_NAME
     try:
-        part.write_text(text_value, encoding="utf-8")
+        part.write_text(text_value, encoding="utf-8", newline="\n")
         part.replace(final)
     except OSError as error:
         if part.exists():

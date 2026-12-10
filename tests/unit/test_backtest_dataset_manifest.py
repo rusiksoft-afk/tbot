@@ -44,6 +44,8 @@ from packages.backtest.datasets import (
     ARCHIVE_VALUES_DIVERGED,
     ARCHIVE_WRITE_FAILED,
     CANDLE_FIELD_NAMES,
+    DATASET_EXTRACT_VERSION_MAX_CHARS,
+    DATASET_NAME_MAX_CHARS,
     DATASET_REFERENCE_AMBIGUOUS,
     DATASET_REFERENCE_COVERED,
     DATASET_REFERENCE_DIVERGED,
@@ -52,6 +54,9 @@ from packages.backtest.datasets import (
     DATASET_ROWS_DIVERGED,
     DATASET_ROWS_MATCH,
     DATASET_SCHEMA,
+    DATASET_SOURCE_MAX_CHARS,
+    DATASET_UID_MAX_CHARS,
+    DATASET_UID_MIN_CHARS,
     LEGAL_STEP_INTERVALS,
     MANIFEST_COVERAGE_KEYS,
     MANIFEST_FILE_NAME,
@@ -681,6 +686,27 @@ def test_числа_полноты_выводятся_из_записей_а_н�
     assert len(_as_list(completeness["history_gaps"], where="history_gaps")) == 1
 
 
+def test_одна_свеча_и_ровная_сетка_из_двух_шагов() -> None:
+    """Одному бару шаг не придумывается, а ровная сетка из двух шагов отказывает.
+
+    Матрица нашла ненаблюдаемыми и сдвиг стража `len(moments) < 2` (один бар — и отказ дал бы
+    `max()` от пустого перечня кратностей), и сдвиг `len(multiples) >= 2` в правиле ровной сетки:
+    при двух шагах правило переставало срабатывать, и датасет с дырами ровно в три интервала
+    проходил как законный (`ADR-089` раздел 13).
+    """
+    single = dataset_facts(_dataset_rows(_moments(1)), interval_lengths=LENGTHS)
+    assert (single.total_rows, single.gaps, single.largest_step_multiple) == (1, (), 0)
+
+    two_steps = _dataset_rows([T0, T0 + 3 * INTERVAL, T0 + 6 * INTERVAL])
+    with pytest.raises(DatasetSetupError, match="кратен 3 интервалам") as uniform:
+        dataset_facts(two_steps, interval_lengths=LENGTHS)
+    assert "ровными дырами" in str(uniform.value)
+
+    single_step = _dataset_rows([T0, T0 + 3 * INTERVAL])
+    facts = dataset_facts(single_step, interval_lengths=LENGTHS)
+    assert (facts.holes, facts.missing_bars, facts.largest_step_multiple) == (1, 2, 3)
+
+
 def test_идентификатор_датасета_проверяется_грамматикой() -> None:
     bad_names = (
         "short",
@@ -715,6 +741,54 @@ def test_описание_выгрузки_не_бывает_пустым_дли
                 )
 
 
+def test_границы_длин_описания_измеряются_а_не_описываются() -> None:
+    """Каждое число границ описания датасета проверяется на самой границе.
+
+    Матрица подмен нашла, что сдвиг любого из пяти чисел (`DATASET_UID_MIN_CHARS`,
+    `DATASET_UID_MAX_CHARS`, `DATASET_NAME_MAX_CHARS`, `DATASET_SOURCE_MAX_CHARS`,
+    `DATASET_EXTRACT_VERSION_MAX_CHARS`) оставляет набор проверок зелёным: принятое значение
+    проходит, а значение за границей обязано быть отвергнутым (`ADR-089` раздел 13).
+    """
+    rows = _flat_rows(3)
+
+    def build(**changes: object) -> DatasetManifest:
+        return build_manifest(
+            dataset_uid=str(changes.get("dataset_uid", UID)),
+            dataset_name=str(changes.get("dataset_name", NAME)),
+            created_at=T0,
+            extract_version=str(changes.get("extract_version", EXTRACT_VERSION)),
+            source=str(changes.get("source", SOURCE)),
+            rows=rows,
+            interval_lengths=LENGTHS,
+        )
+
+    inside = {
+        "dataset_uid": "d" * DATASET_UID_MIN_CHARS,
+        "long_uid": "d" * DATASET_UID_MAX_CHARS,
+        "dataset_name": "описание " + "д" * (DATASET_NAME_MAX_CHARS - 9),
+        "source": "s" * DATASET_SOURCE_MAX_CHARS,
+        "extract_version": "v" * DATASET_EXTRACT_VERSION_MAX_CHARS,
+    }
+    build(dataset_uid=inside["dataset_uid"])
+    build(dataset_uid=inside["long_uid"])
+    build(dataset_name=inside["dataset_name"])
+    build(source=inside["source"])
+    build(extract_version=inside["extract_version"])
+
+    with pytest.raises(DatasetSetupError, match="вне диапазона длины"):
+        build(dataset_uid="d" * (DATASET_UID_MIN_CHARS - 1))
+    with pytest.raises(DatasetSetupError, match="вне диапазона длины"):
+        build(dataset_uid="d" * (DATASET_UID_MAX_CHARS + 1))
+    with pytest.raises(DatasetSetupError, match=f"длиннее {DATASET_NAME_MAX_CHARS} знаков"):
+        build(dataset_name="x" * (DATASET_NAME_MAX_CHARS + 1))
+    with pytest.raises(DatasetSetupError, match=f"длиннее {DATASET_SOURCE_MAX_CHARS} знаков"):
+        build(source="x" * (DATASET_SOURCE_MAX_CHARS + 1))
+    with pytest.raises(
+        DatasetSetupError, match=f"длиннее {DATASET_EXTRACT_VERSION_MAX_CHARS} знаков"
+    ):
+        build(extract_version="x" * (DATASET_EXTRACT_VERSION_MAX_CHARS + 1))
+
+
 def test_наивный_момент_создания_отвергается() -> None:
     with pytest.raises(DatasetSetupError, match="часовым поясом"):
         build_manifest(
@@ -738,6 +812,21 @@ def test_публикация_один_раз_и_чтение_даёт_то_же
     assert path.parent.name == UID
     assert read_manifest(tmp_path, UID) == manifest
     assert not (path.parent / MANIFEST_PART_FILE_NAME).exists()
+
+
+def test_готовый_манифест_пишется_эталонной_формой_байтов(tmp_path: Path) -> None:
+    """Форма байтов готового манифеста заперта: отступ, порядок ключей, терминальный перевод.
+
+    Манифест — часть носителя значения: его байты попадают в отпечаток описания и в артефакты
+    прогонов, поэтому форма записи сверяется эталоном, а не «ещё раз записывается так же»
+    (`ADR-089` п. 3, находка матрицы про сдвиг отступа).
+    """
+    manifest = _build(_flat_rows(6))
+    path = write_manifest(tmp_path, manifest)
+    canonical = (
+        json.dumps(manifest.manifest_payload(), sort_keys=True, ensure_ascii=False, indent=1) + "\n"
+    )
+    assert path.read_bytes() == canonical.encode("utf-8")
 
 
 def test_повторная_публикация_отвергается_и_манифест_не_перезаписывается(tmp_path: Path) -> None:
@@ -1711,6 +1800,26 @@ def test_строка_архива_не_разбирается_своим_сло
     with pytest.raises(DatasetManifestError, match=ARCHIVE_LINE_UNDECODABLE) as not_object:
         read_rows_archive(tmp_path, UID)
     assert "обязан быть объектом" in str(not_object.value)
+
+
+def test_отказ_читателя_архива_называет_номер_строки(tmp_path: Path) -> None:
+    """Испорченная строка ряда называется своим номером, а не «одна из строк».
+
+    Читатель считает строки с единицы: номер строки — то, по чему ряд чинят. Сдвиг счётчика
+    матрица нашла ненаблюдаемым (`ADR-089` раздел 13), поэтому проба портит вторую строку и
+    требует, чтобы отказ назвал именно её.
+    """
+    rows = _flat_rows(6)
+    manifest = _build(rows)
+    path = _publish(tmp_path, rows, manifest)
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    assert len(lines) >= 3
+    lines[1] = '{"instrument_uid": "не объект"}\n'
+    path.write_text("".join(lines), encoding="utf-8", newline="\n")
+
+    with pytest.raises(DatasetManifestError, match=ARCHIVE_LINE_UNDECODABLE) as caught:
+        read_rows_archive(tmp_path, UID)
+    assert "строка 2:" in str(caught.value), f"номер строки в отказе другой: {caught.value}"
 
 
 def test_сетка_архива_берётся_из_манифеста_а_не_из_догадки() -> None:

@@ -841,6 +841,169 @@ ARCHIVE_API_NAMES: Final[tuple[str, ...]] = (
     "DatasetRowsArchive",
 )
 
+
+#: Закрытый перечень знаков контролируемых ветвей: условие ветви отказа, подмену которого
+#: матрица нашла ненаблюдаемой (`ADR-089` раздел 7.3). Проверка требует, чтобы каждое
+#: условие стояло в дереве носителя тем же текстом: правка оператора, связки или числа
+#: внутри ветви меняет текст — и гейт краснеет.
+DATASET_GUARD_MARKS: Final[tuple[str, ...]] = (
+    "moment.tzinfo is None or moment.utcoffset() is None",
+    "dataset_dir.parent != root or dataset_dir.name != key",
+    "not name.startswith(ROWS_ARCHIVE_PREFIX) or not name.endswith(ROWS_ARCHIVE_SUFFIX)",
+    "isinstance(self.step_intervals, bool) or not isinstance(self.step_intervals, int)",
+    "isinstance(self.missing_bars, bool) or not isinstance(self.missing_bars, int)",
+    "len(value) > max_chars",
+    "not isinstance(value, timedelta) or value <= timedelta(0)",
+    "not DATASET_UID_MIN_CHARS <= len(dataset_uid) <= DATASET_UID_MAX_CHARS",
+    "self.after_bar_ts <= self.before_bar_ts",
+    "self.missing_bars < 0",
+    "self.rows > 1 and self.last_bar_ts <= self.first_bar_ts",
+    "number < 1",
+    "len(moments) >= MIN_UNIFORM_GRID_ROWS and len(set(multiples)) == 1 "
+    "and (multiples[0] > LEGAL_STEP_INTERVALS)",
+    "value % timedelta(seconds=1) != timedelta(0)",
+    "entries",
+    "self.missing_bars != self.step_intervals - 1",
+    "step % interval_length != timedelta(0)",
+)
+
+#: Число знаков контролируемых ветвей: меньше — значит ветвь отказа перестала
+#: называться условием, а не только существовать в коде.
+MIN_DATASET_GUARD_MARKS: Final[int] = 17
+
+#: Вхождений знаков контролируемых ветвей в дереве не меньше замолвленной меры: у одного знака
+#: в носителе две точки (защита каталога датасета написана дважды), и ослабление связки в одной
+#: из двух копий второй половиной знака не ловится (`ADR-089` раздел 13).
+MIN_DATASET_GUARD_CONDITIONS: Final[int] = 18
+
+DATASET_GUARD_MARKS_COUNT: Final = len(DATASET_GUARD_MARKS)
+
+#: Имена проверок этого среза: их снятие ловится полом числа проверок, а переименование
+#: ловится этим перечнем — иначе «проверка есть» перестаёт означать «проверка та же»
+#: (`ADR-089` раздел 7.3, тот же приём, что `SLICE_TEST_NAMES_088`).
+SLICE_TEST_NAMES_089: Final[tuple[str, ...]] = (
+    "test_архив_ряда_читается_тремя_счётами_одной_суммы",
+    "test_строка_архива_это_один_объект_и_те_же_поля_что_у_свечи",
+    "test_ряд_под_тем_же_идентификатором_но_другой_не_публикуется",
+    "test_повторная_публикация_отказывается_а_файл_остаётся",
+    "test_публикации_одного_набора_строк_побайтово_совпадают",
+    "test_сумма_рядов_не_зависит_от_порядка_строк",
+    "test_сумма_рядов_не_зависит_от_написания_числа",
+    "test_изменение_одной_цены_или_объёма_меняет_сумму",
+    "test_пустого_манифеста_и_пустой_суммы_не_бывает",
+    "test_покрытие_строится_из_строк_и_называет_границы_и_число_строк",
+    "test_загрузчика_истории_бинарного_архива_и_таблицы_датасетов_в_пакете_нет",
+)
+
+#: Число имён проверок среза: ниже замера — значит перечня стали прятать.
+MIN_SLICE_TEST_NAMES_089: Final[int] = 11
+
+#: Ветвей отказа в носителе датасетов столько же, сколько их названо замером головы: снятая ветвь
+#: обязана красить CI с первого снятия, а не после снятия нескольких (`ADR-089` раздел 13).
+MIN_DATASET_RAISES: Final[int] = 125
+
+#: Вызовы контроля и накопления доказательств в носителе: снятый вызов — это молча снятая
+#: проверка (`_require_keys`, `_check_moment`) или молча снятая улика (`append`, `update`).
+#: Пол меряет общее число точек вызова, а не наличие имени в слое.
+DATASET_GUARD_CALLS: Final[tuple[str, ...]] = (
+    "_require_consistency",
+    "_require_archive_name",
+    "_require_dataset_uid",
+    "_require_description",
+    "_require_hex",
+    "_require_keys",
+    "_check_grid",
+    "_check_moment",
+    "_seconds_value",
+    "append",
+    "mkdir",
+    "replace",
+    "unlink",
+    "update",
+    "write_text",
+)
+
+#: Число точек вызова перечисленного контроля в носителе (замер головы). Ниже — значит один
+#: вызов сняли, и «слой проверяет» произносится без проверки.
+MIN_DATASET_GUARD_CALLS: Final[int] = 62
+
+#: Слова носителя, запертые значениями: имя манифеста, имя его части, префикс и суффикс имени
+#: архива ряда, имя части ряда и слова вердиктов. Подмена слова — подмена продукта (`§11.4`),
+#: а не детали реализации; матрица нашла эти подмены ненаблюдаемыми (`ADR-089` раздел 13).
+DATASET_LOCKED_WORDS: Final[tuple[tuple[str, str], ...]] = (
+    ("MANIFEST_FILE_NAME", "manifest.json"),
+    ("MANIFEST_PART_FILE_NAME", "manifest.json.part"),
+    ("ROWS_ARCHIVE_PREFIX", "rows-"),
+    ("ROWS_ARCHIVE_SUFFIX", ".jsonl"),
+    ("ROWS_ARCHIVE_PART_FILE_NAME", "rows.jsonl.part"),
+    ("DATASET_ROWS_MATCH", "rows_match_manifest"),
+    ("DATASET_ROWS_DIVERGED", "rows_differ_from_manifest"),
+    ("DATASET_REFERENCE_COVERED", "reference_covered_by_manifest"),
+    ("DATASET_REFERENCE_DIVERGED", "reference_checksum_diverged"),
+    ("DATASET_REFERENCE_AMBIGUOUS", "reference_matches_several_manifests"),
+    ("DATASET_REFERENCE_UNCOVERED", "reference_outside_any_manifest"),
+    ("DATASET_REFERENCE_UNDECLARED", "reference_checksum_not_declared"),
+)
+MIN_DATASET_WORD_LOCKS: Final[int] = 12
+
+#: Три имени половин манифеста (`coverage`, `gaps`, `checksum`): половина обязана называться
+#: своим словом, иначе «сверка половин» произносится над непонятно чем.
+DATASET_HALF_WORDS: Final[tuple[str, ...]] = ("coverage", "gaps", "checksum")
+MIN_DATASET_HALF_WORDS: Final[int] = 3
+
+#: Числа границ описания датасета, запертые значениями: матрица нашла их подмену ненаблюдаемой
+#: (`ADR-089` раздел 13). Поведенческая половина — пробы границ в файле носителя.
+DATASET_LOCKED_NUMBERS: Final[tuple[tuple[str, int], ...]] = (
+    ("DATASET_UID_MIN_CHARS", 8),
+    ("DATASET_UID_MAX_CHARS", 64),
+    ("DATASET_NAME_MAX_CHARS", 128),
+    ("DATASET_SOURCE_MAX_CHARS", 256),
+    ("DATASET_EXTRACT_VERSION_MAX_CHARS", 64),
+)
+MIN_DATASET_NUMBER_LOCKS: Final[int] = 5
+
+
+#: Заголовок раздела границ оформления: разбор читает строки только внутри этого
+#: раздела и по подстроке, поэтому заголовок обязан называться точно (находка матрицы
+#: подмен документов, `ADR-089` раздел 13).
+ADR_089_BOUNDARY_HEADING: Final = "## 8. Границы этого среза"
+
+#: Пол для каждой отметки оформления — замер головы, а не общая двойка: снятая ссылка
+#: или снятое слово причины обязаны красить CI с первого снятия.
+ADR_089_MARKER_FLOORS: Final[tuple[tuple[str, int], ...]] = (
+    ("ADR-089", 3),
+    ("T-501", 4),
+    ("`R2`", 4),
+    ("ADR-086", 7),
+    ("ADR-080", 5),
+    ("ADR-088", 3),
+    ("ADR-085", 3),
+    ("§11.4", 3),
+    ("packages/backtest/datasets.py", 2),
+    ("tests/unit/test_backtest_dataset_manifest.py", 2),
+    ("tests/contract/test_backtest_engine_contract.py", 3),
+    ("`rows-`", 1),
+    ("`.jsonl`", 1),
+    ("`rows.jsonl.part`", 2),
+    ("`newline`", 2),
+    ("`_row_sort_key`", 3),
+)
+
+#: Отметки собственного остатка: то, что срез сознательно не закрыл, обязано
+#: называться в оформлении столько раз, сколько названо сейчас.
+ADR_089_HONESTY_FLOORS: Final[tuple[tuple[str, int], ...]] = (
+    ("ответ `text_rows`", 2),
+    ("Матрица подмен исходного кода носителя снята", 1),
+    ("Названный остаток матрицы", 1),
+    ("Ссылка прогона на ряд не заведена", 1),
+    ("Загрузчика ряда в прогон нет", 1),
+    ("Таблицы-носителя в базе нет", 1),
+)
+
+#: Число отметок оформления с индивидуальным полом: меньше — значит реестр сокращён,
+#: и снятое прочтение красит CI тишиной.
+MIN_DATASET_DOC_MARKS: Final[int] = 22
+
 #: Раздел границ оформления `ADR-089` и закрытый перечень его строк.
 ADR_089_BOUNDARY_SECTION: Final = "Границы этого среза"
 FLOOR_FORMS_089: Final = (
@@ -852,8 +1015,17 @@ FLOOR_FORMS_089: Final = (
     MIN_CATALOG_ARCHIVE_NOTES,
     MIN_DATASET_UNIT_TESTS,
     MIN_ARCHIVE_UNIT_TESTS,
+    MIN_DATASET_RAISES,
+    DATASET_GUARD_MARKS_COUNT,
+    MIN_DATASET_GUARD_MARKS,
+    MIN_DATASET_GUARD_CONDITIONS,
+    MIN_DATASET_GUARD_CALLS,
+    MIN_DATASET_WORD_LOCKS,
+    MIN_DATASET_HALF_WORDS,
+    MIN_DATASET_NUMBER_LOCKS,
+    MIN_SLICE_TEST_NAMES_089,
+    MIN_DATASET_DOC_MARKS,
 )
-ADR_089_MARKER_MENTIONS: Final = 2
 
 #: Строки таблицы границ `ADR-088`, которые называют числа не проверки, а чужого слоя
 #: (`optimizer.py`): они обязаны быть названы, потому что планировщик обязан оставаться их
@@ -4127,6 +4299,16 @@ def archive_floor_rows() -> dict[str, int]:
         "MIN_CATALOG_ARCHIVE_NOTES": MIN_CATALOG_ARCHIVE_NOTES,
         "MIN_DATASET_UNIT_TESTS": MIN_DATASET_UNIT_TESTS,
         "MIN_ARCHIVE_UNIT_TESTS": MIN_ARCHIVE_UNIT_TESTS,
+        "MIN_DATASET_RAISES": MIN_DATASET_RAISES,
+        "DATASET_GUARD_MARKS_COUNT": DATASET_GUARD_MARKS_COUNT,
+        "MIN_DATASET_GUARD_MARKS": MIN_DATASET_GUARD_MARKS,
+        "MIN_DATASET_GUARD_CONDITIONS": MIN_DATASET_GUARD_CONDITIONS,
+        "MIN_DATASET_GUARD_CALLS": MIN_DATASET_GUARD_CALLS,
+        "MIN_DATASET_WORD_LOCKS": MIN_DATASET_WORD_LOCKS,
+        "MIN_DATASET_HALF_WORDS": MIN_DATASET_HALF_WORDS,
+        "MIN_DATASET_NUMBER_LOCKS": MIN_DATASET_NUMBER_LOCKS,
+        "MIN_SLICE_TEST_NAMES_089": MIN_SLICE_TEST_NAMES_089,
+        "MIN_DATASET_DOC_MARKS": MIN_DATASET_DOC_MARKS,
     }
 
 
@@ -4586,42 +4768,263 @@ def test_границы_архива_ряда_сверяются_с_таблиц
 
 
 def test_ADR_089_называет_прочтения_и_границы_этого_среЗА() -> None:
-    """Оформление обязано назвать каждое прочтение среза и не объять лишнего носителя."""
+    """Оформление обязано назвать каждое прочтение среза и не объять лишнего носителя.
+
+    Индивидуальные полы отметок (реестры `ADR_089_MARKER_FLOORS` и `ADR_089_HONESTY_FLOORS`)
+    пришли из матрицы подмен документов: прежний общий пол «не реже двух раз» пропускал снятую
+    ссылку, если то же слово стояло в документе ещё раз (`ADR-089` раздел 13).
+    """
     assert ADR_089.exists(), "оформление среза `T-501 R2` не найдено"
     text = ADR_089.read_text(encoding="utf-8")
-    marks = (
-        "ADR-089",
-        "T-501",
-        "`R2`",
-        "ADR-086",
-        "ADR-080",
-        "ADR-088",
-        "ADR-085",
-        "§11.4",
-        "packages/backtest/datasets.py",
-        "tests/unit/test_backtest_dataset_manifest.py",
-        "tests/contract/test_backtest_engine_contract.py",
-    )
-    thin = [mark for mark in marks if text.count(mark) < ADR_089_MARKER_MENTIONS]
-    assert not thin, f"прочтения среза названы в оформлении реже двух раз: {thin}"
-
-    honesty = (
-        "ответ `text_rows`",
-        "Матрица подмен исходного кода носителя ряда не снималась",
-        "Ссылка прогона на ряд не заведена",
-        "Загрузчика ряда в прогон нет",
-        "Таблицы-носителя в базе нет",
-    )
-    absent = [mark for mark in honesty if mark not in text]
-    assert not absent, f"оформление перестаёт называть свой остаток: {absent}"
+    registry = tuple(ADR_089_MARKER_FLOORS) + tuple(ADR_089_HONESTY_FLOORS)
+    thin = [
+        f"{mark!r}: стоит {text.count(mark)} раз, пол {floor}"
+        for mark, floor in registry
+        if text.count(mark) < floor
+    ]
+    assert not thin, f"прочтения и остаток среза названы в оформлении реже пола: {thin}"
 
     rows = adr_089_boundary_rows()
     untabled = sorted(set(archive_floor_rows()) - set(rows))
     assert not untabled, f"границы не читаются таблицей оформления: {untabled}"
 
-    for grammar in ("`rows-`", "`.jsonl`", "`rows.jsonl.part`", "`newline`", "`_row_sort_key`"):
-        assert grammar in text, f"оформление не называет грамматику носителя {grammar}"
-    assert "Матрица чувствительности" not in text, (
-        "оформление объявляет матрицу подмен, которой срез не снимал: находки матрицы выглядели бы"
-        " закрытыми"
+    assert "Матрица подмен исходного кода носителя снята" in text, (
+        "оформление перестаёт называть снятую матрицу подмен исходного кода носителя: находки"
+        " матрицы выглядели бы неснятыми"
+    )
+
+
+# --- матрица подмен исходного кода носителя (`ADR-089` раздел 13) ---------------------------
+
+
+def carrier_guard_conditions() -> dict[str, int]:
+    """Условия ветвей отказа носителя: текст условия → сколько таких ветвей в дереве.
+
+    Ветвью отказа считается `if`, внутри которого слой отказывает (`raise`): знак ветви — это
+    текст её условия, разобранной тем же `ast.unparse`, которым гейт читает дерево.
+    """
+    counts: dict[str, int] = {}
+    for node in ast.walk(tree(DATASET_CARRIER_SOURCE)):
+        if isinstance(node, ast.If) and any(isinstance(item, ast.Raise) for item in ast.walk(node)):
+            key = ast.unparse(node.test)
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def carrier_call_sites() -> dict[str, int]:
+    """Точки вызова контроля в носителе: имя вызывающего символа → число точек вызова."""
+    sites = {name: 0 for name in DATASET_GUARD_CALLS}
+    for node in ast.walk(tree(DATASET_CARRIER_SOURCE)):
+        if not isinstance(node, ast.Call):
+            continue
+        name = archive_callee(node)
+        if name in sites:
+            sites[name] += 1
+    return sites
+
+
+def carrier_literal_values() -> dict[str, object]:
+    """Значения констант верхнего уровня носителя, разобранные из дерева (только литералы)."""
+    values: dict[str, object] = {}
+    for node in tree(DATASET_CARRIER_SOURCE).body:
+        targets: list[ast.expr]
+        value: ast.expr | None
+        if isinstance(node, ast.Assign):
+            targets, value = list(node.targets), node.value
+        elif isinstance(node, ast.AnnAssign):
+            targets, value = [node.target], node.value
+        else:
+            continue
+        if value is None:
+            continue
+        try:
+            literal = ast.literal_eval(value)
+        except ValueError:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name):
+                values[target.id] = literal
+    return values
+
+
+def test_ветвей_отказа_носителя_датасетов_меньше_не_становится() -> None:
+    """Ветвей отказа в носителе не меньше замера: снятая ветвь — молча снятая проверка.
+
+    Матрица нашла, что из 125 ветвей отказа носителя 29 можно снять (`raise` → `pass`), и набор
+    проверок остаётся зелёным: слой перестаёт отказывать, а CI об этом молчит. Пол стоит ровно
+    на замере, потому что «одну ветвь можно снять» — это и есть находка, а не допуск
+    (`ADR-089` раздел 13).
+    """
+    raises = sum(
+        1 for node in ast.walk(tree(DATASET_CARRIER_SOURCE)) if isinstance(node, ast.Raise)
+    )
+    assert raises >= MIN_DATASET_RAISES, (
+        f"ветвей отказа в носителе {raises}, а граница {MIN_DATASET_RAISES}: снятая ветвь отказа "
+        "означает, что слой больше не отказывает там, где обязан, и молча принимает испорченное"
+    )
+
+
+def test_каждая_контролирующая_ветвь_носителя_названа_своим_знаком() -> None:
+    """Условия найденных матрицей контролируемых ветвей обязаны стоять в дереве без изменений.
+
+    Оператор, связка или число внутри такой ветви — часть правила: подмена (`>=` вместо `>`,
+    `or` вместо `and`, `0` вместо `1`) переводит ветвь в другую ветвь, и знак перестаётся
+    читаться. Закрытый перечень знаков и его пол не дают спрятать это молчанием
+    (`ADR-089` раздел 13).
+
+    Вторую половину находки держит счёт **вхождений**: у знака в носителе может быть две точки
+    (защита каталога датасета написана дважды), и ослабление связки в одной из них вторую
+    половину знака не убирает — поэтому суммарное число вхождений знаков тоже стоит полом
+    (`MIN_DATASET_GUARD_CONDITIONS`).
+    """
+    guards = carrier_guard_conditions()
+    absent = sorted(mark for mark in DATASET_GUARD_MARKS if not guards.get(mark))
+    assert not absent, (
+        "условия контролируемых ветвей больше не стоят в дереве носителя своим текстом: "
+        f"{absent}"
+    )
+    assert DATASET_GUARD_MARKS_COUNT >= MIN_DATASET_GUARD_MARKS, (
+        f"знаков контролируемых ветвей {DATASET_GUARD_MARKS_COUNT}, а граница "
+        f"{MIN_DATASET_GUARD_MARKS}: перечень сокращён, и найденная матрицей ветвь снова"
+        "остаётся без знака"
+    )
+    assert (
+        len(DATASET_GUARD_MARKS) == DATASET_GUARD_MARKS_COUNT
+    ), "размер перечня знаков и его счёт различаются: перечнем играют мимо замера"
+    occurrences = sum(guards[mark] for mark in DATASET_GUARD_MARKS)
+    assert occurrences >= MIN_DATASET_GUARD_CONDITIONS, (
+        f"вхождений знаков контролируемых ветвей {occurrences}, а граница "
+        f"{MIN_DATASET_GUARD_CONDITIONS}: у одной из двух одинаковых защит каталога ослаблена "
+        "связка (или снята одна копия ветви) — вторая копия того же условия этого не прячет"
+    )
+    ordinary = {
+        ast.unparse(node.test)
+        for node in ast.walk(tree(DATASET_CARRIER_SOURCE))
+        if isinstance(node, ast.If)
+    }
+    outside = sorted(mark for mark in DATASET_GUARD_MARKS if mark not in ordinary)
+    assert not outside, f"знак ветви не является условием ветви носителя: {outside}"
+
+
+def test_вызовов_контроля_носителя_датасетов_меньше_не_становится() -> None:
+    """Каждое имя контроля живёт в носителе, а общих точек вызова не меньше замера.
+
+    Снятие вызова `_require_keys`/`_check_moment`/`unlink` ничего не меняет в перечнях и полях,
+    поэтому перечни его не видят: их видит только счёт точек вызова (`ADR-089` раздел 13).
+    """
+    sites = carrier_call_sites()
+    carrier_tree = tree(DATASET_CARRIER_SOURCE)
+    grid_calls = [
+        node
+        for node in ast.walk(carrier_tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_check_grid"
+    ]
+    assert len(grid_calls) == 1, (
+        "точка вызова проверки сетки одна по замолвленной мере, и иначе утверждение о том, что её"
+        f" значение возврата не читается, перестает быть замером: {len(grid_calls)}"
+    )
+    parents = {
+        id(child): node for node in ast.walk(carrier_tree) for child in ast.iter_child_nodes(node)
+    }
+    assert isinstance(parents[id(grid_calls[0])], ast.Expr), (
+        "значение возврата проверки сетки читается вызовом: эквивалентность `return 1` для ряда"
+        " из одного бара больше не эквивалентность и её надо переснимать"
+    )
+    silent = sorted(name for name, count in sites.items() if count == 0)
+    assert not silent, f"контроля с таким именем в носителе больше нет: {silent}"
+    total = sum(sites.values())
+    assert total >= MIN_DATASET_GUARD_CALLS, (
+        f"точек вызова контроля в носителе {total}, а граница {MIN_DATASET_GUARD_CALLS}: один"
+        " вызов снят, и проверка молча исчезла из слоя, оставив перечни нетронутыми"
+    )
+
+
+def test_слов_и_чисел_носителя_датасетов_подменено_не_было() -> None:
+    """Слова имён файлов, слов вердиктов, имён половин и чисел границ заперты значениями.
+
+    Подменённое слово читается слоем сам с собой и потому не видно поведением: имена обязаны быть
+    названы гейтом числами (`ADR-089` раздел 13, приём `ADR-085` с реестром слов строки).
+    """
+    values = carrier_literal_values()
+    wrong: list[str] = []
+    for name, expected in DATASET_LOCKED_WORDS:
+        got = values.get(name, "<константы нет>")
+        if got != expected:
+            wrong.append(f"{name}: слой даёт {got!r}, гейт ждёт {expected!r}")
+    for name, expected_number in DATASET_LOCKED_NUMBERS:
+        got_number = values.get(name, "<константы нет>")
+        if got_number != expected_number:
+            wrong.append(f"{name}: слой даёт {got_number!r}, гейт ждёт {expected_number}")
+    halves = values.get("DATASET_HALF_NAMES", "<константы нет>")
+    if halves != DATASET_HALF_WORDS:
+        wrong.append(f"DATASET_HALF_NAMES: слой даёт {halves!r}, гейт ждёт {DATASET_HALF_WORDS}")
+    assert not wrong, "носитель называет другие слова или числа: " + "; ".join(wrong)
+    assert (
+        len(DATASET_LOCKED_WORDS) >= MIN_DATASET_WORD_LOCKS
+    ), f"запертых слов {len(DATASET_LOCKED_WORDS)}, а граница {MIN_DATASET_WORD_LOCKS}"
+    assert (
+        len(DATASET_HALF_WORDS) >= MIN_DATASET_HALF_WORDS
+    ), f"слов половин манифеста {len(DATASET_HALF_WORDS)}, а граница {MIN_DATASET_HALF_WORDS}"
+    assert (
+        len(DATASET_LOCKED_NUMBERS) >= MIN_DATASET_NUMBER_LOCKS
+    ), f"запертых чисел {len(DATASET_LOCKED_NUMBERS)}, а граница {MIN_DATASET_NUMBER_LOCKS}"
+
+
+def test_имён_проверок_этого_среза_не_переношено() -> None:
+    """Имена проверок среза записаны перечнем: переименование — это снятая проверка.
+
+    Пол числа проверок видит снятую проверку только если она исчезла из файла; переименованная в
+    не-тест функция остаётся в файле и остаётся невидимой для запуска (находка матрицы,
+    `ADR-089` раздел 13).
+    """
+    unit_names = {
+        node.name for node in tree(DATASET_TEST_FILE).body if isinstance(node, ast.FunctionDef)
+    }
+    gate_names = {
+        node.name for node in tree(Path(__file__)).body if isinstance(node, ast.FunctionDef)
+    }
+    lost = sorted(name for name in SLICE_TEST_NAMES_089 if name not in unit_names | gate_names)
+    assert not lost, (
+        "имени проверки среза нет среди функций проверок — проверка переименована (или снята) и "
+        f"больше не запускается: {lost}"
+    )
+    assert len(SLICE_TEST_NAMES_089) >= MIN_SLICE_TEST_NAMES_089, (
+        f"имён проверок в перечне {len(SLICE_TEST_NAMES_089)}, а граница "
+        f"{MIN_SLICE_TEST_NAMES_089}: перечень сокращён"
+    )
+
+
+def test_оформление_среза_держит_заголовок_границ_и_пол_каждой_отметки() -> None:
+    """Заголовок раздела границ точен, а каждая отметка оформления стоит не реже своего пола.
+
+    Прежний общий пол «не реже двух раз» пропускал снятую ссылку и снятое слово причины, если
+    то же слово встречалось в документе ещё раз (находка матрицы подмен документов,
+    `ADR-089` раздел 13). Полы стоят на замерах головы и названы оформлением.
+    """
+    text = ADR_089.read_text(encoding="utf-8")
+    headings = [
+        line
+        for line in text.splitlines()
+        if line.startswith("#") and ADR_089_BOUNDARY_SECTION in line
+    ]
+    assert headings, f"в оформлении нет заголовка раздела границ {ADR_089_BOUNDARY_SECTION!r}"
+    wrong_heading = sorted(line for line in headings if line != ADR_089_BOUNDARY_HEADING)
+    assert not wrong_heading, (
+        f"заголовок раздела границ должен быть {ADR_089_BOUNDARY_HEADING!r}, а оформление пишет "
+        f"{wrong_heading}: разбор таблицы читает раздел по подстроке и не заметил бы переименования"
+    )
+    registry = tuple(ADR_089_MARKER_FLOORS) + tuple(ADR_089_HONESTY_FLOORS)
+    thin = [
+        f"{mark!r}: стоит {text.count(mark)} раз, пол {floor}"
+        for mark, floor in registry
+        if text.count(mark) < floor
+    ]
+    assert not thin, "оформление перестаёт называть свои прочтения и свой остаток: " + "; ".join(
+        thin
+    )
+    assert len(registry) >= MIN_DATASET_DOC_MARKS, (
+        f"отметок оформления с индивидуальным полом {len(registry)}, а граница "
+        f"{MIN_DATASET_DOC_MARKS}: реестр отметок сокращён, и снятое прочтение красит CI тишиной"
     )
