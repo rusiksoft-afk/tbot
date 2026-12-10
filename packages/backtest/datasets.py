@@ -43,7 +43,14 @@
 8. **Манифест публикуется один раз и читается целиком** — тот же приём файлового носителя, что у
    значения прогона (`ADR-080`, выбор заказчика): атомарная публикация, отказ перезаписи,
    посторонний файл в каталоге — отказ чтения всей истории, а не «прочитали сколько смогли».
-9. **Сверка прогона с манифестом имеет пять исходов** и обязана называть, что именно разошлось:
+9. **Ряд датасета публикуется на том же носителе текстовым каноническим рядом** (`T-501` срез `R2`,
+   `ADR-089`, ответ заказчика `text_rows`): файл `rows-<сумма>.jsonl` лежит рядом с манифестом, его
+   имя держит сумму строк, а содержимое — ровно тот поток байтов, из которого эта сумма считается.
+   При чтении сумма ведётся **тремя** счётами: сумма по разобранным строкам, сумма по байтам файла и
+   сумма, объявленная манифестом; расхождение двух последних называет, что переписан поток, а не
+   значения. Публикация — одна, атомарная, и перед ней ряд сверяется с манифестом тем же кодом,
+   что и прогон (`verify_rows`). Архив ничего не стирает и не перезаписывает.
+10. **Сверка прогона с манифестом имеет пять исходов** и обязана называть, что именно разошлось:
    «покрытие есть, сумма совпала», «покрытие есть, сумма разошлась», «один отрезок описывают два
    датасета с разными суммами», «отрезка нет ни в одном манифесте», «прогон суммы не объявлял».
    Последний исход печатает ту же строку, что и карточка прогона (`NO_DECLARED_CHECKSUM`) —
@@ -54,9 +61,10 @@
 - **загрузчика истории** (`jobs/history-loader`: окна по `limit`, чекпойнты загрузки в таблице
   чекпойнтов загрузчика, ретенция): это половина `T-206`; слой измеряет ряд, который ему подали,
   и ни одного обращения к брокеру не делает;
-- **бинарного архива ряда**: колоночный формат архива требует новой зависимости (стоп-лист: новая
-  зависимость — решение заказчика, а состав конвейера заперт `ADR-077`). Манифест описывает ряд и
-  его отпечаток; бинарного архива ряда в этом срезе нет и он не изображается;
+- **бинарного (колоночного) архива ряда**: колоночный формат требует новой зависимости (стоп-лист:
+  новая зависимость — решение заказчика, а состав конвейера заперт `ADR-077`). Архив ряда заведён
+  **текстовым** каноническим рядом — по ответу заказчика `text_rows` (`ADR-089`); колоночной
+  зависимости в репозитории нет и её имена в исходниках не появляются;
 - **таблицы схемы для датасетов** (`TZ` §4.10): машинного имени таблицы в исходниках нет, голова
   Alembic `0008`, слоты `0009`/`0010` забронированы `ADR-051`. Носитель — файловый каталог по
   принятому приёму `ADR-080`; расхождение формы названо позицией заказчику, ТЗ агент не правил;
@@ -76,7 +84,7 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
 from datetime import datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Final
 
@@ -88,7 +96,7 @@ from packages.backtest.run_catalog import (
     DatasetReference,
 )
 from packages.backtest.warnings import RowGeometry, row_geometry
-from packages.indicators import Candle
+from packages.indicators import Candle, IndicatorInputError
 
 # --- закрытые написания носителя ---------------------------------------------------------
 
@@ -185,6 +193,11 @@ MANIFEST_GAP_KEYS: Final[tuple[str, ...]] = (
 )
 MANIFEST_DIGEST_KEYS: Final[tuple[str, ...]] = ("descriptor", "facts")
 
+#: Поля цены свечи — закрытая часть разбора строки архива: их род (число, напечатанное строкой)
+#: отличается от рода `volume` и `is_complete`. Разделение полей обязано покрывать `CANDLE_FIELD_NAMES`
+#: без остатка: поле, которое не попало ни в одну группу, читалось бы «как попало» (`ADR-089`).
+PRICE_FIELD_NAMES: Final[tuple[str, ...]] = ("open", "high", "low", "close")
+
 #: Исходы сверки поданного ряда с манифестом (`REQ-backtest-01` п. 1). «Ряд совпал с манифестом» и
 #: «ряд другой» — разные утверждения, и второе обязано называть, какая половина разошлась.
 DATASET_ROWS_MATCH: Final = "rows_match_manifest"
@@ -206,6 +219,56 @@ DATASET_REFERENCE_VERDICTS: Final[tuple[str, ...]] = (
     DATASET_REFERENCE_AMBIGUOUS,
     DATASET_REFERENCE_UNCOVERED,
     DATASET_REFERENCE_UNDECLARED,
+)
+
+# --- архив ряда датасета: текстовый канонический ряд (`ADR-089`) -------------------------
+
+#: Имя архива ряда держит сумму строк: `rows-<сумма>.jsonl`. Второго способа назвать файл ряда
+#: в носителе нет, а отпечаток в имени позволяет сверить архив с манифестом **до** чтения тела.
+ROWS_ARCHIVE_PREFIX: Final = "rows-"
+ROWS_ARCHIVE_SUFFIX: Final = ".jsonl"
+
+#: Временное имя атомарной публикации архива: виден либо никакой архив, либо опубликованный.
+#: Одно имя на каталог датасета — как у манифеста: два незавершённых архива одного датасета
+#: различить было бы нечем.
+ROWS_ARCHIVE_PART_FILE_NAME: Final = "rows.jsonl.part"
+
+#: Ключи строки архива: идентификатор инструмента плюс поля свечи в порядке их объявления.
+#: Второй перечень полей слоя нет (`CANDLE_FIELD_NAMES` читается `dataclasses.fields`).
+ROWS_LINE_KEYS: Final[tuple[str, ...]] = ("instrument_uid", *CANDLE_FIELD_NAMES)
+
+#: Отказные слова архива ряда. Каждое называет своим словом то, что иначе выглядело бы
+#: «архива нет»: ряд под тем же идентификатором другой, файл переписан не каноническим потоком,
+#: строк меньше, чем объявляет манифест, строка не разбирается, публикация была раньше.
+ARCHIVE_ABSENT: Final = "archive_absent"
+ARCHIVE_PART_UNFINISHED: Final = "archive_part_unfinished"
+ARCHIVE_EMPTY: Final = "archive_empty"
+ARCHIVE_NAME_FOREIGN: Final = "archive_name_foreign"
+ARCHIVE_TWICE_PUBLISHED: Final = "archive_twice_published"
+ARCHIVE_ALREADY_PUBLISHED: Final = "archive_already_published"
+ARCHIVE_WRITE_FAILED: Final = "archive_write_failed"
+ARCHIVE_UNREADABLE: Final = "archive_unreadable"
+ARCHIVE_NOT_DECLARED: Final = "archive_sum_not_declared_by_manifest"
+ARCHIVE_VALUES_DIVERGED: Final = "archive_rows_sum_differs"
+ARCHIVE_STREAM_NOT_CANONICAL: Final = "archive_stream_not_canonical"
+ARCHIVE_LINES_DIFFER: Final = "archive_line_count_differs"
+ARCHIVE_LINE_UNDECODABLE: Final = "archive_line_undecodable"
+ARCHIVE_ROWS_DIVERGE: Final = "archive_rows_differ_from_manifest"
+ROWS_ARCHIVE_REFUSALS: Final[tuple[str, ...]] = (
+    ARCHIVE_ABSENT,
+    ARCHIVE_PART_UNFINISHED,
+    ARCHIVE_EMPTY,
+    ARCHIVE_NAME_FOREIGN,
+    ARCHIVE_TWICE_PUBLISHED,
+    ARCHIVE_ALREADY_PUBLISHED,
+    ARCHIVE_WRITE_FAILED,
+    ARCHIVE_UNREADABLE,
+    ARCHIVE_NOT_DECLARED,
+    ARCHIVE_VALUES_DIVERGED,
+    ARCHIVE_STREAM_NOT_CANONICAL,
+    ARCHIVE_LINES_DIFFER,
+    ARCHIVE_LINE_UNDECODABLE,
+    ARCHIVE_ROWS_DIVERGE,
 )
 
 # --- отказы ------------------------------------------------------------------------------
@@ -756,6 +819,16 @@ def _row_sort_key(row: DatasetRow) -> tuple[str, str, datetime]:
     return (row.instrument_uid, row.candle.interval, row.candle.ts)
 
 
+def _canonical_line(row: DatasetRow) -> str:
+    """Каноническая строка ряда: один объект канонического JSON, без перевода строки.
+
+    Та же функция служит и для суммы (`rows_sha256`), и для тела архива (`write_rows_archive`):
+    второй канонической грамматики строки в пакете завести нельзя, иначе «сумма по строкам» и
+    «содержимое файла» сошлись бы только случайно (`ADR-089` п. 4).
+    """
+    return _canonical(_row_payload(row))
+
+
 def rows_sha256(rows: Sequence[DatasetRow]) -> str:
     """Контрольная сумма данных: `SHA-256` от канонической сортировки строк (`§11.1`).
 
@@ -769,7 +842,7 @@ def rows_sha256(rows: Sequence[DatasetRow]) -> str:
         raise DatasetSetupError("ряд пуст: контрольной суммы пустого датасета не бывает")
     hasher = hashlib.sha256()
     for row in sorted(rows, key=_row_sort_key):
-        hasher.update(_canonical(_row_payload(row)).encode("utf-8"))
+        hasher.update(_canonical_line(row).encode("utf-8"))
         hasher.update(b"\n")
     return hasher.hexdigest()
 
@@ -1479,6 +1552,11 @@ def catalog_manifests(catalog_dir: Path) -> tuple[DatasetManifest, ...]:
     Подкаталог без манифеста, неопубликованный `.part` или посторонний файл рядом — отказ, а не
     «прочитали сколько смогли»: молча пропущенный манифест делает историю короче, чем она есть, и
     именно так выглядит усечение числа датасетов.
+
+    Ряд датасета лежит в том же подкаталоге: манифест, не больше одного архива ряда, и имя архива
+    обязано называть сумму, которую объявляет этот манифест. Архив с чужой суммой отказывает чтению
+    всей истории, а не игнорируется: иначе «мы прочитали всю историю» произносится рядом с файлом,
+    который к этой истории не относится (`ADR-089` п. 7).
     """
     root = _catalog_root(catalog_dir)
     offenders: list[str] = []
@@ -1491,24 +1569,442 @@ def catalog_manifests(catalog_dir: Path) -> tuple[DatasetManifest, ...]:
             offenders.append(f"{entry.name}: не каталог датасета")
             continue
         names = sorted(item.name for item in entry.iterdir())
-        unexpected = [name for name in names if name != MANIFEST_FILE_NAME]
+        unexpected = [
+            name
+            for name in names
+            if name != MANIFEST_FILE_NAME and rows_archive_checksum(name) is None
+        ]
         if unexpected:
             details = ", ".join(
                 f"{name}: незавершённая публикация"
-                if name == MANIFEST_PART_FILE_NAME
+                if name in (MANIFEST_PART_FILE_NAME, ROWS_ARCHIVE_PART_FILE_NAME)
                 else f"{name}: посторонний файл"
                 for name in unexpected
             )
             offenders.append(f"{entry.name}: {details}")
             continue
+        archives = [name for name in names if rows_archive_checksum(name) is not None]
+        if len(archives) > 1:
+            offenders.append(
+                f"{entry.name}: архивов ряда {len(archives)}, а не больше одного: {archives}"
+            )
+            continue
         try:
-            manifests.append(read_manifest(root, entry.name))
+            manifest = read_manifest(root, entry.name)
         except DatasetError as error:
             offenders.append(f"{entry.name}: {error}")
+            continue
+        if archives and archives[0] != rows_archive_name(manifest.facts.rows_sha256):
+            offenders.append(
+                f"{entry.name}: архив ряда {archives[0]!r} объявляет сумму, которую манифест"
+                f" датасета не объявлял ({manifest.facts.rows_sha256}): перед нами ряд другого"
+                " датасета, а не ряд этого"
+            )
+            continue
+        manifests.append(manifest)
     if offenders:
         raise DatasetManifestError(
             "каталог датасетов прочитан не был полностью: " + "; ".join(sorted(offenders))
         )
     return tuple(
         sorted(manifests, key=lambda item: (item.created_at, item.dataset_uid), reverse=True)
+    )
+
+
+# --- архив ряда датасета ------------------------------------------------------------------
+
+
+def _archive_refusal(word: str, detail: str) -> DatasetManifestError:
+    """Отказ архива ряда — своим словом и с доказательством в скобках.
+
+    Слово обязано лежать в закрытом перечне: «архива нет», «ряд другой», «файл переписан»,
+    «строк меньше» и «публикация была раньше» — пять разных утверждений, и сводить их к одному
+    тексту значило бы прятать причину (`ADR-089` п. 6).
+    """
+    if word not in ROWS_ARCHIVE_REFUSALS:
+        raise DatasetSetupError(
+            f"отказное слово архива {word!r} вне закрытого перечня {ROWS_ARCHIVE_REFUSALS}"
+        )
+    return DatasetManifestError(f"{word}: {detail}")
+
+
+def _require_archive_name(name: object) -> str:
+    """Грамматика имени архива: префикс, отпечаток той же длины, что у всех отпечатков носителя,
+    и суффикс. Отпечаток проверяется тем же `_require_hex`, что и суммы в манифесте: второго числа
+    длины отпечатка в пакете нет."""
+    if not isinstance(name, str):
+        raise _archive_refusal(
+            ARCHIVE_NAME_FOREIGN, f"имя файла архива обязано быть строкой, получено {name!r}"
+        )
+    if not name.startswith(ROWS_ARCHIVE_PREFIX) or not name.endswith(ROWS_ARCHIVE_SUFFIX):
+        raise _archive_refusal(
+            ARCHIVE_NAME_FOREIGN,
+            f"имя {name!r} обязано начинаться с {ROWS_ARCHIVE_PREFIX!r} и заканчиваться"
+            f" {ROWS_ARCHIVE_SUFFIX!r}",
+        )
+    middle = name[len(ROWS_ARCHIVE_PREFIX) : len(name) - len(ROWS_ARCHIVE_SUFFIX)]
+    try:
+        return _require_hex(middle, "отпечаток строк в имени архива ряда")
+    except DatasetSetupError as error:
+        raise _archive_refusal(ARCHIVE_NAME_FOREIGN, str(error)) from error
+
+
+def rows_archive_checksum(name: object) -> str | None:
+    """Сумма, которую объявляет имя файла архива, или `None`, если имя чужое.
+
+    Нераскидающий классификатор нужен чтению каталога: `catalog_manifests` обязан отличить архив
+    ряда от постороннего файла, не превращая чужое имя в исключение на уровне всего каталога.
+    """
+    try:
+        return _require_archive_name(name)
+    except DatasetManifestError:
+        return None
+
+
+def rows_archive_name(rows_sha256_value: str) -> str:
+    """Имя файла архива по сумме строк — одна грамматика на писателя и на читателя."""
+    return f"{ROWS_ARCHIVE_PREFIX}{_require_hex(rows_sha256_value, 'rows_sha256 архива')}{ROWS_ARCHIVE_SUFFIX}"
+
+
+def _dataset_dir(catalog_dir: Path, dataset_uid: object) -> tuple[Path, str]:
+    """Каталог датасета: идентификатор проверяется грамматикой до обращения к файловой системе."""
+    key = _require_dataset_uid(dataset_uid)
+    root = _catalog_root(catalog_dir)
+    dataset_dir = root / key
+    if dataset_dir.parent != root or dataset_dir.name != key:
+        raise DatasetSetupError(
+            f"каталог датасета {dataset_uid!r} вышел бы за пределы {root} — отказ до открытия файла"
+        )
+    return dataset_dir, key
+
+
+def _rows_archive_entries(dataset_dir: Path) -> tuple[tuple[str, str], ...]:
+    """Файлы архива ряда в каталоге датасета: пара «имя → сумма, которую объявляет имя».
+
+    Сумма достаётся из того же разбора имени, что и у читателя: второго способа узнать сумму файла
+    в носителе нет, и `read_rows_archive` обязан видеть её без повторной грамматики.
+    """
+    if not dataset_dir.is_dir():
+        return ()
+    entries: list[tuple[str, str]] = []
+    for item in dataset_dir.iterdir():
+        digest = rows_archive_checksum(item.name)
+        if digest is not None:
+            entries.append((item.name, digest))
+    return tuple(sorted(entries))
+
+
+def _rows_archive_impostors(dataset_dir: Path) -> tuple[str, ...]:
+    """Имена, которые притворяются архивом ряда: наш префикс и наш суффикс, а середина отпечатком
+    не читается.
+
+    Нужно, чтобы «архива нет» и «рядом лежит файл, похожий на архив, но с нечитаемым именем» были
+    разными утверждениями: второе — находка о каталоге, и молча назвать её отсутствием было бы
+    тем же, что притвориться целым каталогом (`ADR-089` п. 6).
+    """
+    if not dataset_dir.is_dir():
+        return ()
+    return tuple(
+        sorted(
+            item.name
+            for item in dataset_dir.iterdir()
+            if item.name.startswith(ROWS_ARCHIVE_PREFIX)
+            and item.name.endswith(ROWS_ARCHIVE_SUFFIX)
+            and rows_archive_checksum(item.name) is None
+        )
+    )
+
+
+def _impostor_refusal(name: str) -> DatasetManifestError:
+    """Отказ на притворщике: причиной служит то именно свойство имени, которое не читается."""
+    try:
+        _require_archive_name(name)
+    except DatasetManifestError as error:
+        return error
+    raise DatasetSetupError(
+        f"имя {name!r} разобрано грамматикой архива, но попало в перечень притворщиков: разбор"
+        " имени разошёлся с отбором имён"
+    )
+
+
+def has_rows_archive(catalog_dir: Path, dataset_uid: str) -> bool:
+    """Есть ли у датасета архив ряда. Отвечает на «архива нет», не читая и не оценивая его.
+
+    Имя-притворщик архивом не считается: у носителя нет права решать, какой суммы хотел тот, кто
+    написал `rows-ч.txt.jsonl`.
+    """
+    dataset_dir, _ = _dataset_dir(catalog_dir, dataset_uid)
+    return bool(_rows_archive_entries(dataset_dir))
+
+
+def interval_lengths_of(manifest: DatasetManifest) -> dict[str, timedelta]:
+    """Длительности интервалов из самого манифеста: второй сетки архив не объявляет.
+
+    Метка интервала не может значить в одном датасете две длительности: у рядов покрытия она
+    обязана сойтись, иначе `interval_lengths` молча выбрал бы одну из двух.
+    """
+    lengths: dict[str, timedelta] = {}
+    for item in manifest.facts.ranges:
+        known = lengths.get(item.interval)
+        if known is not None and known != item.interval_length:
+            raise DatasetSetupError(
+                f"метка интервала {item.interval!r} стоит в покрытии с разной длительностью:"
+                f" {known} и {item.interval_length}: архив сверялся бы с одной из двух сеток"
+            )
+        lengths[item.interval] = item.interval_length
+    return lengths
+
+
+def _read_decimal_text(value: object, name: str) -> Decimal:
+    """Цена строки архива: число напечатано строкой, и обратно читается только конечное число.
+
+    `_canonical_value` печатает `Decimal.normalize()`, поэтому в файле встречается и обычная запись
+    (`1.5`), и нормализованная (`1E+2` для ста пяти): разбор обязан принять обе, иначе ряд, который
+    писатель посчитал, читатель не соберёт. Число в JSON-файле как JSON-число отвергается: дробное
+    двоичное число вошло бы в ряд без сверки, а сумма от него считается по другому написанию.
+    `NaN` и `Infinity` `Decimal` принимает, поэтому конечность проверяется отдельно.
+    """
+    if not isinstance(value, str):
+        raise DatasetSetupError(
+            f"{name}: канонический вид ряда печатает цену строкой, получено {type(value).__name__}"
+        )
+    try:
+        parsed = Decimal(value)
+    except InvalidOperation as error:
+        raise DatasetSetupError(f"{name}: {value!r} не является числом") from error
+    if not parsed.is_finite():
+        raise DatasetSetupError(f"{name}: {value!r} не является конечным числом")
+    return parsed
+
+
+def _read_flag(value: object, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise DatasetSetupError(
+            f"{name}: канонический вид ряда печатает признак знаками true/false, получено {value!r}"
+        )
+    return value
+
+
+def _decode_archive_line(line: str, *, where: str) -> DatasetRow:
+    """Одна строка архива — обратно в `DatasetRow` с той же свечой, что подавалась в сумму.
+
+    Разбор идёт через общие проверки слоя (`_as_mapping`, `_require_keys`, `_read_moment`), поэтому
+    у архива нет своего набора правил о свече: вторая грамматика строки разошлась бы с первой в
+    тот же день. Незакрытая свеча отказывает самим `DatasetRow` (`REQ-market-data-03`).
+    """
+    payload = json.loads(line)
+    item = _as_mapping(payload, f"{where}: строка архива")
+    _require_keys(item, ROWS_LINE_KEYS, where=f"{where}: строка архива")
+    prices = {
+        name: _read_decimal_text(item[name], f"{name} строки архива") for name in PRICE_FIELD_NAMES
+    }
+    candle = Candle(
+        interval=_text(item["interval"], "interval строки архива"),
+        ts=_read_moment(item["ts"], "ts строки архива"),
+        open=prices["open"],
+        high=prices["high"],
+        low=prices["low"],
+        close=prices["close"],
+        volume=_non_negative_integer(item["volume"], "volume строки архива"),
+        is_complete=_read_flag(item["is_complete"], "is_complete строки архива"),
+    )
+    return DatasetRow(
+        instrument_uid=_text(item["instrument_uid"], "instrument_uid строки архива"), candle=candle
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class DatasetRowsArchive:
+    """Прочитанный архив ряда: три счёта суммы, число строк и сами строки.
+
+    Значение не может хранить расхождение: все три счёта обязываются сойтись при построении, поэтому
+    «ряд тот же» нельзя произнести, проигнорировав второй счёт (`ADR-089` п. 5).
+    """
+
+    dataset_uid: str
+    rows_sha256: str
+    stream_sha256: str
+    values_sha256: str
+    line_count: int
+    rows: tuple[DatasetRow, ...]
+
+    def __post_init__(self) -> None:
+        _require_dataset_uid(self.dataset_uid)
+        for name in ("rows_sha256", "stream_sha256", "values_sha256"):
+            _require_hex(getattr(self, name), f"{name} архива ряда")
+        if not self.rows_sha256 == self.stream_sha256 == self.values_sha256:
+            raise DatasetSetupError(
+                f"архив ряда обязан называть одну сумму тремя счётами: имя — {self.rows_sha256},"
+                f" поток файла — {self.stream_sha256}, разобранные строки — {self.values_sha256}"
+            )
+        if self.line_count != len(self.rows):
+            raise DatasetSetupError(
+                f"строк в архиве {self.line_count}, а разобранных строк {len(self.rows)}"
+            )
+        if not self.rows:
+            raise DatasetSetupError("архив ряда пуст: значения без строк носитель не возвращает")
+
+
+def write_rows_archive(catalog_dir: Path, dataset_uid: str, rows: Sequence[DatasetRow]) -> Path:
+    """Опубликовать ряд датасета текстовым каноническим рядом: один раз, атомарно, без перезаписи.
+
+    Ряд сверяется с манифестом **до** записи: `verify_rows` — тот же код, которым сверяется прогон
+    (`ADR-086` п. 7). Иначе под тем же идентификатором датасета лёг бы ряд, который манифест никогда
+    не объявлял, а «архив есть» стало бы утверждением о двух разных наборах данных.
+
+    Публикация ничего не стирает: временное имя и переименование, отказ повторной публикации,
+    отказ создавать каталог датасета (его заводит манифест).
+    """
+    dataset_dir, key = _dataset_dir(catalog_dir, dataset_uid)
+    manifest = read_manifest(dataset_dir.parent, key)
+    verification = verify_rows(manifest, rows, interval_lengths=interval_lengths_of(manifest))
+    if verification.verdict == DATASET_ROWS_DIVERGED:
+        raise _archive_refusal(
+            ARCHIVE_ROWS_DIVERGE,
+            f"ряд не совпал с манифестом {key!r}: разошлись половины {verification.differing};"
+            " архив публикуется рядом на тот же идентификатор, а не вторым рядом",
+        )
+    entries = _rows_archive_entries(dataset_dir)
+    impostors = _rows_archive_impostors(dataset_dir)
+    if impostors:
+        raise _impostor_refusal(impostors[0])
+    if len(entries) > 1:
+        raise _archive_refusal(
+            ARCHIVE_TWICE_PUBLISHED,
+            f"в каталоге {dataset_dir} уже лежат {len(entries)} архивов ряда:"
+            f" {[name for name, _ in entries]}",
+        )
+    if entries:
+        raise _archive_refusal(
+            ARCHIVE_ALREADY_PUBLISHED,
+            f"архив ряда датасета {key!r} уже опубликован: {entries[0][0]}. Ряд не перезаписывается:"
+            " нужна другая выгрузка — другой идентификатор датасета",
+        )
+    file_name = rows_archive_name(manifest.facts.rows_sha256)
+    part = dataset_dir / ROWS_ARCHIVE_PART_FILE_NAME
+    final = dataset_dir / file_name
+    if part.exists():
+        raise _archive_refusal(
+            ARCHIVE_PART_UNFINISHED,
+            f"ряд датасета {key!r} не был опубликован до конца: {part}. Прежнюю незавершённую"
+            " публикацию носитель не стирает и не продолжает",
+        )
+    text = "".join(f"{_canonical_line(row)}\n" for row in sorted(rows, key=_row_sort_key))
+    try:
+        # `newline="\n"` обязателен: в текстовом режиме по умолчанию `\n` переводится в разделитель
+        # системы, и на Windows файл ряда состоял бы из `\r\n`, а счёт по байтам файла перестал бы
+        # совпадать с материалом суммы (`ADR-089` п. 4).
+        part.write_text(text, encoding="utf-8", newline="\n")
+        part.replace(final)
+    except OSError as error:
+        if part.exists():
+            part.unlink()
+        raise _archive_refusal(
+            ARCHIVE_WRITE_FAILED, f"архив ряда {file_name!r} не записан: {error}"
+        ) from error
+    return final
+
+
+def read_rows_archive(catalog_dir: Path, dataset_uid: str) -> DatasetRowsArchive:
+    """Прочитать архив ряда датасета: три независимых счёта суммы и разбор каждой строки.
+
+    Счёта три, потому что у расхождения три смысла: значения строк другие (ряд подменён), поток
+    байтов другой (файл переписан, значения те же) и сумма, которую объявляет манифест, другая
+    (архив относится к другому датасету). Один счёт смешал бы их в слово «не совпало».
+    """
+    dataset_dir, key = _dataset_dir(catalog_dir, dataset_uid)
+    manifest = read_manifest(dataset_dir.parent, key)
+    impostors = _rows_archive_impostors(dataset_dir)
+    if impostors:
+        raise _impostor_refusal(impostors[0])
+    entries = _rows_archive_entries(dataset_dir)
+    if len(entries) > 1:
+        raise _archive_refusal(
+            ARCHIVE_TWICE_PUBLISHED,
+            f"в каталоге {dataset_dir} лежат {len(entries)} архивов ряда:"
+            f" {[name for name, _ in entries]} — какой из них ряд датасета, нечем решить",
+        )
+    if not entries:
+        if (dataset_dir / ROWS_ARCHIVE_PART_FILE_NAME).exists():
+            raise _archive_refusal(
+                ARCHIVE_PART_UNFINISHED,
+                f"публикация ряда датасета {key!r} не дошла до конца: {ROWS_ARCHIVE_PART_FILE_NAME}",
+            )
+        raise _archive_refusal(
+            ARCHIVE_ABSENT,
+            f"архива ряда датасета {key!r} нет: каталог {dataset_dir} содержит только манифест."
+            " «Архива нет» и «архив не читается» — разные утверждения",
+        )
+    name, declared = entries[0]
+    if declared != manifest.facts.rows_sha256:
+        raise _archive_refusal(
+            ARCHIVE_NOT_DECLARED,
+            f"имя {name!r} объявляет сумму {declared}, а манифест {key!r} объявил"
+            f" {manifest.facts.rows_sha256}: архив не относится к ряду этого датасета",
+        )
+    path = dataset_dir / name
+    try:
+        # Читаются **байты**, а не текстовый режим: текстовый режим переводит `\r\n` в `\n`, и
+        # счёт по байтам файла перестал бы быть независимым — переписанный поток выглядел бы
+        # каноническим (`ADR-089` п. 5).
+        raw = path.read_bytes()
+    except OSError as error:
+        raise _archive_refusal(
+            ARCHIVE_UNREADABLE, f"файл архива {path} прочитан не был: {error}"
+        ) from error
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise _archive_refusal(
+            ARCHIVE_UNREADABLE, f"файл архива {path} не декодируется как UTF-8: {error}"
+        ) from error
+    if not text:
+        raise _archive_refusal(ARCHIVE_EMPTY, f"файл архива {path} пуст: строк ряда нет")
+    if not text.endswith("\n"):
+        raise _archive_refusal(
+            ARCHIVE_STREAM_NOT_CANONICAL,
+            f"файл архива {path} не кончается переводом строки: канонический поток строк обязан"
+            " заканчиваться переводом, иначе последняя строка и разделитель склеиваются",
+        )
+    raw_lines = text[:-1].split("\n")
+    if not raw_lines or not raw_lines[0]:
+        raise _archive_refusal(ARCHIVE_EMPTY, f"файл архива {path} не содержит ни одной строки")
+    rows: list[DatasetRow] = []
+    for number, line in enumerate(raw_lines, start=1):
+        try:
+            rows.append(_decode_archive_line(line, where=f"{path}, строка {number}"))
+        except (DatasetError, IndicatorInputError, ArithmeticError, ValueError) as error:
+            raise _archive_refusal(
+                ARCHIVE_LINE_UNDECODABLE, f"{path}, строка {number}: {error}"
+            ) from error
+    if len(rows) != manifest.facts.total_rows:
+        raise _archive_refusal(
+            ARCHIVE_LINES_DIFFER,
+            f"строк в архиве {len(rows)}, а манифест {key!r} объявляет {manifest.facts.total_rows}:"
+            " архив усечён или длиннее, чем ряд, о котором говорит манифест",
+        )
+    wanted = manifest.facts.rows_sha256
+    values = rows_sha256(rows)
+    stream = hashlib.sha256(raw).hexdigest()
+    if values != wanted:
+        detail = (
+            f"счёт по разобранным строкам ({values}) не совпал с суммой манифеста ({wanted}):"
+            " значения строк другие"
+        )
+        if stream != wanted:
+            detail += f"; счёт по байтам файла ({stream}) расходится с ними же"
+        raise _archive_refusal(ARCHIVE_VALUES_DIVERGED, detail)
+    if stream != wanted:
+        raise _archive_refusal(
+            ARCHIVE_STREAM_NOT_CANONICAL,
+            f"значения строк совпали с манифестом, а поток байтов — нет: файл {name!r} переписан"
+            f" не каноническим потоком ({CHECKSUM_CANONICAL_FORM}, {CHECKSUM_ALGORITHM})",
+        )
+    return DatasetRowsArchive(
+        dataset_uid=key,
+        rows_sha256=declared,
+        stream_sha256=stream,
+        values_sha256=values,
+        line_count=len(raw_lines),
+        rows=tuple(rows),
     )

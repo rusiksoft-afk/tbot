@@ -55,6 +55,7 @@ import pytest
 import packages.backtest as backtest
 import packages.backtest.datasets as datasets
 import packages.backtest.metrics as metrics
+import packages.backtest.run_catalog as run_catalog
 import packages.backtest.warnings as warnings_layer
 import packages.strategy_engine as strategy_engine
 from packages.backtest import (
@@ -183,6 +184,12 @@ ADR_088: Final = (
     / "adr"
     / ("ADR-088-backtest-run-planner-row-reversal-boundary-gaps-and-budget-gate.md")
 )
+ADR_089: Final = (
+    ROOT
+    / "docs"
+    / "adr"
+    / ("ADR-089-backtest-dataset-rows-archive-name-sum-atomic-publication-and-three-count-gate.md")
+)
 #: Ядро оформления среза обязано называться не реже этого числа раз: одиночное упоминание
 #: стирается вместе с абзацем, и оформление перестаёт отвечать за прочтение, оставаясь зелёным
 #: (тот же приём, что `MIN_MARKER_MENTIONS` гейта ссылок на строки).
@@ -200,6 +207,7 @@ SLICE_ADR_TEXTS: Final = (
     ADR_080,
     ADR_086,
     ADR_088,
+    ADR_089,
 )
 #: Путь к проверке, названный текстом оформления (тот же приём реальности ссылок, что
 #: `tests/contract/test_runbook_procedures.py` для текстов оператора).
@@ -719,6 +727,134 @@ FLOOR_FORMS_088: Final = (
     SLICE_TEST_FILES_COUNT,
 )
 
+#: ---------------------------------------------------------------------------
+#: Архив ряда датасета (`ADR-089`, срез `R2` задачи `T-501`).
+#: ---------------------------------------------------------------------------
+
+#: Отказные слова архива ряда. Состав держится контрактом в обе стороны: слово слоя обязано
+#: стоять здесь, а строка этого перечня обязана употребляться в носителе после объявления. Один
+#: текст на «архива нет», «ряд другой», «файл переписан» и «публикация была раньше» прятал бы
+#: причину (`ADR-089` п. 6).
+ARCHIVE_REFUSAL_WORDS_EXPECTED: Final[frozenset[str]] = frozenset(
+    {
+        "archive_absent",
+        "archive_already_published",
+        "archive_empty",
+        "archive_line_count_differs",
+        "archive_line_undecodable",
+        "archive_name_foreign",
+        "archive_part_unfinished",
+        "archive_rows_differ_from_manifest",
+        "archive_rows_sum_differs",
+        "archive_stream_not_canonical",
+        "archive_sum_not_declared_by_manifest",
+        "archive_twice_published",
+        "archive_unreadable",
+        "archive_write_failed",
+    }
+)
+ARCHIVE_REFUSAL_WORDS_COUNT: Final = len(ARCHIVE_REFUSAL_WORDS_EXPECTED)
+
+#: Имена констант этих слов в носителе: по ним проба считает употребление слова и находит слово,
+#: объявленное, но не использованное.
+ARCHIVE_REFUSAL_WORD_NAMES: Final[tuple[str, ...]] = (
+    "ARCHIVE_ABSENT",
+    "ARCHIVE_ALREADY_PUBLISHED",
+    "ARCHIVE_EMPTY",
+    "ARCHIVE_LINES_DIFFER",
+    "ARCHIVE_LINE_UNDECODABLE",
+    "ARCHIVE_NAME_FOREIGN",
+    "ARCHIVE_NOT_DECLARED",
+    "ARCHIVE_PART_UNFINISHED",
+    "ARCHIVE_ROWS_DIVERGE",
+    "ARCHIVE_STREAM_NOT_CANONICAL",
+    "ARCHIVE_TWICE_PUBLISHED",
+    "ARCHIVE_UNREADABLE",
+    "ARCHIVE_VALUES_DIVERGED",
+    "ARCHIVE_WRITE_FAILED",
+)
+
+#: Функции архива ряда: имя и его грамматика, классификатор суммы из имени, признак наличия,
+#: перечень притворщиков, сетка интервалов из манифеста, разбор строки и два входа — писатель и
+#: читатель. Перечень закрыт: снятая функция архива не оставляет следа в поведении, а новая
+#: функция, использующая отказные слова, обязана быть названа здесь (`ADR-089` п. 2, п. 6).
+ARCHIVE_FUNCTIONS: Final[tuple[str, ...]] = (
+    "_archive_refusal",
+    "_require_archive_name",
+    "rows_archive_checksum",
+    "rows_archive_name",
+    "_rows_archive_entries",
+    "_rows_archive_impostors",
+    "_impostor_refusal",
+    "has_rows_archive",
+    "interval_lengths_of",
+    "_read_decimal_text",
+    "_read_flag",
+    "_decode_archive_line",
+    "write_rows_archive",
+    "read_rows_archive",
+    "catalog_manifests",
+)
+ARCHIVE_FUNCTIONS_COUNT: Final = len(ARCHIVE_FUNCTIONS)
+
+#: Знаки находок каталога о ряде. Каждое находка обязана называться своим текстом: «две копии»,
+#: «недописанная публикация», «чужой файл» и «ряд другого датасета» — четыре разных утверждения,
+#: и молча пропущенная находка сделала бы чтение истории усечением (`ADR-089` п. 7).
+ARCHIVE_CATALOG_NOTES: Final[tuple[str, ...]] = (
+    "незавершённая публикация",
+    "посторонний файл",
+    "архивов ряда",
+    "объявляет сумму",
+)
+MIN_CATALOG_ARCHIVE_NOTES: Final[int] = len(ARCHIVE_CATALOG_NOTES)
+
+#: Пол вниз числа вызовов отказного конструктора в носителе. Замер назван таблицей `ADR-089` п. 8;
+#: пол стоит ниже замера намеренно — снять отказ можно только вместе с находкой.
+MIN_ARCHIVE_REFUSAL_CALLS: Final[int] = 20
+
+#: Число потребителей канонической строки ряда: сумма строк манифеста и писатель архива. Третьего
+#: писателя строки быть не может — второй способ собрать строку из свечи разошёлся бы с первым в
+#: тот же день, и архив читался бы рядом, о котором говорит другая сумма (`ADR-089` п. 2, п. 5).
+MIN_CANONICAL_LINE_CALLERS: Final[int] = 2
+
+#: Число полей суммы в прочитанном значении архива: имя, поток файла, разобранные значения. Меньше
+#: трёх — значит один счёт убрали, и «ряд тот же» снова произносится одним числом (`ADR-089` п. 5).
+MIN_ARCHIVE_SUM_FIELDS: Final[int] = 3
+
+DATASET_TEST_FILE: Final = ROOT / "tests" / "unit" / "test_backtest_dataset_manifest.py"
+
+#: Число проверок файла носителя датасетов и число проверок, держащих API архива ряда. Оба пола
+#: стоят ниже замеров (замеры названы таблицей `ADR-089` п. 8): добавить проверку можно молча,
+#: убрать — нельзя.
+MIN_DATASET_UNIT_TESTS: Final[int] = 96
+MIN_ARCHIVE_UNIT_TESTS: Final[int] = 18
+
+#: API архива ряда: по этим именам проба считает проверки, которые держат архив. Имя из перечня
+#: обязано оставаться импортируемым в файле проверок.
+ARCHIVE_API_NAMES: Final[tuple[str, ...]] = (
+    "write_rows_archive",
+    "read_rows_archive",
+    "has_rows_archive",
+    "rows_archive_name",
+    "rows_archive_checksum",
+    "interval_lengths_of",
+    "DatasetRowsArchive",
+)
+
+#: Раздел границ оформления `ADR-089` и закрытый перечень его строк.
+ADR_089_BOUNDARY_SECTION: Final = "Границы этого среза"
+FLOOR_FORMS_089: Final = (
+    ARCHIVE_REFUSAL_WORDS_COUNT,
+    MIN_ARCHIVE_REFUSAL_CALLS,
+    ARCHIVE_FUNCTIONS_COUNT,
+    MIN_ARCHIVE_SUM_FIELDS,
+    MIN_CANONICAL_LINE_CALLERS,
+    MIN_CATALOG_ARCHIVE_NOTES,
+    MIN_DATASET_UNIT_TESTS,
+    MIN_ARCHIVE_UNIT_TESTS,
+)
+ADR_089_MARKER_MENTIONS: Final = 2
+
 #: Строки таблицы границ `ADR-088`, которые называют числа не проверки, а чужого слоя
 #: (`optimizer.py`): они обязаны быть названы, потому что планировщик обязан оставаться их
 #: слепым, и это граница среза, а не число гейта.
@@ -911,10 +1047,25 @@ PACKAGE_CONSTANTS: Final[frozenset[str]] = frozenset(
         "_LCG_ADDEND",
         "_LCG_MODULUS",
         "_LCG_MULTIPLIER",
-        # --- имена `datasets.py` (срез `R1` задачи `T-501`, `ADR-086`). Чисел здесь только
-        # грамматики идентификатора, потолки длины описательных строк и граница «ряд из трёх
-        # свечей уже позволяет увидеть ровную кратность шагов»: сумм бюджета, окон стратегии,
-        # порога предупреждения или шага цены тут быть не может (`ADR-086` п. 10).
+        # --- имена `datasets.py` (срез `R1` задачи `T-501`, `ADR-086`, и архив ряда срезом `R2`,
+        # `ADR-089`). Чисел здесь только грамматики идентификатора, потолки длины описательных
+        # строк и граница «ряд из трёх свечей уже позволяет увидеть ровную кратность шагов»: сумм
+        # бюджета, окон стратегии, порога предупреждения или шага цены тут быть не может
+        # (`ADR-086` п. 10, `ADR-089` п. 12).
+        "ARCHIVE_ABSENT",
+        "ARCHIVE_ALREADY_PUBLISHED",
+        "ARCHIVE_EMPTY",
+        "ARCHIVE_LINES_DIFFER",
+        "ARCHIVE_LINE_UNDECODABLE",
+        "ARCHIVE_NAME_FOREIGN",
+        "ARCHIVE_NOT_DECLARED",
+        "ARCHIVE_PART_UNFINISHED",
+        "ARCHIVE_ROWS_DIVERGE",
+        "ARCHIVE_STREAM_NOT_CANONICAL",
+        "ARCHIVE_TWICE_PUBLISHED",
+        "ARCHIVE_UNREADABLE",
+        "ARCHIVE_VALUES_DIVERGED",
+        "ARCHIVE_WRITE_FAILED",
         "CANDLE_FIELD_NAMES",
         "CHECKSUM_ALGORITHM",
         "CHECKSUM_CANONICAL_FORM",
@@ -949,6 +1100,12 @@ PACKAGE_CONSTANTS: Final[frozenset[str]] = frozenset(
         "MANIFEST_COMPLETENESS_KEYS",
         "MANIFEST_TOTALS_KEYS",
         "MIN_UNIFORM_GRID_ROWS",
+        "PRICE_FIELD_NAMES",
+        "ROWS_ARCHIVE_PART_FILE_NAME",
+        "ROWS_ARCHIVE_PREFIX",
+        "ROWS_ARCHIVE_REFUSALS",
+        "ROWS_ARCHIVE_SUFFIX",
+        "ROWS_LINE_KEYS",
         # --- имена `strategy_engine/params.py` (`T-402` `R1`, `ADR-087`). Реестр параметров
         # читается из строки `§5.2` в обе стороны, поэтому его границы — написания ТЗ, а не выбор
         # автора: `TIMEFRAME_SCOPE_*` и `RISK_PCT_*` сверяются с текстом `TZ`, окна индикаторов —
@@ -3917,3 +4074,535 @@ def test_в_файлах_среза_нет_подавлений_проверок
             if any(needle in line for needle in needles):
                 offenders.append(f"{path.relative_to(ROOT)}:{line_no}")
     assert not offenders, "подавления в файлах среза: " + "; ".join(offenders)
+
+
+# --- архив ряда датасета (`ADR-089`, срез `T-501 R2`) ------------------------------------
+
+
+def archive_defs() -> dict[str, ast.FunctionDef]:
+    """Функции верхнего уровня носителя датасетов (`ADR-089`)."""
+    module = tree(DATASET_CARRIER_SOURCE)
+    return {node.name: node for node in module.body if isinstance(node, ast.FunctionDef)}
+
+
+def archive_class(name: str) -> ast.ClassDef:
+    for node in tree(DATASET_CARRIER_SOURCE).body:
+        if isinstance(node, ast.ClassDef) and node.name == name:
+            return node
+    raise AssertionError(f"в носителе датасетов нет класса {name}")
+
+
+def archive_callee(call: ast.Call) -> str:
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    if isinstance(call.func, ast.Attribute):
+        return call.func.attr
+    return ""
+
+
+def referenced_names(node: ast.AST) -> set[str]:
+    return {item.id for item in ast.walk(node) if isinstance(item, ast.Name)}
+
+
+def referenced_attrs(node: ast.AST) -> set[str]:
+    return {item.attr for item in ast.walk(node) if isinstance(item, ast.Attribute)}
+
+
+def string_constants(node: ast.AST) -> list[str]:
+    return [
+        item.value
+        for item in ast.walk(node)
+        if isinstance(item, ast.Constant) and isinstance(item.value, str)
+    ]
+
+
+def archive_floor_rows() -> dict[str, int]:
+    """Строки таблицы границ `ADR-089`: имя строки — имя константы гейта."""
+    return {
+        "ARCHIVE_REFUSAL_WORDS_COUNT": ARCHIVE_REFUSAL_WORDS_COUNT,
+        "MIN_ARCHIVE_REFUSAL_CALLS": MIN_ARCHIVE_REFUSAL_CALLS,
+        "ARCHIVE_FUNCTIONS_COUNT": ARCHIVE_FUNCTIONS_COUNT,
+        "MIN_ARCHIVE_SUM_FIELDS": MIN_ARCHIVE_SUM_FIELDS,
+        "MIN_CANONICAL_LINE_CALLERS": MIN_CANONICAL_LINE_CALLERS,
+        "MIN_CATALOG_ARCHIVE_NOTES": MIN_CATALOG_ARCHIVE_NOTES,
+        "MIN_DATASET_UNIT_TESTS": MIN_DATASET_UNIT_TESTS,
+        "MIN_ARCHIVE_UNIT_TESTS": MIN_ARCHIVE_UNIT_TESTS,
+    }
+
+
+def test_имя_архива_ряда_называет_сумму_и_не_имеет_второй_грамматики() -> None:
+    """Имя архива — сумма ряда, разобранная той же грамматикой отпечатка, что и суммы манифеста.
+
+    Второй длины отпечатка и второго разбора имени в пакете быть не может: иначе писатель и
+    читатель сошлись бы по имени файла, а не по сумме (`ADR-089` п. 2).
+    """
+    defs = archive_defs()
+    undefined = sorted(name for name in ARCHIVE_FUNCTIONS if name not in defs)
+    assert not undefined, f"функций архива ряда в носителе нет: {undefined}"
+
+    marks = set(ARCHIVE_REFUSAL_WORD_NAMES) | {
+        "ROWS_ARCHIVE_REFUSALS",
+        "ROWS_ARCHIVE_PREFIX",
+        "ROWS_ARCHIVE_SUFFIX",
+        "_archive_refusal",
+        "_require_archive_name",
+        "_rows_archive_entries",
+        "rows_archive_checksum",
+    }
+    users = {name for name, node in defs.items() if referenced_names(node) & marks}
+    outside = sorted(users - set(ARCHIVE_FUNCTIONS))
+    assert (
+        not outside
+    ), f"функции, говорящие языком архива ряда, не названы перечнем гейта: {outside}"
+
+    for name in ("_require_archive_name", "rows_archive_name"):
+        callees = {archive_callee(call) for call in direct_calls(defs[name])}
+        assert "_require_hex" in callees, (
+            f"{name} не проверяет отпечаток имени общим `_require_hex`: в пакете появляется"
+            " вторая грамматика отпечатка"
+        )
+        names = referenced_names(defs[name])
+        assert (
+            "ROWS_ARCHIVE_PREFIX" in names
+        ), f"{name} не держит начало грамматики имени константой префикса"
+        assert (
+            "ROWS_ARCHIVE_SUFFIX" in names
+        ), f"{name} не держит конец грамматики имени константой суффикса"
+
+    reader = defs["read_rows_archive"]
+    declared_comparisons = [
+        node
+        for node in ast.walk(reader)
+        if isinstance(node, ast.Compare)
+        and isinstance(node.left, ast.Name)
+        and node.left.id == "declared"
+    ]
+    assert declared_comparisons, (
+        "читатель архива не сверяет сумму, объявленную именем, с суммой манифеста: архив другого"
+        " датасета выглядел бы рядом этого"
+    )
+    assert "ARCHIVE_NOT_DECLARED" in referenced_names(
+        reader
+    ), "расхождение суммы имени и суммы манифеста не называется своим словом"
+
+    built = [
+        call
+        for call in ast.walk(reader)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id == "DatasetRowsArchive"
+    ]
+    assert len(built) == 1, "читатель архива собирает прочитанное значение не одним конструктором"
+    keywords = {str(keyword.arg) for keyword in built[0].keywords}
+    sums = {name for name in keywords if name.endswith("_sha256")}
+    assert (
+        len(sums) >= MIN_ARCHIVE_SUM_FIELDS
+    ), f"в прочитанном значении поля суммы {sorted(sums)}: один из трёх счётов убрали"
+    assert keywords == {
+        "dataset_uid",
+        "rows_sha256",
+        "stream_sha256",
+        "values_sha256",
+        "line_count",
+        "rows",
+    }, f"прочитанное значение архива разошлось с перечнем полей: {sorted(keywords)}"
+
+    guard_methods = [
+        node
+        for node in archive_class("DatasetRowsArchive").body
+        if isinstance(node, ast.FunctionDef) and node.name == "__post_init__"
+    ]
+    assert len(guard_methods) == 1, "у прочитанного значения архива нет стража целостности"
+    guarded_attrs = referenced_attrs(guard_methods[0])
+    guarded_words = set(string_constants(guard_methods[0]))
+    for field in ("line_count", "rows", "dataset_uid"):
+        assert field in guarded_attrs, f"страж значения не сверяет поле {field}: расхождение молчит"
+    for field in ("rows_sha256", "stream_sha256", "values_sha256"):
+        assert (
+            field in guarded_words
+        ), f"страж значения не сверяет счёт {field}: один из трёх счётов исключён из охраны"
+
+    assert (
+        ("instrument_uid", *datasets.CANDLE_FIELD_NAMES) == datasets.ROWS_LINE_KEYS
+    ), "ключи строки архива разошлись с полями свечи: второй перечень полей завёлся бы молча"
+    separate = {"interval", "ts", "volume", "is_complete"}
+    assert (
+        set(datasets.PRICE_FIELD_NAMES) & separate == set()
+    ), "ценовые поля пересекаются с полями, у которых свой разбор: строка читалась бы дважды"
+    assert set(datasets.PRICE_FIELD_NAMES) | separate == set(
+        datasets.CANDLE_FIELD_NAMES
+    ), "объединение ценовых полей и полей с отдельным разбором не равно полям свечи"
+
+
+def test_ряд_пишется_канонической_строкой_и_атомарно_а_читается_байтами() -> None:
+    """Каноническая строка одна, публикация — временное имя и переименование, чтение — байты.
+
+    Текстовый режим чтения переводит разделители, и счёт по байтам файла перестал бы быть
+    независимым: переписанный поток выглядел бы каноническим (`ADR-089` п. 4). Отказ обязан
+    предшествовать записи: иначе под тем же идентификатором лёг бы ряд, которого манифест никогда
+    не объявлял.
+    """
+    defs = archive_defs()
+    callers = sorted(
+        name
+        for name, node in defs.items()
+        if any(archive_callee(call) == "_canonical_line" for call in direct_calls(node))
+    )
+    assert callers == sorted(["rows_sha256", "write_rows_archive"]), (
+        f"каноническую строку ряда собирают {callers}: второй писатель строки разошёлся бы с"
+        " суммой манифеста"
+    )
+    assert len(callers) >= MIN_CANONICAL_LINE_CALLERS
+    for name in callers:
+        bypass = {"_canonical", "_row_payload"} & {
+            archive_callee(call) for call in direct_calls(defs[name])
+        }
+        assert not bypass, (
+            f"{name} собирает материал суммы в обход `_canonical_line`: второй каноники строки"
+            f" быть не может ({sorted(bypass)})"
+        )
+
+    writer = defs["write_rows_archive"]
+    writes = [
+        call
+        for call in ast.walk(writer)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == "write_text"
+    ]
+    assert len(writes) == 1, "писатель архива ряда пишет файл не одним обращением"
+    keywords = {keyword.arg: keyword.value for keyword in writes[0].keywords}
+    newline = keywords.get("newline")
+    assert isinstance(
+        newline, ast.Constant
+    ), "запись архива ряда не фиксирует перевод строки знаком `\\n`"
+    assert newline.value == "\n", (
+        "запись архива ряда не фиксирует перевод строки знаком `\\n`: на windows файл ряда"
+        " состоял бы из перевода системы, а счёт по байтам перестал бы совпадать с материалом суммы"
+    )
+    encoding = keywords.get("encoding")
+    assert isinstance(encoding, ast.Constant), "запись архива ряда не называет кодировку записи"
+    assert encoding.value == "utf-8", "запись архива ряда не называет единственную кодировку ряда"
+    replaces = [
+        call
+        for call in ast.walk(writer)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == "replace"
+    ]
+    assert len(replaces) == 1, "публикация архива ряда не делает ровно одного переименования"
+    assert (
+        writes[0].lineno < replaces[0].lineno
+    ), "переименование предшествует записи: под итоговым именем оказался бы пустой файл"
+    raises = sorted(node.lineno for node in ast.walk(writer) if isinstance(node, ast.Raise))
+    assert raises, "писатель архива ряда не поднимает ни одного отказа"
+    assert (
+        raises[0] < writes[0].lineno
+    ), "писатель архива не отказывает до обращения к файловой системе"
+    callees = {archive_callee(call) for call in direct_calls(writer)}
+    for needed in ("verify_rows", "interval_lengths_of", "read_manifest", "rows_archive_name"):
+        assert needed in callees, f"писатель архива не зовёт {needed}: сверка ряда или имя теряются"
+
+    halves = sum(
+        1
+        for node in ast.walk(writer)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "unlink"
+    )
+    handled = sum(
+        1
+        for trial in ast.walk(writer)
+        if isinstance(trial, ast.Try)
+        and any(
+            isinstance(item.type, ast.Name) and item.type.id == "OSError" for item in trial.handlers
+        )
+        for node in ast.walk(trial)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "unlink"
+    )
+    assert halves >= 1, "писатель архива не снимает временный файл после отказа файловой системы"
+    assert handled == halves, (
+        "писатель архива снимает временный файл вне ветви отказа файловой системы: половина"
+        " публикации осталась бы в каталоге без причины"
+    )
+
+    reader = defs["read_rows_archive"]
+    attrs = referenced_attrs(reader)
+    assert (
+        "read_bytes" in attrs
+    ), "читатель архива не читает байты: счёт по потоку файла перестал бы быть независимым"
+    assert "read_text" not in attrs, (
+        "читатель архива ряда использует текстовый режим: перевод разделителей скрыл бы переписанный"
+        " поток"
+    )
+    assert "decode" in attrs, "читатель архива не называет кодировку прочитанных байтов"
+    callees = {archive_callee(call) for call in direct_calls(reader)}
+    assert "rows_sha256" in callees, (
+        "счёт по разобранным значениям считается не общей суммой слоя: третий счёт архива"
+        " отличался бы от суммы манифеста способом подсчёта"
+    )
+    assert "sha256" in attrs, "счёт по байтам файла в читателе архива не вычисляется"
+    for word in ("ARCHIVE_STREAM_NOT_CANONICAL", "ARCHIVE_VALUES_DIVERGED", "ARCHIVE_LINES_DIFFER"):
+        assert word in referenced_names(reader), f"расхождение архива не называется словом {word}"
+
+
+def test_отказные_слова_архива_ряда_замкнуты_употреблены_и_не_смешиваются() -> None:
+    """Перечень отказных слов архива закрыт в обе стороны и не пересекается с вердиктами.
+
+    Слоевое отказное слово вне перечня — отказ самого гейта (`_archive_refusal`), а слово,
+    объявленное и не употреблённое, означает снятую находку: её отсутствие в поведении неотличимо
+    от снятой проверки (`ADR-089` п. 6).
+    """
+    assert set(datasets.ROWS_ARCHIVE_REFUSALS) == set(ARCHIVE_REFUSAL_WORDS_EXPECTED), (
+        "перечень отказных слов архива разошёлся с контрактом: "
+        f"{set(datasets.ROWS_ARCHIVE_REFUSALS) ^ set(ARCHIVE_REFUSAL_WORDS_EXPECTED)}"
+    )
+    declared = {
+        value
+        for name in module_constants(DATASET_CARRIER_SOURCE)
+        for value in [getattr(datasets, name)]
+        if isinstance(value, str) and value.startswith("archive_")
+    }
+    extra = sorted(declared - set(ARCHIVE_REFUSAL_WORDS_EXPECTED))
+    assert not extra, f"слой называет отказными словами архива неперечисленное: {extra}"
+
+    defs = archive_defs()
+    used = {
+        name
+        for node in defs.values()
+        for name in referenced_names(node)
+        if name in ARCHIVE_REFUSAL_WORD_NAMES
+    }
+    unused = sorted(set(ARCHIVE_REFUSAL_WORD_NAMES) - used)
+    assert not unused, f"отказные слова объявлены и не употреблены — находка снята молча: {unused}"
+
+    refusal_calls = sum(
+        1
+        for node in defs.values()
+        for call in direct_calls(node)
+        if archive_callee(call) == "_archive_refusal"
+    )
+    assert refusal_calls >= MIN_ARCHIVE_REFUSAL_CALLS, (
+        f"вызовов отказного конструктора {refusal_calls}, а граница {MIN_ARCHIVE_REFUSAL_CALLS}:"
+        " снятая находка архива не красит CI"
+    )
+
+    guard = defs["_archive_refusal"]
+    checks = [
+        node
+        for node in ast.walk(guard)
+        if isinstance(node, ast.Compare)
+        and any(operator.__class__ is ast.NotIn for operator in node.ops)
+    ]
+    assert checks, "отказный конструктор не проверяет слово закрытым перечнем"
+    assert "ROWS_ARCHIVE_REFUSALS" in referenced_names(
+        guard
+    ), "страж отказного слова читает не закрытый перечень слоя"
+    assert any(
+        isinstance(node, ast.Raise) for node in ast.walk(guard)
+    ), "отказный конструктор не поднимает отказ на слове вне перечня"
+
+    vocabularies = (
+        datasets.DATASET_ROWS_VERDICTS,
+        datasets.DATASET_REFERENCE_VERDICTS,
+        datasets.DATASET_HALF_NAMES,
+        datasets.MANIFEST_KEYS,
+        datasets.MANIFEST_CHECKSUM_KEYS,
+        datasets.ROWS_LINE_KEYS,
+        warnings_layer.PRODUCTION_USE_VERDICTS,
+        run_catalog.REPRO_VERDICTS,
+        warnings_layer.WARNING_VERDICTS,
+        warnings_layer.WARNING_CODES,
+    )
+    for vocabulary in vocabularies:
+        overlap = set(ARCHIVE_REFUSAL_WORDS_EXPECTED) & set(vocabulary)
+        assert not overlap, f"словарь отказов архива пересекается со словарём {sorted(overlap)}"
+    for word in ARCHIVE_REFUSAL_WORDS_EXPECTED:
+        assert word.startswith("archive_"), f"отказное слово архива названо вне префикса: {word}"
+
+
+def test_каталог_датасетов_докладывает_аномалии_ряда_своим_словом() -> None:
+    """Чтение каталога называет находки ряда, а не пропускает их: усечённая история — отказ.
+
+    Два архива, недописанная публикация, посторонний файл и чужая сумма в имени — четыре разных
+    утверждения (`ADR-089` п. 7), и каждое держится текстом находки.
+    """
+    catalog = archive_defs()["catalog_manifests"]
+    text = " ".join(string_constants(catalog))
+    missing = [note for note in ARCHIVE_CATALOG_NOTES if note not in text]
+    assert not missing, f"каталог датасетов не называет находки ряда: {missing}"
+
+    callees = [archive_callee(call) for call in direct_calls(catalog)]
+    assert callees.count("rows_archive_checksum") >= 2, (
+        "каталог отличает архив ряда от постороннего файла меньше чем двумя обращениями к"
+        " классификатору имени"
+    )
+    assert (
+        "rows_archive_name" in callees
+    ), "каталог не сверяет имя архива с суммой манифеста: ряд другого датасета молчит"
+    assert "ROWS_ARCHIVE_PART_FILE_NAME" in referenced_names(
+        catalog
+    ), "каталог не различает недописанную публикацию ряда и посторонний файл"
+    over_one = [
+        node
+        for node in ast.walk(catalog)
+        if isinstance(node, ast.Compare)
+        and len(node.ops) == 1
+        and isinstance(node.ops[0], ast.Gt)
+        and isinstance(node.comparators[0], ast.Constant)
+        and node.comparators[0].value == 1
+    ]
+    assert over_one, "каталог не отвергает больше одного архива ряда в каталоге датасета"
+
+
+def test_проверки_носителя_датасетов_не_становятся_меньше() -> None:
+    """Число проверок файла носителя и число проверок архива ряда держатся полами.
+
+    Поведенческая проверка, снятая с глаз долой, сама CI не красит — это та же названная граница,
+    что `MIN_SLICE_TEST_FILES` (`ADR-088` п. 9). Поэтому числа держатся полом, а замеры названы
+    таблицей `ADR-089` п. 8.
+    """
+    assert (
+        DATASET_TEST_FILE in SLICE_TEST_FILES
+    ), "файл проверок носителя датасетов выпал из перечня файлов срезов"
+    source = DATASET_TEST_FILE.read_text(encoding="utf-8")
+    body = ast.parse(source, filename=str(DATASET_TEST_FILE))
+    tests = [
+        node
+        for node in body.body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+    ]
+    assert (
+        len(tests) >= MIN_DATASET_UNIT_TESTS
+    ), f"проверок в файле носителя {len(tests)}, а граница {MIN_DATASET_UNIT_TESTS}"
+    archive_tests = [
+        node for node in tests if any(name in ast.dump(node) for name in ARCHIVE_API_NAMES)
+    ]
+    assert len(archive_tests) >= MIN_ARCHIVE_UNIT_TESTS, (
+        f"проверок архива ряда {len(archive_tests)}, а граница {MIN_ARCHIVE_UNIT_TESTS}: снятая"
+        " проверка архива выглядела бы «архива больше не проверяют»"
+    )
+    for name in ARCHIVE_API_NAMES:
+        assert name in source, f"файл проверок больше не держит API архива {name}"
+
+
+def adr_089_boundary_section_lines() -> list[str]:
+    """Строки раздела границ `ADR-089`: от его заголовка до следующего заголовка."""
+    lines = ADR_089.read_text(encoding="utf-8").splitlines()
+    start: int | None = None
+    for number, line in enumerate(lines):
+        if line.startswith("## ") and ADR_089_BOUNDARY_SECTION in line:
+            start = number + 1
+            break
+    if start is None:
+        raise AssertionError(
+            f"в оформлении `ADR-089` нет раздела `{ADR_089_BOUNDARY_SECTION}` с таблицей границ"
+        )
+    for number in range(start, len(lines)):
+        if lines[number].startswith("## "):
+            return lines[start:number]
+    return lines[start:]
+
+
+def adr_089_boundary_rows() -> dict[str, int]:
+    """Строки таблицы границ вида ``| `ИМЯ` | ЧИСЛО | … |`` — только внутри своего раздела."""
+    rows: dict[str, int] = {}
+    for line in adr_089_boundary_section_lines():
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) < 2:
+            continue
+        name = cells[0].strip("`")
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", name):
+            continue
+        try:
+            rows[name] = int(cells[1])
+        except ValueError:
+            continue
+    return rows
+
+
+def floor_names_089_in_probe() -> set[str]:
+    """Имена границ, перечисленные в `FLOOR_FORMS_089` (AST: граница литералом — отказ)."""
+    module = ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=str(__file__))
+    found: set[str] = set()
+    for node in ast.walk(module):
+        targets: list[ast.expr]
+        value: ast.expr | None
+        if isinstance(node, ast.Assign):
+            targets, value = list(node.targets), node.value
+        elif isinstance(node, ast.AnnAssign):
+            targets, value = [node.target], node.value
+        else:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name) and target.id == "FLOOR_FORMS_089":
+                if not isinstance(value, ast.Tuple):
+                    raise AssertionError("FLOOR_FORMS_089 обязан быть кортежем")
+                for element in value.elts:
+                    assert isinstance(element, ast.Name), (
+                        "граница в FLOOR_FORMS_089 записана литералом: проверка перестала читать"
+                        " число из имени"
+                    )
+                    found.add(element.id)
+    return found
+
+
+def test_границы_архива_ряда_сверяются_с_таблицей_оформления_без_литералов() -> None:
+    """Число каждой границы читается таблицей `ADR-089`; литералы границы запрещены."""
+    rows = adr_089_boundary_rows()
+    expected = archive_floor_rows()
+    missing = sorted(set(expected) - set(rows))
+    assert not missing, f"строки границ пропали из таблицы оформления: {missing}"
+    for name, value in expected.items():
+        assert (
+            rows[name] == value
+        ), f"строка `{name}`: оформление ждёт {rows[name]}, а код даёт {value}"
+    extra = sorted(set(rows) - set(expected))
+    assert not extra, f"строки таблицы границ назвать нечем: {extra}"
+    assert len(rows) == len(expected)
+    assert floor_names_089_in_probe() == set(expected)
+    assert len(FLOOR_FORMS_089) == len(expected)
+
+
+def test_ADR_089_называет_прочтения_и_границы_этого_среЗА() -> None:
+    """Оформление обязано назвать каждое прочтение среза и не объять лишнего носителя."""
+    assert ADR_089.exists(), "оформление среза `T-501 R2` не найдено"
+    text = ADR_089.read_text(encoding="utf-8")
+    marks = (
+        "ADR-089",
+        "T-501",
+        "`R2`",
+        "ADR-086",
+        "ADR-080",
+        "ADR-088",
+        "ADR-085",
+        "§11.4",
+        "packages/backtest/datasets.py",
+        "tests/unit/test_backtest_dataset_manifest.py",
+        "tests/contract/test_backtest_engine_contract.py",
+    )
+    thin = [mark for mark in marks if text.count(mark) < ADR_089_MARKER_MENTIONS]
+    assert not thin, f"прочтения среза названы в оформлении реже двух раз: {thin}"
+
+    honesty = (
+        "ответ `text_rows`",
+        "Матрица подмен исходного кода носителя ряда не снималась",
+        "Ссылка прогона на ряд не заведена",
+        "Загрузчика ряда в прогон нет",
+        "Таблицы-носителя в базе нет",
+    )
+    absent = [mark for mark in honesty if mark not in text]
+    assert not absent, f"оформление перестаёт называть свой остаток: {absent}"
+
+    rows = adr_089_boundary_rows()
+    untabled = sorted(set(archive_floor_rows()) - set(rows))
+    assert not untabled, f"границы не читаются таблицей оформления: {untabled}"
+
+    for grammar in ("`rows-`", "`.jsonl`", "`rows.jsonl.part`", "`newline`"):
+        assert grammar in text, f"оформление не называет грамматику носителя {grammar}"
+    assert "Матрица чувствительности" not in text, (
+        "оформление объявляет матрицу подмен, которой срез не снимал: находки матрицы выглядели бы"
+        " закрытыми"
+    )

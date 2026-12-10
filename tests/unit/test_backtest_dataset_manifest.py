@@ -18,16 +18,32 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import cast
+from typing import Final, cast
 
 import pytest
 
 from packages.backtest.datasets import (
+    ARCHIVE_ABSENT,
+    ARCHIVE_ALREADY_PUBLISHED,
+    ARCHIVE_EMPTY,
+    ARCHIVE_LINE_UNDECODABLE,
+    ARCHIVE_LINES_DIFFER,
+    ARCHIVE_NAME_FOREIGN,
+    ARCHIVE_NOT_DECLARED,
+    ARCHIVE_PART_UNFINISHED,
+    ARCHIVE_ROWS_DIVERGE,
+    ARCHIVE_STREAM_NOT_CANONICAL,
+    ARCHIVE_TWICE_PUBLISHED,
+    ARCHIVE_UNREADABLE,
+    ARCHIVE_VALUES_DIVERGED,
+    ARCHIVE_WRITE_FAILED,
+    CANDLE_FIELD_NAMES,
     DATASET_REFERENCE_AMBIGUOUS,
     DATASET_REFERENCE_COVERED,
     DATASET_REFERENCE_DIVERGED,
@@ -41,6 +57,11 @@ from packages.backtest.datasets import (
     MANIFEST_FILE_NAME,
     MANIFEST_GAP_KEYS,
     MANIFEST_PART_FILE_NAME,
+    PRICE_FIELD_NAMES,
+    ROWS_ARCHIVE_PART_FILE_NAME,
+    ROWS_ARCHIVE_PREFIX,
+    ROWS_ARCHIVE_SUFFIX,
+    ROWS_LINE_KEYS,
     DatasetError,
     DatasetFacts,
     DatasetGap,
@@ -49,6 +70,7 @@ from packages.backtest.datasets import (
     DatasetRange,
     DatasetReferenceVerdict,
     DatasetRow,
+    DatasetRowsArchive,
     DatasetSetupError,
     DatasetVerification,
     build_manifest,
@@ -56,12 +78,18 @@ from packages.backtest.datasets import (
     dataset_facts,
     dataset_reference,
     decode_manifest,
+    has_rows_archive,
+    interval_lengths_of,
     manifest_path,
     read_manifest,
+    read_rows_archive,
     reference_verdict,
+    rows_archive_checksum,
+    rows_archive_name,
     rows_sha256,
     verify_rows,
     write_manifest,
+    write_rows_archive,
 )
 from packages.backtest.run_catalog import NO_DECLARED_CHECKSUM, DatasetReference
 from packages.backtest.warnings import row_geometry
@@ -1273,3 +1301,483 @@ def test_каталог_из_двух_датасетов_и_прогон_на_о
         ("ds-first-001",),
         ("ds-second-002",),
     }
+
+
+# --- архив ряда датасета (`T-501` срез `R2`, `ADR-089`) ----------------------------------
+
+#: Отпечаток, который грамматикой имени проходит, но суммой этого ряда не является.
+FOREIGN_SUM: Final = "0" * 64
+
+
+def _dataset_dir_of(catalog: Path, dataset_uid: str = UID) -> Path:
+    return manifest_path(catalog, dataset_uid).parent
+
+
+def _publish(catalog: Path, rows: Sequence[DatasetRow], manifest: DatasetManifest) -> Path:
+    write_manifest(catalog, manifest)
+    return write_rows_archive(catalog, manifest.dataset_uid, rows)
+
+
+def _archive_names(catalog: Path, dataset_uid: str = UID) -> list[str]:
+    return sorted(
+        name
+        for name in (item.name for item in _dataset_dir_of(catalog, dataset_uid).iterdir())
+        if rows_archive_checksum(name) is not None
+    )
+
+
+def test_архив_ряда_читается_тремя_счётами_одной_суммы(tmp_path: Path) -> None:
+    """Файл ряда — это тот же поток, из которого считается сумма (`ADR-089` п. 4, п. 5).
+
+    Пока три счёта сходятся, «ряд тот же» опирается не на честное слово о файле: сумма из имени,
+    сумма по байтам файла и сумма по разобранным строкам считаются независимо. Отдельно проверяется
+    перечитывание: прочитанный ряд сверяется с манифестом **тем же** `verify_rows`, что и прогон, —
+    иначе «архив есть» и «ряд подходит прогону» были бы двумя разными утверждениями.
+    """
+    rows = _flat_rows(6)
+    manifest = _build(rows)
+    assert not has_rows_archive(tmp_path, UID)
+    path = _publish(tmp_path, rows, manifest)
+
+    assert path.name == rows_archive_name(manifest.rows_sha256)
+    assert path.name.startswith(ROWS_ARCHIVE_PREFIX)
+    assert path.name.endswith(ROWS_ARCHIVE_SUFFIX)
+    assert rows_archive_checksum(path.name) == manifest.rows_sha256
+    assert has_rows_archive(tmp_path, UID)
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == manifest.rows_sha256
+
+    archive = read_rows_archive(tmp_path, UID)
+    assert isinstance(archive, DatasetRowsArchive)
+    assert archive.dataset_uid == UID
+    assert (archive.rows_sha256, archive.stream_sha256, archive.values_sha256) == (
+        (manifest.rows_sha256,) * 3
+    )
+    assert archive.line_count == manifest.facts.total_rows == len(archive.rows)
+    check = verify_rows(
+        manifest, list(archive.rows), interval_lengths=interval_lengths_of(manifest)
+    )
+    assert check.verdict == DATASET_ROWS_MATCH
+
+
+def test_строка_архива_это_один_объект_и_те_же_поля_что_у_свечи(tmp_path: Path) -> None:
+    """У архива нет своего описания свечи: ключи строки выводятся из полей `Candle`.
+
+    Второй перечень полей разошёлся бы с первым в тот день, когда у свечи появится или пропадёт
+    поле: архив продолжал бы читать старый набор, а сумма считалась бы по новому.
+    """
+    assert ("instrument_uid", *CANDLE_FIELD_NAMES) == ROWS_LINE_KEYS
+    price_and_flag = set(CANDLE_FIELD_NAMES) - set(PRICE_FIELD_NAMES) - {"interval", "ts", "volume"}
+    assert price_and_flag == {"is_complete"}
+    assert set(PRICE_FIELD_NAMES) & {"interval", "ts", "volume", "is_complete"} == set()
+
+    rows = _flat_rows(5)
+    manifest = _build(rows)
+    path = _publish(tmp_path, rows, manifest)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == manifest.facts.total_rows
+    for line in lines:
+        payload = json.loads(line)
+        assert set(payload) == set(ROWS_LINE_KEYS)
+        assert isinstance(payload["close"], str), "цена обязана быть напечатана строкой"
+        assert isinstance(payload["is_complete"], bool)
+    archive = read_rows_archive(tmp_path, UID)
+    assert [row.candle.close for row in archive.rows] == [Decimal("105")] * 5
+    assert [row.instrument_uid for row in archive.rows] == [INSTRUMENT] * 5
+
+
+def test_порядок_строк_архива_не_зависит_от_порядка_подачи(tmp_path: Path) -> None:
+    """Файл пишется в порядке суммы: два ряда, данные которых совпадают, дают один байт-файл.
+
+    Иначе «тот же датасет» отличался бы от «того же набора в другом порядке», а это ровно то
+    расхождение, против которого сумма и заведена (`REQ-backtest-01`).
+    """
+    rows = _flat_rows(6)
+    manifest = _build(tuple(reversed(rows)))
+    path = _publish(tmp_path, tuple(reversed(rows)), manifest)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["ts"] for line in lines] == [
+        moment.isoformat() for moment in _moments(6)
+    ]
+
+
+def test_ряд_под_тем_же_идентификатором_но_другой_не_публикуется(tmp_path: Path) -> None:
+    """Публикация сверяет ряд с манифестом **до** записи: иначе архив врал бы о датасете.
+
+    Две половины расхождения названы по-разному: ряд длиннее (покрытие расходится) и ряд с другой
+    ценой (покрытие совпадает, расходится сумма). Второе важнее всего: число строк то же, сетка та
+    же, и без суммы под тем же идентификатором лёг бы другой ряд.
+    """
+    manifest = _build(_flat_rows(6))
+    write_manifest(tmp_path, manifest)
+
+    with pytest.raises(DatasetManifestError, match=ARCHIVE_ROWS_DIVERGE) as longer:
+        write_rows_archive(tmp_path, UID, _flat_rows(7))
+    assert "половины" in str(longer.value)
+
+    changed = tuple(
+        _row_with(row, close=Decimal("104.5")) if index == 2 else row
+        for index, row in enumerate(_flat_rows(6))
+    )
+    with pytest.raises(DatasetManifestError, match=ARCHIVE_ROWS_DIVERGE) as other_prices:
+        write_rows_archive(tmp_path, UID, changed)
+    assert "checksum" in str(other_prices.value)
+
+    assert _archive_names(tmp_path) == []
+    assert not (_dataset_dir_of(tmp_path) / ROWS_ARCHIVE_PART_FILE_NAME).exists()
+
+
+def test_повторная_публикация_отказывается_а_файл_остаётся(tmp_path: Path) -> None:
+    """Ряд не перезаписывается: вторая выгрузка — это другой идентификатор датасета."""
+    rows = _flat_rows(6)
+    manifest = _build(rows)
+    path = _publish(tmp_path, rows, manifest)
+    before = path.read_bytes()
+
+    with pytest.raises(DatasetManifestError, match=ARCHIVE_ALREADY_PUBLISHED):
+        write_rows_archive(tmp_path, UID, rows)
+
+    assert path.read_bytes() == before
+    assert _archive_names(tmp_path) == [path.name]
+
+
+def test_незавершённая_публикация_не_стирается_и_не_продолжается(tmp_path: Path) -> None:
+    """Половина прошлой публикации — находка, а не заготовка: её нельзя ни дописать, ни стереть.
+
+    Иначе «архива нет» скрывало бы оборванную запись, а следующий писатель лег бы рядом с ней.
+    """
+    rows = _flat_rows(6)
+    manifest = _build(rows)
+    write_manifest(tmp_path, manifest)
+    part = _dataset_dir_of(tmp_path) / ROWS_ARCHIVE_PART_FILE_NAME
+    part.write_text('{"половина": ', encoding="utf-8")
+
+    with pytest.raises(DatasetManifestError, match=ARCHIVE_PART_UNFINISHED):
+        write_rows_archive(tmp_path, UID, rows)
+    assert part.read_text(encoding="utf-8") == '{"половина": '
+    with pytest.raises(DatasetManifestError, match=ARCHIVE_PART_UNFINISHED):
+        read_rows_archive(tmp_path, UID)
+    with pytest.raises(DatasetManifestError, match="незавершённая публикация"):
+        catalog_manifests(tmp_path)
+
+
+def test_отказ_переименования_не_оставляет_незавершённой_публикации(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Атомарность проверяется отказом: после неудачной публикации в каталоге ничего не лежит.
+
+    Без этого «архива нет» и «ряд писались, но не опубликовались» неразличимы для следующего
+    вызова, а временное имя осело бы в каталоге навсегда.
+    """
+    rows = _flat_rows(6)
+    manifest = _build(rows)
+    write_manifest(tmp_path, manifest)
+
+    def refuse(*_args: object) -> Path:
+        raise OSError("именованная файловая система отказала")
+
+    monkeypatch.setattr(Path, "replace", refuse)
+    with pytest.raises(DatasetManifestError, match=ARCHIVE_WRITE_FAILED):
+        write_rows_archive(tmp_path, UID, rows)
+    monkeypatch.undo()
+
+    assert not (_dataset_dir_of(tmp_path) / ROWS_ARCHIVE_PART_FILE_NAME).exists()
+    assert _archive_names(tmp_path) == []
+    path = write_rows_archive(tmp_path, UID, rows)
+    assert path.name == rows_archive_name(manifest.rows_sha256)
+
+
+def test_архива_нет_и_архив_не_читается_это_разные_находки(tmp_path: Path) -> None:
+    """«Архива нет» и «архив не читается» различимы: молчание о файле не равно отказу его читать."""
+    rows = _flat_rows(6)
+    manifest = _build(rows)
+    write_manifest(tmp_path, manifest)
+    with pytest.raises(DatasetManifestError, match=ARCHIVE_ABSENT) as absent:
+        read_rows_archive(tmp_path, UID)
+    assert "только манифест" in str(absent.value)
+
+    path = write_rows_archive(tmp_path, UID, rows)
+    path.unlink()
+    (path.parent / path.name).mkdir()
+    with pytest.raises(DatasetManifestError, match=ARCHIVE_UNREADABLE) as unreadable:
+        read_rows_archive(tmp_path, UID)
+    assert "прочитан не был" in str(unreadable.value)
+
+
+def test_сначала_манифест_потом_ряд(tmp_path: Path) -> None:
+    """Чтение ряда начинается с манифеста: без него ряд не о чём сверять."""
+    with pytest.raises(DatasetManifestError, match="манифеста датасета") as caught:
+        read_rows_archive(tmp_path, UID)
+    assert "archive_" not in str(caught.value)
+
+
+def test_имя_притворяется_архивом_и_отказывается_своим_словом(tmp_path: Path) -> None:
+    """Файл с нашим префиксом и чужой серединой — находка, а не «архива нет» (`ADR-089` п. 6).
+
+    Отличить это нужно и писателю, и читателю, и обходу каталога: иначе рядом с манифестом лежал
+    бы файл, который один считает отсутствующим, другой — посторонним, а третий — ряд.
+    """
+    manifest = _build(_flat_rows(6))
+    write_manifest(tmp_path, manifest)
+    directory = _dataset_dir_of(tmp_path)
+    (directory / f"{ROWS_ARCHIVE_PREFIX}мусор{ROWS_ARCHIVE_SUFFIX}").write_text(
+        "{}\n", encoding="utf-8"
+    )
+
+    assert rows_archive_checksum(f"{ROWS_ARCHIVE_PREFIX}мусор{ROWS_ARCHIVE_SUFFIX}") is None
+    assert rows_archive_checksum(42) is None
+    assert rows_archive_checksum(rows_archive_name(FOREIGN_SUM)) == FOREIGN_SUM
+    assert not has_rows_archive(tmp_path, UID)
+
+    for word in (ARCHIVE_NAME_FOREIGN,):
+        with pytest.raises(DatasetManifestError, match=word):
+            read_rows_archive(tmp_path, UID)
+        with pytest.raises(DatasetManifestError, match=word):
+            write_rows_archive(tmp_path, UID, _flat_rows(6))
+
+    with pytest.raises(DatasetManifestError, match="прочитан не был полностью") as catalog:
+        catalog_manifests(tmp_path)
+    assert "посторонний файл" in str(catalog.value)
+
+    short = f"{ROWS_ARCHIVE_PREFIX}{'0' * (len(FOREIGN_SUM) - 1)}{ROWS_ARCHIVE_SUFFIX}"
+    assert rows_archive_checksum(short) is None
+    with pytest.raises(DatasetSetupError, match="шестнадцатеричными"):
+        rows_archive_name("zz")
+
+
+def test_имя_обязано_называть_сумму_этого_датасета(tmp_path: Path) -> None:
+    """Ряд другого датасета, положенный в этот каталог, называется рядом другого датасета."""
+    rows = _flat_rows(6)
+    manifest = _build(rows)
+    path = _publish(tmp_path, rows, manifest)
+    path.rename(path.parent / rows_archive_name(FOREIGN_SUM))
+
+    with pytest.raises(DatasetManifestError, match=ARCHIVE_NOT_DECLARED) as caught:
+        read_rows_archive(tmp_path, UID)
+    assert "не относится к ряду этого датасета" in str(caught.value)
+    assert FOREIGN_SUM in str(caught.value)
+    assert manifest.rows_sha256 in str(caught.value)
+    with pytest.raises(DatasetManifestError, match="прочитан не был полностью") as catalog:
+        catalog_manifests(tmp_path)
+    assert "объявляет сумму" in str(catalog.value)
+
+
+def test_два_архива_ряда_одного_датасета_отказывают(tmp_path: Path) -> None:
+    """Два файла ряда — это вопрос «который из них ряд?», а не выбор читателя."""
+    rows = _flat_rows(6)
+    manifest = _build(rows)
+    path = _publish(tmp_path, rows, manifest)
+    (path.parent / rows_archive_name("f" * 64)).write_text('{"x": 1}\n', encoding="utf-8")
+
+    for call in (
+        lambda: read_rows_archive(tmp_path, UID),
+        lambda: write_rows_archive(tmp_path, UID, rows),
+    ):
+        with pytest.raises(DatasetManifestError, match=ARCHIVE_TWICE_PUBLISHED):
+            call()
+    with pytest.raises(DatasetManifestError, match="прочитан не был полностью") as catalog:
+        catalog_manifests(tmp_path)
+    assert "архивов ряда 2" in str(catalog.value)
+
+
+def test_подмена_значения_в_архиве_ловится_счётом_значений(tmp_path: Path) -> None:
+    """Значения строк другие — это отдельное утверждение, а не «сумма не совпала».
+
+    Цена меняется на законную для своей свечи (`105 → 104.5`), чтобы отказ не выглядел отклонением
+    формы строки: разбор проходит, а счёт по разобранным строкам расходится с манифестом. Вторым
+    предложением отказ обязан назвать счёт по байтам файла: читатель видит, что подменён и поток.
+    """
+    rows = _flat_rows(6)
+    manifest = _build(rows)
+    path = _publish(tmp_path, rows, manifest)
+    text = path.read_text(encoding="utf-8")
+    tampered = text.replace('"105"', '"104.5"')
+    assert tampered != text
+    path.write_text(tampered, encoding="utf-8", newline="\n")
+
+    with pytest.raises(DatasetManifestError, match=ARCHIVE_VALUES_DIVERGED) as caught:
+        read_rows_archive(tmp_path, UID)
+    assert "значения строк другие" in str(caught.value)
+    assert "счёт по байтам файла" in str(caught.value)
+
+
+def test_файл_переписан_а_значения_те_же_называется_потоком(tmp_path: Path) -> None:
+    """Разделители строк заменены на `\\r\\n`: значения те же, поток другой (`ADR-089` п. 5).
+
+    Один счёт по «байтам разобранных строк» не различил бы эти два дефекта, а для повторного
+    прогона важен и сам материал суммы: файл обязан быть ровно тем потоком, из которого сумма
+    считалась.
+    """
+    rows = _flat_rows(6)
+    manifest = _build(rows)
+    path = _publish(tmp_path, rows, manifest)
+    raw = path.read_bytes()
+    path.write_bytes(raw.replace(b"\n", b"\r\n"))
+
+    with pytest.raises(DatasetManifestError, match=ARCHIVE_STREAM_NOT_CANONICAL) as caught:
+        read_rows_archive(tmp_path, UID)
+    assert "не каноническим потоком" in str(caught.value)
+
+
+def test_файл_без_перевода_строки_в_конце_не_канонический(tmp_path: Path) -> None:
+    """Последняя строка и разделитель не должны склеиваться: поток обязан кончаться переводом."""
+    rows = _flat_rows(6)
+    manifest = _build(rows)
+    path = _publish(tmp_path, rows, manifest)
+    path.write_bytes(path.read_bytes().rstrip(b"\n"))
+
+    with pytest.raises(DatasetManifestError, match=ARCHIVE_STREAM_NOT_CANONICAL) as caught:
+        read_rows_archive(tmp_path, UID)
+    assert "не кончается переводом строки" in str(caught.value)
+
+
+def test_усечённый_архив_называется_усечённым(tmp_path: Path) -> None:
+    """Строк меньше, чем объявляет манифест: это находка о длине, а не о подмене значений."""
+    rows = _flat_rows(6)
+    manifest = _build(rows)
+    path = _publish(tmp_path, rows, manifest)
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    path.write_text("".join(lines[:3]), encoding="utf-8", newline="\n")
+
+    with pytest.raises(DatasetManifestError, match=ARCHIVE_LINES_DIFFER) as caught:
+        read_rows_archive(tmp_path, UID)
+    assert "строк в архиве 3" in str(caught.value)
+    assert "6" in str(caught.value)
+
+
+def test_пустой_архив_называется_пустым(tmp_path: Path) -> None:
+    """Ноль байтов и один перевод строки — пустой ряд, а не «архива нет» и не «не читается»."""
+    manifest = _build(_flat_rows(6))
+    write_manifest(tmp_path, manifest)
+    path = _dataset_dir_of(tmp_path) / rows_archive_name(manifest.rows_sha256)
+
+    path.write_bytes(b"")
+    with pytest.raises(DatasetManifestError, match=ARCHIVE_EMPTY) as zero:
+        read_rows_archive(tmp_path, UID)
+    assert "пуст" in str(zero.value)
+
+    path.write_bytes(b"\n")
+    with pytest.raises(DatasetManifestError, match=ARCHIVE_EMPTY) as blank:
+        read_rows_archive(tmp_path, UID)
+    assert "ни одной строки" in str(blank.value)
+
+
+def test_строка_архива_не_разбирается_своим_словом(tmp_path: Path) -> None:
+    """Три способа испортить строку названы одним словом, но разными причинами.
+
+    Число как JSON-число (не строкой), незакрытая свеча и незнакомый ключ: сумма от любого
+    расходится, но «файл не читается» и «значения другие» — разные находки, и чинить их надо
+    по-разному.
+    """
+    rows = _flat_rows(6)
+    manifest = _build(rows)
+    path = _publish(tmp_path, rows, manifest)
+    variants: tuple[tuple[Callable[[str], str], str], ...] = (
+        (lambda text: text.replace('"105"', "105"), "печатает цену строкой"),
+        (lambda text: text.replace('"is_complete":true', '"is_complete":false'), "не закрыта"),
+        (lambda text: text.replace('"volume"', '"vol"'), "набор ключей разошёлся"),
+    )
+    for change, reason in variants:
+        original = path.read_bytes()
+        path.write_text(change(path.read_text(encoding="utf-8")), encoding="utf-8", newline="\n")
+        with pytest.raises(DatasetManifestError, match=ARCHIVE_LINE_UNDECODABLE) as caught:
+            read_rows_archive(tmp_path, UID)
+        assert reason in str(caught.value)
+        path.write_bytes(original)
+
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    lines[0] = "[1, 2]\n"
+    path.write_text("".join(lines), encoding="utf-8", newline="\n")
+    with pytest.raises(DatasetManifestError, match=ARCHIVE_LINE_UNDECODABLE) as not_object:
+        read_rows_archive(tmp_path, UID)
+    assert "обязан быть объектом" in str(not_object.value)
+
+
+def test_сетка_архива_берётся_из_манифеста_а_не_из_догадки() -> None:
+    """Длительности интервалов берутся из покрытия манифеста: второй сетки у архива нет.
+
+    Одна и та же метка интервала с двумя длительностями — повреждённый манифест: `interval_lengths`
+    выбрал бы одну из двух, и сверка ряда с покрытием считалась бы по другой сетке, чем та, что
+    записана.
+    """
+    manifest = _build(_flat_rows(6))
+    assert interval_lengths_of(manifest) == LENGTHS
+
+    ranges = (
+        DatasetRange(
+            instrument_uid=INSTRUMENT,
+            interval=INTERVAL_NAME,
+            interval_length=INTERVAL,
+            first_bar_ts=T0,
+            last_bar_ts=T0 + 5 * INTERVAL,
+            rows=6,
+        ),
+        DatasetRange(
+            instrument_uid=SECOND_INSTRUMENT,
+            interval=INTERVAL_NAME,
+            interval_length=2 * INTERVAL,
+            first_bar_ts=T0,
+            last_bar_ts=T0 + 10 * INTERVAL,
+            rows=6,
+        ),
+    )
+    twin = DatasetManifest(
+        dataset_uid=UID,
+        dataset_name=NAME,
+        created_at=T0,
+        extract_version=EXTRACT_VERSION,
+        source=SOURCE,
+        facts=DatasetFacts(ranges=ranges, gaps=(), rows_sha256=FOREIGN_SUM),
+    )
+    with pytest.raises(DatasetSetupError, match="с разной длительностью"):
+        interval_lengths_of(twin)
+
+
+def test_значение_архива_не_может_хранить_расхождение_счётов() -> None:
+    """`DatasetRowsArchive` отвергает собственное расхождение: значение не врёт молча."""
+    rows = _flat_rows(4)
+    digest = rows_sha256(rows)
+    other = rows_sha256(_flat_rows(5))
+
+    with pytest.raises(DatasetSetupError, match="тремя счётами"):
+        DatasetRowsArchive(
+            dataset_uid=UID,
+            rows_sha256=digest,
+            stream_sha256=digest,
+            values_sha256=other,
+            line_count=len(rows),
+            rows=tuple(rows),
+        )
+    with pytest.raises(DatasetSetupError, match="разобранных строк"):
+        DatasetRowsArchive(
+            dataset_uid=UID,
+            rows_sha256=digest,
+            stream_sha256=digest,
+            values_sha256=digest,
+            line_count=len(rows) + 1,
+            rows=tuple(rows),
+        )
+    with pytest.raises(DatasetSetupError, match="пуст"):
+        DatasetRowsArchive(
+            dataset_uid=UID,
+            rows_sha256=digest,
+            stream_sha256=digest,
+            values_sha256=digest,
+            line_count=0,
+            rows=(),
+        )
+
+
+def test_каталог_считает_архив_ряда_своей_половиной(tmp_path: Path) -> None:
+    """Каталог датасетов читает манифест вместе с рядом: молча проигнорированный архив — усечение.
+
+    Манифест без ряда — половина; ряд без манифеста — половина; имя ряда не из этой суммы —
+    находка. Проверка обязана видеть все три случая, а не только второй.
+    """
+    rows = _flat_rows(6)
+    manifest = _build(rows)
+    path = _publish(tmp_path, rows, manifest)
+    assert [item.dataset_uid for item in catalog_manifests(tmp_path)] == [UID]
+
+    (path.parent / "notes.txt").write_text("чужой файл", encoding="utf-8")
+    with pytest.raises(DatasetManifestError, match="прочитан не был полностью"):
+        catalog_manifests(tmp_path)
