@@ -33,8 +33,10 @@ import hashlib
 import io
 import os
 import re
+import signal
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -102,7 +104,12 @@ MIN_OFFSITE_BLOCKING_ASSIGNMENTS: Final = 7
 #: Закрытый перечень абсолютных литералов переносчика: разделитель пути (имя строится сборкой) и
 #: таблица монтирования. Любое новое абсолютное начало — правка этого перечня на виду у ревью:
 #: путь чужого каталога, записанный литералом, перестаёт быть случайностью (`ADR-085` п. 2).
-ALLOWED_ABSOLUTE_LITERALS: Final = frozenset({"/", "/proc/mounts"})
+#: Два абсолютных начала, которые переносчику разрешены: `/` (сравнение разложений каталогов),
+#: `/proc/mounts` (признак монтирования) и два местоположения демона `davfs2` — каталог его
+#: pid-файлов и каталог процессов (`ADR-085` поправка 2). Ни одно из них не ведёт к ключам и
+#: значениям: проверка запрещённых имён покрывает их так же, как остальные литералы, а
+#: использование этих двух держится отдельной проверкой — из них только читают.
+ALLOWED_ABSOLUTE_LITERALS: Final = frozenset({"/", "/proc", "/proc/mounts", "/var/run/mount.davfs"})
 
 #: Что вообще считается путём: набор знаков пути без пробелов. Строка объяснения, начинающаяся со
 #: слэша, путём не считается — иначе текст отказа нельзя было бы процитировать в проверке.
@@ -2281,6 +2288,13 @@ def retrieve_run(
     staging: Path,
     mounted: tuple[bool, str] = MOUNTED,
     remount: Callable[[Path], tuple[bool, str]] = _fake_remount,
+    mode_gate: Callable[
+        [
+            Path,
+        ],
+        ModeFixView,
+    ]
+    | None = None,
 ) -> ReportView:
     """Поднять копии в каталог `staging`.
 
@@ -2298,6 +2312,7 @@ def retrieve_run(
             ask_remount=False,
             remount=remount,
             staging=staging,
+            **_mode_gate_kwargs(mode_gate),
         ),
     )
 
@@ -2617,7 +2632,8 @@ def test_подъём_не_пишет_ни_в_перечень_копий_нос
     created = fix.root / "впервые-созданный" / "глубже"
     resolved = oc.check_staging(fix.carrier, fix.store, created)
     assert created.is_dir(), created
-    assert resolved == created.resolve(), resolved
+    assert resolved.path == created.resolve(), resolved
+    assert resolved.mode.after in oc.STAGING_MODE_PAIR or resolved.mode.finding, resolved.mode
 
 
 def test_несмонтированное_хранилище_и_пустой_носитель_называются_по_разному(
@@ -2932,3 +2948,944 @@ def test_свежайшая_копия_класса_выбирается_по_и
         f"{same_instant}-weekly",
         "tbot-20261208T132320Z-pre-deploy",
     }, report.pulls
+
+
+#: Результат меры прав каталога подъёма — ровно те поля, которые читает этот файл проверок.
+#: Протокол, а не `Any`: мера подаётся переносчику параметром, и её поля должны быть видны
+#: проверке типов, иначе подменённая мера осталась бы невидимой до прогона.
+class ModeFixView(Protocol):
+    path: Path
+    before: int | None
+    after: int | None
+    problem: str
+    refusal: str
+    finding: str
+    note: str
+
+
+def _mode_gate_kwargs(gate: Callable[[Path], ModeFixView] | None) -> dict[str, object]:
+    """Пустой или единственный именованный аргумент: мера прав подаётся только когда она своя."""
+    if gate is None:
+        return {}
+    return {"mode_gate": gate}
+
+
+def alive_true(_pid: int) -> bool:
+    """Живость «жив»: pid подставного счётца назван живым по условию теста."""
+    return True
+
+
+def alive_false(_pid: int) -> bool:
+    """Живость «мёртв»."""
+    return False
+
+
+def alive_none(_pid: int) -> None:
+    """Живость «не измеряется» — тот же ответ, что у переносчика на Windows-машине."""
+    return
+
+
+# ─── 16. демон `davfs2` этой точки и права каталога поднятых копий (`ADR-085` поправка 2) ────────
+
+#: Измеренная на площадке пара написаний (`ADR-085` раздел 15): точка `/mnt/offsite` после снятия
+#: монтирования оставляет pid-файл `mnt-offsite.pid` (живой замер 2026-12-10, дважды). Проверка
+#: живёт под POSIX-пропуском: на машине разработчика `Path("/mnt/offsite")` печатает обратные
+#: слэши, и сверялась бы грамматика с написанием Windows, а не с написанием площадки.
+MEASURED_POINT: Final = "/mnt/offsite"
+MEASURED_PID_NAME: Final = "mnt-offsite.pid"
+
+#: Pid, который называют подставные счётцы. Настоящий процесс здесь не упоминается: и живость, и
+#: сигнал тесты подают своими функциями, а до живого pid чужой машины переносчик не доходит.
+FAKE_PID: Final = 4_242_424
+
+#: Размеры закрытых наборов слов хелпера — таблицей границ раздела 15 оформления, а не молчанием:
+#: снятое слово обязано красить проверку, а не смягчать вердикт.
+HELPER_SET_SIZES: Final[dict[str, int]] = {
+    "HELPER_VERDICTS": 4,
+    "HELPER_PIDFILE_COUNTS": 9,
+    "HELPER_SCAN_COUNTS": 4,
+    "HELPER_OUTCOMES": 7,
+    "HELPER_SIGNAL_NAMES": 2,
+    "HELPER_SIGNAL_OUTCOMES": 2,
+    "HELPER_WAIT_WINDOWS": 2,
+}
+
+#: То же про меру прав каталога подъёма: три слова о дефекте, три слова об отказе, одно слово о
+#: находке («праву тут не бывать»). Смешать отказ и находку — значит либо запретить подъём на
+#: машине, где он исполним, либо потерять находку (`ADR-085` раздел 15).
+STAGING_SET_SIZES: Final[dict[str, int]] = {
+    "STAGING_MODE_PROBLEMS": 3,
+    "STAGING_MODE_REFUSALS": 3,
+    "STAGING_MODE_FINDINGS": 1,
+}
+
+
+def _skip_not_posix(why: str) -> None:
+    """Пропустить проверку там, где проверяемого свойства нет.
+
+    Признак держится перечнем `POSIX_NAMES` самого модуля, а не строкой в условии теста: то же
+    перечисление решает, что `pid_alive` вообще имеет право вызывать сигнал `0`.
+    """
+    if os.name not in oc.POSIX_NAMES:
+        pytest.skip(why)
+
+
+def _daemon_argv(point: Path) -> tuple[str, ...]:
+    """Аргументы запуска демона `davfs2` этой точки — в форме, которую даёт `mount -t davfs`."""
+    return ("/sbin/mount.davfs", "https://store.example/tbot", str(point), "-o", "uid=0")
+
+
+def _proc_dir(root: Path, name: str, argv_by_pid: dict[int, tuple[str, ...]]) -> Path:
+    """Подставной каталог процессов: каталог на pid, внутри `cmdline` с нулевыми разделителями."""
+    proc = root / name
+    proc.mkdir(parents=True, exist_ok=True)
+    for pid, argv in argv_by_pid.items():
+        entry = proc / str(pid)
+        entry.mkdir(parents=True, exist_ok=True)
+        blob = b"\0".join(item.encode("utf-8") for item in argv) + b"\0"
+        (entry / "cmdline").write_bytes(blob)
+    return proc
+
+
+def _run_dir(root: Path, name: str, point: Path, value: object) -> Path:
+    """Подставной каталог pid-файлов: файл под именем, которое предсказывает грамматика модуля."""
+    run = root / name
+    run.mkdir(parents=True, exist_ok=True)
+    (run / oc.davfs_pid_names(point)[0]).write_text(f"{value}\n", encoding="utf-8")
+    return run
+
+
+class Liveness:
+    """Живость по перечню pid, с переключением после N-го обращения.
+
+    Порядок обращений задаёт сам переносчик: сначала счётчик pid-файла, затем проверка перед
+    сигналом, затем окна ожидания. Переключение по числу обращений — единственный способ показать
+    исход «демон завершился сам» без собственного потока и без ожидания на настоящих окнах.
+    """
+
+    def __init__(
+        self,
+        living: tuple[int, ...],
+        *,
+        flips_after: int | None = None,
+        unmeasurable_after: int | None = None,
+    ) -> None:
+        self.living = set(living)
+        self.flips_after = flips_after
+        self.unmeasurable_after = unmeasurable_after
+        self.calls = 0
+
+    def __call__(self, pid: int) -> bool | None:
+        self.calls += 1
+        if self.unmeasurable_after is not None and self.calls > self.unmeasurable_after:
+            return None
+        if self.flips_after is not None and self.calls > self.flips_after:
+            return False
+        return pid in self.living
+
+
+class Signaller:
+    """Записывает отданные сигналы; по желанию снимает pid с живости или отказывает правами."""
+
+    def __init__(
+        self,
+        living: set[int],
+        *,
+        drops: tuple[int, ...] | None = None,
+        denied: bool = False,
+    ) -> None:
+        self.seen: list[tuple[int, int]] = []
+        self.living = living
+        self.drops = drops
+        self.denied = denied
+
+    def __call__(self, pid: int, sig: int) -> None:
+        self.seen.append((pid, sig))
+        if self.denied:
+            raise PermissionError("тест: у переносчика нет права послать сигнал")
+        if self.drops is None or sig in self.drops:
+            self.living.discard(pid)
+
+
+def _helper_point(fix: Fixture) -> Path:
+    """Точка монтирования на этом носителе: её написание предсказуемо на обеих платформах."""
+    point = fix.root / "точка монтирования"
+    point.mkdir(parents=True, exist_ok=True)
+    return point
+
+
+def test_имя_pid_файла_выведено_из_написания_точки() -> None:
+    """Грамматика имени pid-файла сверяется с измеренной парой площадки.
+
+    Дефект, ради которого заводится проверка: следующий подъём точки отказал потому, что переносчик
+    не нашёл демона, а демона надо было искать по имени, которое выводит чужая программа. Если
+    грамматика разъедется с написaniem точки, счётцы разойдутся, и переносчик честно откажется
+    трогать процесс — то есть находка останется, но перенос снова встанет.
+    """
+    _skip_not_posix("написание точки у площадки — POSIX: на Windows Path печатает обратные слэши")
+    assert oc.davfs_pid_names(Path(MEASURED_POINT)) == (MEASURED_PID_NAME,)
+    # Конечный разделитель у написания быть не может: `davfs2` пишет имя по пути без него.
+    assert oc.davfs_pid_names(Path(MEASURED_POINT + "/")) == (MEASURED_PID_NAME,)
+    assert oc.DAVFS_NAME_SEP == "-"
+    assert oc.DAVFS_PID_SUFFIX == ".pid"
+    assert oc.DAVFS_HELPER_NAME == "mount.davfs"
+    assert oc.DAVFS_RUN_DIR == "/var/run/mount.davfs"
+
+
+def test_грамматика_имени_pid_файла_предсказывает_попадание_на_этой_машине(
+    fix: Fixture,
+) -> None:
+    """Имя, которое предсказывает модуль, он же и находит: оба конца одного правила.
+
+    Отдельно от POSIX-проверки, чтобы эта машина тоже была покрыта: здесь сверяется не буква
+    грамматики, а связка «предсказали имя → нашли файл». Расхождение этих двух концов выглядело бы
+    как «pid-файла этой точки нет» — то есть как отсутствие демона там, где он есть.
+    """
+    point = _helper_point(fix)
+    names = oc.davfs_pid_names(point)
+    assert names, names
+    assert all("/" not in name and name.endswith(oc.DAVFS_PID_SUFFIX) for name in names), names
+    run = _run_dir(fix.root, "run-roundtrip", point, FAKE_PID)
+    pidfile, pid, hit = oc.pidfile_state(
+        point, run, _proc_dir(fix.root, "proc-none", {}), alive=alive_false
+    )
+    assert pidfile == oc.HELPER_PIDFILE_DEAD, pidfile
+    assert pid == FAKE_PID, pid
+    assert hit in names, (hit, names)
+
+
+def test_счётцы_сходятся_и_называют_один_pid(fix: Fixture) -> None:
+    """Живой демон, названный обоими счётцами, — единственное состояние, у которого есть pid."""
+    point = _helper_point(fix)
+    run = _run_dir(fix.root, "run-agree", point, FAKE_PID)
+    proc = _proc_dir(fix.root, "proc-agree", {FAKE_PID: _daemon_argv(point)})
+    state = oc.helper_state(point, run_dir=run, proc_dir=proc, alive=alive_true)
+    assert state.pidfile == oc.HELPER_PIDFILE_LIVES, state.note
+    assert state.scan == oc.HELPER_SCAN_FOUND, state.note
+    assert state.verdict == oc.HELPER_LIVES, state.note
+    assert state.targets == (FAKE_PID,), state.note
+    assert state.pidfile_found in state.pidfile_names, state.pidfile_names
+
+
+def test_счётцы_расходятся_и_сигнала_нет(fix: Fixture) -> None:
+    """Живой pid без читаемых аргументов — это расхождение, а не разрешение убить.
+
+    Половина демона: у части версий `davfs2` аргументы запуска стёрты, и привязать процесс к точке
+    по ним нельзя. Убить такой процесс по одной записи pid-файла — значит убить по догадке;
+    переносчик отказывает и называет счётцы, а несовершённая четвёртая нога остаётся несовершённой.
+    """
+    point = _helper_point(fix)
+    run = _run_dir(fix.root, "run-diverge", point, FAKE_PID)
+    proc = _proc_dir(fix.root, "proc-diverge-empty", {})
+    state = oc.helper_state(point, run_dir=run, proc_dir=proc, alive=alive_true)
+    assert state.pidfile == oc.HELPER_PIDFILE_UNCONFIRMED, state.note
+    assert state.verdict == oc.HELPER_UNMEASURED, state.note
+    assert state.targets == (), state.note
+
+    living = {FAKE_PID}
+    signaller = Signaller(living)
+    outcome, note = oc.finish_davfs_helper(
+        point,
+        run_dir=run,
+        proc_dir=proc,
+        alive=alive_true,
+        send=signaller,
+        grace=0.0,
+        windows=(0.0, 0.0),
+    )
+    assert outcome == oc.HELPER_REFUSED, (outcome, note)
+    assert signaller.seen == [], signaller.seen
+    assert "не обоими счётцами" in note, note
+    assert (run / oc.davfs_pid_names(point)[0]).is_file(), "pid-файл чужой программы не снимается"
+
+
+def test_чужой_процесс_под_pid_из_файла_не_трогается(fix: Fixture) -> None:
+    """Pid переиспользуют: запись может называть совершенно чужой процесс.
+
+    Убить его — хуже, чем не смонтированное хранилище: переносчик исполняется под root и обязан
+    назвать чужой процесс, а не прикончить его ради удачной попытки монтирования.
+    """
+    point = _helper_point(fix)
+    run = _run_dir(fix.root, "run-foreign", point, FAKE_PID)
+    proc = _proc_dir(fix.root, "proc-foreign", {FAKE_PID: ("/usr/bin/backup", "--rotate")})
+    state = oc.helper_state(point, run_dir=run, proc_dir=proc, alive=alive_true)
+    assert state.pidfile == oc.HELPER_PIDFILE_FOREIGN, state.note
+    assert state.verdict == oc.HELPER_FOREIGN, state.note
+
+    signaller = Signaller({FAKE_PID})
+    outcome, note = oc.finish_davfs_helper(
+        point,
+        run_dir=run,
+        proc_dir=proc,
+        alive=alive_true,
+        send=signaller,
+        grace=0.0,
+        windows=(0.0, 0.0),
+    )
+    assert outcome == oc.HELPER_REFUSED, (outcome, note)
+    assert signaller.seen == [], signaller.seen
+    assert oc.HELPER_PIDFILE_FOREIGN in note, note
+    assert (run / oc.davfs_pid_names(point)[0]).is_file()
+
+
+def test_демона_нет_и_шаг_не_нужен(fix: Fixture) -> None:
+    """Отрицательный ответ обязан быть отрицательным: оба счётца сказали «нет»."""
+    point = _helper_point(fix)
+    run = _run_dir(fix.root, "run-dead", point, FAKE_PID)
+    proc = _proc_dir(fix.root, "proc-dead", {FAKE_PID + 1: ("/sbin/mount.davfs", "/mnt/другая")})
+    state = oc.helper_state(point, run_dir=run, proc_dir=proc, alive=alive_false)
+    assert state.pidfile == oc.HELPER_PIDFILE_DEAD, state.note
+    assert state.scan == oc.HELPER_SCAN_NONE, state.note
+    assert state.verdict == oc.HELPER_NONE, state.note
+
+    signaller = Signaller({FAKE_PID})
+    outcome, note = oc.finish_davfs_helper(
+        point, run_dir=run, proc_dir=proc, alive=alive_false, send=signaller
+    )
+    assert outcome == oc.HELPER_NOT_NEEDED, (outcome, note)
+    assert signaller.seen == [], signaller.seen
+
+
+def test_каталога_pid_файлов_нет_и_шаг_не_нужен(fix: Fixture) -> None:
+    """Нет каталога — не то же самое, что не читается: здесь ответ состоятелен."""
+    point = _helper_point(fix)
+    missing_run = fix.root / "run-нет-каталога"
+    proc = _proc_dir(fix.root, "proc-пусто", {})
+    state = oc.helper_state(point, run_dir=missing_run, proc_dir=proc, alive=alive_true)
+    assert state.pidfile == oc.HELPER_PIDFILE_NO_DIR, state.note
+    assert state.scan == oc.HELPER_SCAN_NONE, state.note
+    assert state.verdict == oc.HELPER_NONE, state.note
+    outcome, note = oc.finish_davfs_helper(point, run_dir=missing_run, proc_dir=proc)
+    assert outcome == oc.HELPER_NOT_NEEDED, (outcome, note)
+
+
+def test_живость_не_измеряется_и_сигнала_нет(fix: Fixture) -> None:
+    """Невнятная живость не превращается в «демон жив» и не превращается в успех.
+
+    На Windows сигнал `0` разрушает процесс, поэтому там живость не меряется вовсе; на POSIX её
+    может не дать чужой пользователь. Оба случая — один вердикт «не измерен» и один отказ трогать
+    процесс (`ADR-085` раздел 15).
+    """
+    point = _helper_point(fix)
+    run = _run_dir(fix.root, "run-unmeasurable", point, FAKE_PID)
+    proc = _proc_dir(fix.root, "proc-unmeasurable", {FAKE_PID: _daemon_argv(point)})
+    state = oc.helper_state(point, run_dir=run, proc_dir=proc, alive=alive_none)
+    assert state.pidfile == oc.HELPER_PIDFILE_NO_LIVENESS, state.note
+    assert state.verdict == oc.HELPER_UNMEASURED, state.note
+    signaller = Signaller({FAKE_PID})
+    outcome, note = oc.finish_davfs_helper(
+        point, run_dir=run, proc_dir=proc, alive=alive_none, send=signaller
+    )
+    assert outcome == oc.HELPER_REFUSED, (outcome, note)
+    assert signaller.seen == [], signaller.seen
+
+
+def test_pid_файл_не_разобран_и_сигнала_нет(fix: Fixture) -> None:
+    """Пустое или испорченное содержимое pid-файла — отказ измерить, а не «демона нет»."""
+    point = _helper_point(fix)
+    run = _run_dir(fix.root, "run-мусор", point, "не число")
+    proc = _proc_dir(fix.root, "proc-мусор", {})
+    state = oc.helper_state(point, run_dir=run, proc_dir=proc, alive=alive_true)
+    assert state.pidfile == oc.HELPER_PIDFILE_UNPARSED, state.note
+    assert state.verdict == oc.HELPER_UNMEASURED, state.note
+    signaller = Signaller({FAKE_PID})
+    outcome, note = oc.finish_davfs_helper(
+        point, run_dir=run, proc_dir=proc, alive=alive_true, send=signaller
+    )
+    assert outcome == oc.HELPER_REFUSED, (outcome, note)
+    assert signaller.seen == [], signaller.seen
+
+
+def test_пересечение_счётцев_пусто_и_сигнала_нет(fix: Fixture) -> None:
+    """Решение о сигнале даёт пересечение ответов, а не объединение.
+
+    Ветвь защитная: на живом дереве оба счётца обязаны назвать один pid, иначе вердикт не «жив».
+    Она заведена ровно потому, что «жив» и «его pid» — два разных утверждения, и разойдись они при
+    правке правила, сигнал ушёл бы процессу, который второй счёт не называл.
+    """
+    point = _helper_point(fix)
+    state = oc.HelperCounts(
+        point=str(point),
+        pidfile_names=(MEASURED_PID_NAME,),
+        pidfile_found=MEASURED_PID_NAME,
+        pidfile=oc.HELPER_PIDFILE_LIVES,
+        pid=FAKE_PID,
+        scan=oc.HELPER_SCAN_FOUND,
+        scan_pids=(FAKE_PID + 1,),
+        verdict=oc.HELPER_LIVES,
+        note="тест: счётцы назвали разные pid",
+    )
+    assert state.targets == (), state.targets
+    signaller = Signaller({FAKE_PID, FAKE_PID + 1})
+    outcome, note = oc.finish_davfs_helper(
+        point, state=state, alive=alive_true, send=signaller, steps=(1,), grace=0.0
+    )
+    assert outcome == oc.HELPER_REFUSED, (outcome, note)
+    assert signaller.seen == [], signaller.seen
+    assert "пересечение" in note, note
+
+
+def test_демон_завершается_сам_без_сигналов(fix: Fixture) -> None:
+    """Часть версий `davfs2` снимает демон сама: будить его сигналами незачем.
+
+    Проверка держится порядком обращений за живостью, а не сном: сигнал не должен быть отдан ни
+    один, иначе «завершился сам» было бы тем же, что «завершён SIGTERM».
+    """
+    point = _helper_point(fix)
+    run = _run_dir(fix.root, "run-exited", point, FAKE_PID)
+    proc = _proc_dir(fix.root, "proc-exited", {FAKE_PID: _daemon_argv(point)})
+    signaller = Signaller({FAKE_PID})
+    liveness = Liveness((FAKE_PID,), flips_after=2)
+    outcome, note = oc.finish_davfs_helper(
+        point,
+        run_dir=run,
+        proc_dir=proc,
+        alive=liveness,
+        send=signaller,
+        grace=1.0,
+        windows=(0.0, 0.0),
+    )
+    assert outcome == oc.HELPER_EXITED, (outcome, note)
+    assert signaller.seen == [], signaller.seen
+
+
+def test_SIGTERM_завершает_демона_когда_сам_он_не_уходит(fix: Fixture) -> None:
+    """Первый сигнал — мягкий, и его исход называется отдельно.
+
+    Без этой пробы исход «завершён SIGTERM» был бы обещанием: на замере он не появлялся бы, а
+    значит переносчик мог бы всю жизнь ходить в SIGKILL и называть это мягким завершением.
+    """
+    point = _helper_point(fix)
+    run = _run_dir(fix.root, "run-term", point, FAKE_PID)
+    proc = _proc_dir(fix.root, "proc-term", {FAKE_PID: _daemon_argv(point)})
+    living = {FAKE_PID}
+    signaller = Signaller(living)
+    outcome, note = oc.finish_davfs_helper(
+        point,
+        run_dir=run,
+        proc_dir=proc,
+        alive=lambda pid: pid in living,
+        send=signaller,
+        steps=tuple(oc.shutdown_signals()[:1]),
+        grace=0.0,
+        windows=(0.0, 0.0),
+    )
+    assert outcome == oc.HELPER_TERMINATED, (outcome, note)
+    assert signaller.seen == [(FAKE_PID, oc.shutdown_signals()[0])], signaller.seen
+
+
+def test_второй_сигнал_приходит_когда_первый_не_сработал(fix: Fixture) -> None:
+    """Порядок строгости соблюдается: жёсткий сигнал — только после мягкого и его окна.
+
+    Проверка POSIX-половинчатая: интерпретатор Windows даёт только `SIGTERM`, и второй шаг там не
+    существует ни в каком исполнении. Это не смягчение правила: именно перечень сигналов, которые
+    отдаёт этот интерпретатор, определяет, сколько шагов у переносчика есть (`ADR-085` раздел 15).
+    """
+    _skip_not_posix("этот интерпретатор даёт один сигнал завершения: второго шага нет")
+    steps = oc.shutdown_signals()
+    assert len(steps) >= 2, steps
+    point = _helper_point(fix)
+    run = _run_dir(fix.root, "run-kill", point, FAKE_PID)
+    proc = _proc_dir(fix.root, "proc-kill", {FAKE_PID: _daemon_argv(point)})
+    living = {FAKE_PID}
+    signaller = Signaller(living, drops=steps[1:])
+    outcome, note = oc.finish_davfs_helper(
+        point,
+        run_dir=run,
+        proc_dir=proc,
+        alive=lambda pid: pid in living,
+        send=signaller,
+        steps=steps,
+        grace=0.0,
+        windows=tuple(0.0 for _ in steps),
+    )
+    assert outcome == oc.HELPER_KILLED, (outcome, note)
+    assert signaller.seen == [(FAKE_PID, sig) for sig in steps], signaller.seen
+
+
+def test_окна_кончаются_и_переносчик_не_ждёт_вечно(fix: Fixture) -> None:
+    """Демон, которого не убивает даже SIGKILL, не должен держать переносчик вечно.
+
+    Потолок ожидания — часть правила, а не настройка: без него прогон висел бы на битом демоне, а
+    оператор не получил бы ни строки доклада, ни подсказки (`docs/runbook/offsite-store.md §6`).
+    """
+    point = _helper_point(fix)
+    run = _run_dir(fix.root, "run-stuck", point, FAKE_PID)
+    proc = _proc_dir(fix.root, "proc-stuck", {FAKE_PID: _daemon_argv(point)})
+    # Ни один отданный сигнал не снимает pid с живости: демон переживает всю очередь.
+    living = {FAKE_PID}
+    signaller = Signaller(living, drops=())
+    started = time.monotonic()
+    outcome, note = oc.finish_davfs_helper(
+        point,
+        run_dir=run,
+        proc_dir=proc,
+        alive=lambda pid: pid in living,
+        send=signaller,
+        steps=tuple(oc.shutdown_signals()),
+        grace=0.0,
+        windows=tuple(0.0 for _ in oc.shutdown_signals()),
+    )
+    spent = time.monotonic() - started
+    assert outcome == oc.HELPER_STUCK, (outcome, note)
+    assert spent < 2.0, f"переносчик ждал дольше объявленных окон: {spent:.2f} с"
+    assert str(FAKE_PID) in note, note
+    assert (run / oc.davfs_pid_names(point)[0]).is_file(), "pid-файл не снимается переносчиком"
+    assert len(signaller.seen) == len(oc.shutdown_signals()), signaller.seen
+
+
+def test_сигнал_запрещён_правами_и_это_не_успех(fix: Fixture) -> None:
+    """Переносчик не имеет права становиться привилегированной программой.
+
+    Если послать сигнал мешает `EPERM`, правильный ответ — отказ с pid, а не «всё хорошо»: иначе
+    доклад сказал бы, что демон завершён там, где его даже не трогали.
+    """
+    point = _helper_point(fix)
+    run = _run_dir(fix.root, "run-denied", point, FAKE_PID)
+    proc = _proc_dir(fix.root, "proc-denied", {FAKE_PID: _daemon_argv(point)})
+    signaller = Signaller({FAKE_PID}, denied=True)
+    outcome, note = oc.finish_davfs_helper(
+        point,
+        run_dir=run,
+        proc_dir=proc,
+        alive=alive_true,
+        send=signaller,
+        steps=tuple(oc.shutdown_signals()),
+        grace=0.0,
+        windows=tuple(0.0 for _ in oc.shutdown_signals()),
+    )
+    assert outcome == oc.HELPER_DENIED, (outcome, note)
+    assert str(FAKE_PID) in note, note
+
+
+def test_интерпретатор_без_сигналов_называет_отказ(fix: Fixture) -> None:
+    """Если способов завершить нет, исход не смягчается: «нечего послать» — отказ."""
+    point = _helper_point(fix)
+    run = _run_dir(fix.root, "run-носигнала", point, FAKE_PID)
+    proc = _proc_dir(fix.root, "proc-носигнала", {FAKE_PID: _daemon_argv(point)})
+    signaller = Signaller({FAKE_PID})
+    outcome, note = oc.finish_davfs_helper(
+        point,
+        run_dir=run,
+        proc_dir=proc,
+        alive=alive_true,
+        send=signaller,
+        steps=(),
+        grace=0.0,
+        windows=(0.0, 0.0),
+    )
+    assert outcome == oc.HELPER_REFUSED, (outcome, note)
+    assert signaller.seen == [], signaller.seen
+    assert "ни одного сигнала" in note, note
+
+
+def test_сигналы_берутся_у_интерпретатора_а_не_выдумываются() -> None:
+    """Числа сигналов не переписываются: порядок строгости держится перечнем имён.
+
+    Прямой литерал `9` или `15` в коде значил бы, что переносчик знает сигналы конкретной платформы
+    лучше самого `signal`. Проверка сверяет числа с именами и требует, чтобы мягкий шаг шёл первым,
+    а исходов сигнала было ровно по одному на каждый шаг.
+    """
+    names = oc.HELPER_SIGNAL_NAMES
+    assert names == ("SIGTERM", "SIGKILL")
+    steps = oc.shutdown_signals()
+    available = [name for name in names if hasattr(signal, name)]
+    assert steps == tuple(int(getattr(signal, name)) for name in available), steps
+    assert [signal.Signals(value).name for value in steps] == available, steps
+    # Число шагов меньше перечня имён — это свойство платформы, а не потерянный шаг: переносчик
+    # не имеет права выдумывать сигнал, которого у интерпретатора нет.
+    assert len(steps) <= len(names), (steps, names)
+    assert oc.HELPER_SIGNAL_OUTCOMES[0] == oc.HELPER_TERMINATED
+    assert oc.HELPER_SIGNAL_OUTCOMES[-1] == oc.HELPER_KILLED
+    assert len(oc.HELPER_WAIT_WINDOWS) == len(names)
+    assert oc.HELPER_GRACE_SECONDS < oc.HELPER_TERM_WAIT_SECONDS
+    assert oc.HELPER_POLL_SECONDS < oc.HELPER_GRACE_SECONDS
+
+
+def test_живость_мерится_только_там_где_сигнал_0_безвреден() -> None:
+    """На Windows `os.kill(pid, 0)` убивает процесс: там живость не измеряется вовсе.
+
+    Тот же приём, что у `umount_backends`: проверка идёт по факту доступности способа, а не по
+    ожиданию. Здесь цена ошибки обратная — «дознаться, жив ли» стало бы «убить».
+    """
+    if os.name in oc.POSIX_NAMES:
+        assert oc.pid_alive(os.getpid()) is True
+    else:
+        assert oc.pid_alive(os.getpid()) is None
+        assert oc.pid_alive(FAKE_PID) is None
+    assert oc.pid_alive(0) is False
+    assert oc.pid_alive(-1) is False
+
+
+def test_закрытые_наборы_слов_хелпера_считаются_и_выставляются() -> None:
+    """Размеры наборов — границами оформления, и каждое слово обязано быть достижимым.
+
+    Слово, объявленное и не выставляемая ни одной ветвью, — это дыра, а не закрытый набор: читатель
+    таблицы видит четыре состояния и не видит, что одного из них больше не существует.
+    """
+    for name, size in HELPER_SET_SIZES.items():
+        value = getattr(oc, name)
+        assert len(value) == size, f"{name}: размер {len(value)}, ожидание {size}"
+    assert len(set(oc.HELPER_VERDICTS) & set(oc.HELPER_OUTCOMES)) == 0
+    assert len(set(oc.HELPER_PIDFILE_COUNTS) & set(oc.HELPER_SCAN_COUNTS)) == 0
+    assert len(set(oc.HELPER_OUTCOMES) & {oc.HELPER_LIVES, oc.HELPER_NONE}) == 0
+    for name, size in STAGING_SET_SIZES.items():
+        assert len(getattr(oc, name)) == size, name
+
+    tree = _tree()
+    loads: dict[str, int] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            loads[node.id] = loads.get(node.id, 0) + 1
+    members = [getattr(oc, set_name) for set_name in (*HELPER_SET_SIZES, *STAGING_SET_SIZES)]
+    names = [
+        constant
+        for set_name, members_of_set in zip(
+            (*HELPER_SET_SIZES, *STAGING_SET_SIZES), members, strict=True
+        )
+        for constant in _member_names(members_of_set)
+    ]
+    unused = [name for name in names if loads.get(name, 0) < 2]
+    assert not unused, f"слова объявлены, но не выставляются ни одной ветвью: {unused}"
+
+
+def _member_names(values: tuple[str, ...]) -> tuple[str, ...]:
+    """Имена констант, которыми собран этот закрытый набор (по присваиваниям модуля)."""
+    tree = _tree()
+    by_value: dict[str, str] = {}
+    for node in ast.walk(tree):
+        value: ast.expr | None = None
+        target: ast.expr | None = None
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+            value = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target = node.target
+            value = node.value
+        else:
+            continue
+        if (
+            isinstance(target, ast.Name)
+            and isinstance(value, ast.Constant)
+            and isinstance(value.value, str)
+        ):
+            by_value.setdefault(value.value, target.id)
+    return tuple(by_value[value] for value in values if value in by_value)
+
+
+def test_завершение_демона_стоит_между_снятием_монтажа_и_спуском_автомонтажа() -> None:
+    """Порядок внутри `remount_store`: снять монтаж, завершить демона, потом спускать монтирование.
+
+    Смысл порядка измерен на площадке: демона оставило снятие монтирования, а спусковое обращение к
+    точке поднимает её заново. Поставь завершение после спуска — находка останется, но вторая нога
+    подъёма по-прежнему будет отказывать, и правка ничего не исправит.
+    """
+    fn = next(
+        node
+        for node in ast.walk(_tree())
+        if isinstance(node, ast.FunctionDef) and node.name == "remount_store"
+    )
+    order: dict[str, int] = {}
+    for node in ast.walk(fn):
+        if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Name):
+            name = node.func.id
+        elif isinstance(node.func, ast.Attribute):
+            name = node.func.attr
+        else:
+            continue
+        if name in {"backend", "finish_davfs_helper", "await_automount"}:
+            order[name] = min(order.get(name, node.lineno), node.lineno)
+    assert set(order) == {"backend", "finish_davfs_helper", "await_automount"}, order
+    assert order["backend"] < order["finish_davfs_helper"] < order["await_automount"], order
+
+    source = MODULE_PATH.read_text(encoding="utf-8").splitlines()
+    body = "\n".join(source[fn.lineno - 1 : fn.end_lineno])
+    assert "демон davfs2" in body, "строка перемонтажа не называет исход завершения демона"
+    assert "finish_davfs_helper(point)" in body, "перемонтаж не получает исход из хелпера"
+
+
+def test_норма_прав_названа_парой_чисел_и_сверена_с_границей_хозяина() -> None:
+    """Норма прав каталога поднятых копий живёт одним числом у двух держателей.
+
+    Хозяйский `deploy/backup/restore-verify.sh` отвергает каталог, права которого шире `750`. Если
+    переносчик приведёт каталог к другому числу, четвёртый счёт подъёма будет доказан для каталога,
+    который следующий хозяйский прогон не примет: доказательство настоящее, но бесполезное.
+    """
+    assert oc.STAGING_MODE_PAIR == (0o700, 0o750)
+    assert oc.STAGING_DIR_MODE in oc.STAGING_MODE_PAIR
+    assert max(oc.STAGING_MODE_PAIR) == oc.STAGING_DIR_MODE
+    assert oc.mode_pair_text() == "700/750"
+
+    host = (ROOT / "deploy" / "backup" / "restore-verify.sh").read_text(encoding="utf-8")
+    bound = re.search(r'\$perms" -gt (\d+)', host)
+    assert bound, "хозяйский вход перестал называть границу прав каталога копий"
+    # Хозяйский вход пишет права восьмеричной записью (`stat -c %a`), поэтому сравнивается
+    # написание числа, а не его значение: `750` в скрипте и `0o750` в коде — одна норма.
+    assert int(bound.group(1)) == int(f"{max(oc.STAGING_MODE_PAIR):o}"), (
+        f"хозяйская граница {bound.group(1)}, а переносчик приводит к " f"{oc.STAGING_DIR_MODE:o}"
+    )
+    assert f"норма {oc.mode_pair_text()}" in host, "хозяйский вход называет норму другими числами"
+
+
+def _mode_fix(
+    directory: Path,
+    *,
+    before: int | None = 0o755,
+    after: int | None = 0o750,
+    problem: str = "",
+    refusal: str = "",
+    finding: str = "",
+    note: str = "тест",
+) -> ModeFixView:
+    return cast(
+        "ModeFixView",
+        oc.ModeFix(
+            path=directory,
+            before=before,
+            after=after,
+            problem=problem,
+            refusal=refusal,
+            finding=finding,
+            note=note,
+        ),
+    )
+
+
+def test_отказ_меры_прав_происходит_до_первой_записанной_копии(fix: Fixture) -> None:
+    """Подъём не оставляет на диске каталог, который отвергает хозяйский вход.
+
+    Дефект среза: подъём писал копии, а следующий `restore-verify.sh` отказывал на правах
+    каталога (живой замер площадки 2026-12-10: каталог стоял в `755`). Отказ по правам обязан
+    звучать до записи, иначе на диске лежит шифртекст, который нечем проверить, а доклад уже
+    напечатал «поднято».
+    """
+    _prepared(fix)
+    staging = fix.root / "поднятое-отказ"
+    store_before = _store_state(fix)
+
+    def refusing(directory: Path) -> ModeFixView:
+        return _mode_fix(
+            directory,
+            before=0o755,
+            after=0o751,
+            problem=oc.STAGING_MODE_WORLD,
+            refusal=oc.STAGING_MODE_PARTIAL,
+            note=f"тест: у {directory.name} после выставления 750 получилось 751",
+        )
+
+    with pytest.raises(oc.CatalogError) as raised:
+        oc.execute(
+            fix.carrier,
+            fix.store,
+            oc.TOOL_RETRIEVE,
+            now=NOW,
+            mounted=MOUNTED,
+            ask_remount=False,
+            remount=_fake_remount,
+            staging=staging,
+            mode_gate=refusing,
+        )
+    assert raised.value.code == oc.EXIT_UNEXPECTED, raised.value.detail
+    assert oc.mode_pair_text() in raised.value.detail, raised.value.detail
+    assert oc.STAGING_MODE_PARTIAL in raised.value.detail, raised.value.detail
+    assert not any(staging.rglob("*.gpg")), "отказ по правам не имел права записать ни одной копии"
+    assert not (
+        staging / backup_catalog.CARRIER_DUMPS
+    ).exists(), "каталоги классов не создаются до готовности прав"
+    assert _store_state(fix) == store_before, "отказ по правам не трогает хранилище"
+
+
+def test_находка_о_правах_не_отменяет_подъём_и_печатается_в_докладе(fix: Fixture) -> None:
+    """Там, где POSIX-бита прав нет, подъём исполним: находка называется, а не молчится.
+
+    Превратить эту ветвь в отказ означало бы запретить подъём на машине, где четыре счёта подъёма
+    исполнимы и полезны; превратить в молчание — потерять находку, из-за которой следующий
+    хозяйский прогон откажет. Доклад обязан напечатать её словом и числом прав.
+    """
+    _prepared(fix)
+    staging = fix.root / "поднятое-находка"
+
+    def unmeasurable(directory: Path) -> ModeFixView:
+        directory.mkdir(parents=True, exist_ok=True)
+        return _mode_fix(
+            directory,
+            before=0o755,
+            after=0o755,
+            problem=oc.STAGING_MODE_WORLD,
+            finding=oc.STAGING_MODE_UNSUPPORTED,
+            note=f"тест: {directory.name} стоит в 755, выставить 750 здесь нельзя",
+        )
+
+    report = retrieve_run(fix, staging, mode_gate=unmeasurable)
+    assert {leg.outcome for leg in report.pulls} == {oc.PULL_MATCHED}, report.pulls
+    named = [item for item in report.findings if oc.STAGING_MODE_UNSUPPORTED in item]
+    assert named, report.findings
+    assert any("755" in item for item in named), named
+    assert not any(oc.STAGING_MODE_PARTIAL in item for item in report.findings), report.findings
+
+
+def test_заметка_об_исправленных_правах_печатается_а_о_нетронутых_нет(
+    fix: Fixture,
+) -> None:
+    """«Было 755, приведено к 750» печатается; каталог, которого не трогали, заметки не имеет.
+
+    Переносчик меняет права на созданном им каталоге — оператор обязан это увидеть. И наоборот:
+    заметки о каждом нетронутом каталоге забивали бы доклад на повторном прогоне, а своё свойство
+    пара держит отказом, а не строкой.
+    """
+    labels = (
+        backup_catalog.CARRIER_DUMPS,
+        backup_catalog.CARRIER_BASES,
+        backup_catalog.CARRIER_WAL,
+    )
+
+    def fixed(directory: Path) -> ModeFixView:
+        directory.mkdir(parents=True, exist_ok=True)
+        untouched = directory.name == backup_catalog.CARRIER_BASES
+        if untouched:
+            return _mode_fix(directory, before=0o700, after=0o700, note="тест: из пары — не меняем")
+        return _mode_fix(
+            directory,
+            before=0o755,
+            after=0o750,
+            problem=oc.STAGING_MODE_WORLD,
+            note=f"тест: у {directory.name} было 755, приведено к 750",
+        )
+
+    modes = oc.prepare_staging_dirs(fix.root / "поднятое-заметки", labels, mode_gate=fixed)
+    assert len(modes.notes) == 3, modes.notes
+    assert all("приведено к 750" in item for item in modes.notes), modes.notes
+    assert not any(backup_catalog.CARRIER_BASES in item for item in modes.notes), modes.notes
+    assert modes.findings == (), modes.findings
+
+
+def test_состояния_меры_прав_различаются_словами_и_не_пересекаются(
+    tmp_path: Path,
+) -> None:
+    """Три слова о правах — три разных ответа, и каждый достижим отдельной ветвью.
+
+    Свести «права не из пары», «переносчик не смог их выставить» и «здесь праву не бывать» к одному
+    слову — значит потерять и дыру по `ADR-005`, и действие человека, и границу платформы. Каждый
+    отказ проверяется подставной мерой: на живой POSIX-машине эти три отказа не собираются, а
+    решение таблицы должно быть измеримо офлайн.
+    """
+    labels = (backup_catalog.CARRIER_DUMPS,)
+    for refusal in oc.STAGING_MODE_REFUSALS:
+
+        def gate(directory: Path, _word: str = refusal) -> ModeFixView:
+            return _mode_fix(directory, refusal=_word, note=f"тест: {_word}")
+
+        with pytest.raises(oc.CatalogError) as raised:
+            oc.prepare_staging_dirs(tmp_path / f"поднятое-{refusal}", labels, mode_gate=gate)
+        assert refusal in raised.value.detail, raised.value.detail
+
+    assert set(oc.STAGING_MODE_REFUSALS).isdisjoint(oc.STAGING_MODE_FINDINGS)
+    assert set(oc.STAGING_MODE_REFUSALS).isdisjoint(oc.STAGING_MODE_PROBLEMS)
+    assert set(oc.STAGING_MODE_FINDINGS).isdisjoint(oc.STAGING_MODE_PROBLEMS)
+    assert oc.mode_problem_word(0o755) == oc.STAGING_MODE_WORLD
+    assert oc.mode_problem_word(0o777) == oc.STAGING_MODE_WORLD
+    assert oc.mode_problem_word(0o770) == oc.STAGING_MODE_GROUP
+    assert oc.mode_problem_word(0o751) == oc.STAGING_MODE_WORLD
+    assert oc.mode_problem_word(0o500) == oc.STAGING_MODE_OTHER
+
+
+def test_на_posix_носителе_созданный_каталог_не_читается_посторонними(tmp_path: Path) -> None:
+    """Свойство, из-за которого вообще заводилась правка: у созданного каталога нет мировых бит.
+
+    `mkdir(mode=750)` печатает `755` под штатной `umask` — ровно тот каталог, который отвергает
+    хозяйский вход. Проверка идёт по факту бит, а не по ожиданию: она обязана пройти и под
+    `umask 077`, и под `umask 022`.
+    """
+    _skip_not_posix("POSIX-бита прав каталога на этом носителе нет")
+    target = tmp_path / "поднятое"
+    fix = oc.ensure_dir_mode(target)
+    assert fix.refusal == "", fix.note
+    assert fix.finding == "", fix.note
+    assert fix.after in oc.STAGING_MODE_PAIR, fix.note
+    assert target.stat().st_mode & 0o007 == 0, oct(target.stat().st_mode)
+
+
+def test_на_posix_носителе_мера_прав_меняет_биты_и_сохраняет_700(tmp_path: Path) -> None:
+    """Мера меняет то, что обязана менять, и не трогает то, что оператор выбрал сам.
+
+    `700` сводить к `750` нельзя: это выдать группе доступ, которого не просили. А `755`, `770` и
+    `777` — это дыра по `ADR-005` про шифртексты копий, и она называется словом до исправления.
+    """
+    _skip_not_posix("POSIX-бита прав каталога на этом носителе нет")
+    for before, expected_problem in (
+        (0o755, oc.STAGING_MODE_WORLD),
+        (0o777, oc.STAGING_MODE_WORLD),
+        (0o770, oc.STAGING_MODE_GROUP),
+    ):
+        target = tmp_path / f"каталог-{before:o}"
+        target.mkdir(parents=True, exist_ok=True)
+        target.chmod(before)
+        fix = oc.ensure_dir_mode(target)
+        assert fix.problem == expected_problem, (oct(before), fix.note)
+        assert fix.after == oc.STAGING_DIR_MODE, fix.note
+        assert fix.refusal == "", fix.note
+        assert fix.finding == "", fix.note
+        assert target.stat().st_mode & 0o777 == oc.STAGING_DIR_MODE, fix.note
+
+    for kept in oc.STAGING_MODE_PAIR:
+        target = tmp_path / f"каталог-из-пары-{kept:o}"
+        target.mkdir(parents=True, exist_ok=True)
+        target.chmod(kept)
+        fix = oc.ensure_dir_mode(target)
+        assert fix.problem == "", fix.note
+        assert fix.refusal == "", fix.note
+        assert fix.finding == "", fix.note
+        assert fix.after == kept, fix.note
+        assert target.stat().st_mode & 0o777 == kept, fix.note
+        assert "не меняем" in fix.note, fix.note
+
+
+def test_подъём_на_этом_носителе_называет_права_или_находку(fix: Fixture) -> None:
+    """Либо настоящие права из пары, либо находка — третьего доклад не даёт.
+
+    Проверка кроссплатформенная: на POSIX-носителе (job CI) заметки называют исправленные права, на
+    машине без POSIX-бита находка называет причину, по которой `restore-verify.sh` этот каталог не
+    примет. Молчание в обоих случаях означало бы «всё хорошо» там, где прав никто не мерил.
+    """
+    _prepared(fix)
+    staging = fix.root / "поднятое-носитель"
+    report = retrieve_run(fix, staging)
+    assert {leg.outcome for leg in report.pulls} == {oc.PULL_MATCHED}, report.pulls
+    mentions = [item for item in report.notes if "приведено к" in item]
+    findings = [item for item in report.findings if oc.STAGING_MODE_UNSUPPORTED in item]
+    if os.name in oc.POSIX_NAMES:
+        assert mentions, report.notes
+        assert findings == [], report.findings
+    else:
+        assert findings, report.findings
+        assert mentions == [], report.notes
+
+
+def test_поправка_2_названа_оформлением_и_ранбуком() -> None:
+    """Основание правки и порядок действий обязаны быть в документах, а не только в коде.
+
+    Живой замер 2026-12-10 (дважды в одном окне обновления): снятие монтирования переживает
+    `mount.davfs` с pid-файлом, следующий подъём отказывает ещё до переноса, а каталог подъёма
+    стоит в `755` и не принимается хозяйским прогоном. Следующая сессия обязана найти это словами:
+    иначе правка выглядит чужой прихотью агента, а восстановление точки — догадкой.
+    """
+    adr = ADR_PATH.read_text(encoding="utf-8")
+    runbook = RUNBOOK_PATH.read_text(encoding="utf-8")
+    for text, label in ((adr, "оформление"), (runbook, "ранбук")):
+        assert "mount.davfs" in text, f"{label} не называет программу демона"
+        assert oc.DAVFS_RUN_DIR in text, f"{label} не называет каталог pid-файлов"
+        assert MEASURED_PID_NAME in text, f"{label} не называет измеренное имя pid-файла"
+        assert "2026-12-10" in text, f"{label} не называет дату замера"
+        assert "found PID file" in text, f"{label} не приводит отказ монтирования"
+        assert oc.mode_pair_text() in text, f"{label} не называет норму прав каталога"
+        assert oc.STAGING_MODE_UNSUPPORTED in text, f"{label} не называет слово находки о правах"
+        assert (
+            "restore-verify.sh" in text
+        ), f"{label} не называет хозяйский вход, который права меряет"
+    assert "SIGTERM" in adr, "оформление не называет мягкий сигнал"
+    assert "SIGKILL" in adr, "оформление не называет жёсткий сигнал"
+    assert "не обоими счётцами" in adr, "оформление не называет правило двух счётов"
+    assert "umount" in runbook, "ранбук не называет способ снять монтирование"
+    assert "mount /mnt/offsite" in runbook, "ранбук не называет порядок восстановления точки"

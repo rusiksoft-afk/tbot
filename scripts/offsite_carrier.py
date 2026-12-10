@@ -70,6 +70,24 @@
 прогона этого виден не был: CI не поднимает `davfs2`. Второй способ — `umount2` из `libc` через
 `ctypes`: тот же системный вызов, без оболочки и без второй реализации порядка действий. Если
 нет ни одного способа, прогон называется несовершённым, а не зелёным.
+
+Снять монтаж — не значит отпустить точку. Живой замер площадки 2026-12-10, измеренный **дважды**
+в одном окне (`docs/acceptance/t-702-r5-offsite-retrieve-live-run-2026-12-10.md` и
+`docs/acceptance/t-704-window-2026-12-10-deploy-build-stamp.md`): демон `mount.davfs` переживает
+снятие монтирования, его pid-файл остаётся в `/var/run/mount.davfs`, и **следующий** подъём точки
+отказывает ещё до всякого переноса — четвёртая нога сводится к `OFFSITE_UNMEASURED`, код `3`, а
+оператору приходится поднимать хранилище руками и сбрасывать состояние юнитов. Поэтому переносчик
+завершает демон **своей** точки до единственного обращения к autofs-триггеру (`ADR-085` поправка 2).
+Тот же замер назвал вторую половину: каталоги подъёма создавались в `755`, а
+`deploy/backup/restore-verify.sh` требует `700/750` и на `755` отказывает — сегодня каталогу
+выставляли `750` хозяйским действием, и это была правка состояния площадки, а не программы.
+
+Того демона ищут **два независимых счёта**: pid-файл, имя которого выводит сам `davfs2`, и
+перечень процессов, где демон назван своей точкой монтирования. По одному счёту решение не
+принимается: имя pid-файла — догадка о грамматике чужой программы, а процесс, который никто не
+привязал к этой точке, убивать нельзя. Если два счёта разошлись или процесс не привязан, переносчик
+отказывает и называет, что делать человеку, — он не монтирует, не стирает чужие файлы и не трогает
+чужие процессы.
 """
 
 from __future__ import annotations
@@ -79,6 +97,7 @@ import contextlib
 import ctypes
 import hashlib
 import os
+import signal
 import sys
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -140,6 +159,43 @@ REMOUNT_PAUSE_SECONDS: Final = 3.0
 #: площадки показал секунды, а не мгновения.
 AUTOMOUNT_WAIT_SECONDS: Final = 90
 AUTOMOUNT_POLL_SECONDS: Final = 2.0
+
+# ─── демон davfs2 этой точки (находка 2026-12-10, `ADR-085` поправка 2) ────────────────────────
+
+#: Каталог pid-файлов `mount.davfs`: единственное место, где записано, кто держит точку после
+#: снятия монтирования. Живой замер площадки 2026-12-10 (дважды): демон пережил снятие, его
+#: pid-файл остался здесь, и следующий подъём точки отказал ещё до переноса. Путь назван литералом
+#: и внесён в закрытый перечень абсолютных литералов переносчика: новое абсолютное начало обязано
+#: появляться на виду у ревью (`ADR-085` п. 2).
+DAVFS_RUN_DIR: Final = "/var/run/mount.davfs"
+
+#: Каталог процессов — второй счёт того же свойства, независимый от имени pid-файла: имя pid-файла
+#: выводит чужая программа, и полагаться на одну догадку о его грамматике нельзя.
+PROC_DIR: Final = "/proc"
+
+#: Имя программы демона (замер площадки: снятие монтажа пережил именно `mount.davfs`).
+DAVFS_HELPER_NAME: Final = "mount.davfs"
+DAVFS_HELPER_NAMES: Final[tuple[str, ...]] = (DAVFS_HELPER_NAME,)
+
+#: Как `davfs2` пишет путь точки в имени pid-файла: разделители становятся дефисом, начального
+#: дефиса нет. Замер площадки: `/mnt/offsite` → `mnt-offsite.pid`.
+DAVFS_NAME_SEP: Final = "-"
+DAVFS_PID_SUFFIX: Final = ".pid"
+
+#: Имена сигналов завершения в порядке строгости. Окна ожидания после каждого шага и шаг опроса
+#: названы оформлением (`ADR-085` раздел 15): демон, отказывающийся умирать, не должен держать
+#: переносчик вечно, а тесный цикл опроса — тот же дефект, что черёда обращений к autofs-точке.
+HELPER_SIGNAL_NAMES: Final[tuple[str, ...]] = ("SIGTERM", "SIGKILL")
+HELPER_GRACE_SECONDS: Final = 2.0
+HELPER_TERM_WAIT_SECONDS: Final = 12.0
+HELPER_KILL_WAIT_SECONDS: Final = 6.0
+HELPER_POLL_SECONDS: Final = 0.25
+
+#: Живость процесса проверяется сигналом `0` только там, где этот сигнал ничего не разрушает:
+#: на Windows `os.kill(pid, 0)` вызывает `TerminateProcess`, то есть «дознаться, жив ли»
+#: превратилось бы в «убить». Признак держится перечнем, а не строкой в условии, и снятая
+#: проверка красит контракт (`ADR-085` раздел 15).
+POSIX_NAMES: Final[tuple[str, ...]] = ("posix",)
 
 # ─── вердикты (закрытый набор) ─────────────────────────────────────────────────────────────────
 
@@ -225,6 +281,132 @@ LEG_NOT_MEASURED: Final = "не_измеряется"
 #: модулем по локальному шифртексту (у сегментов WAL бокового файла нет).
 SRC_SIDECAR: Final = "боковой_файл"
 SRC_COMPUTED: Final = "вычислено_локально"
+
+# ─── слова двух счётов демона davfs2 и исходов его завершения (`ADR-085` раздел 15) ────────────
+
+#: Первый счёт: что сказал pid-файл `davfs2` об этой точке. Девять состояний — это не девять
+#: «возможных ошибок», а девять разных ответов на один вопрос; свести их к двум значило бы
+#: прочитать «файл не прочитан» как «демона нет».
+HELPER_PIDFILE_LIVES: Final = "pid-файл: демон жив"
+HELPER_PIDFILE_DEAD: Final = "pid-файл: процесс мёртв"
+HELPER_PIDFILE_ABSENT: Final = "pid-файла этой точки нет"
+HELPER_PIDFILE_NO_DIR: Final = "каталога pid-файлов нет"
+HELPER_PIDFILE_UNPARSED: Final = "pid-файл не разобран"
+HELPER_PIDFILE_UNREADABLE: Final = "pid-файл не читается"
+HELPER_PIDFILE_FOREIGN: Final = "pid-файл называет процесс, не привязанный к этой точке"
+HELPER_PIDFILE_UNCONFIRMED: Final = "pid жив, но аргументы процесса не читаются"
+HELPER_PIDFILE_NO_LIVENESS: Final = "живость процесса не измеряется"
+HELPER_PIDFILE_COUNTS: Final[tuple[str, ...]] = (
+    HELPER_PIDFILE_LIVES,
+    HELPER_PIDFILE_DEAD,
+    HELPER_PIDFILE_ABSENT,
+    HELPER_PIDFILE_NO_DIR,
+    HELPER_PIDFILE_UNPARSED,
+    HELPER_PIDFILE_UNREADABLE,
+    HELPER_PIDFILE_FOREIGN,
+    HELPER_PIDFILE_UNCONFIRMED,
+    HELPER_PIDFILE_NO_LIVENESS,
+)
+
+#: Второй счёт: что сказал перечень процессов. Он не знает про pid-файлы и ищет процесс, у
+#: которого эта точка названа в аргументах запуска, — поэтому он ловит и случай «pid-файл
+#: называется по грамматике, которой davfs2 не использует».
+HELPER_SCAN_FOUND: Final = "перечень процессов: демон найден"
+HELPER_SCAN_NONE: Final = "перечень процессов: демона нет"
+HELPER_SCAN_NO_DIR: Final = "каталога процессов нет"
+HELPER_SCAN_UNREADABLE: Final = "перечень процессов не читается"
+HELPER_SCAN_COUNTS: Final[tuple[str, ...]] = (
+    HELPER_SCAN_FOUND,
+    HELPER_SCAN_NONE,
+    HELPER_SCAN_NO_DIR,
+    HELPER_SCAN_UNREADABLE,
+)
+
+#: Вывод из двух счётов (закрытый набор). `демон жив` — единственное состояние, разрешающее
+#: завершение, и оно требует, чтобы **оба** счётца назвали один и тот же процесс: решение по одному
+#: счётцу — это либо догадка об имени pid-файла, либо решение о чужом процессе. Остальное —
+#: отказ трогать процесс: честность держит последующая нога «после перемонтажа», а не домысел о
+#: демоне (`ADR-085` раздел 15).
+HELPER_NONE: Final = "демона нет"
+HELPER_LIVES: Final = "демон жив"
+HELPER_FOREIGN: Final = "демон не наш"
+HELPER_UNMEASURED: Final = "демон не измерен"
+HELPER_VERDICTS: Final[tuple[str, ...]] = (
+    HELPER_NONE,
+    HELPER_LIVES,
+    HELPER_FOREIGN,
+    HELPER_UNMEASURED,
+)
+
+#: Исход попытки завершить демон (закрытый набор). «Пережил SIGKILL» и «сигнал запрещён правами»
+#: называют два разных отказа, и обоим человеку нужно разное действие.
+HELPER_NOT_NEEDED: Final = "завершать нечего"
+HELPER_EXITED: Final = "демон завершился сам"
+HELPER_TERMINATED: Final = "демон завершён SIGTERM"
+HELPER_KILLED: Final = "демон завершён SIGKILL"
+HELPER_STUCK: Final = "демон пережил SIGKILL"
+HELPER_DENIED: Final = "сигнал запрещён правами"
+HELPER_REFUSED: Final = "завершать отказано"
+HELPER_OUTCOMES: Final[tuple[str, ...]] = (
+    HELPER_NOT_NEEDED,
+    HELPER_EXITED,
+    HELPER_TERMINATED,
+    HELPER_KILLED,
+    HELPER_STUCK,
+    HELPER_DENIED,
+    HELPER_REFUSED,
+)
+
+#: Исход ступени, соответствующий сигналу из ``HELPER_SIGNAL_NAMES``: первый шаг — ``SIGTERM``,
+#: второй — ``SIGKILL``. Оба перечня обязаны быть одной длины, чтобы снятая ступень не могла
+#: выдать ``SIGKILL`` за «завершён SIGTERM» (`ADR-085` раздел 15).
+HELPER_SIGNAL_OUTCOMES: Final[tuple[str, ...]] = (HELPER_TERMINATED, HELPER_KILLED)
+
+#: Окна ожидания после каждого сигнала — по одному на ступень. Числа названы оформлением
+#: (`ADR-085` раздел 15) и сверяются с ним на равенство длине перечня сигналов.
+HELPER_WAIT_WINDOWS: Final[tuple[float, ...]] = (HELPER_TERM_WAIT_SECONDS, HELPER_KILL_WAIT_SECONDS)
+
+#: Права каталога поднятых копий до переносчика — словом из закрытого набора (`ADR-085` раздел 15).
+#: Три разных «не так» названы тремя словами сознательно: «посторонние читают» — это дыра
+#: (`ADR-005`), «группа пишет» — чужая запись в каталог шифртекстов, «вне пары» — режим, который
+#: `restore-verify.sh` не примет, но который не является дырой.
+STAGING_MODE_WORLD: Final = "посторонние читают каталог поднятых копий"
+STAGING_MODE_GROUP: Final = "группа пишет в каталог поднятых копий"
+STAGING_MODE_OTHER: Final = "режим каталога вне пары 700/750"
+STAGING_MODE_PROBLEMS: Final[tuple[str, ...]] = (
+    STAGING_MODE_WORLD,
+    STAGING_MODE_GROUP,
+    STAGING_MODE_OTHER,
+)
+
+#: Отказ меры прав, при котором подъём не исполняется (закрытый набор). У каждого отказа у человека
+#: есть своё действие: `chmod`/`chown`, перечитать права, или перенести каталог подъёма на носитель,
+#: который POSIX-бит держит.
+STAGING_MODE_UNSET: Final = "режим каталога поднятых копий не выставлен"
+STAGING_MODE_UNREADABLE: Final = "права каталога поднятых копий не прочитаны"
+STAGING_MODE_PARTIAL: Final = "права изменены, но остались вне пары 700/750"
+STAGING_MODE_REFUSALS: Final[tuple[str, ...]] = (
+    STAGING_MODE_UNSET,
+    STAGING_MODE_UNREADABLE,
+    STAGING_MODE_PARTIAL,
+)
+
+#: Слово находки, а не отказа: POSIX-бит прав тут не бывает в принципе, потому что их не даёт сам
+#: носитель (замер на Windows-машине разработчика: `chmod` не отказывает и ничего не меняет).
+#: Подъём при этом исполним и полезен, а действия человека на этой машине нет; следующий хозяйский
+#: `restore-verify.sh` этот каталог не примет и назовёт права сам. Граница названа оформлением:
+#: превратить её в отказ — значит запретить подъём там, где он доказателен; промолчать — значит
+#: потерять находку (`ADR-085` раздел 15).
+STAGING_MODE_UNSUPPORTED: Final = "этот носитель не выставляет POSIX-бит прав каталога"
+STAGING_MODE_FINDINGS: Final[tuple[str, ...]] = (STAGING_MODE_UNSUPPORTED,)
+
+#: Норма прав каталога, куда поднимают копию. Пара, а не одно число: `restore-verify.sh` принимает
+#: 700 и 750 (замер площадки 2026-12-10: каталог, созданный переносчиком с `umask` печати `755`,
+#: хозяйский прогон отверг), а `mkdir` без явного `chmod` печатает именно `755`, потому что `mode`
+#: у `mkdir` фильтруется `umask`. Переносчик обязан выставлять права сам: оператор не обязан помнить
+#: про `umask`.
+STAGING_DIR_MODE: Final = 0o750
+STAGING_MODE_PAIR: Final[tuple[int, ...]] = (0o700, 0o750)
 
 #: Виды WAL, которые переносятся. Открытый сегмент (`plain`), временный файл архиватора (`tmp`) и
 #: имена вне грамматики — не переносятся; открытому сегменту соответствует отдельный вердикт.
@@ -550,6 +732,13 @@ def remount_store(target: Path) -> tuple[bool, str]:
     повторные обращения к несмонтированной точке плодят запросы монтирования, и `systemd`
     останавливает юнит по потолку запусков — после этого хранилище уже не поднимается само.
     Поэтому обращение одно, а дальше перечитывается только перечень монтирования.
+
+    Между снятием монтажа и спусковым обращением завершается демон `davfs2` этой точки
+    (`finish_davfs_helper`): живой замер площадки 2026-12-10 дважды показал, что снятие монтирования
+    переживает `mount.davfs` со своим pid-файлом, а следующее монтирование той же точки отказывает
+    ещё до переноса («found PID file … make sure no other process is using the directory»).
+    Исход завершения вписан в строку перемонтажа: если демона не измерили или не удалось
+    завершить, несовершённая четвёртая сверка остаётся несовершённой, а не зелёной.
     """
     point = target
     if not _is_mount_point(point):
@@ -592,7 +781,9 @@ def remount_store(target: Path) -> tuple[bool, str]:
             break
     if not removed:
         return False, f"снять монтаж не удалось ({last}) — сверка после перечтения не исполнена"
-    return await_automount(target)
+    helper_outcome, helper_note = finish_davfs_helper(point)
+    ok, note = await_automount(target)
+    return ok, f"{note}; демон davfs2: {helper_outcome} ({helper_note})"
 
 
 def await_automount(target: Path) -> tuple[bool, str]:
@@ -642,6 +833,400 @@ def _is_mount_point(path: Path) -> bool:
         return os.path.ismount(str(path))
     except OSError:
         return False
+
+
+# ─── демон davfs2 этой точки: два счёта и одно решение (`ADR-085` раздел 15) ──────────────────
+
+
+@dataclass(frozen=True)
+class HelperCounts:
+    """Два независимых счёта демона `davfs2` этой точки и вывод, который из них следует.
+
+    Счётцы держатся словами из закрытых наборов, а не числами: «pid-файла нет» и «pid-файл не
+    прочитан» для человека значат разное, а третье («каталога нет») неотлично от первого только до
+    тех пор, пока не выяснится, что каталог есть, но не читается.
+    """
+
+    point: str
+    #: Все имена pid-файла, которые даёт грамматика `davfs2` для написаний этой точки.
+    pidfile_names: tuple[str, ...]
+    #: Какое из имён реально попалось (пусто, если не попалось).
+    pidfile_found: str
+    pidfile: str
+    pid: int | None
+    scan: str
+    scan_pids: tuple[int, ...]
+    verdict: str
+    note: str
+
+    @property
+    def targets(self) -> tuple[int, ...]:
+        """Pid, которые **оба** счётца называют демоном этой точки (по возрастанию).
+
+        Пересечение, а не объединение: решение о сигнале чужому процессу не имеет права дать один
+        счётчик (`ADR-085` раздел 15).
+        """
+        if self.verdict != HELPER_LIVES:
+            return ()
+        if self.pidfile != HELPER_PIDFILE_LIVES or self.pid is None:
+            return ()
+        return tuple(pid for pid in self.scan_pids if pid == self.pid)
+
+
+def point_spellings(point: Path) -> tuple[str, ...]:
+    """Написания этой точки, которыми процесс может называть её в аргументах запуска.
+
+    Одно написание — это догадка о том, как точку передали монтированию: утилита монтирования
+    разворачивает путь, `fstab` держит его без конечного разделителя, а вызвать переносчик мог и
+    относительный путь. Перебор закрыт одной функцией, чтобы оба счётца и имя pid-файла сверялись
+    с одним и тем же набором, а не с тремя половинками правила.
+    """
+    words = [str(point), str(point).rstrip("/")]
+    with contextlib.suppress(OSError):
+        words.append(os.path.realpath(str(point)))
+    return tuple(dict.fromkeys(word for word in words if word))
+
+
+def davfs_pid_names(point: Path) -> tuple[str, ...]:
+    """Имена pid-файла, которые `davfs2` обязан дать для этих написаний точки.
+
+    Грамматика измерена на площадке: `/mnt/offsite` → `mnt-offsite.pid`. Она выводится из
+    написаний, а не переписана литералом, потому что точка — аргумент вызова, а не константа
+    (`ADR-085` п. 2). Проверка сверяет эту функцию с измеренной парой из оформления.
+    """
+    names: list[str] = []
+    for word in point_spellings(point):
+        stem = word.replace("/", DAVFS_NAME_SEP).lstrip(DAVFS_NAME_SEP)
+        if stem:
+            names.append(f"{stem}{DAVFS_PID_SUFFIX}")
+    return tuple(dict.fromkeys(names))
+
+
+def proc_cmdline(pid: int, proc_dir: Path) -> tuple[str, ...] | None:
+    """Аргументы запуска процесса, разобранные по нулевым разделителям; `None` — не читается."""
+    if pid <= 0:
+        return None
+    try:
+        raw = (proc_dir / str(pid) / "cmdline").read_bytes()
+    except OSError:
+        return None
+    return tuple(part for part in raw.decode("utf-8", "replace").split("\0") if part)
+
+
+def helper_argv_matches(argv: Sequence[str], spellings: Sequence[str]) -> bool:
+    """Называет ли этот набор аргументов демон `davfs2` именно этой точки.
+
+    Нужны оба признака сразу: имя программы (иначе подойдёт любой процесс, у которого в аргументах
+    попался путь) и сама точка как один из аргументов (иначе подойдёт демон другой точки). Сравнение
+    — точное совпадение аргумента, а не подстрока: процесс с `/mnt/offsite/secret` внутри аргумента
+    завершать нельзя.
+    """
+    if not argv:
+        return False
+    if Path(argv[0]).name not in DAVFS_HELPER_NAMES:
+        return False
+    return any(argument in spellings for argument in argv)
+
+
+def helper_scan(point: Path, proc_dir: Path) -> tuple[str, tuple[int, ...]]:
+    """Второй счёт: процессы `davfs2`, у которых эта точка названа в аргументах запуска.
+
+    Он не знает про pid-файлы и потому ловит ровно тот случай, который первый счёт пропустит из-за
+    догадки об имени: демон есть, а pid-файл под именем, которого грамматика не дала.
+    """
+    if not proc_dir.is_dir():
+        return HELPER_SCAN_NO_DIR, ()
+    spellings = point_spellings(point)
+    try:
+        entries = sorted(entry.name for entry in proc_dir.iterdir())
+    except OSError:
+        return HELPER_SCAN_UNREADABLE, ()
+    found: list[int] = []
+    for name in entries:
+        if not name.isdigit():
+            continue
+        argv = proc_cmdline(int(name), proc_dir)
+        if argv is not None and helper_argv_matches(argv, spellings):
+            found.append(int(name))
+    if found:
+        return HELPER_SCAN_FOUND, tuple(sorted(found))
+    return HELPER_SCAN_NONE, ()
+
+
+def pid_alive(pid: int) -> bool | None:
+    """Жив ли процесс; `None` — способ не проверяем (на Windows сигнал `0` разрушает процесс).
+
+    `PermissionError` значит «процесс существует, но он не наш»: это живость, а не отказ дознаться.
+    Отсутствие права послать сигнал завершение называет отдельно у себя, а не подменяет её «мёртв».
+    """
+    if pid <= 0:
+        return False
+    if os.name not in POSIX_NAMES:
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+    return True
+
+
+def pidfile_state(
+    point: Path, run_dir: Path, proc_dir: Path, alive: Callable[[int], bool | None]
+) -> tuple[str, int | None, str]:
+    """Первый счёт: что сказал pid-файл `davfs2` об этой точке.
+
+    Разобранное число проверяется на живость, а живое — на принадлежность этой точке. Последнее
+    нужно ровно потому, что pid переиспользуются: pid-файл, оставшийся после погибшего монтирования,
+    может называть совершенно чужой процесс, и убить его по чужой записи было бы хуже, чем
+    несовершённая четвёртая нога.
+    """
+    if not run_dir.is_dir():
+        return HELPER_PIDFILE_NO_DIR, None, ""
+    names = davfs_pid_names(point)
+    hit = next((name for name in names if (run_dir / name).is_file()), "")
+    if not hit:
+        return HELPER_PIDFILE_ABSENT, None, ""
+    try:
+        raw = (run_dir / hit).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return HELPER_PIDFILE_UNREADABLE, None, hit
+    text = raw.strip()
+    if not text.isdigit():
+        return HELPER_PIDFILE_UNPARSED, None, hit
+    pid = int(text)
+    state = alive(pid)
+    if state is None:
+        return HELPER_PIDFILE_NO_LIVENESS, pid, hit
+    if not state:
+        return HELPER_PIDFILE_DEAD, pid, hit
+    argv = proc_cmdline(pid, proc_dir)
+    if argv is None:
+        return HELPER_PIDFILE_UNCONFIRMED, pid, hit
+    if not helper_argv_matches(argv, point_spellings(point)):
+        return HELPER_PIDFILE_FOREIGN, pid, hit
+    return HELPER_PIDFILE_LIVES, pid, hit
+
+
+def helper_verdict(pidfile: str, scan: str) -> str:
+    """Единственное правило вывода из двух счётов (`ADR-085` раздел 15).
+
+    `демон жив` — только когда живой процесс назван **обоими** счётцами: pid-файл этой точки (имя
+    выведено из написания точки, а не угадан) назвал pid, перечень процессов назвал тот же pid и
+    те же аргументы. Живой процесс, названный одним счётцем, — расхождение счётцев, а не
+    разрешение: это либо догадка об имени pid-файла, либо демон, чьё имя файла никто не выводил.
+    `демона нет` — только когда **оба** счётца ответили отрицательно и оба ответа состоялись.
+    Всё остальное — не измерено, и переносчик не трогает процесс.
+    """
+    if pidfile not in HELPER_PIDFILE_COUNTS or scan not in HELPER_SCAN_COUNTS:
+        return HELPER_UNMEASURED
+    if pidfile == HELPER_PIDFILE_FOREIGN:
+        return HELPER_FOREIGN
+    if pidfile == HELPER_PIDFILE_LIVES and scan == HELPER_SCAN_FOUND:
+        return HELPER_LIVES
+    conclusive = pidfile in (HELPER_PIDFILE_DEAD, HELPER_PIDFILE_ABSENT, HELPER_PIDFILE_NO_DIR)
+    if conclusive and scan == HELPER_SCAN_NONE:
+        return HELPER_NONE
+    return HELPER_UNMEASURED
+
+
+def helper_state(
+    point: Path,
+    *,
+    run_dir: Path = Path(DAVFS_RUN_DIR),
+    proc_dir: Path = Path(PROC_DIR),
+    alive: Callable[[int], bool | None] = pid_alive,
+) -> HelperCounts:
+    """Снять оба счёта и вынести из них одно из четырёх состояний.
+
+    Расхождение счётцев называется словами в заметке, а не молча: «pid-файл есть, а перечень его не
+    видит» и «перечень видит, а pid-файл называется по другой грамматике» — две разные находки про
+    **грамматику davfs2**, и прятать их за одним вердиктом значит оставить следующую попытку на той
+    же догадке.
+    """
+    pidfile, pid, hit = pidfile_state(point, run_dir, proc_dir, alive)
+    scan, scan_pids = helper_scan(point, proc_dir)
+    verdict = helper_verdict(pidfile, scan)
+    names = ", ".join(davfs_pid_names(point))
+    listed = ", ".join(str(item) for item in scan_pids)
+    disagreement = ""
+    if pidfile == HELPER_PIDFILE_LIVES and scan != HELPER_SCAN_FOUND:
+        disagreement = (
+            f"; счётцы разошлись: pid-файл назвал процесс живым ({hit}), а перечень процессов "
+            f"его не назвал ({scan})"
+        )
+    if scan == HELPER_SCAN_FOUND and pidfile != HELPER_PIDFILE_LIVES:
+        disagreement = (
+            f"; счётцы разошлись: перечень назвал демона {listed}, а pid-файл ответил «{pidfile}» "
+            f"при именах {names}"
+        )
+    who = f"pid-файл называет pid {pid}" if pid is not None else "pid-файл pid не называет"
+    if scan_pids:
+        who = f"{who}, перечень называет {', '.join(str(item) for item in scan_pids)}"
+    names_note = f"; имя pid-файла: {hit}" if hit else ""
+    note = f"{verdict} ({who}; {pidfile}; {scan}{names_note}{disagreement})"
+    return HelperCounts(
+        point=str(point),
+        pidfile_names=davfs_pid_names(point),
+        pidfile_found=hit,
+        pidfile=pidfile,
+        pid=pid,
+        scan=scan,
+        scan_pids=scan_pids,
+        verdict=verdict,
+        note=note,
+    )
+
+
+def shutdown_signals() -> tuple[int, ...]:
+    """Сигналы завершения в порядке строгости — только те, что отдаёт этот интерпретатор.
+
+    Список снимается по факту вызова, а не по имени платформы: тот же приём, что у `umount_backends`
+    (`ADR-085` п. 2.5). Если вторая ступень недоступна, разбор обязан назвать это отказом, а не
+    вечным ожиданием.
+    """
+    steps: list[int] = []
+    for name in HELPER_SIGNAL_NAMES:
+        value = getattr(signal, name, None)
+        if isinstance(value, signal.Signals):
+            steps.append(int(value))
+    return tuple(steps)
+
+
+def send_signal(pid: int, sig: int) -> None:
+    """Послать сигнал. Процесс, исчезнувший между проверкой и сигналом, — не отказ."""
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, sig)
+
+
+def wait_for_exit(
+    pids: Sequence[int],
+    seconds: float,
+    alive: Callable[[int], bool | None] = pid_alive,
+) -> bool:
+    """Ждать завершения всех процессов с паузой; `False` — окно кончилось или живость не меряется."""
+    if not pids:
+        return True
+    deadline = time.monotonic() + seconds
+    while True:
+        states = [alive(pid) for pid in pids]
+        if all(state is False for state in states):
+            return True
+        if any(state is None for state in states):
+            return False
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(HELPER_POLL_SECONDS)
+
+
+def finish_davfs_helper(
+    point: Path,
+    *,
+    run_dir: Path = Path(DAVFS_RUN_DIR),
+    proc_dir: Path = Path(PROC_DIR),
+    alive: Callable[[int], bool | None] = pid_alive,
+    send: Callable[[int, int], None] = send_signal,
+    steps: tuple[int, ...] | None = None,
+    grace: float | None = None,
+    windows: tuple[float, ...] | None = None,
+    state: HelperCounts | None = None,
+) -> tuple[str, str]:
+    """Завершить демон `davfs2` этой точки, если его оставило снятие монтирования.
+
+    Порядок один для всех случаев: короткий промежуток естественного завершения (часть версий
+    `davfs2` снимает демон сама, и будить его сигналами незачем), затем первый сигнал и окно, затем
+    второй сигнал и окно. Окна и шаг опроса названы оформлением; после второго окна демон называется
+    пережившим, и дальше действует человек — переносчик не ждёт вечно, не монтирует и не стирает
+    pid-файл чужой программы.
+
+    Возвращает исход из закрытого набора и строку для доклада. Отказ завершить не делает прогон
+    зелёным: он попадает в строку перемонтажа, а там его ловит нога «после перемонтажа»
+    (`ADR-085` п. 3) — то есть отказ измерить остаётся отказом измерить.
+
+    `grace` и `windows` существуют ровно по той же причине, что и `alive`/`send`: без них проверка
+    жила бы на настоящих окнах (2 + 12 + 6 с), а исход «окно кончилось» был бы непроверяемым
+    обещанием. Сами окна задаёт только модуль: порядок строгости и потолок ожидания — часть
+    правила, а не настройка оператора. `state` подаёт готовую пару счётов: без него нельзя показать
+    исход, который на живом дереве не собирается (счётцы расходятся по pid), и это та же цена,
+    что и `mode_gate` у подъёма.
+    """
+    wait_grace = HELPER_GRACE_SECONDS if grace is None else grace
+    wait_windows = HELPER_WAIT_WINDOWS if windows is None else tuple(windows)
+    if state is None:
+        state = helper_state(point, run_dir=run_dir, proc_dir=proc_dir, alive=alive)
+    if state.verdict == HELPER_NONE:
+        return HELPER_NOT_NEEDED, state.note
+    if state.verdict == HELPER_FOREIGN:
+        return (
+            HELPER_REFUSED,
+            f"{state.note}; {HELPER_REFUSED}: убивать процесс, который к этой точке не привязан, "
+            "переносчик не вправе, а pid-файл чужой программы он не стирает — разбирается человек "
+            "(docs/runbook/offsite-store.md §6)",
+        )
+    if state.verdict == HELPER_UNMEASURED:
+        return (
+            HELPER_REFUSED,
+            f"{state.note}; {HELPER_REFUSED}: живой демон назван не обоими счётцами, а решение о "
+            "сигнале по одному счётцу — это сигнал вслепую; pid-файл переносчик не стирает "
+            "(docs/runbook/offsite-store.md §6)",
+        )
+    targets = state.targets
+    if not targets:
+        return (
+            HELPER_REFUSED,
+            f"{state.note}; {HELPER_REFUSED}: оба счётца назвали демона живым, но в пересечение "
+            "их ответов ни один pid не попал",
+        )
+    if any(alive(pid) is None for pid in targets):
+        return (
+            HELPER_REFUSED,
+            f"{state.note}; {HELPER_REFUSED}: живость этих pid не измеряется, а сигнал, который "
+            "нельзя ни подтвердить, ни отменить, — не проверка",
+        )
+    if wait_for_exit(targets, wait_grace, alive):
+        return HELPER_EXITED, f"{state.note}; {HELPER_EXITED} за {wait_grace} с"
+    signal_steps = shutdown_signals() if steps is None else steps
+    if not signal_steps:
+        return (
+            HELPER_REFUSED,
+            f"{state.note}; {HELPER_REFUSED}: этот интерпретатор не даёт ни одного сигнала "
+            "завершения",
+        )
+    survivors = targets
+    for index, sig in enumerate(signal_steps):
+        try:
+            for pid in survivors:
+                send(pid, sig)
+        except PermissionError as error:
+            return (
+                HELPER_DENIED,
+                f"{state.note}; {HELPER_DENIED} (pid {survivors[0]}: {error}): переносчик "
+                "исполняется без права послать сигнал этому процессу",
+            )
+        window = wait_windows[index] if index < len(wait_windows) else wait_windows[-1]
+        if wait_for_exit(survivors, window, alive):
+            outcome = (
+                HELPER_SIGNAL_OUTCOMES[index]
+                if index < len(HELPER_SIGNAL_OUTCOMES)
+                else HELPER_STUCK
+            )
+            return outcome, f"{state.note}; {outcome}"
+        survivors = tuple(pid for pid in survivors if alive(pid) is not False)
+        if not survivors:
+            return (
+                HELPER_EXITED,
+                f"{state.note}; {HELPER_EXITED} между окнами ожидания",
+            )
+    return (
+        HELPER_STUCK,
+        f"{state.note}; {HELPER_STUCK}: окна {wait_windows[0]} с и "
+        f"{wait_windows[-1]} с кончились, живые pid "
+        f"{', '.join(str(pid) for pid in survivors)}; переносчик не ждёт дальше и pid-файл не "
+        "стирает",
+    )
 
 
 # ─── хэши и боковые файлы ──────────────────────────────────────────────────────────────────────
@@ -1465,8 +2050,213 @@ def _inside(inner: Path, outer: Path) -> bool:
     return inner == outer or inner.is_relative_to(outer)
 
 
-def check_staging(carrier: Path, store: Path, staging: Path | None) -> Path:
-    """Проверить каталог, куда поднимают копию, и вернуть его разрешение.
+#: Мера прав каталога: путь на вход, результат меры наружу. Мера подаётся вызывающим слоем как
+#: параметр по той же причине, что и `remount`: офлайн-набор проверяет порядок подъёма и на машине,
+#: где POSIX-бит прав нет (замер на Windows-машине разработчика: `chmod` там молча не меняет
+#: ничего), а на площадке мерит настоящая `ensure_dir_mode`.
+ModeGate = Callable[[Path], "ModeFix"]
+
+
+@dataclass(frozen=True)
+class ModeFix:
+    """Что мера прав сделала с каталогом подъёма и что из этого следует для прогона.
+
+    Три слова различают три разных вещи, и свести их к одному было бы principal error этого
+    среза: `problem` говорит, что с правами было не так **до** переносчика (это дыра по `ADR-005`,
+    если читают посторонние); `refusal` говорит, что переносчик **не смог** привести права к норме и
+    потому не пишет (у человека есть действие: `chmod`/`chown`); `finding` говорит, что праву тут
+    вообще не бывать — сам носитель POSIX-бит не даёт, и действия человека на этой машине нет
+    (следующий хозяйский `restore-verify.sh` откажет на этом же месте и назовёт права). Последнее
+    названо границей сознательно: превратить его в отказ значило бы запретить подъём там, где
+    подъём четырьмя счётами исполним и полезен, а превратить в молчание — потерять находку
+    (`ADR-085` раздел 15).
+    """
+
+    path: Path
+    #: Права до меры (`None` — каталога ещё не было или права не прочитаны).
+    before: int | None
+    #: Права после меры (`None` — прочесть не удалось).
+    after: int | None
+    #: Слово о том, что было не так, или пустое слово, если права уже из пары.
+    problem: str
+    #: Слово отказа, при котором подъём не исполняется, или пустое слово.
+    refusal: str
+    #: Слово находки, когда праву тут не бывать, или пустое слово.
+    finding: str
+    #: Строка для доклада: путь, права до и после, что именно сделано.
+    note: str
+
+
+def mode_pair_text() -> str:
+    """Норма прав одним текстом: `700/750`. Числа берутся из константы, а не переписываются."""
+    return "/".join(f"{mode:o}" for mode in STAGING_MODE_PAIR)
+
+
+def dir_mode(dirpath: Path) -> int | None:
+    """Права каталога нижними девятью битами; `None` — права не прочитаны (отказ `stat`)."""
+    try:
+        return dirpath.stat().st_mode & 0o777
+    except OSError:
+        return None
+
+
+def mode_problem_word(mode: int) -> str:
+    """Чем именно плохи эти права каталога поднятых копий — словом из закрытого набора.
+
+    Порядок проверок решает строгость, а не косметику: мировые биты называются первыми, потому что
+    `775` — это в первую очередь чтение наружу (`ADR-005`), а не «не тот режим».
+    """
+    if mode & 0o007:
+        return STAGING_MODE_WORLD
+    if mode & 0o070 == 0o070:
+        return STAGING_MODE_GROUP
+    return STAGING_MODE_OTHER
+
+
+def ensure_dir_mode(dirpath: Path) -> ModeFix:
+    """Создать каталог и привести его права к паре 700/750; вернуть результат меры словами.
+
+    Зачем: `deploy/backup/restore-verify.sh` отвергает каталог, куда легли шифртексты, если его
+    права шире `750` (`preflight`; замер площадки 2026-12-10: каталог, созданный переносчиком с
+    `umask` печати, стоял в `755`, и хозяйский прогон это отверг), а `mkdir` без явного `chmod`
+    печатает именно `755`, потому что `mode` у `mkdir` фильтруется `umask`. Без этой правки
+    четвёртый счёт подъёма доказывал бы ровно для того каталога, который следующий же хозяйский
+    прогон не примет: доказательство настоящее, но бесполезное.
+
+    Правило одно для всех каталогов подъёма. Если права уже из пары — они **сохраняются**: сводить
+    `700` к `750` значило бы выдать группе доступ, которого оператор не просил. Иначе каталог
+    приводится к `STAGING_DIR_MODE`, а права **перечитываются**: проверка идёт по факту вызова, а не
+    по ожиданию, — ровно тот же приём, что у `umount_backends` и `shutdown_signals` (`ADR-085`
+    п. 2.5). Три исхода различимы словами: `chmod` отказал правами, права после выставления не
+    читаются, и права не изменились, хотя `chmod` не отказывал (замер на Windows-машине
+    разработчика: там `chmod` не меняет ничего) — последнее есть находка, а не отказ, потому что
+    на этой машине каталога в норме не существует ни при каких действиях человека.
+    """
+    before = dir_mode(dirpath)
+    if before is None:
+        try:
+            dirpath.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            return ModeFix(
+                path=dirpath,
+                before=None,
+                after=None,
+                problem="",
+                refusal=STAGING_MODE_UNSET,
+                finding="",
+                note=f"каталог {dirpath} не создан: {error}",
+            )
+        before = dir_mode(dirpath)
+        if before is None:
+            return ModeFix(
+                path=dirpath,
+                before=None,
+                after=None,
+                problem="",
+                refusal=STAGING_MODE_UNREADABLE,
+                finding="",
+                note=f"каталог {dirpath} создан, а его права не прочитаны",
+            )
+    if before in STAGING_MODE_PAIR:
+        return ModeFix(
+            path=dirpath,
+            before=before,
+            after=before,
+            problem="",
+            refusal="",
+            finding="",
+            note=(
+                f"{dirpath}: права {before:o} уже из пары {mode_pair_text()} — не меняем "
+                "(сужать 700 до 750 значит выдать группе доступ, которого не просили)"
+            ),
+        )
+    problem = mode_problem_word(before)
+    try:
+        dirpath.chmod(STAGING_DIR_MODE)
+    except OSError as error:
+        return ModeFix(
+            path=dirpath,
+            before=before,
+            after=None,
+            problem=problem,
+            refusal=STAGING_MODE_UNSET,
+            finding="",
+            note=(
+                f"{problem}: у каталога {dirpath} права {before:o}, выставить "
+                f"{STAGING_DIR_MODE:o} не удалось ({error})"
+            ),
+        )
+    after = dir_mode(dirpath)
+    if after is None:
+        return ModeFix(
+            path=dirpath,
+            before=before,
+            after=None,
+            problem=problem,
+            refusal=STAGING_MODE_UNREADABLE,
+            finding="",
+            note=(
+                f"{problem}: у каталога {dirpath} права после выставления "
+                f"{STAGING_DIR_MODE:o} не прочитаны"
+            ),
+        )
+    if after in STAGING_MODE_PAIR:
+        return ModeFix(
+            path=dirpath,
+            before=before,
+            after=after,
+            problem=problem,
+            refusal="",
+            finding="",
+            note=f"{problem}: у каталога {dirpath} было {before:o}, приведено к {after:o}",
+        )
+    if after == before:
+        return ModeFix(
+            path=dirpath,
+            before=before,
+            after=after,
+            problem=problem,
+            refusal="",
+            finding=STAGING_MODE_UNSUPPORTED,
+            note=(
+                f"{problem}: у каталога {dirpath} права {after:o}, `chmod` не отказал и ничего не "
+                f"изменил: здесь каталог в паре {mode_pair_text()} не создать, а "
+                "deploy/backup/restore-verify.sh этот каталог не примет"
+            ),
+        )
+    return ModeFix(
+        path=dirpath,
+        before=before,
+        after=after,
+        problem=problem,
+        refusal=STAGING_MODE_PARTIAL,
+        finding="",
+        note=(
+            f"{problem}: у каталога {dirpath} после выставления {STAGING_DIR_MODE:o} получилось "
+            f"{after:o} — вне пары {mode_pair_text()}"
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class StagingDir:
+    """Разрешённый каталог поднятых копий и результат меры его прав.
+
+    Мера возвращается целиком, а не сводится к «да/нет», намеренно: каталог может быть назван и
+    создан корректно, а права на нём — не из пары, и это две разные находки. Отказ меры не
+    превращается в отказ прогона здесь же: настоящий отказ подъёма («хранилище не смонтировано»)
+    обязан звучать, а не заглушаться находкой о правах. Решение писать или не писать принимает
+    `prepare_staging_dirs` перед первой записанной парой файлов (`ADR-085` раздел 15).
+    """
+
+    path: Path
+    mode: ModeFix
+
+
+def check_staging(
+    carrier: Path, store: Path, staging: Path | None, *, mode_gate: ModeGate = ensure_dir_mode
+) -> StagingDir:
+    """Проверить каталог, куда поднимают копию, и вернуть его разрешение вместе с мерой прав.
 
     Каталог обязан назвать человек: ровно так же переносчик не подставляет путей носителя и
     хранилища (`ADR-085` п. 2). Два запрета держатся словами:
@@ -1481,6 +2271,12 @@ def check_staging(carrier: Path, store: Path, staging: Path | None) -> Path:
     Симлинк отказывает отдельно (`ADR-005`): поднятая копия не обязана читаться из чужого места.
     Несуществующий каталог создаётся: оператор обязан назвать пустое место, а не заранее
     подготовленное.
+
+    Созданный каталог сразу приводится к паре 700/750 (находка площадки 2026-12-10: переносчик
+    создавал `755` — то, что печатает `mkdir` под штатной `umask`, а `restore-verify.sh` такой
+    каталог отвергает). Мера здесь **не** отказывает: каталог назван корректно, и настоящий отказ
+    прогона не должен быть заглушён находкой о правах. Писать или не писать решает
+    `prepare_staging_dirs` перед первой записанной парой файлов.
     """
     if staging is None:
         raise CatalogError(
@@ -1530,7 +2326,7 @@ def check_staging(carrier: Path, store: Path, staging: Path | None) -> Path:
             raise CatalogError(
                 EXIT_UNEXPECTED, f"каталог поднятых копий {staging} не создан: {error}"
             ) from error
-    return resolved
+    return StagingDir(path=resolved, mode=mode_gate(staging))
 
 
 def _pull_fold(leg: PullLeg, after: str) -> PullLeg:
@@ -1582,11 +2378,63 @@ def _pull_fold(leg: PullLeg, after: str) -> PullLeg:
     return replace(leg, after_remount=after, outcome=PULL_MATCHED, note="")
 
 
+@dataclass(frozen=True)
+class StagingModes:
+    """Итог меры прав для всех каталогов подъёма: заметки о том, что поправлено, и находки.
+
+    Две строки разведены намеренно: «было 755, приведено к 750» — это отчёт о сделанном,
+    а «этот носитель не выставляет POSIX-бит прав каталога» — это находка, которую оператор обязан
+    увидеть. Отказ при этом не возвращается вовсе: он поднимается исключением до первой записанной
+    пары файлов (`ADR-085` раздел 15).
+    """
+
+    notes: tuple[str, ...]
+    findings: tuple[str, ...]
+
+
+def prepare_staging_dirs(
+    staging: Path, labels: Sequence[str], *, mode_gate: ModeGate = ensure_dir_mode
+) -> StagingModes:
+    """Привести к норме прав каталог подъёма и каталоги классов, куда лягут копии.
+
+    Отказ звучит **до первой записанной пары файлов** (`ADR-085` раздел 14): подъём, оставивший на
+    диске каталог, который отвергает `restore-verify.sh`, был бы половиной доказательства.
+    Возвращает заметки о том, что пришлось поправить: «было 755, приведено к 750» обязано быть
+    напечатано, иначе оператор не узнает, что переносчик менял права на созданном им каталоге.
+    Заметок о каталогах, которые трогать не пришлось, здесь нет: они забивали бы доклад на каждом
+    повторном прогоне, а своё свойство пара 700/750 держит отказом, а не строкой.
+
+    Каталог подъёма и каталоги классов меряются одним правилом: `restore-verify.sh` смотрит права на
+    каталог `dumps` внутри названного человеком корня, то есть ему важны оба уровня, а не только
+    верхний.
+    """
+    notes: list[str] = []
+    findings: list[str] = []
+    refusals: list[str] = []
+    for directory in (staging, *(staging / label for label in labels)):
+        fix = mode_gate(directory)
+        if fix.refusal:
+            refusals.append(f"{fix.refusal}: {fix.note}")
+        elif fix.finding:
+            findings.append(f"{fix.finding}: {fix.note}")
+        elif fix.problem:
+            notes.append(fix.note)
+    if refusals:
+        raise CatalogError(
+            EXIT_UNEXPECTED,
+            f"каталог поднятых копий не готов по правам (норма {mode_pair_text()} — её требует "
+            "deploy/backup/restore-verify.sh, ADR-085 раздел 15): " + "; ".join(refusals),
+        )
+    return StagingModes(notes=tuple(notes), findings=tuple(findings))
+
+
 def pull_units(
     local: Sequence[CatScan],
     store: Sequence[CatScan],
     staging: Path,
-) -> tuple[tuple[PullLeg, ...], int, int]:
+    *,
+    mode_gate: ModeGate = ensure_dir_mode,
+) -> tuple[tuple[PullLeg, ...], int, int, StagingModes]:
     """Поднять свежайшую полную копию каждого класса каждого каталога с хранилища.
 
     Отбор тот же, что у строки гейта и у переноса: `newest_units` (`ADR-085` п. 3). Второй
@@ -1600,8 +2448,21 @@ def pull_units(
     считают отпечатки и пара размеров ноги. То, что запись не состоялась, и то, что отпечатки
     разошлись, — разные исходы и разные роды находки (`ADR-085` поправка 1): отказ записи — это
     предпосылка, а расхождение шифртекста — расхождение копии.
+
+    Права каталога подъёма и каталогов классов проверяются до первой записанной пары
+    (`prepare_staging_dirs`, находка площадки 2026-12-10): хозяйский `restore-verify.sh` не примет
+    каталог, созданный `mkdir` с `umask` печати (`755`), и подъём четырьмя счётами для него ничего
+    не доказывает.
     """
     chosen = {id(unit) for unit in newest_units(local)}
+    ready_labels = [
+        left.label
+        for left in local
+        if left.present
+        and left.label in STORE_DIRS
+        and any(id(unit) in chosen and unit.complete for unit in left.units)
+    ]
+    modes = prepare_staging_dirs(staging, ready_labels, mode_gate=mode_gate)
     legs: list[PullLeg] = []
     pulled_bytes = 0
     pulled_files = 0
@@ -1674,7 +2535,7 @@ def pull_units(
                     note="; ".join(failures),
                 )
             )
-    return tuple(legs), pulled_bytes, pulled_files
+    return tuple(legs), pulled_bytes, pulled_files, modes
 
 
 def _fold_pull(
@@ -1772,6 +2633,7 @@ def execute(
     mounted: tuple[bool, str] | None = None,
     remount: Callable[[Path], tuple[bool, str]] = remount_store,
     staging: Path | None = None,
+    mode_gate: ModeGate = ensure_dir_mode,
 ) -> RunReport:
     """Один прогон: сводка покрытия, при необходимости перенос или подъём, затем сверка хэшей.
 
@@ -1826,7 +2688,12 @@ def execute(
     if tool == TOOL_RETRIEVE:
         # Каталог поднятых копий проверяется до всякого чтения хранилища и до первой записанной
         # пары файлов: отказ по аргументам обязан произноситься до побочных эффектов.
-        staging_dir = check_staging(carrier, store, staging)
+        ready = check_staging(carrier, store, staging, mode_gate=mode_gate)
+        staging_dir = ready.path
+        if ready.mode.refusal:
+            findings.append(f"права каталога поднятых копий {staging}: {ready.mode.note}")
+        elif ready.mode.finding:
+            findings.append(f"{ready.mode.finding}: {ready.mode.note}")
         if not is_mounted:
             remount_note = "хранилище не смонтировано — подъём не исполнялся, перемонтаж невозможен"
             verdicts.add(OFFSITE_UNMEASURED)
@@ -1834,7 +2701,11 @@ def execute(
         else:
             # Тот же порядок, что у переноса со сверкой: подъём, затем снятие и повторный подъём
             # монтажа, затем четвёртый счёт по тому, что читается с сервера заново.
-            pulls, pulled_bytes, pulled_files = pull_units(local, store_scan, staging_dir)
+            pulls, pulled_bytes, pulled_files, modes = pull_units(
+                local, store_scan, staging_dir, mode_gate=mode_gate
+            )
+            notes.extend(modes.notes)
+            findings.extend(modes.findings)
             ok, note = remount(store)
             remount_note = note
             if ok:
