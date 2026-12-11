@@ -143,6 +143,9 @@ from packages.backtest.warnings import (
     WarningSetupError,
     production_use_verdict,
 )
+from packages.common.config import Contour
+from packages.credentials.vault import CREDENTIAL_KINDS
+from packages.identity.audit import AUDIT_ACTIONS
 from packages.indicators import Candle
 from packages.strategy_engine import (
     ENGINE_ASSIGNED_INTENT_FIELDS,
@@ -155,6 +158,7 @@ from packages.strategy_engine import (
     CurrentBarFacts,
     Intent,
 )
+from packages.strategy_engine import lifecycle as lifecycle_layer
 from tests.paths import ROOT
 
 TZ_BACKTEST: Final = ROOT / "docs" / "tz" / "11-backtest.md"
@@ -262,7 +266,12 @@ PACKAGE_FILES: Final[dict[Path, set[str]]] = {
     #: (это `T-405` и новая версия схемы), таблиц `strategy_instances`/`strategy_events` (слоты
     #: Alembic `0009`/`0010` забронированы `ADR-051`), контуров `sandbox`/`paper`/`production`
     #: и жизненного цикла экземпляра с отказом `409` на правку в `running`.
-    STRATEGY_PACKAGE: {"__init__.py", "contract.py", "params.py"},
+    #: `lifecycle.py` заведён срезом `R2` задачи `T-402` (`ADR-091`): закрытая таблица переходов,
+    #: лента событий как второй носитель значения (запись публикуется атомарно и читается полным
+    #: перечнем), смена версии параметров и смена контура с гейтом `paper → production`. У него нет
+    #: маршрута консоли `PUT` с `409`, нет строк `audit_log` (имена журнала только заперты реестром),
+    #: нет таблиц `strategy_instances`/`strategy_events` и нет реестра плагинов (`REQ-strategy-engine-02`).
+    STRATEGY_PACKAGE: {"__init__.py", "contract.py", "lifecycle.py", "params.py"},
 }
 
 #: Исходники, которым правила модели запрещены вовсе: движок, слово фаз, метрики, оптимизатор,
@@ -275,6 +284,10 @@ PACKAGE_FILES: Final[dict[Path, set[str]]] = {
 #: `datasets.py` входит: он измеряет поданный ряд и переносит его отпечаток, правил модели
 #: исполнения у него нет (`ADR-086` п. 6). `params.py` входит: он разбирает значения `§5.2` и
 #: проверяет их по границам той же строки ТЗ, а правил модели не называет; тариф, доля объёма
+#: `lifecycle.py` входит в `RULE_FREE_SOURCES`: он описывает переходы, контуры и версии, а правил
+#: модели исполнения не называет — таблицы `§11.2` в этом слое нет физически, и числа гейта `§11.3`
+#: (`MIN_BACKTEST_RUNS_DEFAULT`, `MIN_PAPER_DAYS_DEFAULT`) читаются аргументами, а не выводятся из
+#: модели исполнения (`ADR-091` п. 8).
 #: бара и проскальзывание в закрытом реестре параметров отсутствуют физически: реестр сверяется с
 #: абзацем параметров `§5.2` в обе стороны (`ADR-087` п. 3), и потому `params.py` в `MODEL_RULE_FREE_SOURCES` **не**
 #: входит: ему законно называть числа `§5.2` (`Decimal("0.5")` — объявленное значение ТЗ).
@@ -289,6 +302,7 @@ RULE_FREE_SOURCES: Final[tuple[Path, ...]] = (
     BACKTEST_PACKAGE / "warnings.py",
     STRATEGY_PACKAGE / "__init__.py",
     STRATEGY_PACKAGE / "contract.py",
+    STRATEGY_PACKAGE / "lifecycle.py",
     STRATEGY_PACKAGE / "params.py",
 )
 
@@ -358,10 +372,16 @@ ALLOWED_IMPORT_ROOTS: Final[frozenset[str]] = frozenset(
 #: (`run_catalog.py`, `ADR-080`) и носитель манифеста датасета (`datasets.py`, `ADR-086`). Оба —
 #: закрытые формы с отпечатками и атомарной публикацией; общего кода у них нет, а перечни ключей
 #: разведены намеренно: запись прогона и манифест датасета описывают разные наборы полей.
-#: Корни `hashlib`, `json` и `pathlib` **не** добавлены в `ALLOWED_IMPORT_ROOTS`: остальным файлам
-#: среза файловая система и хэширование по-прежнему запрещены, а границы поблажки держит проба
-#: `test_файловой_половиной_пакета_остаются_два_носителя` (прежняя проба называла один файл —
-#: поправка 1 к `ADR-080`).
+#: Корни `hashlib`, `json`, `pathlib` и `re` **не** добавлены в `ALLOWED_IMPORT_ROOTS`: остальным
+#: файлам среза файловая система, хэширование и разбор имён файлов по-прежнему запрещены, а границы
+#: поблажки держит проба `test_файловой_половиной_пакета_остаются_два_носителя` (прежняя проба
+#: называла один файл — поправка 1 к `ADR-080`).
+#: `re` добавлен в перечень срезом `R2` задачи `T-402` (`ADR-091` п. 4): закрытая грамматика имени
+#: записи ленты (`event-<номер>-<отпечаток>.json`) живёт у носителя и обязана разбираться
+#: тем же шаблоном, которым имя собирается; без этого имени на диске слой имел бы вторую,
+#: не сверяемую грамматика разбора — ровно тот класс расхождения, который закрывают
+#: `EVENT_SEQ_WIDTH`, `EVENT_PART_SUFFIX` и `MAX_EVENT_NAME_CHARS`. Ни один другой файл среза
+#: `re` не импортирует, и снятие корня из перечня красит чужой файл.
 CARRIER_SOURCE: Final = BACKTEST_PACKAGE / "run_catalog.py"
 DATASET_CARRIER_SOURCE: Final = BACKTEST_PACKAGE / "datasets.py"
 #: Оба носителя имеют право на `hashlib`, `json` и `pathlib`; перечень закрыт, и новый файл с
@@ -372,9 +392,19 @@ CARRIER_SOURCES: Final[tuple[Path, ...]] = (CARRIER_SOURCE, DATASET_CARRIER_SOUR
 #: читается по пакетам, и проба обязана назвать оба перечня — молча «забыть» новый файл так же
 #: опасно, как и молча завести четвёртый носитель в `backtest`.
 STRATEGY_CARRIER_SOURCE: Final[Path] = STRATEGY_PACKAGE / "params.py"
-STRATEGY_CARRIER_SOURCES: Final[tuple[Path, ...]] = (STRATEGY_CARRIER_SOURCE,)
+#: Второй файловый носитель `strategy_engine` — лента событий экземпляра стратегии (срез `R2`
+#: задачи `T-402`, `ADR-091`): закрытая форма `strategy-tape/1`, атомарная публикация записи,
+#: полный перечень при чтении и отпечаток канонической формы. Поблажка по файловым корням
+#: (`hashlib`, `json`, `pathlib`) читается по пакетам и называется обоими файлами: молча «забыть»
+#: третий файл так же опасно, как молча завести четвёртый носитель в `backtest`. Таблиц `§4.7`
+#: слой не заводит: слоты `0009`/`0010` забронированы `ADR-051`, следующий свободный `0011`.
+LIFECYCLE_CARRIER_SOURCE: Final[Path] = STRATEGY_PACKAGE / "lifecycle.py"
+STRATEGY_CARRIER_SOURCES: Final[tuple[Path, ...]] = (
+    STRATEGY_CARRIER_SOURCE,
+    LIFECYCLE_CARRIER_SOURCE,
+)
 ALL_CARRIER_SOURCES: Final[tuple[Path, ...]] = CARRIER_SOURCES + STRATEGY_CARRIER_SOURCES
-CARRIER_ONLY_ROOTS: Final[frozenset[str]] = frozenset({"hashlib", "json", "pathlib"})
+CARRIER_ONLY_ROOTS: Final[frozenset[str]] = frozenset({"hashlib", "json", "pathlib", "re"})
 #: Слой плана прогонов (срез `R3` задачи `T-505`, `ADR-088`). Он **не** файловый носитель: права на
 #: `hashlib`, `json` и `pathlib` у него нет, и держит это отдельный запрет имён ниже, а не молчание
 #: пробы о носителях. Слой не знает и свечей: ряд он читает манифестом (`ADR-086`), поэтому
@@ -1034,303 +1064,388 @@ ALLOWED_PROJECT_ROOTS: Final[dict[Path, frozenset[str]]] = {
     BACKTEST_PACKAGE: frozenset(
         {"packages.backtest", "packages.indicators", "packages.strategy_engine"}
     ),
-    STRATEGY_PACKAGE: frozenset({"packages.strategy_engine", "packages.indicators"}),
+    #: `packages.common.config` добавлен срезом `R2` задачи `T-402` (`ADR-091` п. 2): контуры
+    #: `sandbox`/`paper`/`production` (`TZ` §2.4) имеют один носитель написания — `Contour` этого
+    #: модуля (`ADR-083` п. 3 называет его же носителем имён площадок). Перечислять контуры
+    #: строками внутри `strategy_engine` значило бы завести второй носитель значения: правка
+    #: написания в одном месте разошлась бы с гейтом `paper → production` и с журналом смены
+    #: контура, а расхождения агент не измеряет. Других модулей `packages.common` слой не читает:
+    #: базу, метрологию и журнал держит игла пробы `test_импортов_базы_Alembic_и_метрологии_в_пакетах_нет`.
+    STRATEGY_PACKAGE: frozenset(
+        {"packages.strategy_engine", "packages.indicators", "packages.common.config"}
+    ),
 }
 
 #: Закрытый список имён констант верхнего уровня обоих пакетов. Любая новая константа обязана быть
 #: названа здесь; имена вида `DEFAULT_PERIOD`, `PARTICIPATION_CAP`, `COMMISSION_MODEL` в этом списке
 #: появиться не могут — это числа отсутствующих половин (`T-503`, `T-502`).
-PACKAGE_CONSTANTS: Final[frozenset[str]] = frozenset(
+#: Константы слоя жизненного цикла (срез `R2` задачи `T-402`, `ADR-091`): закрытая таблица
+#: переходов, состояния, рода событий и лент, гейт `paper → production`, форма записи ленты и
+#: 26 слов отказа. Каждое имя обязано живеть в носителе: снятое слово отказа красит перечень,
+#: а снятая проверка — состав файлов пакета.
+LIFECYCLE_CONSTANTS: Final[frozenset[str]] = frozenset(
     {
-        "BAR_ARRIVAL",
-        "BAR_CLOSE_ASSUMPTION",
-        "CLOSED_BARS_ONLY",
-        "CLOSED_CANDLE_ONLY_FIELDS",
-        "DECISION_PHASES",
-        "ENGINE_ASSIGNED_INTENT_FIELDS",
-        "EVENT_PHASES",
-        "INDICATORS_ON_CLOSED_BARS",
-        "LOOKAHEAD_MODES",
-        "M1_ALLOWED_LOOKAHEAD_MODES",
-        "ORDER_EXECUTION",
-        "ORDER_TYPES",
-        "ORDERS_FOR_NEXT_BAR",
-        "PHASE_BAR_FIELDS",
-        "PHASE_TZ_SPELLINGS",
-        "POSITION_AND_CASH_UPDATE",
-        "PRICE_TYPES",
-        "SIDES",
-        "STRATEGY_INPUT_KINDS",
-        "STRATEGY_OUTPUT_KINDS",
-        "STRATEGY_SIGNALS",
-        "TIME_IN_FORCE_VALUES",
-        # --- имена `fill_model.py` и `phases.py` (`T-503`, `ADR-059`). Числа здесь —
-        # написания и значения из таблицы `§11.2`; операторские числа (`commission_flat_bps`,
-        # `spread_constant_bps`) среди констант появления не имеют: их задаёт только оператор.
-        "BASIS_POINTS",
-        "COMMISSION_MODEL_COMPONENTS",
-        "COMMISSION_PER_LOT_FEE",
-        "CORPORATE_ACTIONS_ADJUSTED_PRICES",
-        "CORPORATE_ACTIONS_MODES",
-        "CORPORATE_ACTIONS_RAW_PRICES",
-        "DEFERRED_CARRIERS",
-        "DIVIDENDS_REINVEST_DEFAULT",
-        "FORCED_EXIT_MARKER",
-        "GAP_RULES",
-        "GAP_RULE_WORSE_PRICE",
-        "LIMIT_TOUCH_CONDITIONS",
-        "MARKET_SLIPPAGE_BPS",
-        "OPERATOR_ONLY_FIELDS",
-        "ORDER_TYPE_PRICE_RULES",
-        "PARTICIPATION_CAP",
-        "QUEUE_POSITIONS",
-        "QUEUE_POSITION_PESSIMISTIC",
-        "SPREAD_SOURCE_CONSTANT_BPS",
-        "SPREAD_SOURCE_ORDERBOOK",
-        "SPREAD_SOURCES",
-        "TAX_AGENT_NOTE",
-        "TAX_MODES",
-        "TAX_OFF",
-        "UNSUPPORTED_ORDER_TYPES",
-        # --- имена `metrics.py` (`T-504`, `ADR-060`). Чисел оператора здесь нет: шаг
-        # стресс-среза и доверительная вероятность — написания строк `§11.2`, а тариф,
-        # доля объёма бара и проскальзывание остаются у модели (`ADR-059` п. 5).
-        # --- имена `run_planner.py` (срез `R3` задачи `T-505`, `ADR-088`). Чисел `§11.3` здесь
-        # нет: единственный держатель чисел — `optimizer.py`, а сами значения бюджетов приходят
-        # `SearchBudget` вызывающего слоя. `MIN_WALK_FORWARD_WINDOWS`, `MIN_STRESS_PERIODS`,
-        # `MAX_GRID_POINTS_DEFAULT` и `RUN_TIME_LIMIT_MINUTES` в этом перечне появиться не могут:
-        # число уже названо именем `optimizer.py`, а второй держатель красен (`ADR-061` п. 8).
-        "SEGMENT_ROLE_STRESS",
-        "SEGMENT_ROLES",
-        "SEGMENT_SUMMARY_KEYS",
-        "GRID_REFUSAL_REASONS",
-        "LABEL_DELIMITERS",
-        "_SEGMENT_LABEL_FORMS",
-        "PLAN_TIME_NOTE",
-        # --- имена `run_catalog.py` (срез `R2a` задачи `T-506`, `ADR-080`). Чисел модели,
-        # стратегии и метрик здесь нет: носитель держит форму записи, грамматику имени прогона,
-        # закрытые наборы ключей и длину отпечатка.
-        "CARRIER_SCHEMA",
-        "RECORD_FILE_NAME",
-        "PART_FILE_NAME",
-        "RUN_UID_MIN_CHARS",
-        "RUN_UID_MAX_CHARS",
-        "RUN_UID_ALPHABET",
-        "RUN_UID_EDGE_ALPHABET",
-        "PARAM_NAME_MAX_CHARS",
-        "PARAM_TEXT_MAX_CHARS",
-        "FORBIDDEN_PARAM_NAME_MARKS",
-        "PARAM_VALUE_KINDS",
-        "REPRO_MATCH",
-        "REPRO_DIVERGED",
-        "REPRO_NOT_COMPARABLE",
-        "REPRO_VERDICTS",
-        "RECORD_KEYS",
-        "IDENTITY_KEYS",
-        "INPUT_KEYS",
-        "DATASET_KEYS",
-        "OUTCOME_KEYS",
-        "DIGEST_KEYS",
-        "METRICS_KEYS",
-        "SCALAR_KEYS",
-        "SERIES_KEYS",
-        "POINT_KEYS",
-        "WARNINGS_KEYS",
-        "GEOMETRY_KEYS",
-        "WARNING_ITEM_KEYS",
-        "FIELD_KEYS",
-        "DIGEST_HEX_CHARS",
-        "NO_DECLARED_CHECKSUM",
-        "DAYS_PER_YEAR",
-        "FORMULA_VERSION",
-        "METRIC_ABSENT_REASONS",
-        "METRIC_ADDITIONS",
-        "METRIC_CONTEXT",
-        "METRIC_FORMULAS",
-        "METRIC_NAMES",
-        "METRIC_PRECISION",
-        "METRIC_SERIES_ADDITIONS",
-        "METRIC_SERIES_FORMULAS",
-        "METRIC_SERIES_NAMES",
-        "METRIC_UNITS",
-        "METRIC_UNITS_BY_NAME",
-        "SECONDS_PER_DAY",
-        "STRESS_SHIFT_BASIS_POINTS",
-        "VAR_CONFIDENCE_PERCENT",
-        # --- имена `optimizer.py` (`T-505`, `ADR-061`). Числа при них — написания и значения
-        # строки `§11.3`; операторских чисел среди них нет: конфигурацию модели исполнения
-        # оптимизатор не перебирает и не подставляет (`ADR-059` п. 5).
-        "AGGREGATION_MEAN_OUT_OF_SAMPLE",
-        "CONTOUR_DEVELOPMENT",
-        "CONTOUR_PRODUCTION",
-        "LAYER_CONCURRENCY",
-        "MAX_GRID_POINTS_DEFAULT",
-        "MAX_NEIGHBOUR_DIFFERENCE_PERCENT",
-        "MAX_WORKERS_BY_CONTOUR",
-        "MAX_WORKERS_DEVELOPMENT",
-        "MAX_WORKERS_PRODUCTION",
-        "MEMORY_BUDGET_NOTE",
-        "METHOD_TZ_SPELLINGS",
-        "MIN_STRESS_PERIODS",
-        "MIN_WALK_FORWARD_WINDOWS",
-        "OBJECTIVE_DIRECTIONS",
-        "PERCENT_SCALE",
-        "ROLE_IN_SAMPLE",
-        "ROLE_OUT_OF_SAMPLE",
-        "ROLE_TZ_SPELLINGS",
-        "RUN_TIME_LIMIT_MINUTES",
-        "SCORE_ABSENT_REASONS",
-        "SEARCH_METHODS",
-        "SPLIT_SCHEMES",
-        "SPLIT_SCHEME_SHIFT_FORWARD",
-        "STABILITY_OVERFIT",
-        "STABILITY_STABLE",
-        "STABILITY_STATES",
-        "STABILITY_UNMEASURED",
-        "STABILITY_UNMEASURED_REASONS",
-        "WINDOW_AGGREGATIONS",
-        "WINDOW_ROLES",
-        # --- имена `warnings.py` (`T-506` `R1`, `ADR-062`). Чисел оператора здесь нет: гейт
-        # `REQ-backtest-03` не задаёт порога, а `FRAGILE` переводит вердикт оптимизатора, а не
-        # считает отклонение заново (`ADR-061` п. 7).
-        "PRODUCTION_USE_BLOCKED",
-        "PRODUCTION_USE_BOUNDARY",
-        "PRODUCTION_USE_CLEAN",
-        "PRODUCTION_USE_UNMEASURED",
-        "PRODUCTION_USE_VERDICTS",
-        "WARNING_CLEAR",
-        "WARNING_CODES",
-        "WARNING_DISCLAIMER",
-        "WARNING_FORCED_EXITS",
-        "WARNING_FRAGILE",
-        "WARNING_GAPS_IN_DATA",
-        "WARNING_LOOKAHEAD_DISABLED",
-        "WARNING_MEASURED_UNITS",
-        "WARNING_RAISED",
-        "WARNING_REASON_MODE_NOT_REPORTED",
-        "WARNING_REASON_NO_TRACES",
-        "WARNING_REASON_POINT_NOT_REPORTED",
-        "WARNING_REASON_SESSION_CARRIER_ABSENT",
-        "WARNING_TZ_BASES",
-        "WARNING_UNMEASURABLE_CODES",
-        "WARNING_UNMEASURED",
-        "WARNING_UNMEASURED_REASONS",
-        "WARNING_VERDICTS",
-        "_LCG_ADDEND",
-        "_LCG_MODULUS",
-        "_LCG_MULTIPLIER",
-        # --- имена `datasets.py` (срез `R1` задачи `T-501`, `ADR-086`, и архив ряда срезом `R2`,
-        # `ADR-089`). Чисел здесь только грамматики идентификатора, потолки длины описательных
-        # строк и граница «ряд из трёх свечей уже позволяет увидеть ровную кратность шагов»: сумм
-        # бюджета, окон стратегии, порога предупреждения или шага цены тут быть не может
-        # (`ADR-086` п. 10, `ADR-089` п. 12).
-        "ARCHIVE_ABSENT",
-        "ARCHIVE_ALREADY_PUBLISHED",
-        "ARCHIVE_EMPTY",
-        "ARCHIVE_LINES_DIFFER",
-        "ARCHIVE_LINE_UNDECODABLE",
-        "ARCHIVE_NAME_FOREIGN",
-        "ARCHIVE_NOT_DECLARED",
-        "ARCHIVE_PART_UNFINISHED",
-        "ARCHIVE_ROWS_DIVERGE",
-        "ARCHIVE_STREAM_NOT_CANONICAL",
-        "ARCHIVE_TWICE_PUBLISHED",
-        "ARCHIVE_UNREADABLE",
-        "ARCHIVE_VALUES_DIVERGED",
-        "ARCHIVE_WRITE_FAILED",
-        "CANDLE_FIELD_NAMES",
-        "CHECKSUM_ALGORITHM",
-        "CHECKSUM_CANONICAL_FORM",
-        "DATASET_EXTRACT_VERSION_MAX_CHARS",
-        "DATASET_HALF_NAMES",
-        "DATASET_NAME_MAX_CHARS",
-        "DATASET_REFERENCE_AMBIGUOUS",
-        "DATASET_REFERENCE_COVERED",
-        "DATASET_REFERENCE_DIVERGED",
-        "DATASET_REFERENCE_UNCOVERED",
-        "DATASET_REFERENCE_UNDECLARED",
-        "DATASET_REFERENCE_VERDICTS",
-        "DATASET_ROWS_DIVERGED",
-        "DATASET_ROWS_MATCH",
-        "DATASET_ROWS_VERDICTS",
-        "DATASET_SCHEMA",
-        "DATASET_SOURCE_MAX_CHARS",
-        "DATASET_UID_ALPHABET",
-        "DATASET_UID_EDGE_ALPHABET",
-        "DATASET_UID_MAX_CHARS",
-        "DATASET_UID_MIN_CHARS",
-        "LEGAL_STEP_INTERVALS",
-        "MANIFEST_CHECKSUM_KEYS",
-        "MANIFEST_COVERAGE_KEYS",
-        "MANIFEST_DESCRIPTOR_KEYS",
-        "MANIFEST_DIGEST_KEYS",
-        "MANIFEST_FILE_NAME",
-        "MANIFEST_GAPS_KEY",
-        "MANIFEST_GAP_KEYS",
-        "MANIFEST_KEYS",
-        "MANIFEST_PART_FILE_NAME",
-        "MANIFEST_COMPLETENESS_KEYS",
-        "MANIFEST_TOTALS_KEYS",
-        "MIN_UNIFORM_GRID_ROWS",
-        "PRICE_FIELD_NAMES",
-        "ROWS_ARCHIVE_PART_FILE_NAME",
-        "ROWS_ARCHIVE_PREFIX",
-        "ROWS_ARCHIVE_REFUSALS",
-        "ROWS_ARCHIVE_SUFFIX",
-        "ROWS_LINE_KEYS",
-        # --- имена `strategy_engine/params.py` (`T-402` `R1`, `ADR-087`). Реестр параметров
-        # читается из строки `§5.2` в обе стороны, поэтому его границы — написания ТЗ, а не выбор
-        # автора: `TIMEFRAME_SCOPE_*` и `RISK_PCT_*` сверяются с текстом `TZ`, окна индикаторов —
-        # с `packages.indicators.WINDOW_PARAMS` (`ADR-056` п. 4), а значений модели исполнения
-        # среди этих имён нет ни в каком виде.
-        "BAR_COUNT_MIN",
-        "CANONICAL_FORBIDDEN_MARKS",
+        "AUDIT_CONTOUR_CHANGED",
+        "AUDIT_NOT_REQUIRED_KINDS",
+        "AUDIT_PAUSED",
+        "AUDIT_REQUIRED_NAMES",
+        "AUDIT_STARTED",
+        "AUDIT_STOPPED",
         "CANONICAL_FORM",
-        "CLOSED_CANDLE_ONLY",
-        "CONFIG_FILE_PREFIX",
-        "CONFIG_FILE_SUFFIX",
-        "CONFIG_IDENTITY_KEYS",
-        "CONFIG_KEYS",
-        "CONFIG_PARAMS_KEYS",
-        "CONFIG_PART_SUFFIX",
-        "CONFIG_SCHEMA",
-        "DECLARED_ENTRY_KEYS",
-        "EXECUTION_TIMEFRAME_PARAM",
-        "FORBIDDEN_UID_MARKS",
-        "INDICATOR_PARAM_NAMES",
-        "MACD_ORDER_BASIS",
-        "MACD_PART_NAMES",
-        "MAX_OPEN_POSITIONS_DECLARED",
-        "MULTIPLIER_MIN",
-        "PARAMS_SCHEMA",
-        "PARAM_KINDS",
-        "PARAM_KIND_BARS",
-        "PARAM_KIND_BAR_SET",
-        "PARAM_KIND_COUNT",
-        "PARAM_KIND_DOMAIN",
-        "PARAM_KIND_FLAG",
-        "PARAM_KIND_MULTIPLIER",
-        "PARAM_KIND_PERCENT",
-        "PARAM_KIND_TIMEFRAME",
-        "PARAM_SPECS",
-        "PERCENT_MIN_EXCLUSIVE",
-        "RISK_PCT_CEILING",
-        "RISK_PCT_DECLARED",
-        "SIGNAL_TIMEFRAME_PARAM",
-        "STOP_EXECUTION_MODES",
-        "STRATEGY_KINDS",
-        "STRATEGY_MODES",
-        "STRATEGY_UID_ALPHABET",
-        "STRATEGY_UID_EDGE_ALPHABET",
-        "STRATEGY_UID_MAX_CHARS",
-        "STRATEGY_UID_MIN_CHARS",
-        "TIMEFRAME_TOKEN_MAX_CHARS",
-        "TIMEFRAME_TOKEN_MIN_CHARS",
-        "TIMEFRAME_TZ_NAMES",
-        "TZ_DECLARED_PARAMS",
-        "UNSUPPORTED_KINDS",
-        "VALUE_KINDS",
+        "CONTOURS",
+        "CONTOUR_BROKER_MUTATION",
+        "CONTOUR_CHANGE_STATES",
+        "CONTOUR_CREDENTIAL_KIND",
+        "EVENT_FILE_PREFIX",
+        "EVENT_FILE_SUFFIX",
+        "EVENT_KINDS",
+        "EVENT_NAME_RE",
+        "EVENT_PART_SUFFIX",
+        "EVENT_SCHEMA",
+        "EVENT_SECTION_KEYS",
+        "EVENT_SEQ_MAX",
+        "EVENT_SEQ_WIDTH",
+        "GATE_KEYS",
+        "GATE_KIND_MARK",
+        "IDENTITY_KEYS",
+        "INSTANCE_KEYS",
+        "INSTANCE_STATES",
+        "MIN_GATE_BACKTEST_RUNS",
+        "MIN_GATE_PAPER_DAYS",
+        "MIN_INSTANCE_STATES",
+        "REFUSAL_CARRIER_COLLIDE",
+        "REFUSAL_CONTOUR_SAME",
+        "REFUSAL_CONTOUR_STATE",
+        "REFUSAL_CREDENTIAL_CONTOUR",
+        "REFUSAL_FACTS_NEGATIVE",
+        "REFUSAL_GATE_COUNTS",
+        "REFUSAL_GATE_DAYS",
+        "REFUSAL_GATE_RUNS",
+        "REFUSAL_KIND_UNKNOWN",
+        "REFUSAL_NAME_MISMATCH",
+        "REFUSAL_NOT_RUNNING",
+        "REFUSAL_PAPER_MUTATION",
+        "REFUSAL_PARAMS_HASH",
+        "REFUSAL_PARAM_NOT_PUBLISHED",
+        "REFUSAL_PARAM_PAUSE",
+        "REFUSAL_PARAM_UNCHANGED",
+        "REFUSAL_SEQ_JUMP",
+        "REFUSAL_SEQ_TAKEN",
+        "REFUSAL_TAPE_CREATION",
+        "REFUSAL_TAPE_HOLE",
+        "REFUSAL_TAPE_STATE",
+        "REFUSAL_TAPE_TIME",
+        "REFUSAL_TAPE_VERSION",
+        "REFUSAL_TOTP",
+        "REFUSAL_TOTP_UNUSED",
+        "REFUSAL_TRANSITION",
+        "REFUSAL_WORDS",
+        "ROOT_KEYS",
+        "RUNNING_STATES",
+        "SAME_STATE_KINDS",
+        "SECONDS_PER_DAY",
+        "STRATEGY_KIND_NAMES",
+        "SUSPENDED_STATES",
+        "TERMINAL_STATES",
+        "TRANSITION_RULES",
+        "AUDIT_MISSING_NAMES",
     }
+)
+
+PACKAGE_CONSTANTS: Final[frozenset[str]] = (
+    frozenset(
+        {
+            "BAR_ARRIVAL",
+            "BAR_CLOSE_ASSUMPTION",
+            "CLOSED_BARS_ONLY",
+            "CLOSED_CANDLE_ONLY_FIELDS",
+            "DECISION_PHASES",
+            "ENGINE_ASSIGNED_INTENT_FIELDS",
+            "EVENT_PHASES",
+            "INDICATORS_ON_CLOSED_BARS",
+            "LOOKAHEAD_MODES",
+            "M1_ALLOWED_LOOKAHEAD_MODES",
+            "ORDER_EXECUTION",
+            "ORDER_TYPES",
+            "ORDERS_FOR_NEXT_BAR",
+            "PHASE_BAR_FIELDS",
+            "PHASE_TZ_SPELLINGS",
+            "POSITION_AND_CASH_UPDATE",
+            "PRICE_TYPES",
+            "SIDES",
+            "STRATEGY_INPUT_KINDS",
+            "STRATEGY_OUTPUT_KINDS",
+            "STRATEGY_SIGNALS",
+            "TIME_IN_FORCE_VALUES",
+            # --- имена `fill_model.py` и `phases.py` (`T-503`, `ADR-059`). Числа здесь —
+            # написания и значения из таблицы `§11.2`; операторские числа (`commission_flat_bps`,
+            # `spread_constant_bps`) среди констант появления не имеют: их задаёт только оператор.
+            "BASIS_POINTS",
+            "COMMISSION_MODEL_COMPONENTS",
+            "COMMISSION_PER_LOT_FEE",
+            "CORPORATE_ACTIONS_ADJUSTED_PRICES",
+            "CORPORATE_ACTIONS_MODES",
+            "CORPORATE_ACTIONS_RAW_PRICES",
+            "DEFERRED_CARRIERS",
+            "DIVIDENDS_REINVEST_DEFAULT",
+            "FORCED_EXIT_MARKER",
+            "GAP_RULES",
+            "GAP_RULE_WORSE_PRICE",
+            "LIMIT_TOUCH_CONDITIONS",
+            "MARKET_SLIPPAGE_BPS",
+            "OPERATOR_ONLY_FIELDS",
+            "ORDER_TYPE_PRICE_RULES",
+            "PARTICIPATION_CAP",
+            "QUEUE_POSITIONS",
+            "QUEUE_POSITION_PESSIMISTIC",
+            "SPREAD_SOURCE_CONSTANT_BPS",
+            "SPREAD_SOURCE_ORDERBOOK",
+            "SPREAD_SOURCES",
+            "TAX_AGENT_NOTE",
+            "TAX_MODES",
+            "TAX_OFF",
+            "UNSUPPORTED_ORDER_TYPES",
+            # --- имена `metrics.py` (`T-504`, `ADR-060`). Чисел оператора здесь нет: шаг
+            # стресс-среза и доверительная вероятность — написания строк `§11.2`, а тариф,
+            # доля объёма бара и проскальзывание остаются у модели (`ADR-059` п. 5).
+            # --- имена `run_planner.py` (срез `R3` задачи `T-505`, `ADR-088`). Чисел `§11.3` здесь
+            # нет: единственный держатель чисел — `optimizer.py`, а сами значения бюджетов приходят
+            # `SearchBudget` вызывающего слоя. `MIN_WALK_FORWARD_WINDOWS`, `MIN_STRESS_PERIODS`,
+            # `MAX_GRID_POINTS_DEFAULT` и `RUN_TIME_LIMIT_MINUTES` в этом перечне появиться не могут:
+            # число уже названо именем `optimizer.py`, а второй держатель красен (`ADR-061` п. 8).
+            "SEGMENT_ROLE_STRESS",
+            "SEGMENT_ROLES",
+            "SEGMENT_SUMMARY_KEYS",
+            "GRID_REFUSAL_REASONS",
+            "LABEL_DELIMITERS",
+            "_SEGMENT_LABEL_FORMS",
+            "PLAN_TIME_NOTE",
+            # --- имена `run_catalog.py` (срез `R2a` задачи `T-506`, `ADR-080`). Чисел модели,
+            # стратегии и метрик здесь нет: носитель держит форму записи, грамматику имени прогона,
+            # закрытые наборы ключей и длину отпечатка.
+            "CARRIER_SCHEMA",
+            "RECORD_FILE_NAME",
+            "PART_FILE_NAME",
+            "RUN_UID_MIN_CHARS",
+            "RUN_UID_MAX_CHARS",
+            "RUN_UID_ALPHABET",
+            "RUN_UID_EDGE_ALPHABET",
+            "PARAM_NAME_MAX_CHARS",
+            "PARAM_TEXT_MAX_CHARS",
+            "FORBIDDEN_PARAM_NAME_MARKS",
+            "PARAM_VALUE_KINDS",
+            "REPRO_MATCH",
+            "REPRO_DIVERGED",
+            "REPRO_NOT_COMPARABLE",
+            "REPRO_VERDICTS",
+            "RECORD_KEYS",
+            "IDENTITY_KEYS",
+            "INPUT_KEYS",
+            "DATASET_KEYS",
+            "OUTCOME_KEYS",
+            "DIGEST_KEYS",
+            "METRICS_KEYS",
+            "SCALAR_KEYS",
+            "SERIES_KEYS",
+            "POINT_KEYS",
+            "WARNINGS_KEYS",
+            "GEOMETRY_KEYS",
+            "WARNING_ITEM_KEYS",
+            "FIELD_KEYS",
+            "DIGEST_HEX_CHARS",
+            "NO_DECLARED_CHECKSUM",
+            "DAYS_PER_YEAR",
+            "FORMULA_VERSION",
+            "METRIC_ABSENT_REASONS",
+            "METRIC_ADDITIONS",
+            "METRIC_CONTEXT",
+            "METRIC_FORMULAS",
+            "METRIC_NAMES",
+            "METRIC_PRECISION",
+            "METRIC_SERIES_ADDITIONS",
+            "METRIC_SERIES_FORMULAS",
+            "METRIC_SERIES_NAMES",
+            "METRIC_UNITS",
+            "METRIC_UNITS_BY_NAME",
+            "SECONDS_PER_DAY",
+            "STRESS_SHIFT_BASIS_POINTS",
+            "VAR_CONFIDENCE_PERCENT",
+            # --- имена `optimizer.py` (`T-505`, `ADR-061`). Числа при них — написания и значения
+            # строки `§11.3`; операторских чисел среди них нет: конфигурацию модели исполнения
+            # оптимизатор не перебирает и не подставляет (`ADR-059` п. 5).
+            "AGGREGATION_MEAN_OUT_OF_SAMPLE",
+            "CONTOUR_DEVELOPMENT",
+            "CONTOUR_PRODUCTION",
+            "LAYER_CONCURRENCY",
+            "MAX_GRID_POINTS_DEFAULT",
+            "MAX_NEIGHBOUR_DIFFERENCE_PERCENT",
+            "MAX_WORKERS_BY_CONTOUR",
+            "MAX_WORKERS_DEVELOPMENT",
+            "MAX_WORKERS_PRODUCTION",
+            "MEMORY_BUDGET_NOTE",
+            "METHOD_TZ_SPELLINGS",
+            "MIN_STRESS_PERIODS",
+            "MIN_WALK_FORWARD_WINDOWS",
+            "OBJECTIVE_DIRECTIONS",
+            "PERCENT_SCALE",
+            "ROLE_IN_SAMPLE",
+            "ROLE_OUT_OF_SAMPLE",
+            "ROLE_TZ_SPELLINGS",
+            "RUN_TIME_LIMIT_MINUTES",
+            "SCORE_ABSENT_REASONS",
+            "SEARCH_METHODS",
+            "SPLIT_SCHEMES",
+            "SPLIT_SCHEME_SHIFT_FORWARD",
+            "STABILITY_OVERFIT",
+            "STABILITY_STABLE",
+            "STABILITY_STATES",
+            "STABILITY_UNMEASURED",
+            "STABILITY_UNMEASURED_REASONS",
+            "WINDOW_AGGREGATIONS",
+            "WINDOW_ROLES",
+            # --- имена `warnings.py` (`T-506` `R1`, `ADR-062`). Чисел оператора здесь нет: гейт
+            # `REQ-backtest-03` не задаёт порога, а `FRAGILE` переводит вердикт оптимизатора, а не
+            # считает отклонение заново (`ADR-061` п. 7).
+            "PRODUCTION_USE_BLOCKED",
+            "PRODUCTION_USE_BOUNDARY",
+            "PRODUCTION_USE_CLEAN",
+            "PRODUCTION_USE_UNMEASURED",
+            "PRODUCTION_USE_VERDICTS",
+            "WARNING_CLEAR",
+            "WARNING_CODES",
+            "WARNING_DISCLAIMER",
+            "WARNING_FORCED_EXITS",
+            "WARNING_FRAGILE",
+            "WARNING_GAPS_IN_DATA",
+            "WARNING_LOOKAHEAD_DISABLED",
+            "WARNING_MEASURED_UNITS",
+            "WARNING_RAISED",
+            "WARNING_REASON_MODE_NOT_REPORTED",
+            "WARNING_REASON_NO_TRACES",
+            "WARNING_REASON_POINT_NOT_REPORTED",
+            "WARNING_REASON_SESSION_CARRIER_ABSENT",
+            "WARNING_TZ_BASES",
+            "WARNING_UNMEASURABLE_CODES",
+            "WARNING_UNMEASURED",
+            "WARNING_UNMEASURED_REASONS",
+            "WARNING_VERDICTS",
+            "_LCG_ADDEND",
+            "_LCG_MODULUS",
+            "_LCG_MULTIPLIER",
+            # --- имена `datasets.py` (срез `R1` задачи `T-501`, `ADR-086`, и архив ряда срезом `R2`,
+            # `ADR-089`). Чисел здесь только грамматики идентификатора, потолки длины описательных
+            # строк и граница «ряд из трёх свечей уже позволяет увидеть ровную кратность шагов»: сумм
+            # бюджета, окон стратегии, порога предупреждения или шага цены тут быть не может
+            # (`ADR-086` п. 10, `ADR-089` п. 12).
+            "ARCHIVE_ABSENT",
+            "ARCHIVE_ALREADY_PUBLISHED",
+            "ARCHIVE_EMPTY",
+            "ARCHIVE_LINES_DIFFER",
+            "ARCHIVE_LINE_UNDECODABLE",
+            "ARCHIVE_NAME_FOREIGN",
+            "ARCHIVE_NOT_DECLARED",
+            "ARCHIVE_PART_UNFINISHED",
+            "ARCHIVE_ROWS_DIVERGE",
+            "ARCHIVE_STREAM_NOT_CANONICAL",
+            "ARCHIVE_TWICE_PUBLISHED",
+            "ARCHIVE_UNREADABLE",
+            "ARCHIVE_VALUES_DIVERGED",
+            "ARCHIVE_WRITE_FAILED",
+            "CANDLE_FIELD_NAMES",
+            "CHECKSUM_ALGORITHM",
+            "CHECKSUM_CANONICAL_FORM",
+            "DATASET_EXTRACT_VERSION_MAX_CHARS",
+            "DATASET_HALF_NAMES",
+            "DATASET_NAME_MAX_CHARS",
+            "DATASET_REFERENCE_AMBIGUOUS",
+            "DATASET_REFERENCE_COVERED",
+            "DATASET_REFERENCE_DIVERGED",
+            "DATASET_REFERENCE_UNCOVERED",
+            "DATASET_REFERENCE_UNDECLARED",
+            "DATASET_REFERENCE_VERDICTS",
+            "DATASET_ROWS_DIVERGED",
+            "DATASET_ROWS_MATCH",
+            "DATASET_ROWS_VERDICTS",
+            "DATASET_SCHEMA",
+            "DATASET_SOURCE_MAX_CHARS",
+            "DATASET_UID_ALPHABET",
+            "DATASET_UID_EDGE_ALPHABET",
+            "DATASET_UID_MAX_CHARS",
+            "DATASET_UID_MIN_CHARS",
+            "LEGAL_STEP_INTERVALS",
+            "MANIFEST_CHECKSUM_KEYS",
+            "MANIFEST_COVERAGE_KEYS",
+            "MANIFEST_DESCRIPTOR_KEYS",
+            "MANIFEST_DIGEST_KEYS",
+            "MANIFEST_FILE_NAME",
+            "MANIFEST_GAPS_KEY",
+            "MANIFEST_GAP_KEYS",
+            "MANIFEST_KEYS",
+            "MANIFEST_PART_FILE_NAME",
+            "MANIFEST_COMPLETENESS_KEYS",
+            "MANIFEST_TOTALS_KEYS",
+            "MIN_UNIFORM_GRID_ROWS",
+            "PRICE_FIELD_NAMES",
+            "ROWS_ARCHIVE_PART_FILE_NAME",
+            "ROWS_ARCHIVE_PREFIX",
+            "ROWS_ARCHIVE_REFUSALS",
+            "ROWS_ARCHIVE_SUFFIX",
+            "ROWS_LINE_KEYS",
+            # --- имена `strategy_engine/params.py` (`T-402` `R1`, `ADR-087`). Реестр параметров
+            # читается из строки `§5.2` в обе стороны, поэтому его границы — написания ТЗ, а не выбор
+            # автора: `TIMEFRAME_SCOPE_*` и `RISK_PCT_*` сверяются с текстом `TZ`, окна индикаторов —
+            # с `packages.indicators.WINDOW_PARAMS` (`ADR-056` п. 4), а значений модели исполнения
+            # среди этих имён нет ни в каком виде.
+            "BAR_COUNT_MIN",
+            "CANONICAL_FORBIDDEN_MARKS",
+            "CANONICAL_FORM",
+            "CLOSED_CANDLE_ONLY",
+            "CONFIG_FILE_PREFIX",
+            "CONFIG_FILE_SUFFIX",
+            "CONFIG_IDENTITY_KEYS",
+            "CONFIG_KEYS",
+            "CONFIG_PARAMS_KEYS",
+            "CONFIG_PART_SUFFIX",
+            "CONFIG_SCHEMA",
+            "DECLARED_ENTRY_KEYS",
+            "EXECUTION_TIMEFRAME_PARAM",
+            "FORBIDDEN_UID_MARKS",
+            "INDICATOR_PARAM_NAMES",
+            "MACD_ORDER_BASIS",
+            "MACD_PART_NAMES",
+            "MAX_OPEN_POSITIONS_DECLARED",
+            "MULTIPLIER_MIN",
+            "PARAMS_SCHEMA",
+            "PARAM_KINDS",
+            "PARAM_KIND_BARS",
+            "PARAM_KIND_BAR_SET",
+            "PARAM_KIND_COUNT",
+            "PARAM_KIND_DOMAIN",
+            "PARAM_KIND_FLAG",
+            "PARAM_KIND_MULTIPLIER",
+            "PARAM_KIND_PERCENT",
+            "PARAM_KIND_TIMEFRAME",
+            "PARAM_SPECS",
+            "PERCENT_MIN_EXCLUSIVE",
+            "RISK_PCT_CEILING",
+            "RISK_PCT_DECLARED",
+            "SIGNAL_TIMEFRAME_PARAM",
+            "STOP_EXECUTION_MODES",
+            "STRATEGY_KINDS",
+            "STRATEGY_MODES",
+            "STRATEGY_UID_ALPHABET",
+            "STRATEGY_UID_EDGE_ALPHABET",
+            "STRATEGY_UID_MAX_CHARS",
+            "STRATEGY_UID_MIN_CHARS",
+            "TIMEFRAME_TOKEN_MAX_CHARS",
+            "TIMEFRAME_TOKEN_MIN_CHARS",
+            "TIMEFRAME_TZ_NAMES",
+            "TZ_DECLARED_PARAMS",
+            "UNSUPPORTED_KINDS",
+            "VALUE_KINDS",
+        }
+    )
+    | LIFECYCLE_CONSTANTS
 )
 
 #: Что слой оптимизатора вправе взять из соседних модулей пакета: точку входа прогона, точку входа
@@ -1592,10 +1707,17 @@ PHASE_NAMES_USED: Final = ("ORDER_EXECUTION", "POSITION_AND_CASH_UPDATE")
 STRATEGY_CHECK_FILES: Final = (
     ROOT / "tests" / "unit" / "test_strategy_params.py",
     ROOT / "tests" / "contract" / "test_strategy_params_contract.py",
+    # поведенческая половина ленты событий, переходов и гейта (срез `R2`, `ADR-091`)
+    ROOT / "tests" / "unit" / "test_strategy_lifecycle.py",
 )
 
 
 # --- разбор текста ТЗ ---------------------------------------------------------------------
+
+
+def lifecycle_layer_source() -> str:
+    """Текст носителя жизненного цикла: имена отказов и правила читаются по тексту файла."""
+    return LIFECYCLE_CARRIER_SOURCE.read_text(encoding="utf-8")
 
 
 def backtest_tz() -> str:
@@ -3172,7 +3294,14 @@ def test_импортов_базы_Alembic_и_метрологии_в_пакет
             "tbot_",
             "prometheus_client",
             "metric_catalog",
-            "packages.common",
+            # Прежняя игла `packages.common` запрещала слою весь общий пакет, включая единственный
+            # носитель контуров `packages/common/config.py` (`Contour`). Срез `R2` задачи `T-402`
+            # (`ADR-091` п. 2) сужает иглу до модуля базы: запрет метрологии, базы и журнала
+            # остаётся полным (`sqlalchemy`, `sessionmaker`, `create_engine`, `packages.storage`,
+            # `metric_catalog`, `prometheus_client`, `tbot_`), а доменное значение контура перестаёт
+            # быть запрещённым — иначе слой либо не имел бы контуров вовсе, либо перечислил бы их
+            # своими строками, то есть завёл бы второй носитель значения.
+            "packages.common.db",
             "packages.storage",
         ],
         where="в пакетах среза появилась база, метрология или журнал",
@@ -5028,3 +5157,165 @@ def test_оформление_среза_держит_заголовок_гра�
         f"отметок оформления с индивидуальным полом {len(registry)}, а граница "
         f"{MIN_DATASET_DOC_MARKS}: реестр отметок сокращён, и снятое прочтение красит CI тишиной"
     )
+
+
+# --- жизненный цикл экземпляра стратегии (`T-402` срез `R2`, `ADR-091`) ----------------------
+
+#: Оформление этого среза: таблица границ читается машинно, а разрыв `§8.7` обязан быть назван
+#: словом — иначе «имени журнала нет» выглядит как «имя не нужно».
+ADR_091: Final = (
+    ROOT / "docs" / "adr" / "ADR-091-strategy-instance-lifecycle-contours-and-event-tape-gate.md"
+)
+LIFECYCLE_FLOOR_SECTION: Final = "Границы среза (`ADR-091`)"
+LIFECYCLE_GAP_MARKS: Final[tuple[str, ...]] = (
+    "strategy.contour_changed",
+    "разрыв закрытого реестра",
+    "решение заказчика",
+)
+MIN_LIFECYCLE_GAP_MARKS: Final[int] = 2
+MIN_LIFECYCLE_REFUSAL_WORDS: Final[int] = 26
+MIN_LIFECYCLE_TOTP_RULES: Final[int] = 2
+MIN_LIFECYCLE_FLOOR_ROWS: Final[int] = 8
+
+
+def test_домен_состояний_и_контуров_ленты_сверяются_с_текстом_ТЗ() -> None:
+    """Домены читаются из `§4.7`, а не из памяти автора среза: правка ТЗ красит CI."""
+    data_tz = (ROOT / "docs" / "tz" / "04-data-model.md").read_text(encoding="utf-8")
+    section = data_tz.split("## 4.7", 1)[1].split("## 4.8", 1)[0]
+    state_spec = re.search(r"state in \(([^)]*)\)", section)
+    contour_spec = re.search(r"contour in \(([^)]*)\)", section)
+    if state_spec is None:
+        raise AssertionError(
+            "`§4.7` больше не содержит проверочного ограничения `state` — домен состояния слоя"
+            " стало нечем сверять"
+        )
+    if contour_spec is None:
+        raise AssertionError(
+            "`§4.7` больше не содержит проверочного ограничения `contour` — домен контуров слоя"
+            " стало нечем сверять"
+        )
+    states = re.findall(r"'([a-z_]+)'", state_spec.group(1))
+    contours = re.findall(r"'([a-z_]+)'", contour_spec.group(1))
+    assert tuple(states) == lifecycle_layer.INSTANCE_STATES, (
+        "домен состояния экземпляра разошёлся с проверочным ограничением `§4.7`:"
+        f" ТЗ — {states}, слой — {tuple(lifecycle_layer.INSTANCE_STATES)}"
+    )
+    assert tuple(contours) == lifecycle_layer.CONTOURS, (
+        "домен контуров разошёлся с `§4.7` и с `Contour`:"
+        f" ТЗ — {contours}, слой — {tuple(lifecycle_layer.CONTOURS)}"
+    )
+    assert tuple(member.value for member in Contour) == tuple(
+        lifecycle_layer.CONTOURS
+    ), "`Contour` и слой разошлись: второй носитель написания контура заведён в слое"
+    assert len(lifecycle_layer.INSTANCE_STATES) >= lifecycle_layer.MIN_INSTANCE_STATES
+
+
+def test_числа_гейта_читаются_из_текста_REQ_arch_06_а_пороги_аргументами() -> None:
+    """`N` и `M` гейта — числа ТЗ, а не настройки процесса: слой принимает их параметром."""
+    arch = architecture_tz()
+    match = re.search(
+        r"≥ N прогонов бэктеста и\s*\n?≥ M дней в `paper`[^\n]*по умолчанию (\d+) и (\d+)",
+        arch,
+    )
+    assert match, "`REQ-arch-06` больше не называет значения `N` и `M` по умолчанию"
+    assert (
+        int(match.group(1)) == lifecycle_layer.MIN_GATE_BACKTEST_RUNS
+    ), "`N` гейта разошёлся с `REQ-arch-06`"
+    assert (
+        int(match.group(2)) == lifecycle_layer.MIN_GATE_PAPER_DAYS
+    ), "`M` гейта разошёлся с `REQ-arch-06`"
+    tree = ast.parse(lifecycle_layer_source())
+    defaults = [
+        default.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+        for default in [*node.args.kw_defaults, *node.args.defaults]
+        if isinstance(default, ast.Constant)
+        and isinstance(default.value, int)
+        and not isinstance(default.value, bool)
+    ]
+    assert not defaults, (
+        "у функций слоя появился числовой литерал в значении по умолчанию: пороги гейта обязан"
+        " подавать вызывающий слой (`ADR-091` п. 8), а не прятать их в сигнатуре"
+    )
+    signature = inspect.signature(lifecycle_layer.plan_contour_change)
+    for name in ("backtest_run_count", "paper_days_measured"):
+        assert (
+            signature.parameters[name].default is inspect.Parameter.empty
+        ), f"`{name}` получил значение по умолчанию: гейт обязан измерять, а не угадывать"
+
+
+def test_имена_журнала_ленты_сверяются_с_реестром_а_разрыв_назван() -> None:
+    """Три имени обязаны жить в `AUDIT_ACTIONS`, а четвёртое — быть названным разрывом `§8.7`."""
+    demanded = set(lifecycle_layer.AUDIT_REQUIRED_NAMES)
+    gap = set(lifecycle_layer.AUDIT_MISSING_NAMES)
+    assert gap == {
+        lifecycle_layer.AUDIT_CONTOUR_CHANGED
+    }, "разрыв реестра `§8.7` обязан называть ровно имя смены контура"
+    assert demanded - gap <= set(
+        AUDIT_ACTIONS
+    ), f"имена журнала вне закрытого реестра `§8.7`: {sorted(demanded - gap - set(AUDIT_ACTIONS))}"
+    assert lifecycle_layer.AUDIT_CONTOUR_CHANGED not in AUDIT_ACTIONS, (
+        "имя смены контура появилось в `AUDIT_ACTIONS` — разрыв закрыт решением заказчика,"
+        " и оформление среза обязано быть переснято вместе с ним"
+    )
+    text = ADR_091.read_text(encoding="utf-8")
+    thin = [mark for mark in LIFECYCLE_GAP_MARKS if text.count(mark) < MIN_LIFECYCLE_GAP_MARKS]
+    assert not thin, f"оформление перестало называть разрыв `§8.7`: {thin}"
+
+
+def test_слова_отказа_и_правила_TOTP_замкнуты_и_достижимы() -> None:
+    """Каждое слово отказа звучит в носителе не один раз, а TOTP требуют ровно две операции."""
+    source = lifecycle_layer_source()
+    assert (
+        len(lifecycle_layer.REFUSAL_WORDS) >= MIN_LIFECYCLE_REFUSAL_WORDS
+    ), "закрытый перечень слов отказа усох ниже границы среза"
+    thin = [
+        name
+        for name in lifecycle_layer.REFUSAL_WORDS
+        if re.search(rf"\b{name}\b", source) is None or len(re.findall(rf"\b{name}\b", source)) < 2
+    ]
+    assert not thin, f"слово отказа объявлено и не используется (снятая ветвь отказа): {thin}"
+    totp_rules = tuple(
+        rule.kind for rule in lifecycle_layer.TRANSITION_RULES.values() if rule.requires_totp
+    )
+    assert set(totp_rules) == {"contour_change", "released"}, (
+        "требование TOTP разошлось с `§2` (смена контура) и `§2.5`/`§5.3` (ручная разблокировка):"
+        f" слой требует её у {totp_rules}"
+    )
+    assert len(totp_rules) >= MIN_LIFECYCLE_TOTP_RULES
+
+
+def test_запись_токена_и_право_мутации_сверяются_с_перечнем_кредитований() -> None:
+    """Контур адресует уже существующую запись `credentials`, а не заводит третий `kind`."""
+    kinds = lifecycle_layer.CONTOUR_CREDENTIAL_KIND
+    assert set(kinds) == set(lifecycle_layer.CONTOURS), "отображение контуров неполное"
+    assert set(kinds.values()) <= set(
+        CREDENTIAL_KINDS
+    ), f"слой завёл бы новый `kind`: {sorted(set(kinds.values()) - set(CREDENTIAL_KINDS))}"
+    mutation = lifecycle_layer.CONTOUR_BROKER_MUTATION
+    assert set(mutation) == set(lifecycle_layer.CONTOURS)
+    assert {c for c, allowed in mutation.items() if allowed} == {
+        "sandbox",
+        "production",
+    }, "`paper` получил право на брокерскую мутацию (`§2.4`: у него только внутренняя книга)"
+
+
+def test_границы_оформления_среза_читаются_из_носителя() -> None:
+    """Таблица границ `ADR-091` обязана называть те же числа, что держит носитель."""
+    text = ADR_091.read_text(encoding="utf-8")
+    section = text.split(LIFECYCLE_FLOOR_SECTION, 1)[1].split("\n## ", 1)[0]
+    rows = re.findall(r"^\|\s*`([A-Z_0-9]+)`\s*\|\s*(\d+)\s*\|", section, re.MULTILINE)
+    assert rows, f"в оформлении нет таблицы границ раздела {LIFECYCLE_FLOOR_SECTION!r}"
+    assert (
+        len(rows) >= MIN_LIFECYCLE_FLOOR_ROWS
+    ), f"строк таблицы границ {len(rows)}, а граница {MIN_LIFECYCLE_FLOOR_ROWS}"
+    wrong = []
+    for name, declared in rows:
+        holder = lifecycle_layer if hasattr(lifecycle_layer, name) else None
+        value = getattr(holder, name, None) if holder is not None else globals().get(name)
+        if value != int(declared):
+            wrong.append(f"{name}: оформление пишет {declared}, носитель — {value!r}")
+    assert not wrong, "число оформления разъехалось с числом носителя: " + "; ".join(wrong)
+    again = sorted({name for name, _ in rows if [n for n, _ in rows].count(name) > 1})
+    assert not again, f"имя границы названо в таблице дважды: {again}"
