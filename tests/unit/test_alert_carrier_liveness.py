@@ -315,6 +315,101 @@ def test_запись_без_признаков_не_получает_значе
     assert report.runs_matched == 0
 
 
+def test_причина_отсутствия_слота_называет_каждый_признак_своим_значением() -> None:
+    """Отказ «состоявшегося слота нет» обязан называть три признака их же значениями.
+
+    Находка матрицы подмен среза (`ADR-052` поправка 1): шесть подмен констант признаков внутри
+    текста причины (`S66`…`S71`) оставались зелёными — проза отказа собиралась константами
+    политики, но ни одна проба её не читала, поэтому перестановка значений (`event=completed`,
+    `status=schedule`, `conclusion=schedule`) выглядела правдоподобно и при этом врала оператору:
+    он искал бы прогон с событием `completed`. Признак обязан называться своим значением, и проба
+    сверяет это по обоим направлениям — наличие своего значения и отсутствие чужого.
+    """
+
+    report = CARRIER.evaluate_carrier_runs([], now=NOW, source=CARRIER.SOURCE_FACTS)
+    assert report.verdict == CARRIER.LIVENESS_MISSING, "пустой перечень обязан быть «слота не было»"
+    text = " | ".join(report.reasons)
+
+    own = {
+        "event": CARRIER.LIVENESS_EVENT,
+        "status": CARRIER.LIVENESS_STATUS,
+        "conclusion": CARRIER.LIVENESS_CONCLUSION,
+    }
+    for name, value in own.items():
+        pair = f"{name}={value}"
+        assert pair in text, f"причина отказа не называет {pair}: {text}"
+
+    values = sorted(set(own.values()))
+    assert len(values) == 3, "значения трёх признаков обязаны различаться, иначе проба пуста"
+    for name, value in own.items():
+        for foreign in values:
+            if foreign == value:
+                continue
+            crossed = f"{name}={foreign}"
+            assert crossed not in text, f"причина отказа приписывает {name} чужое значение: {text}"
+
+
+def test_причина_просрочки_только_у_красного_вердикта_и_называет_порог() -> None:
+    """Зелёный ответ не имеет права объяснять просрочку, а красный обязан назвать порог числом.
+
+    Находка матрицы (`C15`): ветвь добавления причины свёрнутая в `True` не меняла ни вердикта,
+    ни код — они решаются переменной `stale`, — и потому оставалась зелёной. Слово «старше
+    порога» при зелёном вердикте означало бы отчёт, который сам себя обвиняет, а число порога в
+    причине — единственное место, где оператор видит, против какой границы меряется возраст
+    (порог объявлен политикой, поэтому проба читает его у политики, а не держит литералом).
+    """
+
+    fresh = CARRIER.evaluate_carrier_runs(
+        [_run(41, hours_ago=4.0)], now=NOW, source=CARRIER.SOURCE_FACTS
+    )
+    assert fresh.verdict == CARRIER.LIVENESS_OK
+    fresh_text = " | ".join(fresh.reasons)
+    assert "старше порога" not in fresh_text, f"зелёный ответ объясняет просрочку: {fresh_text}"
+
+    overdue = CARRIER.evaluate_carrier_runs(
+        [_run(42, hours_ago=60.0)], now=NOW, source=CARRIER.SOURCE_FACTS
+    )
+    assert overdue.verdict == CARRIER.LIVENESS_STALE
+    overdue_text = " | ".join(overdue.reasons)
+    assert "старше порога" in overdue_text, f"красный ответ не называет просрочку: {overdue_text}"
+    threshold = f"{CARRIER.LIVENESS_MAX_AGE_HOURS:g}"
+    assert (
+        threshold in overdue_text
+    ), f"причина просрочки не называет порог политики {threshold}: {overdue_text}"
+
+    custom = CARRIER.evaluate_carrier_runs(
+        [_run(43, hours_ago=30.0)], now=NOW, source=CARRIER.SOURCE_FACTS, max_age_hours=12.5
+    )
+    assert custom.verdict == CARRIER.LIVENESS_STALE
+    custom_text = " | ".join(custom.reasons)
+    assert "12.5" in custom_text, f"причина просрочки не называет порог вызова 12.5: {custom_text}"
+
+
+def test_отказ_замера_из_за_моментов_называет_оба_счёта_строк() -> None:
+    """«Замер не состоялся» из-за моментов обязан назвать прочитанные и подходящие строки числом.
+
+    Находка матрицы (`N43`): счётчик подходящих строк в этом ответе прирастал единицей, и подмена
+    `+= 1` → `+= 2` оставалась зелёной — вердикт и код от числа не зависят, а оператору оно
+    нужно: по нему видно, сколько прогонов отбрасывает разбор момента. Оба счёта сверяются
+    отдельно, потому что у этого ответа `runs_matched` называет подходящие с неразобранным
+    моментом строки, а не «подходящие вообще».
+    """
+
+    document = [
+        _run(51, hours_ago=0.0, created_at="позавчера"),
+        _run(52, hours_ago=0.0, created_at="не момент"),
+        _run(53, hours_ago=0.0, status="in_progress"),
+    ]
+    report = CARRIER.evaluate_carrier_runs(document, now=NOW, source=CARRIER.SOURCE_FACTS)
+    assert report.verdict == CARRIER.LIVENESS_UNMEASURED
+    assert report.exit_code == CARRIER.CODE_UNMEASURED
+    assert report.runs_seen == 3, f"счёт прочитанных строк разъехался: {report.runs_seen}"
+    assert report.runs_matched == 2, (
+        "счёт строк с неразобранным моментом разъехался: "
+        f"{report.runs_matched} при двух строках с неподходящим моментом"
+    )
+
+
 def test_разбор_момента_требует_часовой_пояс() -> None:
     """`Z` и смещение разбираются, наивное время и мусор — нет.
 
