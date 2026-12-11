@@ -117,10 +117,22 @@ def test_словарь_не_содержит_пустого_и_значений
 
 
 def test_совпадение_с_доменом_регистронезависимо() -> None:
-    for candidate in ("RUSIKSOFT.RU", "Tbot", "rusiksoft"):
+    for candidate in ("RUSIKSOFT.RU", "Tbot", "rusiksoft", "BOT-TRADING.RU", "Bot-Trading"):
         assert any(
             "логином или доменом" in reason for reason in _reasons(candidate, login="user")
         ), candidate
+
+
+def test_боевое_имя_рабочей_площадки_отказывается_как_пароль() -> None:
+    """С 2026-12-08 боевое имя — `bot-trading.ru` (`ADR-083`): пароль, равный ему, §8.1 запрещает.
+
+    Прежнее имя остаётся запрещённым: оно живёт на узле B и в датированных разделах ТЗ.
+    """
+    for candidate in ("bot-trading.ru", "tbot.rusiksoft.ru", "bot-trading"):
+        reasons = _reasons(candidate, login="operator")
+        assert any(
+            "логином или доменом" in reason for reason in reasons
+        ), f"{candidate!r} не назван доменом: {reasons}"
 
 
 def test_почта_как_домен_и_как_локальная_часть() -> None:
