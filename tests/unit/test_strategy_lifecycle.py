@@ -12,7 +12,7 @@
   параметров, каталоги двух носителей не имеют права пересекаться, а расхождение «лента называет
   версию, которой нет в каталоге» называется словом `R29 PARAMS_HASH_MISMATCH`;
 - **контур (`REQ-arch-05`, `AC-arch-07`)** — смена контура отделена от версии параметров, требует
-  TOTP,拒绝 у живого экземпляра, а вход в `production` измеряется гейтом `REQ-arch-06` с **двумя**
+  TOTP и отвергается у живого экземпляра, а вход в `production` измеряется гейтом `REQ-arch-06` с **двумя**
   независимыми счётами дней;
 - **лента как единственный носитель состояния** — состояние нигде не хранится и пересчитывается
   свёрткой; добавить можно только следующую запись; подмена клетки меняет отпечаток и имя файла;
@@ -1804,3 +1804,174 @@ def test_клетка_версии_отвергается_разбором_с_н
     text = str(excinfo.value)
     assert "версия параметров" in text
     assert f"получено {type(bad_value).__name__}" in text
+
+
+# --- названные пробелы набора проверок (`ADR-091` п. 14.5, срез `R5`) -----------------------
+#
+# Каждая проба ниже прощупывает охрану, снятие которой прежде не меняло ни одного запуска:
+# к ней было не провести состояние, или к ней доходила соседняя охрана. Чекбокс `T-402` от
+# этих проб не снимается: носителя состояния, отношения `strategy_events` и реестра плагинов
+# срез не заводит.
+
+
+@pytest.mark.parametrize(
+    "raw_moment",
+    ["2026-13-09T06:00:00+00:00", "шесть часов девятого декабря"],
+    ids=["месяц-тринадцать", "не-дата-вовсе"],
+)
+def test_момент_который_не_разбирается_отвергается_ветвью_разбора(
+    tmp_path: Path, raw_moment: str
+) -> None:
+    """Ветвь «момент не разобран» прощупана текстом, который `fromisoformat` не разбирает.
+
+    Прежде до неё доходили только наивные моменты: их отсекает соседняя охрана «без часового
+    пояса» (её снятие красно), и снятая ветвь разбора пряталась за ней. Отказ обязан назвать
+    сам отклонённый текст: без него подмена клетки осталась бы необъяснённой.
+    """
+    tape = running_tape(tmp_path)
+    payload = lc.encode_event(tape.events[-1])
+    identity = payload["identity"]
+    assert isinstance(identity, dict)
+    identity["recorded_at"] = raw_moment
+    with pytest.raises(lc.StrategyEventRecordError) as excinfo:
+        lc.decode_event(payload)
+    text = str(excinfo.value)
+    assert "не разобран" in text
+    assert raw_moment in text
+
+
+def test_публикация_в_несуществующий_каталог_ленты_отвергается_до_записи(tmp_path: Path) -> None:
+    """«Каталога ленты нет» прощупывает сама публикация, а не только чтение.
+
+    Планировщику создания отсутствующий каталог легален: лента ещё не начата. `append_event`
+    же не имеет права ни создать каталог, ни сорваться на обходе несуществующего — отказ
+    сломанной предпосылки остаётся тем же классом, что и у других предпосылок.
+    """
+    carrier = carrier_of(tmp_path)
+    digest = publish(carrier)
+    (carrier.events / UID).rmdir()
+    event = lc.plan_creation(
+        strategy_uid=UID,
+        strategy_kind="ta",
+        contour=Contour.SANDBOX.value,
+        params_digest=digest,
+        config_root=carrier.configs,
+        events_root=carrier.events,
+        now_utc=CREATED_AT,
+    )
+    with pytest.raises(lc.StrategyLifecycleSetupError) as excinfo:
+        lc.append_event(carrier.events, event)
+    text = str(excinfo.value)
+    assert "каталога ленты" in text
+    assert "не создаёт" in text
+    assert not (carrier.events / UID).exists()
+
+
+def test_занятое_имя_той_же_пары_номер_и_отпечаток_не_перезаписывается(tmp_path: Path) -> None:
+    """Повтор той же пары «номер + отпечаток» отсекает охрана дубля, а не счётчик номеров.
+
+    Повтор номера с другим отпечатком (`EVENT_SEQUENCE_TAKEN`) прощупан и раньше, поэтому
+    снятая охрана `target.exists()` оставалась невидимой. Здесь занято ровно то же имя:
+    счётчик опубликованных номеров считает только файлы, следующий номер законен, а
+    перезапись занятого имени — отказ.
+    """
+    tape = running_tape(tmp_path)
+    event = lc.plan_state_change(
+        tape.facts, tape.events, kind="paused", now_utc=CREATED_AT + timedelta(hours=1)
+    )
+    directory = lc.events_dir(tape.carrier.events, UID)
+    occupied = directory / event.file_name
+    occupied.mkdir()
+    before = sorted(item.name for item in directory.iterdir())
+    with pytest.raises(lc.StrategyLifecycleSetupError) as excinfo:
+        lc.append_event(tape.carrier.events, event)
+    text = str(excinfo.value)
+    assert "уже опубликована" in text
+    assert event.file_name in text
+    assert sorted(item.name for item in directory.iterdir()) == before
+
+
+def test_второй_счёт_версий_сверяется_когда_версии_опубликованы(tmp_path: Path) -> None:
+    """Второй счёт `R29` отверяет и тогда, когда первой причины нет: версия опубликована.
+
+    Прежде пробы на расхождение счётчиков падали на первой причине — отпечатка нет среди
+    опубликованных версий, и снятый второй счёт не красил ничего. Здесь отпечаток
+    опубликован, а расхождение одно: лента называет на одну запись `params_version` больше
+    (или на один отпечаток меньше), чем даёт история версий.
+    """
+    carrier = carrier_of(tmp_path)
+    tape = Tape(carrier)
+    tape.create(digest=publish(carrier))
+    facts = tape.facts
+    assert facts.params_hash in lc.published_digests(carrier.configs, UID)
+    assert lc.reconcile_params(facts, config_root=carrier.configs) == (facts.params_hash,)
+    for skewed in (
+        dataclasses.replace(facts, params_versions=facts.params_versions + 1),
+        dataclasses.replace(facts, params_history=facts.params_history[:-1]),
+    ):
+        assert skewed.params_hash in lc.published_digests(carrier.configs, UID)
+        with pytest.raises(lc.StrategyTransitionRefused) as excinfo:
+            lc.reconcile_params(skewed, config_root=carrier.configs)
+        text = str(excinfo.value)
+        assert lc.REFUSAL_PARAMS_HASH in text
+        assert "второй счёт не сошёлся" in text
+
+
+def test_подкаталог_с_именем_записи_назван_каталогом_а_не_файлом(tmp_path: Path) -> None:
+    """Подкаталог внутри ленты называется каталогом, а не именем, не прошедшим грамматику.
+
+    Имя подобрано по грамматике записи: без отдельной ветви каталог ушёл бы либо в находку
+    «не является именем», либо в попытку прочесть каталог — и находка перестала бы отвечать,
+    что именно лежит в каталоге экземпляра.
+    """
+    tape = running_tape(tmp_path)
+    directory = lc.events_dir(tape.carrier.events, UID)
+    shadow = f"{lc.EVENT_FILE_PREFIX}000004-{tape.events[-1].digest}{lc.EVENT_FILE_SUFFIX}"
+    (directory / shadow).mkdir()
+    with pytest.raises(lc.StrategyEventRecordError) as excinfo:
+        lc.read_events(tape.carrier.events, UID)
+    text = str(excinfo.value)
+    assert f"каталог `{shadow}` внутри каталога ленты" in text
+    assert "прочитан с находками" in text
+
+
+@pytest.mark.parametrize("body", ["{}", "это не JSON"], ids=["пустой-объект", "не-json"])
+def test_файл_ленты_с_нечитаемым_содержимым_назван_непрочитанным(tmp_path: Path, body: str) -> None:
+    """Файл с именем записи, содержимое которого не разбирается, — находка «не прочитан».
+
+    Отказ чтения файла ленты складывается из двух классов: `OSError` и отказа разбора. На
+    тестовом носителе права не играются (dev-машина не выставляет POSIX-биты), поэтому
+    проба ведёт второй, всегда измеримый путь, а находка обязана назвать сам файл: иначе
+    «каталог прочитан с находками» не отвечал бы, где именно лежала находка.
+    """
+    tape = running_tape(tmp_path)
+    directory = lc.events_dir(tape.carrier.events, UID)
+    broken = (
+        directory / f"{lc.EVENT_FILE_PREFIX}000004-{tape.events[-1].digest}{lc.EVENT_FILE_SUFFIX}"
+    )
+    broken.write_text(body, encoding="utf-8")
+    with pytest.raises(lc.StrategyEventRecordError) as excinfo:
+        lc.read_events(tape.carrier.events, UID)
+    text = str(excinfo.value)
+    assert f"файл `{broken.name}` не прочитан" in text
+    assert "прочитан с находками" in text
+
+
+def test_имя_файла_не_имеет_права_называть_чужой_номер(tmp_path: Path) -> None:
+    """Файл переименован внутри грамматики: содержимое прежнее, а номер в имени — чужой.
+
+    Прежние пробы меняли содержимое, и срабатывала сверка отпечатка в имени. Здесь отпечаток
+    тот же, а номер другой — без отдельной сверки запись просто пропала бы из ленты:
+    `read_events` вернул бы меньше записей и молчал.
+    """
+    tape = running_tape(tmp_path)
+    directory = lc.events_dir(tape.carrier.events, UID)
+    original = tape.events[-1]
+    renamed = directory / f"{lc.EVENT_FILE_PREFIX}000004-{original.digest}{lc.EVENT_FILE_SUFFIX}"
+    (directory / original.file_name).rename(renamed)
+    with pytest.raises(lc.StrategyEventRecordError) as excinfo:
+        lc.read_events(tape.carrier.events, UID)
+    text = str(excinfo.value)
+    assert lc.REFUSAL_NAME_MISMATCH in text
+    assert renamed.name in text
+    assert f"называет номер {original.seq}" in text
