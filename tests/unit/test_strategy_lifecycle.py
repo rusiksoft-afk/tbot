@@ -1675,6 +1675,7 @@ def test_разбор_требует_каждую_клетку_свидетел�
     "mutate",
     [
         pytest.param(lambda p: p.__setitem__("identity", "не словарь"), id="раздел-не-словарь"),
+        pytest.param(lambda p: p.__setitem__("identity", 5), id="раздел-целое"),
         pytest.param(
             lambda p: p["event"].__setitem__("totp_confirmed", "true"), id="булево-строкой"
         ),
@@ -1749,3 +1750,57 @@ def test_перечень_родов_без_журнала_совпадает_с
         lc.AUDIT_STOPPED,
         lc.AUDIT_CONTOUR_CHANGED,
     )
+
+
+# --- значения разбора и границы: снятый контроль обязан менять наблюдаемое число (`R4`) ------
+
+
+def test_версия_на_входе_в_каждое_состояние_называется_построчно(tmp_path: Path) -> None:
+    """`entry_versions` сверяется построчно: счётчики внутри разбора видны напрямую.
+
+    До этой пробы числа внутри функции не сверялись ничем: снятое сравнение рода записи
+    оставляло версию устаревшей или нулевой, а планировщик про это молчал.
+    """
+    tape = running_tape(tmp_path)
+    tape.step("paused", at=CREATED_AT + timedelta(days=1))
+    tape.params(publish(tape.carrier, ema_slow=27), at=CREATED_AT + timedelta(days=1, minutes=10))
+    tape.step("started", at=CREATED_AT + timedelta(days=1, minutes=20))
+    tape.step("stopped", at=CREATED_AT + timedelta(days=2))
+    assert lc.entry_versions(tape.events) == {
+        "draft": 1,
+        "armed": 1,
+        "running": 2,
+        "paused": 1,
+        "stopped": 2,
+    }
+
+
+def test_сутки_контура_называются_и_ровно_на_первом_запуске(tmp_path: Path) -> None:
+    """Граница `now_utc` ровно на первом запуске контура — законный ноль, а не отказ."""
+    tape = running_tape(tmp_path)
+    first_start = tape.facts.started_at
+    assert first_start is not None
+    assert (
+        lc.paper_days_in_contour(tape.events, contour=Contour.SANDBOX.value, now_utc=first_start)
+        == 0
+    )
+
+
+@pytest.mark.parametrize("bad_value", ["3", True], ids=["версия-строкой", "версия-булево"])
+def test_клетка_версии_отвергается_разбором_с_названием_типа(
+    tmp_path: Path, bad_value: object
+) -> None:
+    """Клетку версии отсекает разбор до конструктора: в отказе называется тип, а не значение.
+
+    Разбор и конструктор отказывают разными формулировками; проба сверяет форму «тип», иначе
+    снятая целочисленная проверка разбора пряталась бы за более поздней проверкой конструктора.
+    """
+    payload = lc.encode_event(running_tape(tmp_path).events[0])
+    instance = payload["instance"]
+    assert isinstance(instance, dict)
+    instance["version"] = bad_value
+    with pytest.raises(lc.StrategyEventRecordError) as excinfo:
+        lc.decode_event(payload)
+    text = str(excinfo.value)
+    assert "версия параметров" in text
+    assert f"получено {type(bad_value).__name__}" in text
