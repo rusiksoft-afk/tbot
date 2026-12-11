@@ -7098,3 +7098,32 @@ def test_отказ_меры_прав_называется_в_докладе_д�
     ), report.findings
     assert str(staging) in "\n".join(report.findings), report.findings
     assert oc.OFFSITE_UNMEASURED in report.verdicts, report.verdicts
+
+
+# ─── 19. находка матрицы X348: чужой класс отказа обхода категории ───────────────────────────────
+
+
+def test_чужой_класс_отказа_обхода_категории_называется_своим_текстом(
+    fix: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Причина отказа обхода категории берётся по-разному для двух классов отказа.
+
+    У `CatalogError` причина — поле `detail`, у всего остального — `str(error)`. Подмена
+    `isinstance(error, CatalogError)` на `True` (ряд `X348`) молчала: штатные прогоны подают
+    только `CatalogError`, а `OSError` в этой ветви рождается на отказе чтения каталога, которого
+    на машине разработчика правами не получить (POSIX-бита прав нет, `chmod` ничего не меняет).
+    Поэтому отказ подаёт подставный сканер категории — тот же приём `monkeypatch`, что у перечня
+    монтирования. Снять ветвь теперь нельзя: у `OSError` поля `detail` нет, и разбор падает вместо
+    того, чтобы назвать причину текстом отказа.
+    """
+    standard_carrier(fix.carrier)
+
+    def refuse(_path: Path) -> NoReturn:
+        raise OSError("каталог категории не читается")
+
+    monkeypatch.setattr(backup_catalog, "scan_bases", refuse)
+    scan = oc.scan_category(backup_catalog.CARRIER_BASES, fix.carrier)
+    assert not scan.present, scan
+    assert (scan.units, scan.unknown, scan.links) == ((), (), ()), scan
+    assert "каталог не прочитан" in scan.reason, scan.reason
+    assert "каталог категории не читается" in scan.reason, scan.reason
