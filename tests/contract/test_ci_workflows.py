@@ -19,6 +19,7 @@ import re
 import sys
 from pathlib import Path
 from typing import Any, Final
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import yaml
@@ -1423,6 +1424,54 @@ def _cli_options(tool_text: str) -> set[str]:
     return options
 
 
+def _tool_tree() -> ast.Module:
+    return ast.parse(CARRIER_TOOL.read_text(encoding="utf-8"))
+
+
+def _function_nodes(tree: ast.Module, name: str) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    return [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == name
+    ]
+
+
+def _single_function(tree: ast.Module, name: str) -> ast.FunctionDef:
+    """Функция политики по имени — одна и ровно одна, иначе правило разъехлось по двум местам."""
+
+    found = _function_nodes(tree, name)
+    assert len(found) == 1, (
+        f"в модуле замера функций `{name}` найдено {len(found)} вместо одной: правило живости "
+        "обязано жить в одном месте, второй экземпляр читается по-своему"
+    )
+    definition = found[0]
+    assert isinstance(definition, ast.FunctionDef), (
+        f"`{name}` объявлена не как обычная синхронная функция: асинхронный вариант меняет порядок "
+        "исполнения замера, а не его правило"
+    )
+    return definition
+
+
+def _module_final_strings(tree: ast.Module) -> dict[str, str]:
+    """Модульные константы `Final` со значением-строкой: имя → значение.
+
+    Нужны, чтобы переименование константы признака не выглядело сохранением правила: предикат
+    обязан ссылаться на имя, которое объявлено здесь же, а не на локальную переменную.
+    """
+
+    values: dict[str, str] = {}
+    for node in tree.body:
+        if not isinstance(node, ast.AnnAssign) or not isinstance(node.target, ast.Name):
+            continue
+        annotation = node.annotation
+        annotation_name = getattr(annotation, "id", None)
+        if annotation_name != "Final" or node.value is None:
+            continue
+        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            values[node.target.id] = node.value.value
+    return values
+
+
 def test_guard_живости_заведён_обычными_событиями_ci_а_носитель_не_ослаблен() -> None:
     """Решение заказчика (пакет `37a4a810-…`, ответ `perimeter_liveness_final`): guard — в `ci.yml`.
 
@@ -1622,6 +1671,162 @@ def test_guard_живости_не_отключает_доверие_и_не_и�
         "политика guard'а ссылается на workflow-файл, которого нет: замер обязан краснеть здесь, "
         "а не выглядеть «носитель молчал»"
     )
+
+
+def test_адрес_перечня_не_спрашивает_у_сервера_признак_состоятельности() -> None:
+    """У Actions API спрашивается событие носителя и потолок; состояние перечню не указывают.
+
+    Живой замер 2026-12-11 (`ADR-052` поправка 1, находка `docs/HANDOFF.md` §1.185): адрес
+    перечня с серверным фильтром `status=completed` не отдал прогон `48615215070`, который тот же
+    API по адресу самого прогона показывает `completed`/`success`, а повтор того же адреса через
+    несколько секунд этот прогон отдал. Guard на этом краснеет **на работающем носителе**: новейшим
+    остаётся более старый слот, и ложная краснота съедает единственный признак, по которому в
+    конвейере различают штатный красный job репетиции отката и настоящий пропуск слота.
+
+    Поэтому у адреса ровно два параметра, а в его сборке нет ни констант состояния, ни их
+    литералов: иначе «фильтр переехал» неотлично от «фильтр исчез». Отбор состояния держит
+    `_is_planned_success` — его сохранность сторожит соседняя проба.
+    """
+
+    url = CARRIER.carrier_runs_url("https://api.github.com", "rusiksoft-afk/tbot")
+    parts = urlsplit(url)
+    query = parse_qs(parts.query)
+    assert set(query) == {"event", "per_page"}, (
+        "у адреса перечня прогонов появились чужие параметры: серверный фильтр признака состояния "
+        f"теряет состоявшиеся слоты, адрес сейчас {url!r}"
+    )
+    assert query["event"] == [CARRIER.LIVENESS_EVENT], (
+        f"событие носителя в адресе перечня разъехались ({query}): guard начал бы считать "
+        "любую активность репозитория"
+    )
+    assert query["per_page"] == [
+        str(CARRIER.PAGE_SIZE)
+    ], f"потолок страницы перечня разъехались ({query}): guard читает ровно одну страницу"
+
+    tree = _tool_tree()
+    builder = _single_function(tree, "carrier_runs_url")
+    returns = [node for node in ast.walk(builder) if isinstance(node, ast.Return)]
+    assert len(returns) == 1, (
+        f"у сборки адреса {len(returns)} возвратов вместо одного: адрес перечня начинает зависеть "
+        "от ветвления, а два адреса — это два набора фильтров на один вопрос"
+    )
+    built = returns[0].value
+    assert built is not None, "сборка адреса возвращает пустое значение"
+    names = {node.id for node in ast.walk(built) if isinstance(node, ast.Name)}
+    missing_names = {"LIVENESS_EVENT", "PAGE_SIZE"} - names
+    assert not missing_names, (
+        f"сборка адреса перечня больше не ссылается на {sorted(missing_names)}: политика и адрес "
+        "запроса разъезжаются, и фильтр перечня начинает жить независимо от правила"
+    )
+    forbidden_names = {"LIVENESS_STATUS", "LIVENESS_CONCLUSION"}
+    assert not (names & forbidden_names), (
+        f"в сборку адреса вернулся серверный фильтр состояния ({sorted(names & forbidden_names)}): "
+        "признак «состоявшийся слот» имеет право решать только `_is_planned_success` "
+        "(`ADR-052` поправка 1)"
+    )
+    literals = [
+        node.value
+        for node in ast.walk(built)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    ]
+    for marker in ("status=", "conclusion="):
+        assert all(marker not in text for text in literals), (
+            f"в адрес перечня вписан литерал {marker!r}: второй способ задать серверный фильтр "
+            "состояния, обходящий запрет на константу"
+        )
+    for value in (CARRIER.LIVENESS_STATUS, CARRIER.LIVENESS_CONCLUSION):
+        assert all(value not in text for text in literals), (
+            f"значение признака состоявшегося слота ({value!r}) вписано в адрес литералом: серверный "
+            "фильтр состояния вернулся вторым способом, а перечню состояние указывать нельзя "
+            "(`ADR-052` поправка 1)"
+        )
+
+
+def test_отбор_состоявшегося_слота_живёт_одной_точкой_в_клиентском_предикате() -> None:
+    """Три признака слота замкнуты в `_is_planned_success` и вызываются из разбора перечня.
+
+    С починки адреса весь отбор «плановый и состоявшийся» держит один предикат (`ADR-052`
+    поправка 1). У него ровно одна форма: `and` из трёх `==` над полями `event`/`status`/
+    `conclusion` и константами политики. Снятие предиката, снятие вызова из разбора, склейка через
+    `or` или перевод сравнения на другое значение делают guard зелёным по прогону, который ничего
+    не показал, — ровно то слепое пятно, ради которого он и заведён (`ADR-052` раздел 1).
+    """
+
+    tree = _tool_tree()
+    predicate = _single_function(tree, "_is_planned_success")
+    returns = [node for node in ast.walk(predicate) if isinstance(node, ast.Return)]
+    assert len(returns) == 1, (
+        f"у предиката состоятельности {len(returns)} возвратов вместо одного: правило «слот "
+        "состоялся» начинает зависеть от порядка ветвей"
+    )
+    value = returns[0].value
+    assert isinstance(value, ast.BoolOp), (
+        "условие состоятельности слота перестало быть составным: трёх признаков в решении "
+        "больше нет"
+    )
+    assert isinstance(value.op, ast.And), (
+        "три признака слота соединены не `and`: прогон без одного из них стал бы доказательством "
+        "состоявшегося планового запуска"
+    )
+    comparisons = [operand for operand in value.values if isinstance(operand, ast.Compare)]
+    assert len(comparisons) == len(value.values) == 3, (
+        f"предикат состоит из {len(value.values)} элементов вместо трёх сравнений: "
+        "признак состоявшегося слота разъехался или недостающий признак молча выпал"
+    )
+    signs: set[tuple[str, str]] = set()
+    for comparison in comparisons:
+        assert len(comparison.ops) == 1, (
+            "сравнение признака слота стало составным: поле сверяется с несколькими значениями, "
+            "и признак начинает удовлетворяться необязательно"
+        )
+        assert isinstance(comparison.ops[0], ast.Eq), "сравнение признака заменено на другое"
+        left = comparison.left
+        assert isinstance(left, ast.Attribute), (
+            "левая часть сравнения признака — не поле строки перечня: признак начинает читать "
+            "значение из другого места"
+        )
+        assert len(comparison.comparators) == 1, (
+            "признак слота сверяется с несколькими значениями: закрытый набор состоявшихся "
+            "прогонов перестаёт быть закрытым"
+        )
+        right = comparison.comparators[0]
+        assert isinstance(right, ast.Name), (
+            "предикат сравнивает поле строки перечня не с константой политики: значение признака "
+            "начинает приходить откуда-то ещё"
+        )
+        signs.add((left.attr, right.id))
+    expected_signs = {
+        ("event", "LIVENESS_EVENT"),
+        ("status", "LIVENESS_STATUS"),
+        ("conclusion", "LIVENESS_CONCLUSION"),
+    }
+    assert signs == expected_signs, (
+        f"признаки состоявшегося слота разъехались: {sorted(signs)} вместо "
+        f"{sorted(expected_signs)} — признак ищется не в том поле или сравнивается не с той "
+        "константой политики"
+    )
+    constant_values = _module_final_strings(tree)
+    missing = sorted(name for _, name in expected_signs if name not in constant_values)
+    assert not missing, (
+        "константы признака состоявшегося слота перестали быть модульными `Final`-значениями: "
+        f"{missing} — предикат сравнивает поле с локальной переменной, и порог/признаки "
+        "начинают жить в двух местах (`ADR-031`, `ADR-033` — тот же приём)"
+    )
+
+    evaluator = _single_function(tree, "evaluate_carrier_runs")
+    calls = [
+        node
+        for node in ast.walk(evaluator)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_is_planned_success"
+    ]
+    assert len(calls) == 1, (
+        f"разбор перечня вызывает предикат {len(calls)} раз вместо одного раза: снятый вызов "
+        "означает, что в зачёт идут все прочитанные строки, а предикат остался декорацией "
+        "(серверный фильтр в адресе его не заменит — адрес состояния не спрашивает)"
+    )
+    assert len(_function_nodes(tree, "_is_planned_success")) == 1
 
 
 def test_guard_живости_оформлен_и_назван_в_документе_оператора() -> None:

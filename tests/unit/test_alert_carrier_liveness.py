@@ -24,6 +24,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
+from urllib.parse import parse_qs, urlsplit
 
 from tests.paths import ROOT, load_script
 
@@ -331,22 +332,145 @@ def test_разбор_момента_требует_часовой_пояс() ->
         assert CARRIER.parse_moment(broken) is None, f"момент {broken!r} принят разобранным"
 
 
-def test_адрес_запроса_держит_фильтры_политики() -> None:
-    """Запрос строится политикой: файл носителя, `event=schedule`, `status=completed`, потолок.
+def test_адрес_запроса_держит_событие_носителя_а_не_признаки_состоятельности() -> None:
+    """Запрос строится политикой: файл носителя, `event=schedule`, потолок — и больше ничего.
 
-    Тот же фильтр, что и локальный разбор: запрос без `event=schedule` вернул бы прогоны от push и
-    превратил бы guard в подсчёт любой активности. Локальный разбор остаётся второй линией защиты,
-    но и адрес обязан быть зафиксирован.
+    Признак `status` из адреса убран по живому замеру (`ADR-052` поправка 1, 2026-12-11): адрес с
+    `status=completed` не отдал прогон, который Actions API по адресу самого прогона показывает
+    разобранным и зелёным, а повтор того же адреса через несколько секунд его отдал. Серверный
+    фильтр состояния поэтому теряет самый свежий состоявшийся слот, и guard краснеет на работающем
+    носителе. Отбор «плановый и состоявшийся» остаётся на клиентском предикате, поэтому адрес не
+    имеет права ни сужать перечень по состоянию, ни расширять его по событию: без `event=schedule`
+    guard превратился бы в подсчёт любой активности репозитория.
     """
 
     url = CARRIER.carrier_runs_url("https://api.github.com/", "rusiksoft-afk/tbot")
     assert url == (
         "https://api.github.com/repos/rusiksoft-afk/tbot/actions/workflows/"
-        "perimeter-tls.yml/runs?event=schedule&status=completed&per_page=100"
+        "perimeter-tls.yml/runs?event=schedule&per_page=100"
     ), f"адрес замера разъехался: {url}"
+
+    query = parse_qs(urlsplit(url).query)
+    assert set(query) == {"event", "per_page"}, (
+        "у адреса перечня появился серверный фильтр признака состояния: перечень по такому адресу "
+        f"теряет состоявшиеся прогоны ({sorted(query)}) — отбор решает `_is_planned_success`"
+    )
+    assert query["event"] == [
+        CARRIER.LIVENESS_EVENT
+    ], f"событие носителя в адресе разъехались: {query}"
+    assert query["per_page"] == [
+        str(CARRIER.PAGE_SIZE)
+    ], f"потолок страницы перечня разъехался: {query} — guard читает одну страницу"
+    for forbidden in ("status=", "conclusion="):
+        assert forbidden not in url, (
+            f"в адрес перечня вернулся серверный фильтр {forbidden!r}: он отсекает прогоны, "
+            "которые сам API по другому адресу считает состоявшимися (`ADR-052` поправка 1)"
+        )
+
     assert CARRIER.carrier_runs_url("https://example.test", "o/r").startswith(
         "https://example.test/repos/o/r/"
     ), "концевой слэш базового адреса не нормализуется"
+
+
+def test_состоявшийся_слот_из_перечня_без_серверного_фильтра_становится_новейшим() -> None:
+    """Живой замер 2026-12-11 разобран офлайн: тот же перечень без фильтра даёт `LIVENESS_OK`.
+
+    Основание — `ADR-052` поправка 1. Guard покраснел ложно: перечень с серверным фильтром
+    `status=completed` не содержал прогона `48615215070` (`event=schedule`, `status=completed`,
+    `conclusion=success`), и новейшим остался `48354446618` с возрастом 36.53 ч при пороге 36 ч.
+    Тот же перечень без фильтра — восемь записей, и правило выбирает свежий слот возрастом ≈11 ч.
+    Обе половины в одной пробе намеренно: без первой не видно, что починка меняет вердикт, а без
+    второй не видно, что клиентский разбор выбирает именно свежий состоявшийся прогон.
+    """
+
+    # Момент шага guard'а в прогоне конвейера, который покраснел ложно (возраст 36.53 ч в его выводе).
+    guard_moment = datetime(2026, 12, 11, 5, 23, 47, tzinfo=UTC)
+    planned_slot_moments = [
+        (48615215070, "2026-12-10T18:21:25Z"),
+        (48354446618, "2026-12-09T16:52:01Z"),
+        (48082321082, "2026-12-08T14:30:59Z"),
+        (47832214254, "2026-12-07T13:35:24Z"),
+        (47646726021, "2026-12-06T11:59:34Z"),
+        (47517516923, "2026-12-05T12:02:20Z"),
+        (47266264887, "2026-12-04T04:23:50Z"),
+        (47019678796, "2026-12-03T02:26:16Z"),
+    ]
+    full_listing = [
+        _run(run_id, hours_ago=0.0, created_at=moment) for run_id, moment in planned_slot_moments
+    ]
+
+    report = CARRIER.evaluate_carrier_runs(
+        full_listing, now=guard_moment, source=CARRIER.SOURCE_FACTS
+    )
+    assert report.verdict == CARRIER.LIVENESS_OK, (
+        f"перечень из восьми состоявшихся слотов не дал зелёного вердикта: {report.verdict}, "
+        f"возраст {report.age_hours} ч"
+    )
+    assert report.runs_seen == 8, f"прочитано строк: {report.runs_seen}, ожидалось восемь"
+    assert (
+        report.runs_matched == 8
+    ), f"под состоявшиеся плановые слоты прошло строк: {report.runs_matched}"
+    newest = report.newest
+    assert newest is not None, "в отчёте нет строки свежего прогона"
+    assert newest.run_id == 48615215070, (
+        "новейшим выбран не самый свежий состоявшийся слот: "
+        f"{None if newest is None else newest.run_id}"
+    )
+    assert (
+        11.0 < float(report.age_hours or 0.0) < 11.2
+    ), f"возраст свежего слота {report.age_hours} ч не похож на живой замер (≈11 ч)"
+
+    as_filtered_listing = [row for row in full_listing if row["id"] != 48615215070]
+    stale = CARRIER.evaluate_carrier_runs(
+        as_filtered_listing, now=guard_moment, source=CARRIER.SOURCE_FACTS
+    )
+    assert stale.verdict == CARRIER.LIVENESS_STALE, (
+        "перечень без самого свежего слота не покраснел — проба перестала отличать ложный отказ "
+        f"guard'а от настоящего пропуска слота: {stale.verdict}"
+    )
+    assert stale.runs_seen == 7, f"прочитано строк: {stale.runs_seen}, ожидалось семь"
+    assert (
+        stale.runs_matched == 7
+    ), f"под состоявшиеся плановые слоты прошло строк: {stale.runs_matched}"
+    stale_newest = stale.newest
+    assert stale_newest is not None, "в отчёте нет строки прогона, который остался newest"
+    assert (
+        stale_newest.run_id == 48354446618
+    ), f"новейшим назван другой прогон: {None if stale_newest is None else stale_newest.run_id}"
+    assert (
+        36.5 < float(stale.age_hours or 0.0) < 36.6
+    ), f"возраст {stale.age_hours} ч не похож на ложный отказ из журнала guard'а (36.53 ч)"
+
+
+def test_клиентский_предикат_единственная_точка_отбора_строки_перечня() -> None:
+    """После починки адреса отбор решает предикат: свежий незавершённый слот зелёным не станет.
+
+    Снятие `_is_planned_success` (или ослабление любого из трёх сравнений) не меняет адрес и не
+    меняет ярусы — оно делает newest самую свежую строку перечня независимо от того, чем она
+    кончилась. Проба собрана так, что в этом случае зелёный вердикт выдался бы по прогону в состоянии
+    `in_progress`: он ничего не показал, и слепое пятно (`ADR-052` раздел 1) вернулось бы молча.
+    """
+
+    document = [
+        _run(90_000_000_001, hours_ago=0.5, status="in_progress", conclusion=""),
+        _run(90_000_000_002, hours_ago=11.0),
+        _run(90_000_000_003, hours_ago=0.2, event="push"),
+        _run(90_000_000_004, hours_ago=0.1, event="workflow_dispatch"),
+        _run(90_000_000_005, hours_ago=0.1, conclusion="failure"),
+    ]
+    report = CARRIER.evaluate_carrier_runs(document, now=NOW, source=CARRIER.SOURCE_FACTS)
+    assert report.runs_seen == 5, "прочитанный перечень учитывается иначе, чем читается"
+    assert report.runs_matched == 1, (
+        f"под подходящие слоты прошло {report.runs_matched} строк вместо одной: предикат состояния "
+        "ослаблен, и guard засчитает прогон без результата"
+    )
+    newest = report.newest
+    assert newest is not None, "в отчёте нет строки свежего прогона"
+    assert newest.run_id == 90_000_000_002, (
+        "для вердикта выбрана строка, которая не является состоявшимся плановым прогоном: "
+        f"{None if newest is None else newest.run_id}"
+    )
+    assert report.verdict == CARRIER.LIVENESS_OK
 
 
 def test_cli_коды_возврата_замкнуты_и_называют_причину(tmp_path: Path) -> None:
