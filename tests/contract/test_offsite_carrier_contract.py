@@ -7127,3 +7127,31 @@ def test_чужой_класс_отказа_обхода_категории_на
     assert (scan.units, scan.unknown, scan.links) == ((), (), ()), scan
     assert "каталог не прочитан" in scan.reason, scan.reason
     assert "каталог категории не читается" in scan.reason, scan.reason
+
+
+def test_строка_сводки_покрытия_сходится_с_перечнем_вердиктов_и_находок_целиком(
+    fix: Fixture,
+) -> None:
+    """Сводка покрытия печатает свою строку, и её склейки сверяются equality, а не подстрокой.
+
+    Хозяйский вход гейта кладёт `census.verdict_line` в `detail` строки `offsite_store`
+    (`scripts/deploy_policy.py`), то есть человек в докладе гейта читает именно строку сводки, а не
+    строку прогона. У сводки своя грамматика, и снятые склейки вердиктов или находок (ряды `X420`
+    и `X421`) молчали: строка прогона сверена своей проверкой, а строка сводки — нет. Здесь
+    вердиктов минимум два и находок минимум три, и вся строка сверяется целиком: префикс
+    «вердикт» на месте, склейки сняты — отказ, а не «вердикт None».
+    """
+    standard_carrier(fix.carrier)
+    for label in backup_catalog.CARRIER_DIRS:
+        (fix.store / label).mkdir(parents=True, exist_ok=True)
+    census = oc.offsite_census(fix.carrier, fix.store, now=NOW, mounted=MOUNTED)
+    assert len(census.verdicts) >= 2, census.verdicts
+    assert len(census.findings) >= 3, census.findings
+    assert census.verdict_line == (
+        "вердикт "
+        + " ".join(census.verdicts)
+        + ": "
+        + "; ".join(census.findings)
+        + f"; код {oc.EXIT_ALERT}"
+    ), census.verdict_line
+    assert "None" not in census.verdict_line, census.verdict_line
