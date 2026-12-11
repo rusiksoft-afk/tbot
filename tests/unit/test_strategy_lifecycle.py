@@ -37,12 +37,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 import pytest
 
 from packages.common.config import Contour
 from packages.strategy_engine import lifecycle as lc
+from packages.strategy_engine.contract import StrategyContractError
 from packages.strategy_engine.params import (
     PARAMS_SCHEMA,
     StrategyConfig,
@@ -1510,3 +1511,241 @@ def test_несуществующий_каталог_носителя_назыв
     assert check is not None
     with pytest.raises(lc.StrategyLifecycleSetupError):
         check(missing)
+
+
+# --- третий срез: снятая ветвь обязана называть слово причины, перечень — состав -------------
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [
+        pytest.param("strategy_uid", "плохой uid", id="хозяин-не-по-форме"),
+        pytest.param("seq", 0, id="номер-ноль"),
+        pytest.param("recorded_at", CREATED_AT.replace(tzinfo=None), id="момент-без-пояса"),
+        pytest.param("strategy_kind", "не-бывалый-вид", id="вид-чужой"),
+        pytest.param("contour", "prod", id="контур-чужой"),
+        pytest.param("contour_prev", "nope", id="прежний-контур-вне-домена"),
+        pytest.param("state", "nope", id="состояние-вне-домена"),
+        pytest.param("state_prev", "nope", id="прежнее-состояние-вне-домена"),
+        pytest.param("params_hash", "zz", id="отпечаток-не-форма"),
+        pytest.param("version", 0, id="версия-ноль"),
+        pytest.param("version", True, id="версия-булево"),
+    ],
+)
+def test_сама_запись_ленты_отвергает_каждую_клетку_вне_домена(
+    tmp_path: Path, field: str, bad_value: object
+) -> None:
+    """Проверка не зависит от планировщиков: конструктор записи сам стоит на доменах."""
+    base = running_tape(tmp_path).events[0]
+    changes: dict[str, Any] = {field: bad_value}
+    with pytest.raises(
+        (lc.StrategyEventRecordError, StrategyParamsSetupError, StrategyContractError)
+    ):
+        dataclasses.replace(base, **changes)
+
+
+GATE_LEGAL: Final[dict[str, Any]] = {
+    "backtest_run_count": 3,
+    "paper_days_measured": 11,
+    "paper_days_tape": 11,
+    "min_backtest_run_count": 3,
+    "min_paper_days_kept": 10,
+}
+
+
+@pytest.mark.parametrize("key", sorted(lc.GATE_KEYS))
+@pytest.mark.parametrize("bad_value", ["12", True, None, 1.5], ids=lambda v: type(v).__name__)
+def test_свидетельство_гейта_отвергает_чужой_тип_в_каждой_клетке(
+    key: str, bad_value: object
+) -> None:
+    numbers: dict[str, Any] = dict(GATE_LEGAL)
+    numbers[key] = bad_value
+    with pytest.raises(lc.StrategyEventRecordError):
+        lc.ProductionGate(**numbers)
+
+
+@pytest.mark.parametrize("key", sorted(lc.GATE_KEYS))
+def test_отрицательное_число_гейта_называет_слово_причины(key: str) -> None:
+    numbers: dict[str, Any] = dict(GATE_LEGAL)
+    numbers[key] = -1
+    with pytest.raises(lc.StrategyEventRecordError) as excinfo:
+        lc.ProductionGate(**numbers)
+    assert lc.REFUSAL_FACTS_NEGATIVE in str(excinfo.value)
+
+
+def test_лента_без_записи_создания_называет_слово_причины(tmp_path: Path) -> None:
+    tape = running_tape(tmp_path)
+    first = dataclasses.replace(tape.events[0], kind="admitted")
+    with pytest.raises(lc.StrategyEventRecordError) as excinfo:
+        lc.fold_instance([first, *tape.events[1:]])
+    assert lc.REFUSAL_TAPE_CREATION in str(excinfo.value)
+
+
+def test_смена_контура_несёт_свидетельство_и_цепочка_контуров_сверяется(
+    tmp_path: Path,
+) -> None:
+    """Разрыв цепочки контуров ловится и свёрткой, и конструктором записи."""
+    tape = paper_tape(tmp_path)
+    tape.contour(
+        Contour.PRODUCTION.value, at=CREATED_AT + timedelta(days=12), runs=3, days_measured=11
+    )
+    assert tape.events[-1].contour_prev == Contour.PAPER.value
+    assert tape.facts.contour == Contour.PRODUCTION.value
+    with pytest.raises((lc.StrategyContourRefused, lc.StrategyEventRecordError)) as excinfo:
+        lc.fold_instance(
+            [*tape.events[:-1], dataclasses.replace(tape.events[-1], contour_prev="sandbox")]
+        )
+    assert lc.REFUSAL_TAPE_STATE in str(excinfo.value) or lc.REFUSAL_GATE_COUNTS in str(
+        excinfo.value
+    )
+
+
+def test_счётчик_смен_контура_пересчитывается_по_ленте(tmp_path: Path) -> None:
+    """Снятие `contour_changes += 1` обнуляет счётчик; нуль без смены — норма."""
+    plain = paper_tape(tmp_path / "без-смен")
+    assert plain.facts.contour_changes == 0
+    assert plain.facts.events_per_kind.get("contour_change", 0) == 0
+    moved = paper_tape(tmp_path / "со-сменой")
+    moved.contour(
+        Contour.PRODUCTION.value, at=CREATED_AT + timedelta(days=12), runs=3, days_measured=11
+    )
+    assert moved.facts.contour_changes == 1
+    assert moved.facts.events_per_kind["contour_change"] == 1
+    assert moved.facts.events_per_kind["started"] == 1
+
+
+def test_шаг_времени_называется_на_второй_записи_ленты(tmp_path: Path) -> None:
+    events = running_tape(tmp_path).events
+    broken = dataclasses.replace(events[1], recorded_at=events[0].recorded_at - DAY)
+    with pytest.raises(lc.StrategyEventRecordError) as excinfo:
+        lc.fold_instance([events[0], broken])
+    assert lc.REFUSAL_TAPE_TIME in str(excinfo.value)
+
+
+def test_двухшаговый_пропуск_номера_называет_seq_jump(tmp_path: Path) -> None:
+    tape = running_tape(tmp_path)
+    planned = lc.plan_state_change(
+        tape.facts,
+        tape.events,
+        kind="paused",
+        now_utc=CREATED_AT + timedelta(days=2),
+    )
+    jumped = dataclasses.replace(planned, seq=tape.events[-1].seq + 2)
+    with pytest.raises(lc.StrategyLifecycleSetupError) as excinfo:
+        lc.append_event(tape.carrier.events, jumped)
+    assert lc.REFUSAL_SEQ_JUMP in str(excinfo.value)
+
+
+def test_допуск_из_остановки_законен_как_и_из_черновика(tmp_path: Path) -> None:
+    """Снятый элемент перечня исходных состояний правила меняет поведение."""
+    tape = running_tape(tmp_path)
+    tape.step("stopped", at=CREATED_AT + timedelta(days=2))
+    assert tape.facts.state == "stopped"
+    tape.step("admitted", at=CREATED_AT + timedelta(days=3))
+    assert tape.facts.state == "armed"
+    assert tape.facts.events_per_kind["admitted"] == 2
+
+
+def test_чужой_текст_ленты_отвергается_как_неразобранный(tmp_path: Path) -> None:
+    tape = running_tape(tmp_path)
+    path = tape.carrier.events / UID / "00000000000000000000.json"
+    path.write_text("это не JSON", encoding="utf-8")
+    with pytest.raises(lc.StrategyEventRecordError):
+        lc.parse_event_text(path.read_text(encoding="utf-8"))
+
+
+def test_разбор_требует_каждую_клетку_свидетельства(tmp_path: Path) -> None:
+    tape = paper_tape(tmp_path)
+    tape.contour(
+        Contour.PRODUCTION.value, at=CREATED_AT + timedelta(days=12), runs=3, days_measured=11
+    )
+    for key in sorted(lc.GATE_KEYS):
+        payload = lc.encode_event(tape.events[-1])
+        raw_gate = payload["gate"]
+        assert isinstance(raw_gate, dict)
+        gate_map = dict(raw_gate)
+        gate_map.pop(key)
+        payload["gate"] = gate_map
+        with pytest.raises(lc.StrategyEventRecordError) as excinfo:
+            lc.decode_event(payload)
+        assert key in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        pytest.param(lambda p: p.__setitem__("identity", "не словарь"), id="раздел-не-словарь"),
+        pytest.param(
+            lambda p: p["event"].__setitem__("totp_confirmed", "true"), id="булево-строкой"
+        ),
+        pytest.param(lambda p: p["identity"].__setitem__("seq", 2.0), id="номер-вещественный"),
+        pytest.param(lambda p: p["identity"].__setitem__("seq", None), id="номера-нет"),
+        pytest.param(
+            lambda p: p["instance"].__setitem__("params_hash", "zz"), id="отпечаток-кривой"
+        ),
+        pytest.param(lambda p: p["event"].__setitem__("digest", "zz"), id="сверка-кривая"),
+        pytest.param(
+            lambda p: p["event"].__setitem__("recorded_at", "2026-12-09T06:00:00"),
+            id="момент-без-пояса",
+        ),
+        pytest.param(lambda p: p["instance"].__setitem__("contour_prev", 5), id="контур-числом"),
+        pytest.param(lambda p: p["instance"].__setitem__("state_prev", 5), id="состояние-числом"),
+    ],
+)
+def test_разбор_записи_отвергает_каждую_испорченную_клетку(tmp_path: Path, mutate: object) -> None:
+    tape = paper_tape(tmp_path)
+    tape.contour(
+        Contour.PRODUCTION.value, at=CREATED_AT + timedelta(days=12), runs=3, days_measured=11
+    )
+    payload = lc.encode_event(tape.events[-1])
+    apply_mutate = mutate if callable(mutate) else None
+    assert apply_mutate is not None
+    apply_mutate(payload)
+    with pytest.raises(lc.StrategyEventRecordError):
+        lc.decode_event(payload)
+
+
+EXPORTED_CORE: Final[frozenset[str]] = frozenset(
+    {
+        "CONTOUR_BROKER_MUTATION",
+        "CONTOUR_CHANGE_STATES",
+        "CONTOUR_CREDENTIAL_KIND",
+        "EVENT_FILE_PREFIX",
+        "EVENT_FILE_SUFFIX",
+        "EVENT_KINDS",
+        "EVENT_PART_SUFFIX",
+        "EVENT_SCHEMA",
+        "EVENT_SEQ_MAX",
+        "EVENT_SEQ_WIDTH",
+        "REFUSAL_WORDS",
+        "STRATEGY_KIND_NAMES",
+    }
+)
+
+
+def test_открытый_список_слоя_держит_эталонный_состав_и_каждое_имя_живёт() -> None:
+    """Ни элемента списка без имени в модуле, ни названного имени вне списка."""
+    published = set(lc.__all__)
+    missing = sorted(EXPORTED_CORE - published)
+    assert not missing, f"элемент открытого списка исчез из него: {missing}"
+    absent = sorted(name for name in published if not hasattr(lc, name))
+    assert not absent, f"открытый список называет имя, которого модуль не определяет: {absent}"
+
+
+def test_перечень_родов_без_журнала_совпадает_с_эталонным_составом() -> None:
+    assert lc.AUDIT_NOT_REQUIRED_KINDS == (
+        "created",
+        "params_version",
+        "admitted",
+        "archived",
+        "risk_blocked",
+        "faulted",
+        "quarantined",
+        "released",
+    )
+    assert lc.AUDIT_REQUIRED_NAMES == (
+        lc.AUDIT_STARTED,
+        lc.AUDIT_PAUSED,
+        lc.AUDIT_STOPPED,
+        lc.AUDIT_CONTOUR_CHANGED,
+    )
