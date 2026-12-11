@@ -39,7 +39,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, NoReturn, Protocol, cast
@@ -7155,3 +7155,146 @@ def test_строка_сводки_покрытия_сходится_с_пере
         + f"; код {oc.EXIT_ALERT}"
     ), census.verdict_line
     assert "None" not in census.verdict_line, census.verdict_line
+
+
+# ─── 20. названный остаток раздела 16 матрицы: ряды `X554` и `X626` (`ADR-085` п. 16.5) ────────
+
+
+class _VanishingCopy(Path):
+    """Снимок каталога хранилища, где файл есть в перечне, но перестал читаться.
+
+    Гонка «сняли перечень — файла уже нет» на измеренных прогонах не исполняется никогда: между
+    ответом `is_file()` и замером размера файл исчезает только сам, поэтому строка отказа
+    (ряд `X554`) оставалась зелёной. Снимок отвечает ровно на те два вопроса, которые задаёт
+    подъём: «файл есть?» — да, «сколько он весит?» — отказ. Отказ подаётся тем же способом, каким
+    его даёт файловая система; ни `open`, ни остальные методы не подменяются — до чтения дела
+    доходить не должно, и проверка обязана видеть, что копия не поднята.
+    """
+
+    def is_file(self) -> bool:
+        return True
+
+    def stat(self, *, follow_symlinks: bool = True) -> NoReturn:
+        raise OSError("копия исчезла между перечнем и замером размера")
+
+
+def test_размер_копии_на_хранилище_переставший_читаться_называется_отказом_ноги(
+    fix: Fixture,
+) -> None:
+    """Нечитаемый размер копии — это исход конкретной копии, а не «на хранилище нет».
+
+    Три исхода обязаны различаться и после гонки: «копии нет» чинит перенос, «копию не записать» —
+    предпосылку подъёма (`ADR-085` поправка 1: род находки у неё другой), а молчание превращает
+    неполный подъём в зелёный ответ. Подъём обязан назвать каждую копию такого каталога, не
+    оставить огрызков в каталоге поднятых копий и поднять остальные каталоги: отказ касается
+    копии, а не прогона.
+    """
+    standard_carrier(fix.carrier)
+    shutil.copytree(fix.carrier, fix.store)
+    dumps = backup_catalog.CARRIER_DUMPS
+    local = oc.scan_side(fix.carrier)
+    store = tuple(
+        replace(scan, path=_VanishingCopy(scan.path)) if scan.label == dumps else scan
+        for scan in oc.scan_side(fix.store)
+    )
+    chosen = oc.newest_units(local)
+    stuck = [unit for unit in chosen if unit.category == dumps]
+    carried = [unit for unit in chosen if unit.category != dumps]
+    assert (len(stuck), len(carried)) == (3, 3), [(unit.category, unit.kind) for unit in chosen]
+
+    staging = fix.root / "поднятое"
+
+    def quiet(directory: Path) -> ModeFixView:
+        return _mode_fix(directory, before=0o750, after=0o750, problem="", note="права из пары")
+
+    legs, pulled_bytes, pulled_files, _modes = oc.pull_units(local, store, staging, mode_gate=quiet)
+
+    broken = [leg for leg in legs if leg.category == dumps]
+    assert len(broken) == len(stuck), [leg.stem for leg in broken]
+    for leg in broken:
+        assert leg.outcome == oc.PULL_WRITE_FAILED, (leg.stem, leg.outcome, leg.note)
+        assert "размер на хранилище не читается" in leg.note, leg.note
+        assert leg.cipher in leg.note, leg.note
+        assert "копия исчезла между перечнем и замером размера" in leg.note, leg.note
+        assert leg.size_staged == 0, leg
+        assert leg.staged == oc.LEG_UNREADABLE, leg
+    assert not any(leg.outcome == oc.PULL_ABSENT for leg in broken), [leg.note for leg in broken]
+
+    staged = staging / dumps
+    assert not staged.exists() or not list(
+        staged.iterdir()
+    ), "копия с нечитаемым размером оставила в каталоге поднятых копий огрызок"
+
+    others = [leg for leg in legs if leg.category != dumps]
+    assert len(others) == len(carried), [(leg.category, leg.outcome) for leg in others]
+    assert all(leg.outcome == oc.PULL_MATCHED for leg in others), [
+        (leg.category, leg.outcome, leg.note) for leg in others
+    ]
+    assert pulled_files == sum(len(unit.files) for unit in carried), pulled_files
+    assert pulled_bytes == sum(
+        (fix.carrier / unit.category / name).stat().st_size
+        for unit in carried
+        for name in unit.files
+    ), pulled_bytes
+
+
+def test_отсутствующая_копия_при_нормальной_глубине_называется_обоими_счётами(
+    fix: Fixture,
+) -> None:
+    """Нога «на хранилище нет» бывает и тогда, когда глубина по классам в норме.
+
+    Прежние прогоны с отсутствующей копией делали хранилище тоньше, и там находка называлась
+    сразу двумя вердиктами — `OFFSITE_MISSING` и `OFFSITE_THINNER`. Здесь хранилище глубже ровно
+    на одну чужую копию того же класса: `OFFSITE_THINNER` отсутствует, а отсутствующая копия
+    названа и сводкой покрытия, и разбором ног сверки — двумя разными формулировками, и обязана
+    остаться в каждой из них. Замечание о лишней копии печатается именем: иначе «глубже на одну»
+    неотличимо от чужой копии чужой площадки.
+    """
+    standard_carrier(fix.carrier)
+    transfer_run(fix)
+    dumps = backup_catalog.CARRIER_DUMPS
+    gone = "tbot-20261207T070000Z-daily"
+    spare = "tbot-20261205T030000Z-daily"
+    for suffix in (".dump.gpg", ".dump.sha256", ".dump.meta"):
+        (fix.store / dumps / f"{gone}{suffix}").unlink()
+    add_dump(fix.store, spare, b"ciph-daily-old" * 40)
+
+    report = oc.execute(fix.carrier, fix.store, oc.TOOL_VERIFY, now=NOW, mounted=MOUNTED)
+    assert report.verdicts == (oc.OFFSITE_MISSING,), report.verdict_line
+    assert not any(depth.thinner for depth in report.census.depths), report.census.depths
+    assert len(report.legs) == 8, [(leg.category, leg.stem) for leg in report.legs]
+    absent = [leg for leg in report.legs if leg.outcome == oc.ROW_ABSENT]
+    assert [leg.stem for leg in absent] == [gone], [(leg.stem, leg.outcome) for leg in report.legs]
+
+    text = "\n".join(report.findings)
+    assert f"нет off-site двойника: {dumps}/{gone}" in text, report.findings
+    assert f"после переноса на хранилище нет: {dumps}/{gone}" in text, report.findings
+    note = next(item for item in report.notes if item.startswith("сверка хэшей:"))
+    assert note == "сверка хэшей: подтверждено 7, разошлось 0, без двойника 1", note
+    deeper = next(item for item in report.notes if "глубже, чем на носителе" in item)
+    assert spare in deeper, deeper
+
+
+def test_вердикт_об_отсутствующей_копии_выставляют_три_названных_производителя() -> None:
+    """У вердикта `OFFSITE_MISSING` три независимых места в модуле, и снятие одного красит.
+
+    Сводка покрытия, разбор ног сверки и разбор подъёма смотрят на один прогон, поэтому внутри
+    `execute` снятие одного счёта вердикта не меняет ничего: остальные два выставляют тот же
+    вердикт по тому же состоянию. Именно поэтому рядом с поведенческими пробами стоит состав
+    производителей: свести вердикт к одному месту нельзя, потому что у `report` ног сверки нет
+    вовсе, а сводка покрытия не отвечает за то, что копию можно поднять (`ADR-085` п. 7,
+    раздел 14).
+    """
+    tree = _tree()
+    owner = _enclosing_functions(tree)
+    places: dict[str, int] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr not in {"add", "append"} or len(node.args) != 1:
+            continue
+        argument = node.args[0]
+        if isinstance(argument, ast.Name) and argument.id == "OFFSITE_MISSING":
+            name = owner[id(node)]
+            places[name] = places.get(name, 0) + 1
+    assert places == {"assemble_census": 1, "_fold_legs": 1, "_fold_pull": 1}, places
