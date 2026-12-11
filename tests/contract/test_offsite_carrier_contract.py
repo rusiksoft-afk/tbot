@@ -5691,7 +5691,10 @@ def test_расхождение_счётцев_демона_называет_п�
     assert oc.HELPER_SCAN_FOUND in state.note, state.note
     assert oc.HELPER_PIDFILE_ABSENT in state.note, state.note
     assert str(FAKE_PID) in state.note, state.note
-    assert str(point) in state.note, state.note
+    # Точка названа именем её pid-файла (грамматика `davfs2` печатает написание точки через
+    # дефисы), поэтому проверимый офлайн кусок — последний компонент пути точки, а не путь:
+    # на POSIX-прогоне CI путь в заметке целиком не встречается.
+    assert point.name in state.note, state.note
     # Пересечение счётов пустое: сигнала вслепую не будет, даже когда перечень назвал демона.
     assert state.targets == (), state.targets
     outcome, note = oc.finish_davfs_helper(
@@ -6962,16 +6965,54 @@ def test_пара_копий_называет_каждое_из_пяти_сос�
     assert bare.store_size == 0, bare
 
 
-def test_мера_прав_называет_слово_дефекта_и_границу_пары_на_этом_носителе(
+def _carrier_exposes_posix_bits(tmp_path: Path) -> bool:
+    """Выставляет ли этот носитель POSIX-бит прав каталога (замер, а не догадка о платформе).
+
+    Переносчик выбирает ветвь по факту вызова, поэтому и проверка обязана различать носители по
+    факту: `chmod`, который ничего не меняет, — это свойство носителя, а не свойство ОС.
+    """
+    probe = tmp_path / "проба-битов-права"
+    probe.mkdir(parents=True, exist_ok=True)
+    probe.chmod(0o750)
+    return bool(oc.dir_mode(probe) == 0o750)
+
+
+def test_мера_прав_приводит_каталог_к_границе_пары_там_где_биты_прав_выставляются(
     tmp_path: Path,
 ) -> None:
-    """Слово дефекта и границы пары читаются из меры, а не печатаются заглушкой.
+    """Там, где биты прав существуют, мера обязана **привести** каталог к границе пары.
 
-    На носителе без POSIX-бита прав (`chmod` ничего не меняет) находка обязана назвать **какой**
-    дефект замечен (мировое чтение, запись группы или режим вне пары) и какую пару переносчик не
-    может выставить: без слова человек не понимает, от чего именно ему защищаться, а без чисел
-    пары — какую норму требует `deploy/backup/restore-verify.sh`.
+    Каталог, созданный переносчиком под `umask` печати, шире нормы (`755`/`775`), и именно его
+    отвергает `preflight` хозяйского прогона. Слово дефекта, старое и новое число печатаются в
+    одной строке: оператор по ней видит, что переносчик менял права на созданном им каталоге.
     """
+    if not _carrier_exposes_posix_bits(tmp_path):
+        pytest.skip(
+            "этот носитель не выставляет POSIX-бит прав: ветвь «приведено» здесь не измерима"
+        )
+    target = tmp_path / "поднятые-копии-приведение"
+    fix = oc.ensure_dir_mode(target)
+    assert fix.refusal == "", fix
+    assert fix.finding == "", fix
+    assert fix.problem == oc.STAGING_MODE_WORLD, fix
+    assert fix.after == oc.STAGING_DIR_MODE, fix
+    assert fix.before is not None, fix
+    assert fix.before not in oc.STAGING_MODE_PAIR, fix
+    assert f"приведено к {oc.STAGING_DIR_MODE:o}" in fix.note, fix.note
+    assert str(target) in fix.note, fix.note
+
+
+def test_мера_прав_называет_носитель_без_битов_прав_и_границу_которую_там_не_выставить(
+    tmp_path: Path,
+) -> None:
+    """Где битов прав нет, находка обязана назвать и причину, и границу, которую не выставить.
+
+    На таком носителе `chmod` не отказывает и ничего не меняет: подъём продолжается, а
+    `restore-verify.sh` этот каталог отвергнет. Молчание потеряло бы находку, отказ запретил бы
+    доказуемую офлайн-половину, поэтому слова дефекта и числа пары печатаются в одной строке.
+    """
+    if _carrier_exposes_posix_bits(tmp_path):
+        pytest.skip("на носителе с POSIX-битами прав ветвь «chmod ничего не изменил» не достижима")
     target = tmp_path / "поднятые-копии-мера"
     fix = oc.ensure_dir_mode(target)
     assert fix.refusal == "", fix
@@ -6981,6 +7022,7 @@ def test_мера_прав_называет_слово_дефекта_и_гра�
     assert f"{oc.STAGING_DIR_MODE:o}" in fix.note, fix.note
     assert "не изменил" in fix.note, fix.note
     assert oc.mode_pair_text() in fix.note, fix.note
+    assert "restore-verify.sh" in fix.note, fix.note
     assert fix.after == fix.before, fix
 
 
