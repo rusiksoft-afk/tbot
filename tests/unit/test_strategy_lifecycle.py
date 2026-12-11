@@ -1347,3 +1347,166 @@ def test_реестр_плагинов_и_импорт_хука_этим_сре�
     text = SOURCE.read_text(encoding="utf-8")
     for name in ("importlib", "entry_point", "plugin", "register_strategy"):
         assert name not in text
+
+
+# --- границы, измеряемые числом на самой границе (закрытые находки матрицы подмен) ----------
+
+
+def test_потолок_номера_записи_меряется_на_самом_потолке() -> None:
+    """Граница `EVENT_SEQ_MAX`: сравнение обязано стоять на значении, а не на значении плюс одно."""
+    assert lc.require_event_seq(lc.EVENT_SEQ_MAX) == lc.EVENT_SEQ_MAX
+    with pytest.raises(lc.StrategyEventRecordError):
+        lc.require_event_seq(lc.EVENT_SEQ_MAX + 1)
+
+
+def test_контур_принимает_только_Controur_и_только_свои_слова() -> None:
+    """`Contour` — единственный источник значения: чужое слово и чужой тип отвергаются оба."""
+    assert lc.require_contour(Contour.SANDBOX) == "sandbox"
+    assert lc.require_contour("paper") == "paper"
+    for bad in (5, None, "prod", "SANDBOX", Contour):
+        with pytest.raises(lc.StrategyEventRecordError):
+            lc.require_contour(bad)
+
+
+@pytest.mark.parametrize(
+    ("domain", "bad_word", "bad_type"),
+    [
+        (lc.require_state, "nope", 5),
+        (lc.require_event_kind, "flying", 5),
+        (lc.require_strategy_kind, "weird", "4"),
+    ],
+)
+def test_домен_отверяет_и_чужое_слово_и_чужой_тип(
+    domain: object, bad_word: str, bad_type: object
+) -> None:
+    """Чужое слово домена отличается от чужого типа: связка `или` измеряется обоими пробами."""
+    check = domain if callable(domain) else None
+    assert check is not None
+    for bad in (bad_word, bad_type):
+        with pytest.raises(lc.StrategyEventRecordError):
+            check(bad)
+
+
+def test_пустая_лента_не_сворачивается_в_нулевое_состояние() -> None:
+    """Отсутствие записей — отказ, а не состояние «черновик с версией ноль»."""
+    with pytest.raises(lc.StrategyLifecycleSetupError):
+        lc.fold_instance(())
+
+
+def test_планировщик_отверяет_переход_из_чужого_состояния_и_чужой_род(tmp_path: Path) -> None:
+    """`plan_state_change` не обслуживает роды `created`/`params_version`/`contour_change`."""
+    tape = running_tape(tmp_path)
+    for kind in ("started", "released", "contour_change", "created", "params_version"):
+        with pytest.raises(lc.StrategyTransitionRefused):
+            lc.plan_state_change(
+                tape.facts, tape.events, kind=kind, now_utc=CREATED_AT + timedelta(hours=3)
+            )
+
+
+def test_токен_второго_фактора_требуется_при_полных_доказательствах(tmp_path: Path) -> None:
+    """Гейт `paper → production`: доказательства есть, а подтверждения нет — отказ."""
+    tape = paper_tape(tmp_path)
+    moment = CREATED_AT + timedelta(days=12)
+    with pytest.raises(lc.StrategyTransitionRefused):
+        lc.plan_contour_change(
+            tape.facts,
+            tape.events,
+            target_contour=Contour.PRODUCTION.value,
+            totp_confirmed=False,
+            backtest_run_count=lc.MIN_GATE_BACKTEST_RUNS,
+            paper_days_measured=11,
+            now_utc=moment,
+        )
+    tape.contour(Contour.PRODUCTION.value, at=moment)
+    assert tape.facts.contour == Contour.PRODUCTION.value
+
+
+def test_одинаковый_момент_у_соседних_записей_законен_а_шаг_назад_нет(tmp_path: Path) -> None:
+    """Строгость `recorded_at`: равные моменты — норма, более ранний — разрыв времени ленты."""
+    carrier = carrier_of(tmp_path)
+    digest = publish(carrier)
+    tape = Tape(carrier)
+    tape.create(digest=digest, at=CREATED_AT)
+    tape.step("admitted", at=CREATED_AT)
+    tape.step("started", at=CREATED_AT)
+    assert [event.recorded_at for event in tape.events] == [CREATED_AT] * 3
+    with pytest.raises(lc.StrategyEventRecordError):
+        tape.step("paused", at=CREATED_AT - timedelta(minutes=1))
+
+
+@pytest.mark.parametrize(
+    ("key", "bad"),
+    [
+        ("backtest_run_count", "12"),
+        ("backtest_run_count", -1),
+        ("backtest_run_count", True),
+        ("paper_days_measured", None),
+        ("min_paper_days_kept", 0.5),
+    ],
+)
+def test_числа_свидетельства_гейта_отверяются_по_типу_и_по_границе(
+    tmp_path: Path, key: str, bad: object
+) -> None:
+    tape = paper_tape(tmp_path)
+    tape.contour(Contour.PRODUCTION.value, at=CREATED_AT + timedelta(days=12))
+    payload = lc.encode_event(tape.events[-1])
+    assert isinstance(payload["gate"], dict)
+    payload["gate"][key] = bad
+    with pytest.raises(lc.StrategyEventRecordError):
+        lc.decode_event(payload)
+
+
+@pytest.mark.parametrize(
+    ("section", "key", "bad"),
+    [
+        ("instance", "state", "nope"),
+        ("instance", "state", 5),
+        ("instance", "version", True),
+        ("instance", "version", -1),
+        ("event", "kind", "flying"),
+        ("identity", "seq", 0),
+        ("identity", "seq", "2"),
+        ("identity", "recorded_at", 5),
+        ("identity", "recorded_at", 1_700_000_000),
+    ],
+)
+def test_клетка_раздела_отвергается_по_значению_типу_или_границе(
+    tmp_path: Path, section: str, key: str, bad: object
+) -> None:
+    tape = running_tape(tmp_path)
+    payload = lc.encode_event(tape.events[-1])
+    block = payload[section]
+    assert isinstance(block, dict)
+    block[key] = bad
+    with pytest.raises(lc.StrategyEventRecordError):
+        lc.decode_event(payload)
+
+
+def test_повторная_публикация_той_же_записи_отвергается_и_ничего_не_перезаписывает(
+    tmp_path: Path,
+) -> None:
+    """Однократность публикации: второй вызов отказывает, файл на носитителе остаётся один."""
+    tape = running_tape(tmp_path)
+    last = tape.events[-1]
+    directory = lc.events_dir(tape.carrier.events, UID)
+    before = sorted(item.name for item in directory.iterdir())
+    with pytest.raises(lc.StrategyLifecycleSetupError):
+        lc.append_event(tape.carrier.events, last)
+    assert sorted(item.name for item in directory.iterdir()) == before
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda root: lc.read_events(root, UID),
+        lambda root: lc.tape_instances(root),
+        lambda root: lc.read_tape(root, UID),
+    ],
+)
+def test_несуществующий_каталог_носителя_называется_отказом(tmp_path: Path, call: object) -> None:
+    """«Каталога нет» — отказ, а не пустая лента и не нулевое состояние."""
+    missing = tmp_path / "нет-носителя"
+    check = call if callable(call) else None
+    assert check is not None
+    with pytest.raises(lc.StrategyLifecycleSetupError):
+        check(missing)
