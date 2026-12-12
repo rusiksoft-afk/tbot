@@ -57,15 +57,24 @@ CPU_CEILING: dict[str, float] = {
     "postgres": 2.0,
 }
 
-# Бюджет площадки: 2 vCPU / 3.8 ГиБ (OQ-11 «без расширения», ADR-001). От 3.8 ГиБ отнимаем
-# ~0.8 ГиБ на ядро, dockerd, службу xray-туннеля и fail2ban — остаток и есть потолок суммы
-# лимитов постоянного состава. Фактические лимиты `deploy/compose.prod.yaml` (2880 МиБ) под него
-# попадают; проверка ловит случай, когда каждый лимит по отдельности разрешён ТЗ, а вместе они
-# не влезают — на 3.8 ГиБ машине это гарантированный OOM-killer (TZ §14.9).
-HOST_MEM_BUDGET_BYTES = 3 * 1024 * MIB
-# Сумма потолков CPU: 2 vCPU при коэффициенте перераспределения 2.0. Правило намеренно мягкое
+# Бюджет площадки — фактическая ВМ `45.81.255.153` (`ADR-083`). Замер хозяйского входа
+# (`scripts/deploy_check_host.py`) даёт `CPU=6` и `RAM=11.17 ГиБ` = 11438 МиБ. От RAM отнимается
+# названный резерв служб вне состава — ядро, dockerd, служба xray-туннеля (`MemoryMax=96M`),
+# fail2ban и page cache: 2048 МиБ. Остаток (9390 МиБ) и есть потолок суммы лимитов постоянного
+# состава. Основание пересъёма — ответ заказчика `raise_to_tz` от 2026-12-12 (пакет
+# `5f8879d2-9549-4469-92ed-557da0be8f05`, `docs/HANDOFF.md` §4 п. 18): потолок базы поднимается до
+# значения TZ §14.6, а `HOST_*` переснимаются под фактическую машину; оформлено `ADR-093`.
+# Прежние числа (`3 × 1024` МиБ и `2.0` vCPU) выведены из машины `3.8` ГиБ и `OQ-11`.
+# Нижние границы площадки здесь не переснимаются: `FLOOR_CPU = 2` и `FLOOR_RAM_GIB = 3.5` в
+# `scripts/deploy_policy.py` — это «машина МОЖЕТ быть не меньше» (TZ §14.9, OQ-11), а не описание
+# фактической машины. Держатели двух разных утверждений названы словами, чтобы одно не подменило
+# другое молча.
+HOST_RAM_MIB = 11438
+HOST_SERVICE_RESERVE_MIB = 2048
+HOST_MEM_BUDGET_BYTES = (HOST_RAM_MIB - HOST_SERVICE_RESERVE_MIB) * MIB
+# Сумма потолков CPU: 6 vCPU при коэффициенте перераспределения 2.0. Правило намеренно мягкое
 # (замечание): CPU, в отличие от памяти, перераспределяется планировщиком без гибели процесса.
-HOST_VCPU = 2.0
+HOST_VCPU = 6.0
 CPU_OVERSUBSCRIPTION = 2.0
 HOST_CPU_BUDGET = HOST_VCPU * CPU_OVERSUBSCRIPTION
 
@@ -457,25 +466,33 @@ def check_limits(model: dict[str, Any]) -> list[CheckResult]:
             mem_problems.append(
                 f"{name}: mem_limit отсутствует или неразбираем " f"({spec.get('mem_limit')!r})"
             )
-        elif mem > MEM_CEILING_BYTES[name]:
-            mem_problems.append(
-                f"{name}: mem_limit {mem // MIB} МиБ выше потолка ТЗ §14.6 "
-                f"({MEM_CEILING_BYTES[name] // MIB} МиБ)"
-            )
         else:
+            # Сумма считается по фактическим лимитам, а не по «разрешённым»: сервис, вышедший
+            # за потолок раздела, память занимает ровно в том объёме, который ему выставили.
+            # Исключить его из суммы — значит недооценить давление как раз в том случае, когда
+            # оно сильнее всего (находка среза `ADR-093`, проверка
+            # `test_весь_набор_потолков_ТЗ_влезает_в_бюджет_а_сумма_сверх_него_отказывается`).
             total_mem += mem
+            if mem > MEM_CEILING_BYTES[name]:
+                mem_problems.append(
+                    f"{name}: mem_limit {mem // MIB} МиБ выше потолка ТЗ §14.6 "
+                    f"({MEM_CEILING_BYTES[name] // MIB} МиБ)"
+                )
         cpus = _cpus(spec.get("cpus"))
         if cpus is None or cpus <= 0:
             cpu_problems.append(f"{name}: cpus отсутствует или неразбираем ({spec.get('cpus')!r})")
-        elif cpus > CPU_CEILING[name]:
-            cpu_problems.append(f"{name}: cpus {cpus} выше потолка ТЗ §14.6 ({CPU_CEILING[name]})")
         else:
             total_cpu += cpus
+            if cpus > CPU_CEILING[name]:
+                cpu_problems.append(
+                    f"{name}: cpus {cpus} выше потолка ТЗ §14.6 ({CPU_CEILING[name]})"
+                )
 
     if total_mem > HOST_MEM_BUDGET_BYTES:
         mem_problems.append(
             f"сумма лимитов постоянного состава {total_mem // MIB} МиБ превышает бюджет площадки "
-            f"{HOST_MEM_BUDGET_BYTES // MIB} МиБ (OQ-11: 3.8 ГиБ) — OOM-killer неизбежен"
+            f"{HOST_MEM_BUDGET_BYTES // MIB} МиБ (замер RAM {HOST_RAM_MIB} МиБ минус названный "
+            f"резерв служб {HOST_SERVICE_RESERVE_MIB} МиБ, `ADR-093`) — OOM-killer неизбежен"
         )
     results = [
         CheckResult(
