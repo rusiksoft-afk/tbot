@@ -103,7 +103,12 @@ from packages.backtest.warnings import (
 #: Версия формы записи. Она входит в отпечаток половины входа: запись, выпущенную другой версией
 #: формы, нельзя сравнивать с этой как «тот же прогон» — сравнение было бы утверждением о двух
 #: разных наборах полей.
-CARRIER_SCHEMA: Final = "run-record/1"
+#: Форма записи прогона. `run-record/2` — срез `T-506` `R2a`: ссылка на ряд обязана называть
+#: манифест датасета **двумя отпечатками его половин** (`ADR-092`); в `run-record/1` этих полей
+#: не было вовсе. Прежнюю форму читатель отвергает словами, а не читает молча: напечатанное
+#: «манифеста нет» в `run-record/1` означало «слоя манифестов ещё не было», а в `run-record/2` —
+#: «манифест есть, но вызывающий слой его не назвал»; одно чтение на две разные факты.
+CARRIER_SCHEMA: Final = "run-record/2"
 
 #: Имя файла записи внутри каталога прогона. Одно на весь носитель: второй писатель с другим именем
 #: сделал бы утверждение «запись есть» непроверяемым.
@@ -179,6 +184,8 @@ DATASET_KEYS: Final[tuple[str, ...]] = (
     "first_bar_ts",
     "last_bar_ts",
     "declared_rows_sha256",
+    "manifest_descriptor_sha256",
+    "manifest_facts_sha256",
 )
 OUTCOME_KEYS: Final[tuple[str, ...]] = ("formula_version", "metrics", "warnings")
 DIGEST_KEYS: Final[tuple[str, ...]] = ("inputs", "outcome")
@@ -235,6 +242,14 @@ DIGEST_HEX_CHARS: Final = 64
 #: «сверка пройдена» и «разрывов нет» (`ADR-034` приём — неоконченный замер не бывает зелёным).
 NO_DECLARED_CHECKSUM: Final = "контрольной суммы ряда нет: ряд ни с чем не сверялся"
 
+#: Вторая честная клетка карточки: сумма объявлена, но манифеста датасета в ссылке нет. Сверять
+#: нечем, и это называется словом, а не оставляется пустой клеткой (`ADR-080` держит тот же приём
+#: для суммы).
+NO_MANIFEST_IDENTITY: Final = (
+    "манифеста датасета в записи нет: ссылку объявил вызывающий слой, ряд ни с каким манифестом"
+    " не сверялся"
+)
+
 
 # --- отказы -----------------------------------------------------------------------------
 
@@ -264,11 +279,24 @@ class RunCatalogRecordError(RunCatalogError):
 
 @dataclass(frozen=True, slots=True)
 class DatasetReference:
-    """Объявленная ссылка на отрезок ряда, на котором игрался прогон.
+    """Ссылка на отрезок ряда, на котором игрался прогон: объявленная и сверяемая половины.
 
-    Манифеста (`REQ-backtest-01`, `T-501`) здесь нет и быть не может: сверять нечем.
-    `declared_rows_sha256` — контрольная сумма, которую **объявил** вызывающий слой: носитель
-    проверяет её форму и печатает, но сам ничего не вычислял и ни с чем не сверял.
+    Три законных формы, и только три:
+
+    (а) **только объявленное** — ни суммы, ни манифеста: прогон утверждает отрезок словами, и
+    карточка печатает `NO_DECLARED_CHECKSUM` и `NO_MANIFEST_IDENTITY`;
+    (б) **объявленная сумма** — вызывающий слой посчитал сумму сам и ни с чем её не сверял;
+    (в) **сумма + манифест** — оба отпечатка половин манифеста (`ADR-086`): ссылку собрал слой
+    датасетов по манифесту, и сверка обязана сойтись (`datasets.reference_verdict`, `ADR-092`).
+
+    Четвёртой формы нет: назвать манифест и не объявить сумму нельзя, потому что половина
+    `facts` манифеста сама держит сумму строк — «манифест назван, а суммы нет» означало бы, что
+    сумма в записи и сумма в названном манифесте различаются, и это отдельный отказ.
+
+    `dataset_uid` здесь не пишется: грамматика имени датасета живёт в слое датасетов
+    (`datasets.manifest_path`), а вторая её копия в носителе прогонов разошлась бы неминуемо.
+    Манифест называется двумя отпечатками, имя читается из каталога по ним — одна грамматика
+    имени на репозиторий.
 
     `rows`, `first_bar_ts`, `last_bar_ts`, `interval_length` описывают ровно тот отрезок, который
     подавался движку: для прогонов окна это половина окна (`ADR-061` п. 4), поэтому «период прогона»
@@ -282,6 +310,8 @@ class DatasetReference:
     first_bar_ts: datetime
     last_bar_ts: datetime
     declared_rows_sha256: str | None
+    manifest_descriptor_sha256: str | None = None
+    manifest_facts_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if not self.label.strip():
@@ -307,13 +337,24 @@ class DatasetReference:
                 f"границы ряда перевёрнуты: {self.last_bar_ts} не позже {self.first_bar_ts}"
             )
         if self.declared_rows_sha256 is not None:
-            checksum = self.declared_rows_sha256
-            if len(checksum) != DIGEST_HEX_CHARS or any(
-                char not in "0123456789abcdef" for char in checksum
-            ):
+            _hex64_or_none(self.declared_rows_sha256, "объявленная контрольная сумма ряда")
+        # Половины манифеста пишутся только парой: одна половина без другой не отвечает на вопрос
+        # «манифест тот же?», а читатель не вправе додумывать отсутствующую.
+        if (self.manifest_descriptor_sha256 is None) != (self.manifest_facts_sha256 is None):
+            raise RunCatalogSetupError(
+                "отпечатки половин манифеста пишутся парой: названа только половина, и по ней"
+                " нельзя ответить, тот ли это манифест"
+            )
+        if self.manifest_descriptor_sha256 is not None:
+            _hex64_or_none(
+                self.manifest_descriptor_sha256, "отпечаток половины descriptor манифеста"
+            )
+            _hex64_or_none(self.manifest_facts_sha256, "отпечаток половины facts манифеста")
+            if self.declared_rows_sha256 is None:
                 raise RunCatalogSetupError(
-                    "объявленная контрольная сумма ряда обязана быть ровно 64 шестнадцатеричными"
-                    f" строчными знаками, получено {checksum!r}"
+                    "манифест назван, а сумма ряда не объявлена: половина `facts` манифеста сама"
+                    " держит сумму строк, и пара «манифест есть, суммы нет» означает, что сумма в"
+                    " записи и сумма в названном манифесте различаются"
                 )
 
     @property
@@ -321,11 +362,25 @@ class DatasetReference:
         """Объявлена ли контрольная сумма: «суммы нет» обязано печататься словами."""
         return self.declared_rows_sha256 is not None
 
+    @property
+    def manifest_declared(self) -> bool:
+        """Назван ли манифест датасета: «манифеста нет» обязано печататься словами."""
+        return self.manifest_descriptor_sha256 is not None
+
     def checksum_note(self) -> str:
         """Строка карточки: сумма объявлена или её нет — оба случая называются словами."""
         if self.checksum_declared:
             return "контрольная сумма ряда объявлена вызывающим слоем и записана"
         return NO_DECLARED_CHECKSUM
+
+    def manifest_note(self) -> str:
+        """Строка карточки о манифесте: назван двумя отпечатками или не назван вовсе."""
+        if self.manifest_declared:
+            return (
+                "манифест датасета назван двумя отпечатками половин (descriptor, facts): ссылку"
+                " собрал слой датасетов, сверка обязана сойтись"
+            )
+        return NO_MANIFEST_IDENTITY
 
 
 @dataclass(frozen=True, slots=True)
@@ -413,6 +468,40 @@ def _integer(value: object, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise RunCatalogRecordError(f"ключ `{name}` обязан быть целым числом, получено {value!r}")
     return value
+
+
+def _hex64_or_none(value: object, name: str) -> str | None:
+    """Значение «64 шестнадцатеричных знака или ничего»: одна грамматика отпечатка на все поля.
+
+    Три поля ссылки на ряд (объявленная сумма и два отпечатка половин манифеста) читаются и
+    проверяются одной грамматикой: вторая копия проверки длины и алфавита неминуемо разошлась бы,
+    и поле «отпечатка нет» начало бы отличаться от поля «отпечаток кривой» в одном месте и не
+    отличаться в другом.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise RunCatalogSetupError(
+            f"{name} обязано быть строкой из {DIGEST_HEX_CHARS} знаков или пустым"
+        )
+    if len(value) != DIGEST_HEX_CHARS or any(char not in "0123456789abcdef" for char in value):
+        raise RunCatalogSetupError(
+            f"{name} обязано быть ровно {DIGEST_HEX_CHARS} шестнадцатеричными строчными знаками,"
+            f" получено {value!r}"
+        )
+    return value
+
+
+def _read_hex64(value: object, name: str) -> str | None:
+    """Чтение отпечатка из разобранного файла: та же грамматика, что у конструктора.
+
+    Отказ относится к классу «запись битая» (`RunCatalogRecordError`), а не к отказу обращения:
+    читатель не вправе выдавать setup-отказ на чужой файл.
+    """
+    try:
+        return _hex64_or_none(value, name)
+    except RunCatalogSetupError as error:
+        raise RunCatalogRecordError(str(error)) from error
 
 
 def _decimal_text(value: object, name: str) -> str:
@@ -892,6 +981,8 @@ class RunRecord:
                 "first_bar_ts": self.dataset.first_bar_ts.isoformat(),
                 "last_bar_ts": self.dataset.last_bar_ts.isoformat(),
                 "declared_rows_sha256": self.dataset.declared_rows_sha256,
+                "manifest_descriptor_sha256": self.dataset.manifest_descriptor_sha256,
+                "manifest_facts_sha256": self.dataset.manifest_facts_sha256,
             },
             "look_ahead_mode": self.look_ahead_mode,
             "initial_equity": str(self.initial_equity),
@@ -1146,11 +1237,6 @@ def decode_record(payload: object, *, where: str) -> RunRecord:
 
     dataset_raw = _as_mapping(inputs["dataset"], f"{where}: ссылка на ряд")
     _require_keys(dataset_raw, DATASET_KEYS, where=f"{where}: ссылка на ряд")
-    checksum = dataset_raw["declared_rows_sha256"]
-    if checksum is not None and not isinstance(checksum, str):
-        raise RunCatalogRecordError(
-            "объявленная контрольная сумма ряда обязана быть строкой или пустой"
-        )
     dataset = DatasetReference(
         label=_text(dataset_raw["label"], "метка ряда"),
         instrument_uid=_text(dataset_raw["instrument_uid"], "instrument_uid ряда"),
@@ -1158,7 +1244,15 @@ def decode_record(payload: object, *, where: str) -> RunRecord:
         rows=_integer(dataset_raw["rows"], "rows ряда"),
         first_bar_ts=_read_moment(dataset_raw["first_bar_ts"], "first_bar_ts ряда"),
         last_bar_ts=_read_moment(dataset_raw["last_bar_ts"], "last_bar_ts ряда"),
-        declared_rows_sha256=checksum,
+        declared_rows_sha256=_read_hex64(
+            dataset_raw["declared_rows_sha256"], "объявленная контрольная сумма ряда"
+        ),
+        manifest_descriptor_sha256=_read_hex64(
+            dataset_raw["manifest_descriptor_sha256"], "отпечаток половины descriptor манифеста"
+        ),
+        manifest_facts_sha256=_read_hex64(
+            dataset_raw["manifest_facts_sha256"], "отпечаток половины facts манифеста"
+        ),
     )
 
     parameters_raw = inputs["parameters"]

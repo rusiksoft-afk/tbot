@@ -93,7 +93,9 @@ from packages.backtest.run_catalog import (
     DIGEST_HEX_CHARS,
     FORBIDDEN_PARAM_NAME_MARKS,
     NO_DECLARED_CHECKSUM,
+    NO_MANIFEST_IDENTITY,
     DatasetReference,
+    RunRecord,
 )
 from packages.backtest.warnings import RowGeometry, row_geometry
 from packages.indicators import Candle, IndicatorInputError
@@ -206,19 +208,24 @@ DATASET_ROWS_VERDICTS: Final[tuple[str, ...]] = (DATASET_ROWS_MATCH, DATASET_ROW
 DATASET_HALF_NAMES: Final[tuple[str, ...]] = ("coverage", "gaps", "checksum")
 
 #: Исходы сверки ссылки прогона с каталогом манифестов. Пять исходов, потому что у пустого
-#: результата четыре разные причины: отрезка нет, отрезок описывают два датасета по-разному, суммы
-#: разошлись, суммы никто не объявлял.
+#: результата семь разные причины: отрезка нет, отрезок описывают два датасета по-разному, суммы
+#: разошлись, суммы никто не объявлял, названный манифест не совпал с кандидатом по половинам
+#: носителя (`ADR-092`), и наконец отрезок покрыт и сумма совпала, но манифест в ссылке не назван.
 DATASET_REFERENCE_COVERED: Final = "reference_covered_by_manifest"
 DATASET_REFERENCE_DIVERGED: Final = "reference_checksum_diverged"
 DATASET_REFERENCE_AMBIGUOUS: Final = "reference_matches_several_manifests"
 DATASET_REFERENCE_UNCOVERED: Final = "reference_outside_any_manifest"
 DATASET_REFERENCE_UNDECLARED: Final = "reference_checksum_not_declared"
+DATASET_REFERENCE_IDENTITY_DIVERGED: Final = "reference_manifest_identity_diverged"
+DATASET_REFERENCE_UNIDENTIFIED: Final = "reference_manifest_not_named"
 DATASET_REFERENCE_VERDICTS: Final[tuple[str, ...]] = (
     DATASET_REFERENCE_COVERED,
     DATASET_REFERENCE_DIVERGED,
     DATASET_REFERENCE_AMBIGUOUS,
     DATASET_REFERENCE_UNCOVERED,
     DATASET_REFERENCE_UNDECLARED,
+    DATASET_REFERENCE_IDENTITY_DIVERGED,
+    DATASET_REFERENCE_UNIDENTIFIED,
 )
 
 # --- архив ряда датасета: текстовый канонический ряд (`ADR-089`) -------------------------
@@ -1177,18 +1184,57 @@ class DatasetReferenceVerdict:
     Исход не существует отдельно от доказательств: «покрыто» обязано называть датасет, «суммы
     разошлись» — называть расхождение, «не покрыто» не может называть несуществующий датасет.
     Поэтому соответствие исхода и содержимого проверяется здесь же.
+
+    `differing_digests` — второй словарь расхождения (`ADR-092`): какие половины манифеста
+    разошлись (`descriptor`, `facts`). Он намеренно отделён от `differing`: слова `coverage`/
+    `gaps`/`checksum` описывают половины *измеренной* части манифеста, а `descriptor`/`facts` —
+    половины *носителя*; склеить их в одно поле — значит потерять ответ на вопрос «разошёлся ли
+    ряд или описание выгрузки».
     """
 
     verdict: str
     dataset_uids: tuple[str, ...]
     differing: tuple[str, ...]
     note: str
+    differing_digests: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.verdict not in DATASET_REFERENCE_VERDICTS:
             raise DatasetSetupError(
                 f"исход ссылки {self.verdict!r} вне перечня {DATASET_REFERENCE_VERDICTS}"
             )
+        if sorted(set(self.differing_digests)) != list(self.differing_digests):
+            raise DatasetSetupError(
+                "расхождение половин носителя обязано быть отсортированным и без повторов,"
+                f" получено {self.differing_digests}"
+            )
+        unknown_digests = sorted(set(self.differing_digests) - set(MANIFEST_DIGEST_KEYS))
+        if unknown_digests:
+            raise DatasetSetupError(
+                f"половина носителя {unknown_digests} вне закрытого перечня {MANIFEST_DIGEST_KEYS}"
+            )
+        if self.verdict == DATASET_REFERENCE_IDENTITY_DIVERGED:
+            if not self.dataset_uids or not self.differing_digests:
+                raise DatasetSetupError(
+                    "исход «манифест не совпал» обязан называть датасеты-кандидаты и разошедшиеся"
+                    " половины носителя"
+                )
+        elif self.differing_digests:
+            raise DatasetSetupError(
+                f"исход {self.verdict!r} не вправе называть половины носителя: расхождения манифеста"
+                " тут нет"
+            )
+        if self.verdict == DATASET_REFERENCE_UNIDENTIFIED:
+            if not self.dataset_uids:
+                raise DatasetSetupError(
+                    "исход «манифест в ссылке не назван» обязан назвать датасет: отрезок его"
+                    " описывает, иначе это другое утверждение"
+                )
+            if NO_MANIFEST_IDENTITY not in self.note:
+                raise DatasetSetupError(
+                    "исход «манифест в ссылке не назван» обязан печатать ровно ту же строку"
+                    " карточки, что и её писатель"
+                )
         if sorted(set(self.dataset_uids)) != list(self.dataset_uids):
             raise DatasetSetupError(
                 "перечень датасетов обязан быть отсортированным и без повторов, получено"
@@ -1229,7 +1275,11 @@ class DatasetReferenceVerdict:
 
 
 def dataset_reference(manifest: DatasetManifest, *, label: str) -> DatasetReference:
-    """Собрать ссылку прогона по манифесту: сумму объявляет манифест, а не вызывающий слой.
+    """Собрать ссылку прогона по манифесту: сумму и обе половины носителя называет манифест.
+
+    До `ADR-092` этот конструктор объявлял только сумму; теперь он обязан назвать и отпечатки
+    половин манифеста, потому что ровно этим ссылка становится сверяемой, а не объявленной:
+    карточка прогона хранит те же два отпечатка, и читатель сверяет их с каталогом заново.
 
     Отказывает, если у датасета больше одного ряда покрытия: сумма строк считается по всем строкам
     датасета и не обязана быть суммой одного отрезка. Это названная граница, а не недоделка
@@ -1249,17 +1299,48 @@ def dataset_reference(manifest: DatasetManifest, *, label: str) -> DatasetRefere
         first_bar_ts=item.first_bar_ts,
         last_bar_ts=item.last_bar_ts,
         declared_rows_sha256=manifest.facts.rows_sha256,
+        manifest_descriptor_sha256=manifest.digest_descriptor(),
+        manifest_facts_sha256=manifest.digest_facts(),
     )
+
+
+def _diverged_halves(
+    candidates: Sequence[DatasetManifest], reference: DatasetReference
+) -> tuple[str, ...]:
+    """Какие половины носителя разошлись: те, что разошлись **у каждого** кандидата.
+
+    Объединение, а не пересечение: если один кандидат совпал по `descriptor` и разошёлся по
+    `facts`, а другой наоборот, назвать надо обе половины, иначе строка отказа ответила бы «не
+    совпало», но не ответила бы «где именно».
+    """
+    halves: list[str] = []
+    for name, read, declared in (
+        ("descriptor", DatasetManifest.digest_descriptor, reference.manifest_descriptor_sha256),
+        ("facts", DatasetManifest.digest_facts, reference.manifest_facts_sha256),
+    ):
+        if all(read(item) != declared for item in candidates):
+            halves.append(name)
+    return tuple(sorted(halves))
 
 
 def reference_verdict(
     manifests: Sequence[DatasetManifest], reference: DatasetReference
 ) -> DatasetReferenceVerdict:
-    """Покрыта ли ссылка прогона манифестом и совпала ли сумма (`REQ-backtest-01` п. 1).
+    """Покрыта ли ссылка прогона манифестом и совпал ли названный им манифест.
 
-    Порядок решений назван: сначала покрытие («отрезка нет ни в одном манифесте» — это и есть
-    «данные вне датасета»), потом объявленность суммы, потом её совпадение. Иначе прогон без суммы
-    выглядел бы «не покрытым» там, где отрезок на самом деле описан.
+    Порядок решений назван и менять его нельзя:
+
+    1. покрытие отрезка («отрезка нет ни в одном манифесте» — это и есть «данные вне датасета»);
+    2. названа ли в ссылке половинами носителя сама выгрузка (`ADR-092`): названа → сверяются
+       отпечатки `descriptor` и `facts`, потом сумма; не названа → сумма сверяется как раньше,
+       а исход «сумма совпала» называется отдельно, потому что «покрыто» без названного
+       манифеста было бы обещанием, которого запись не даёт;
+    3. сумма строк.
+
+    Отпечатки половин сверяются **вторым** счётом: `digest_descriptor`/`digest_facts` пересчитаны
+    из разобранных половин манифеста, а отпечатки самого файла манифеста читатель сверил с таким
+    же пересчётом при чтении (`decode_manifest`) — итого значение проверяется тремя независимыми
+    прогонами: файл манифеста, разобранный манифест, запись прогона.
     """
     target = (
         reference.instrument_uid,
@@ -1268,12 +1349,12 @@ def reference_verdict(
         reference.last_bar_ts.isoformat(),
         reference.rows,
     )
-    candidates: list[tuple[str, str]] = [
-        (manifest.dataset_uid, manifest.facts.rows_sha256)
+    candidates: list[DatasetManifest] = [
+        manifest
         for manifest in manifests
         if any(item.grid() == target for item in manifest.facts.ranges)
     ]
-    uids = tuple(sorted({uid for uid, _ in candidates}))
+    uids = tuple(sorted({manifest.dataset_uid for manifest in candidates}))
     if not candidates:
         return DatasetReferenceVerdict(
             verdict=DATASET_REFERENCE_UNCOVERED,
@@ -1282,6 +1363,47 @@ def reference_verdict(
             note=(
                 "отрезок ряда ссылки не описан ни в одном манифесте каталога: прогон использует"
                 " данные вне датасета с манифестом (`REQ-backtest-01`)"
+            ),
+        )
+    if reference.manifest_declared:
+        matched = [
+            manifest
+            for manifest in candidates
+            if manifest.digest_descriptor() == reference.manifest_descriptor_sha256
+            and manifest.digest_facts() == reference.manifest_facts_sha256
+        ]
+        if not matched:
+            return DatasetReferenceVerdict(
+                verdict=DATASET_REFERENCE_IDENTITY_DIVERGED,
+                dataset_uids=uids,
+                differing=(),
+                note=(
+                    "манифест, названный ссылкой прогона, не совпал ни с одним кандидатом каталога:"
+                    f" разошлись половины носителя {_diverged_halves(candidates, reference)} —"
+                    " описание выгрузки или её измеренная часть другие"
+                ),
+                differing_digests=_diverged_halves(candidates, reference),
+            )
+        matched_uids = tuple(sorted({manifest.dataset_uid for manifest in matched}))
+        sums = sorted({manifest.facts.rows_sha256 for manifest in matched})
+        if len(sums) > 1 or sums[0] != reference.declared_rows_sha256:
+            return DatasetReferenceVerdict(
+                verdict=DATASET_REFERENCE_DIVERGED,
+                dataset_uids=matched_uids,
+                differing=("checksum",),
+                note=(
+                    f"манифест {matched_uids[0]} назван ссылкой и совпал половинами носителя, но"
+                    " сумма строк разнилась: прогон объявлял одну сумму, датасет посчитал другую"
+                ),
+            )
+        return DatasetReferenceVerdict(
+            verdict=DATASET_REFERENCE_COVERED,
+            dataset_uids=matched_uids,
+            differing=(),
+            note=(
+                f"ссылка названа манифестом {matched_uids[0]} и совпала с ним и по отрезку, и по"
+                f" обеим половинам носителя (descriptor, facts), и по сумме строк"
+                f" ({CHECKSUM_ALGORITHM}, {CHECKSUM_CANONICAL_FORM})"
             ),
         )
     if reference.declared_rows_sha256 is None:
@@ -1294,7 +1416,7 @@ def reference_verdict(
                 " сумму не с чем"
             ),
         )
-    sums = sorted({value for _, value in candidates})
+    sums = sorted({manifest.facts.rows_sha256 for manifest in candidates})
     if len(sums) > 1:
         return DatasetReferenceVerdict(
             verdict=DATASET_REFERENCE_AMBIGUOUS,
@@ -1307,12 +1429,12 @@ def reference_verdict(
         )
     if sums[0] == reference.declared_rows_sha256:
         return DatasetReferenceVerdict(
-            verdict=DATASET_REFERENCE_COVERED,
+            verdict=DATASET_REFERENCE_UNIDENTIFIED,
             dataset_uids=uids,
             differing=(),
             note=(
-                f"сумма строк ссылки совпала с суммой манифеста {uids[0]}"
-                f" ({CHECKSUM_ALGORITHM}, {CHECKSUM_CANONICAL_FORM})"
+                f"{NO_MANIFEST_IDENTITY}; датасет {uids[0]} описывает тот же отрезок и его сумма"
+                " совпала, но какой именно датасет стоял за прогоном — запись не называет"
             ),
         )
     return DatasetReferenceVerdict(
@@ -1324,6 +1446,16 @@ def reference_verdict(
             " объявлял одну сумму, датасет посчитал другую"
         ),
     )
+
+
+def run_record_verdict(catalog_dir: Path, record: RunRecord) -> DatasetReferenceVerdict:
+    """Сверить запись прогона с каталогом манифестов: тот ли это датасет, что в записи.
+
+    Каталог читается целиком (`catalog_manifests`): пропущенный манифест сделал бы вердикт
+    «покрыто» или «не покрыто» половинчатым. Самого сверяемого значения здесь нет: сравнение даёт
+    `reference_verdict`, второго разбора ряда и второй грамматики отрезка не появляется.
+    """
+    return reference_verdict(catalog_manifests(catalog_dir), record.dataset)
 
 
 # --- публикация и чтение ------------------------------------------------------------------

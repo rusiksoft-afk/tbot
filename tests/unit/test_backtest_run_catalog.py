@@ -52,6 +52,18 @@ from uuid import UUID
 
 import pytest
 
+from packages.backtest.datasets import (
+    DATASET_REFERENCE_COVERED,
+    DATASET_REFERENCE_IDENTITY_DIVERGED,
+    DATASET_REFERENCE_UNIDENTIFIED,
+    DatasetManifest,
+    DatasetRow,
+    build_manifest,
+    catalog_manifests,
+    dataset_reference,
+    run_record_verdict,
+    write_manifest,
+)
 from packages.backtest.engine import BacktestRun
 from packages.backtest.fill_model import FillModelConfig
 from packages.backtest.metrics import METRIC_NAMES, METRIC_SERIES_NAMES, MetricsReport, run_metrics
@@ -63,7 +75,9 @@ from packages.backtest.optimizer import (
 from packages.backtest.phases import CLOSED_BARS_ONLY, BacktestError
 from packages.backtest.run_catalog import (
     CARRIER_SCHEMA,
+    DATASET_KEYS,
     NO_DECLARED_CHECKSUM,
+    NO_MANIFEST_IDENTITY,
     RECORD_FILE_NAME,
     RECORD_KEYS,
     REPRO_DIVERGED,
@@ -99,6 +113,7 @@ from packages.backtest.warnings import (
 from packages.indicators import Candle
 from tests.unit.backtest_rows import (
     DAY,
+    INTERVAL_NAME,
     STRATEGY_ID,
     T0,
     UID,
@@ -584,16 +599,41 @@ def test_propavshiy_klyuch_razdela_otvergaetsya(tmp_path: Path) -> None:
 
 
 def test_chuzhaya_versiya_formy_otvergaetsya(tmp_path: Path) -> None:
-    """Запись другой формы не читается как эта: сравнивать пришлось бы разные наборы полей."""
+    """Запись другой формы не читается как эта: сравнивать пришлось бы разные наборы полей.
+
+    Прежняя форма `run-record/1` теперь тоже чужая (`ADR-092`): в ней раздела манифеста не было,
+    и читать её молча — значит напечатать «манифеста нет» о прогоне, который манифеста ни о чём
+    не объявлял.
+    """
 
     def bump(payload: dict[str, Any]) -> None:
-        payload["carrier_schema"] = "run-record/2"
+        payload["carrier_schema"] = "run-record/1"
 
     path = tampered(tmp_path, bump)
     with pytest.raises(RunCatalogRecordError) as error:
         read_record(catalog_of(path), FIRST_UID)
-    assert "run-record/2" in str(error.value)
+    assert "run-record/1" in str(error.value)
     assert CARRIER_SCHEMA in str(error.value)
+
+
+def test_zapisa_formy_run_record_1_ne_chitaetsya_kak_run_record_2(tmp_path: Path) -> None:
+    """Настоящая запись `run-record/1` отвергается, а не «дополняется пустотой» до нынешней формы.
+
+    У прежней формы раздела манифеста не было: задним числом дописать туда пустые клетки — значит
+    наврать, что прогон сверялся с датасетом и сумма не объявлена.
+    """
+
+    def downgrade(payload: dict[str, Any]) -> None:
+        payload["carrier_schema"] = "run-record/1"
+        for key in ("manifest_descriptor_sha256", "manifest_facts_sha256"):
+            del payload["inputs"]["dataset"][key]
+
+    path = tampered(tmp_path, downgrade)
+    with pytest.raises(RunCatalogRecordError) as error:
+        read_record(catalog_of(path), FIRST_UID)
+    text = str(error.value)
+    assert "run-record/1" in text
+    assert CARRIER_SCHEMA in text
 
 
 def test_otpechatok_rezultata_lovit_podmenu_chisla(tmp_path: Path) -> None:
@@ -964,6 +1004,318 @@ def test_ssylka_na_ryad_bez_checksummy_pechataetsya_slavami() -> None:
     with pytest.raises(RunCatalogSetupError) as blank_uid:
         replace(reference(rows), instrument_uid="  ")
     assert "без идентификатора инструмента" in str(blank_uid.value)
+
+
+# --- манифест датасета в ссылке на ряд (`ADR-092`) -----------------------------------------
+
+
+def pinned_record(*, run_uid: str = FIRST_UID) -> RunRecord:
+    """Запись, у которой ссылку на ряд собрал слой датасетов: сумма и обе половины манифеста."""
+    item = built(run_uid=run_uid)
+    return replace(
+        item,
+        dataset=replace(
+            item.dataset,
+            declared_rows_sha256="a" * 64,
+            manifest_descriptor_sha256="b" * 64,
+            manifest_facts_sha256="c" * 64,
+        ),
+    )
+
+
+def tampered_pinned(
+    tmp_path: Path,
+    item: RunRecord,
+    mutate: Callable[[dict[str, Any]], None],
+) -> Path:
+    """Опубликовать запись с манифестом и внести в её файл одну подменую правку."""
+    path = published(tmp_path, item)
+    payload = payload_of(path)
+    mutate(payload)
+    rewrite(path, payload)
+    return path
+
+
+def test_manifest_nazyvaetsya_paroy_otpechatkov_a_ne_odnoy_polovinoy() -> None:
+    """Половины манифеста пишутся только парой: одна половина не отвечает на вопрос «тот ли?».
+
+    Три законные формы ссылки — «ничего», «сумма», «сумма + обе половины манифеста»; четвёртой
+    нет, и отказ называет причиной смысл, а не перечень полей.
+    """
+    rows = row_set()
+    base = replace(reference(rows), declared_rows_sha256="a" * 64)
+    assert not base.manifest_declared
+    assert base.manifest_note() == NO_MANIFEST_IDENTITY
+
+    whole = replace(
+        base,
+        manifest_descriptor_sha256="b" * 64,
+        manifest_facts_sha256="c" * 64,
+    )
+    assert whole.manifest_declared
+    assert "двумя отпечатками половин" in whole.manifest_note()
+    assert whole.checksum_note() == ("контрольная сумма ряда объявлена вызывающим слоем и записана")
+
+    with pytest.raises(RunCatalogSetupError) as lonely_descriptor:
+        replace(base, manifest_descriptor_sha256="b" * 64)
+    assert "пишутся парой" in str(lonely_descriptor.value)
+
+    with pytest.raises(RunCatalogSetupError) as lonely_facts:
+        replace(base, manifest_facts_sha256="c" * 64)
+    assert "пишутся парой" in str(lonely_facts.value)
+
+    for bad in ("b" * 63, "B" * 64, "b" * 63 + "g"):
+        with pytest.raises(RunCatalogSetupError) as malformed:
+            replace(base, manifest_descriptor_sha256=bad, manifest_facts_sha256="c" * 64)
+        assert "64 шестнадцатеричными" in str(malformed.value)
+
+    # Пустая клетка отличается от отсутствующей половины: её отвергает грамматика отпечатка,
+    # и читатель не вправе прочесть пустое значение как «манифеста нет».
+    with pytest.raises(RunCatalogSetupError) as empty_value:
+        replace(base, manifest_descriptor_sha256="", manifest_facts_sha256="c" * 64)
+    assert "64 шестнадцатеричными" in str(empty_value.value)
+    assert "пишутся парой" not in str(empty_value.value)
+
+    with pytest.raises(RunCatalogSetupError) as wrong_type:
+        replace(
+            base,
+            manifest_descriptor_sha256=cast("str | None", 7),
+            manifest_facts_sha256="c" * 64,
+        )
+    assert "или пустым" in str(wrong_type.value)
+
+
+def test_manifest_nazvan_a_summa_ne_obyavlena_otvergaetsya() -> None:
+    """Пара «манифест назван, суммы нет» — это расхождение суммы с манифестом, а не недосказанность.
+
+    Половина `facts` манифеста сама держит сумму строк (`ADR-086`), поэтому пустая клетка суммы
+    рядом с названным манифестом означала бы две разные суммы в одной записи.
+    """
+    rows = row_set()
+    with pytest.raises(RunCatalogSetupError) as error:
+        replace(
+            reference(rows),
+            manifest_descriptor_sha256="b" * 64,
+            manifest_facts_sha256="c" * 64,
+        )
+    text = str(error.value)
+    assert "манифест назван, а сумма ряда не объявлена" in text
+    assert "половина `facts`" in text
+
+
+def test_manifest_v_hode_vhodit_v_otpechatok_vhoda_i_razlichie_nazvano() -> None:
+    """Два прогона на одном отрезке, но по разным манифестам, — разные входы.
+
+    Отпечаток входа обязан расходиться от подмены любой из половин манифеста, а исход
+    воспроизводимости — назвать раздел, который разошёлся: иначе «тот же ряд» читался бы по метке,
+    а метку пишет вызывающий слой.
+    """
+    plain = built()
+    pinned = pinned_record(run_uid=SECOND_UID)
+    assert plain.digest_inputs() != pinned.digest_inputs()
+
+    verdict = reproducibility_verdict(plain, pinned)
+    assert verdict.verdict == REPRO_NOT_COMPARABLE
+    assert verdict.differing_inputs == ("dataset",)
+
+    shifted_facts = replace(
+        pinned,
+        dataset=replace(pinned.dataset, manifest_facts_sha256="d" * 64),
+    )
+    assert pinned.digest_inputs() != shifted_facts.digest_inputs()
+    shifted_descriptor = replace(
+        pinned,
+        dataset=replace(pinned.dataset, manifest_descriptor_sha256="e" * 64),
+    )
+    assert pinned.digest_inputs() != shifted_descriptor.digest_inputs()
+
+
+def test_krug_zapisi_sohranyaetsya_obe_otpechatka(tmp_path: Path) -> None:
+    """Круг «записать → прочесть» сохраняет обе половины манифеста и не придумывает их."""
+    item = pinned_record()
+    path = published(tmp_path, item)
+    read_back = read_record(catalog_of(path), item.run_uid)
+    assert read_back.dataset.manifest_descriptor_sha256 == "b" * 64
+    assert read_back.dataset.manifest_facts_sha256 == "c" * 64
+    assert read_back.digest_inputs() == item.digest_inputs()
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert sorted(payload["inputs"]["dataset"]) == sorted(DATASET_KEYS)
+    assert payload["inputs"]["dataset"]["manifest_descriptor_sha256"] == "b" * 64
+    assert payload["inputs"]["dataset"]["manifest_facts_sha256"] == "c" * 64
+
+
+def test_podmena_otpechatka_poloviny_lovit_polovinu_vhoda(tmp_path: Path) -> None:
+    """Подменённый в файле отпечаток половины красит сверку отпечатка входа.
+
+    Читатель обязан отличить «манифест другой» от «ряд другой»: обе половины подписаны одним
+    отпечатком входа, и подмена любой из них не должна проходить как целая запись.
+    """
+    item = pinned_record()
+
+    def swap(payload: dict[str, Any]) -> None:
+        payload["inputs"]["dataset"]["manifest_facts_sha256"] = "d" * 64
+
+    path = tampered_pinned(tmp_path, item, swap)
+    with pytest.raises(RunCatalogRecordError) as error:
+        read_record(catalog_of(path), item.run_uid)
+    assert "отпечаток половины входа не сошёлся" in str(error.value)
+
+
+def test_poloy_otpechatok_poloviny_manifesta_otvergaetsya_na_chtenii(tmp_path: Path) -> None:
+    """Поле отпечатка, подменённое на число, читается как битая запись, а не как «сверки нет».
+
+    Ключ на месте, значения нет — это отказ разбора: «манифеста нет» печатает ссылка, которая его
+    не называла, а не запись с битым полем.
+    """
+    item = pinned_record()
+
+    def blank(payload: dict[str, Any]) -> None:
+        payload["inputs"]["dataset"]["manifest_descriptor_sha256"] = 7
+
+    path = tampered_pinned(tmp_path, item, blank)
+    with pytest.raises(RunCatalogRecordError) as error:
+        read_record(catalog_of(path), item.run_uid)
+    assert "descriptor" in str(error.value)
+
+
+def test_poloviny_manifesta_bezjanny_hranyatsya_odnoy_grammatikoy(tmp_path: Path) -> None:
+    """Лишний ключ в разделе ряда отвергается, а не игнорируется: закрытость двусторонняя.
+
+    «Добавим третью половину манифеста» — это вторая версия формы под видом нынешней, и читатель
+    обязан отказаться собирать из такой записи значение.
+    """
+    item = pinned_record()
+
+    def extra(payload: dict[str, Any]) -> None:
+        payload["inputs"]["dataset"]["manifest_gaps_sha256"] = "f" * 64
+
+    path = tampered_pinned(tmp_path, item, extra)
+    with pytest.raises(RunCatalogRecordError) as error:
+        read_record(catalog_of(path), item.run_uid)
+    assert "незнакомые" in str(error.value)
+
+
+# --- запись прогона сверяется каталогом манифестов (`ADR-092`) ---------------------------
+
+DATASET_UID: Final = "ds-2026-06-01-a"
+OTHER_DATASET_UID: Final = "ds-2026-06-01-b"
+
+
+def datasets_dir_of(tmp_path: Path) -> Path:
+    """Каталог манифестов заводит вызывающий слой: каталог прогонов и каталог датасетов — разные."""
+    datasets = tmp_path / "datasets"
+    datasets.mkdir(exist_ok=True)
+    return datasets
+
+
+def manifest_of(rows: tuple[Candle, ...], *, dataset_uid: str = DATASET_UID) -> DatasetManifest:
+    """Манифест ровно по тому ряду, на котором играет прогон этого файла проверок."""
+    return build_manifest(
+        dataset_uid=dataset_uid,
+        dataset_name="полный ряд 2026-06",
+        created_at=T0,
+        extract_version="extract-1",
+        source="MOEX",
+        rows=tuple(DatasetRow(instrument_uid=UID, candle=item) for item in rows),
+        interval_lengths={INTERVAL_NAME: DAY},
+    )
+
+
+def pinned_record_on_manifest(tmp_path: Path, manifest: DatasetManifest) -> RunRecord:
+    """Опубликовать запись, ссылку которой объявил слой датасетов."""
+    item = replace(built(), dataset=dataset_reference(manifest, label="полный ряд 2026-06"))
+    published(tmp_path, item)
+    return read_record(runs_dir(tmp_path), item.run_uid)
+
+
+def test_zapis_s_manifestom_sveryaetsya_katalogom_tem_zhe_sloyom(tmp_path: Path) -> None:
+    """Стык двух носителей: запись прогона читается каталогом манифестов без второй грамматики.
+
+    Ссылка, собранная слоем датасетов, обязана сходиться с каталогом `reference_verdict`ом — тем
+    же, которым сверяется всё остальное: второго сравнения ряда в репозитории не появляется.
+    """
+    manifest = manifest_of(row_set())
+    datasets = datasets_dir_of(tmp_path)
+    write_manifest(datasets, manifest)
+    record = pinned_record_on_manifest(tmp_path, manifest)
+
+    verdict = run_record_verdict(datasets, record)
+    assert verdict.verdict == DATASET_REFERENCE_COVERED
+    assert verdict.dataset_uids == (DATASET_UID,)
+    assert verdict.differing_digests == ()
+
+    # Тот же стык вторым счётом: отпечатки записи совпадают с пересчитанными отпечатками каталога.
+    (read_back,) = catalog_manifests(datasets)
+    assert record.dataset.manifest_descriptor_sha256 == read_back.digest_descriptor()
+    assert record.dataset.manifest_facts_sha256 == read_back.digest_facts()
+
+
+def test_zapis_na_chuzhniy_manifest_nazyvaet_poloviny_rashozhdeniya(tmp_path: Path) -> None:
+    """Отрезок и сумма из каталога, а манифест — другой: карточка обязана это назвать.
+
+    Вторая выгрузка (`extract_version` другой) даёт тот же отрезок и другой ряд: без названных
+    половин ссылки прогон «покрывался бы» любым каталогом.
+    """
+    first = manifest_of(row_set())
+    other = replace_manifest_extract(row_set(), dataset_uid=OTHER_DATASET_UID)
+    datasets = datasets_dir_of(tmp_path)
+    write_manifest(datasets, first)
+    record = pinned_record_on_manifest(tmp_path, other)
+
+    verdict = run_record_verdict(datasets, record)
+    assert verdict.verdict == DATASET_REFERENCE_IDENTITY_DIVERGED
+    assert verdict.dataset_uids == (DATASET_UID,)
+    assert verdict.differing_digests == ("descriptor", "facts")
+    assert "descriptor" in verdict.note
+
+
+def test_zapis_bez_manifesta_pokryta_no_ne_nazyvaet_dataset(tmp_path: Path) -> None:
+    """Запись без манифеста в ссылке остаётся сверяемой по сумме и называется отдельно.
+
+    Так устроено у старых записей и у прогонов, где ссылку собрал не слой датасетов: «покрыто»
+    тут было бы обещанием, поэтому исход другой, а не та же строка с другим настроением.
+    """
+    manifest = manifest_of(row_set())
+    datasets = datasets_dir_of(tmp_path)
+    write_manifest(datasets, manifest)
+    blind = replace(
+        dataset_reference(manifest, label="полный ряд 2026-06"),
+        manifest_descriptor_sha256=None,
+        manifest_facts_sha256=None,
+    )
+    item = replace(built(), dataset=blind)
+    published(tmp_path, item)
+
+    verdict = run_record_verdict(datasets, read_record(runs_dir(tmp_path), item.run_uid))
+    assert verdict.verdict == DATASET_REFERENCE_UNIDENTIFIED
+    assert verdict.dataset_uids == (DATASET_UID,)
+    assert verdict.note.startswith(NO_MANIFEST_IDENTITY)
+
+
+def replace_manifest_extract(
+    rows: tuple[Candle, ...], *, dataset_uid: str = OTHER_DATASET_UID
+) -> DatasetManifest:
+    """Другая выгрузка того же отрезка: и описание (`extract_version`), и измеренная часть другие.
+
+    Ровно этот случай и обязан быть различим: отрезок, число строк и моменты те же, а ряд другой —
+    расходятся обе половины носителя, и молчаливое «покрыто» здесь было бы правкой истории прогонов.
+    """
+    return build_manifest(
+        dataset_uid=dataset_uid,
+        dataset_name="полный ряд 2026-06",
+        created_at=T0,
+        extract_version="extract-2",
+        source="MOEX",
+        rows=tuple(
+            DatasetRow(
+                instrument_uid=UID,
+                candle=replace(candle, volume=candle.volume + 7),
+            )
+            for candle in rows
+        ),
+        interval_lengths={INTERVAL_NAME: DAY},
+    )
 
 
 # --- каталог и счётчики --------------------------------------------------------------------

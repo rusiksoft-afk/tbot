@@ -976,6 +976,51 @@ DATASET_LOCKED_WORDS: Final[tuple[tuple[str, str], ...]] = (
 )
 MIN_DATASET_WORD_LOCKS: Final[int] = 12
 
+#: Слова, запертые этим срезом (`ADR-092`): два новых вердикта сверки ссылки и одна строка
+#: карточки. Прежний реестр `ADR-089` (12 слов) не переснимается: его таблица границ датирована,
+#: а новые слова держит этот срез — и наоборот, снятие прежних слов по-прежнему красит CI.
+#: Значения заперты в обе стороны: имя без значения и значение без имени — вторая грамматика
+#: вердикта под видом первой.
+DATASET_LOCKED_WORDS_092: Final[tuple[tuple[str, str], ...]] = (
+    ("DATASET_REFERENCE_IDENTITY_DIVERGED", "reference_manifest_identity_diverged"),
+    ("DATASET_REFERENCE_UNIDENTIFIED", "reference_manifest_not_named"),
+    (
+        "NO_MANIFEST_IDENTITY",
+        (
+            "манифеста датасета в записи нет: ссылку объявил вызывающий слой, ряд ни с каким"
+            " манифестом не сверялся"
+        ),
+    ),
+)
+MIN_DATASET_WORD_LOCKS_092: Final[int] = 3
+
+#: Ветви разбора ссылки, названные различимым словом (`ADR-092`): снятая ветвь красит CI даже
+#: тогда, когда поведение оставшееся совпадает со снятой — ровно тот приём, что `PLANNER_GUARD_MARKS`
+#: и `DATASET_GUARD_MARKS`.
+DATASET_092_GUARD_MARKS: Final[tuple[str, ...]] = (
+    "разошлись половины носителя",
+    "совпал половинами носителя",
+    "обеим половинам носителя",
+    "но какой именно датасет стоял за прогоном",
+    "ни с одним кандидатом каталога",
+)
+MIN_DATASET_092_GUARD_MARKS: Final[int] = 5
+
+#: Отказы этого среза, названные словами: форма ссылки, которой нет, обязана быть названа,
+#: а не промолчена или подменена чужим отказом.
+DATASET_092_REFUSAL_WORDS: Final[tuple[str, ...]] = (
+    "манифест назван, а сумма ряда не объявлена",
+    "отпечатки половин манифеста пишутся парой",
+    "названа только половина",
+    "обязан называть датасеты-кандидаты и разошедшиеся половины носителя",
+    "обязан назвать датасет: отрезок его",
+    "обязан печатать ровно ту же строку карточки, что и её писатель",
+    "не вправе называть половины носителя",
+    "расхождение половин носителя обязано быть отсортированным",
+    "половина носителя",
+)
+MIN_DATASET_092_REFUSAL_WORDS: Final[int] = 9
+
 #: Три имени половин манифеста (`coverage`, `gaps`, `checksum`): половина обязана называться
 #: своим словом, иначе «сверка половин» произносится над непонятно чем.
 DATASET_HALF_WORDS: Final[tuple[str, ...]] = ("coverage", "gaps", "checksum")
@@ -1254,6 +1299,7 @@ PACKAGE_CONSTANTS: Final[frozenset[str]] = (
             "FIELD_KEYS",
             "DIGEST_HEX_CHARS",
             "NO_DECLARED_CHECKSUM",
+            "NO_MANIFEST_IDENTITY",
             "DAYS_PER_YEAR",
             "FORMULA_VERSION",
             "METRIC_ABSENT_REASONS",
@@ -1360,8 +1406,10 @@ PACKAGE_CONSTANTS: Final[frozenset[str]] = (
             "DATASET_REFERENCE_AMBIGUOUS",
             "DATASET_REFERENCE_COVERED",
             "DATASET_REFERENCE_DIVERGED",
+            "DATASET_REFERENCE_IDENTITY_DIVERGED",
             "DATASET_REFERENCE_UNCOVERED",
             "DATASET_REFERENCE_UNDECLARED",
+            "DATASET_REFERENCE_UNIDENTIFIED",
             "DATASET_REFERENCE_VERDICTS",
             "DATASET_ROWS_DIVERGED",
             "DATASET_ROWS_MATCH",
@@ -5319,3 +5367,399 @@ def test_границы_оформления_среза_читаются_из_н
     assert not wrong, "число оформления разъехалось с числом носителя: " + "; ".join(wrong)
     again = sorted({name for name, _ in rows if [n for n, _ in rows].count(name) > 1})
     assert not again, f"имя границы названо в таблице дважды: {again}"
+
+
+# --- ссылка прогона на ряд, сверяемая манифестом (`T-506` срез `R2a`, `ADR-092`) ----------
+
+#: Оформление этого среза: форма ссылки, исходы сверки и границы читаются машинно, а остаток
+#: обязан быть назван словом — иначе «ссылка сверяемая» выглядит как «ссылка есть».
+ADR_092: Final = (
+    ROOT
+    / "docs"
+    / "adr"
+    / ("ADR-092-backtest-run-record-dataset-reference-manifest-link-and-verifiable-row-gate.md")
+)
+RUN_LINK_FLOOR_SECTION: Final = "Границы среза (`ADR-092`)"
+MIN_RUN_LINK_FLOOR_ROWS: Final[int] = 7
+RUN_LINK_FLOOR_NAMES: Final[tuple[str, ...]] = (
+    "MIN_DATASET_WORD_LOCKS_092",
+    "MIN_DATASET_092_GUARD_MARKS",
+    "MIN_DATASET_092_REFUSAL_WORDS",
+    "MIN_RUN_LINK_FORMS",
+    "MIN_RUN_LINK_VERDICTS",
+    "MIN_RUN_LINK_HALVES",
+    "MIN_RUN_LINK_COUNTS",
+)
+MIN_RUN_LINK_FORMS: Final[int] = 3
+MIN_RUN_LINK_VERDICTS: Final[int] = 7
+MIN_RUN_LINK_HALVES: Final[int] = 2
+MIN_RUN_LINK_COUNTS: Final[int] = 3
+
+#: Ядро оформления среза обязано называться не реже двух раз: одиночное упоминание стирается
+#: вместе с абзацем, и оформление перестаёт отвечать за форму ссылки, оставаясь зелёным.
+RUN_LINK_MARKS: Final[tuple[str, ...]] = (
+    "ADR-092",
+    "T-506",
+    "run-record/2",
+    "run-record/1",
+    "packages/backtest/run_catalog.py",
+    "packages/backtest/datasets.py",
+    "tests/unit/test_backtest_run_catalog.py",
+    "tests/unit/test_backtest_dataset_manifest.py",
+    "manifest_descriptor_sha256",
+    "manifest_facts_sha256",
+    "NO_MANIFEST_IDENTITY",
+    "reference_manifest_not_named",
+    "reference_manifest_identity_diverged",
+    "DatasetReference",
+    "ADR-080",
+    "ADR-086",
+    "ADR-089",
+)
+MIN_RUN_LINK_MARKER_MENTIONS: Final = 2
+
+
+def carrier_constant_values(source: Path) -> dict[str, object]:
+    """Значения констант верхнего уровня исходника, разобранные из дерева (только литералы)."""
+    values: dict[str, object] = {}
+    for node in tree(source).body:
+        targets: list[ast.expr]
+        value: ast.expr | None
+        if isinstance(node, ast.Assign):
+            targets, value = list(node.targets), node.value
+        elif isinstance(node, ast.AnnAssign):
+            targets, value = [node.target], node.value
+        else:
+            continue
+        if value is None:
+            continue
+        try:
+            literal = ast.literal_eval(value)
+        except ValueError:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name):
+                values[target.id] = literal
+    return values
+
+
+def module_constant_names(source: Path, name: str) -> tuple[str, ...]:
+    """Имена, из которых собран кортеж константы верхнего уровня: второй грамматики перечня нет."""
+    for node in tree(source).body:
+        target: ast.expr
+        if isinstance(node, ast.AnnAssign):
+            target, value = node.target, node.value
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+        else:
+            continue
+        if not isinstance(target, ast.Name) or target.id != name:
+            continue
+        if isinstance(value, ast.Tuple | ast.List):
+            return tuple(element.id for element in value.elts if isinstance(element, ast.Name))
+    raise AssertionError(f"константы {name!r} в исходнике {source.name} нет или она не кортеж имён")
+
+
+def test_слов_сверки_ссылки_с_манифестом_подменено_не_было() -> None:
+    """Два новых вердикта и строка «манифеста нет» заперты значениями, перечень исходов замкнут.
+
+    Слово вердикта читается слоем само с собой: подмена не видна поведением, потому что и писатель,
+    и читатель используют одну константу. Поэтому имена и значения названы гейтом числами (приём
+    `DATASET_LOCKED_WORDS`), а закрытость перечня исходов сверяется в обе стороны: вычеркнутый
+    исход красит голову так же, как лишняя пара «вердикт без имени в замке».
+    """
+    assert len(DATASET_LOCKED_WORDS_092) >= MIN_DATASET_WORD_LOCKS_092, (
+        f"запертых слов среза {len(DATASET_LOCKED_WORDS_092)}, а граница"
+        f" {MIN_DATASET_WORD_LOCKS_092}"
+    )
+    names = [name for name, _ in DATASET_LOCKED_WORDS_092]
+    assert len(set(names)) == len(names), "в реестре слов среза появилось повторное имя"
+
+    values = carrier_constant_values(DATASET_CARRIER_SOURCE) | carrier_constant_values(
+        CARRIER_SOURCE
+    )
+    wrong: list[str] = []
+    for name, expected in DATASET_LOCKED_WORDS_092:
+        got = values.get(name, "<константы нет>")
+        if got != expected:
+            wrong.append(f"{name}: слой даёт {got!r}, гейт ждёт {expected!r}")
+    assert not wrong, "носитель называет другие слова: " + "; ".join(wrong)
+
+    listed = module_constant_names(DATASET_CARRIER_SOURCE, "DATASET_REFERENCE_VERDICTS")
+    assert tuple(datasets.DATASET_REFERENCE_VERDICTS) == tuple(
+        getattr(datasets, name) for name in listed
+    ), "перечень исходов собран не именами констант — появилась вторая грамматика вердикта"
+    locked_verdicts = {
+        name
+        for name, _ in DATASET_LOCKED_WORDS + DATASET_LOCKED_WORDS_092
+        if name.startswith("DATASET_REFERENCE_")
+    }
+    assert set(listed) == locked_verdicts, (
+        "исход сверки ссылки не заперт значением или заперт без имени: "
+        f"{sorted(set(listed) ^ locked_verdicts)}"
+    )
+    assert (
+        len(listed) >= MIN_RUN_LINK_VERDICTS
+    ), f"исходов сверки ссылки {len(listed)}, а граница {MIN_RUN_LINK_VERDICTS}"
+
+    # Строка «манифеста нет» живёт одним носителем: второй словарь о том же свойстве обязан быть
+    # видимым, а не молчаливым — `datasets.py` обязан импортировать имя, а не объявлять своё.
+    assigned: set[str] = set()
+    for node in tree(DATASET_CARRIER_SOURCE).body:
+        targets: list[ast.expr]
+        if isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        elif isinstance(node, ast.Assign):
+            targets = list(node.targets)
+        else:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name) and target.id == "NO_MANIFEST_IDENTITY":
+                assigned.add(target.id)
+    assert not assigned, "datasets.py объявил свою строку «манифеста нет» — второй носитель слова"
+    imported = {
+        alias.name
+        for node in tree(DATASET_CARRIER_SOURCE).body
+        if isinstance(node, ast.ImportFrom) and node.module == "packages.backtest.run_catalog"
+        for alias in node.names
+    }
+    assert (
+        "NO_MANIFEST_IDENTITY" in imported
+    ), "datasets.py перестал читать строку карточки из её носителя"
+    assert (
+        "DIGEST_HEX_CHARS" in imported
+    ), "грамматика отпечатка разъехалась: datasets.py перестал читать длину отпечатка у носителя"
+    dataset_digest_chars = getattr(datasets, "DIGEST_HEX_CHARS", None)
+    assert isinstance(
+        dataset_digest_chars, int
+    ), "грамматика отпечатка разъехалась: у слоя датасетов нет общей длины отпечатка"
+    assert dataset_digest_chars == run_catalog.DIGEST_HEX_CHARS, (
+        "у отпечатка манифеста и у отпечатка записи разная длина — одна грамматика перестала"
+        " быть общей"
+    )
+
+
+def test_защитных_ветвей_и_отказов_сверки_ссылки_с_манифестом_снято_не_было() -> None:
+    """Ветви разбора и отказы этого среза названы различимыми фразами по одному разу.
+
+    Половину защит нельзя вызвать поведением: `DatasetReferenceVerdict` не пропускает противоречие
+    в собственный конструктор, а `DatasetReference` — четвёртую форму ссылки. Снятие такой ветви
+    осталось бы зелёным, поэтому фраза отказа обязана входить ровно в одно сообщение (приём
+    `PLANNER_CONTROL_WORDS`), а фраза ветви — ровно в один конструктор исхода.
+    """
+    assert len(DATASET_092_GUARD_MARKS) >= MIN_DATASET_092_GUARD_MARKS, (
+        f"реестр слов ветвей усох до {len(DATASET_092_GUARD_MARKS)} при поле"
+        f" {MIN_DATASET_092_GUARD_MARKS}"
+    )
+    assert len(DATASET_092_REFUSAL_WORDS) >= MIN_DATASET_092_REFUSAL_WORDS, (
+        f"реестр слов отказов усох до {len(DATASET_092_REFUSAL_WORDS)} при поле"
+        f" {MIN_DATASET_092_REFUSAL_WORDS}"
+    )
+    for registry in (DATASET_092_GUARD_MARKS, DATASET_092_REFUSAL_WORDS):
+        assert len(set(registry)) == len(registry), "в реестре появилась повторная фраза"
+        nested = sorted(
+            first
+            for first in registry
+            for second in registry
+            if first != second and first in second
+        )
+        assert not nested, f"фраза реестра тонет в другой фразе того же реестра: {nested}"
+
+    refusals: list[str] = []
+    verdict_rows: list[str] = []
+    for source in (DATASET_CARRIER_SOURCE, CARRIER_SOURCE):
+        for node in ast.walk(tree(source)):
+            if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
+                refusals.append(ast.unparse(node))
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "DatasetReferenceVerdict"
+            ):
+                verdict_rows.append(ast.unparse(node))
+    assert refusals, "у носителя не осталось ни одного сообщения отказа"
+    assert verdict_rows, "у носителя не осталось ни одного конструктора исхода"
+
+    for word in DATASET_092_REFUSAL_WORDS:
+        hits = sum(1 for message in refusals if word in message)
+        assert hits == 1, (
+            f"отказ этого среза назван не одним сообщением ({hits} совпадений): {word!r} —"
+            " снятие или перенос отказа не должен прятаться за соседним текстом"
+        )
+    for mark in DATASET_092_GUARD_MARKS:
+        hits = sum(1 for row in verdict_rows if mark in row)
+        assert hits == 1, (
+            f"ветвь разбора названа не одним исходом ({hits} совпадений): {mark!r} —"
+            " снятая ветвь обязана красить CI, а не молчать"
+        )
+
+
+def test_формы_ссылки_и_счёта_её_проверки_замкнуты_числами() -> None:
+    """Три формы ссылки, две половины манифеста и три счёта его проверки — числа этого среза.
+
+    Четвёртой формы нет: «манифест без суммы» означает две разные суммы в одной записи, а «одна
+    половина» не отвечает на вопрос «тот ли это манифест». Отпечаток манифеста обязан читаться
+    тремя независимыми прогонами: файл манифеста при чтении, разобранный манифест при сверке и
+    ссылка, собранная из манифеста. Числа держит этот гейт, потому что поведение их не видит:
+    лишний ключ раздела отвергается, а снятый счёт — нет.
+    """
+    keys = carrier_constant_values(CARRIER_SOURCE).get("DATASET_KEYS")
+    assert isinstance(keys, tuple), f"DATASET_KEYS читаются не списком: {keys!r}"
+    assert {
+        "manifest_descriptor_sha256",
+        "manifest_facts_sha256",
+    } <= set(keys), f"ссылка прогона перестала хранить половины манифеста: {keys}"
+
+    # Аргументы конструктора собираются словарём: сами семь форм перечислены ниже,
+    # и каждая из них обязана быть названа, а не собрана общей грамматикой.
+    base: dict[str, Any] = {
+        "label": "ряд",
+        "instrument_uid": "INSTR-M1",
+        "interval_length": timedelta(days=1),
+        "rows": 4,
+        "first_bar_ts": datetime(2026, 6, 1, tzinfo=UTC),
+        "last_bar_ts": datetime(2026, 6, 5, tzinfo=UTC),
+        "declared_rows_sha256": None,
+    }
+    digest_a, digest_b = "a" * 64, "b" * 64
+    accepted = 0
+    legal_refusals: list[str] = []
+    for changes in (
+        {},
+        {"declared_rows_sha256": digest_a},
+        {
+            "declared_rows_sha256": digest_a,
+            "manifest_descriptor_sha256": digest_a,
+            "manifest_facts_sha256": digest_b,
+        },
+    ):
+        try:
+            run_catalog.DatasetReference(**{**base, **changes})
+        except run_catalog.RunCatalogSetupError:
+            legal_refusals.append(str(sorted(changes)))
+        else:
+            accepted += 1
+    assert (
+        not legal_refusals
+    ), f"законная форма ссылки отказала: {legal_refusals} — форма ссылки сократилась"
+    assert accepted >= MIN_RUN_LINK_FORMS, (
+        f"форм ссылки {accepted}, а граница {MIN_RUN_LINK_FORMS}: «ничего», «сумма» и"
+        " «сумма + манифест» обязаны различаться"
+    )
+
+    refused = 0
+    passed_illegal: list[str] = []
+    for changes in (
+        # манифест назван, суммы нет; одна половина без второй; та же ошибка с другой половины;
+        # отпечаток не по грамматике — четыре отказа, и все четыре названы слоем словами
+        {"manifest_descriptor_sha256": digest_a, "manifest_facts_sha256": digest_b},
+        {"declared_rows_sha256": digest_a, "manifest_descriptor_sha256": digest_a},
+        {"declared_rows_sha256": digest_a, "manifest_facts_sha256": digest_b},
+        {
+            "declared_rows_sha256": digest_a,
+            "manifest_descriptor_sha256": digest_a,
+            "manifest_facts_sha256": "не отпечаток",
+        },
+    ):
+        try:
+            run_catalog.DatasetReference(**{**base, **changes})
+        except run_catalog.RunCatalogSetupError:
+            refused += 1
+        else:
+            passed_illegal.append(str(sorted(changes)))
+    assert not passed_illegal, (
+        f"форма ссылки, которой нет, прошла конструктор: {passed_illegal} — четвёртая форма стала"
+        " законной"
+    )
+    assert refused == 4, f"отказанных форм {refused} — перечень законных форм размывается"
+
+    reference_fields = {field.name for field in fields(run_catalog.DatasetReference)}
+    assert {
+        "declared_rows_sha256",
+        "manifest_descriptor_sha256",
+        "manifest_facts_sha256",
+    } <= reference_fields, f"у ссылки уехали поля сверки: {sorted(reference_fields)}"
+
+    halves = datasets.MANIFEST_DIGEST_KEYS
+    assert set(halves) == {"descriptor", "facts"}, f"половины манифеста разъехались: {halves}"
+    assert len(halves) >= MIN_RUN_LINK_HALVES, (
+        f"половин манифеста {len(halves)}, а граница {MIN_RUN_LINK_HALVES}: третья половина —"
+        " вторая версия формы под видом нынешней"
+    )
+
+    def digest_sites(function_name: str) -> int:
+        function = next(
+            (
+                node
+                for node in tree(DATASET_CARRIER_SOURCE).body
+                if isinstance(node, ast.FunctionDef) and node.name == function_name
+            ),
+            None,
+        )
+        if function is None:
+            return 0
+        hits = 0
+        for node in ast.walk(function):
+            rendered = ast.unparse(node)
+            if isinstance(node, ast.Call | ast.Compare) and "digest" in rendered:
+                hits += 1
+        return hits
+
+    counts = {
+        "decode_manifest": digest_sites("decode_manifest"),
+        "reference_verdict": digest_sites("reference_verdict"),
+        "dataset_reference": digest_sites("dataset_reference"),
+    }
+    missing = sorted(name for name, hits in counts.items() if hits == 0)
+    assert not missing, (
+        f"отпечаток манифеста больше не перечитывается в {missing} — счёт сверки пропал, а вердикт"
+        " остался"
+    )
+    total = sum(counts.values())
+    assert total >= MIN_RUN_LINK_COUNTS, (
+        f"счетов отпечатка манифеста {total}, а граница {MIN_RUN_LINK_COUNTS}: файл манифеста,"
+        " разобранный манифест и ссылка, собранная по нему"
+    )
+
+    body = next(
+        node
+        for node in tree(DATASET_CARRIER_SOURCE).body
+        if isinstance(node, ast.FunctionDef) and node.name == "run_record_verdict"
+    )
+    calls: dict[str, int] = {"catalog_manifests": 0, "reference_verdict": 0}
+    for node in ast.walk(body):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in calls:
+            calls[node.func.id] += 1
+    assert calls == {
+        "catalog_manifests": 1,
+        "reference_verdict": 1,
+    }, f"стык записи прогона и каталога обзавёлся вторым чтением или второй сверкой: {calls}"
+
+
+def test_чисел_границ_этого_оформления_и_носителя_одинаковы() -> None:
+    """Таблица границ `ADR-092` обязана называть те же числа, что держит гейт и носитель."""
+    text = ADR_092.read_text(encoding="utf-8")
+    section = text.split(RUN_LINK_FLOOR_SECTION, 1)[1].split("\n## ", 1)[0]
+    rows = re.findall(r"^\|\s*`([A-Z_0-9]+)`\s*\|\s*(\d+)\s*\|", section, re.MULTILINE)
+    assert rows, f"в оформлении нет таблицы границ раздела {RUN_LINK_FLOOR_SECTION!r}"
+    assert (
+        len(rows) >= MIN_RUN_LINK_FLOOR_ROWS
+    ), f"строк таблицы границ {len(rows)}, а граница {MIN_RUN_LINK_FLOOR_ROWS}"
+    unknown = sorted({name for name, _ in rows} - set(RUN_LINK_FLOOR_NAMES))
+    assert not unknown, f"описание назвало границу, которой гейт не держит: {unknown}"
+    wrong = []
+    for name, declared in rows:
+        value = globals().get(name)
+        if value != int(declared):
+            wrong.append(f"{name}: оформление пишет {declared}, гейт — {value!r}")
+    assert not wrong, "число оформления разъехалось с числом гейта: " + "; ".join(wrong)
+    again = sorted({name for name, _ in rows if [n for n, _ in rows].count(name) > 1})
+    assert not again, f"имя границы названо в таблице дважды: {again}"
+
+
+def test_ADR_092_называет_формы_ссылки_и_её_остатки() -> None:
+    """Оформление обязано называть форму ссылки, два новых исхода и отказанные половины."""
+    assert ADR_092.exists(), "оформление среза `T-506 R2a` не найдено"
+    text = ADR_092.read_text(encoding="utf-8")
+    thin = [mark for mark in RUN_LINK_MARKS if text.count(mark) < MIN_RUN_LINK_MARKER_MENTIONS]
+    assert not thin, f"оформление перестало называть ядро среза: {thin}"

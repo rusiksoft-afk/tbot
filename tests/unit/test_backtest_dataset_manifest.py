@@ -49,8 +49,11 @@ from packages.backtest.datasets import (
     DATASET_REFERENCE_AMBIGUOUS,
     DATASET_REFERENCE_COVERED,
     DATASET_REFERENCE_DIVERGED,
+    DATASET_REFERENCE_IDENTITY_DIVERGED,
     DATASET_REFERENCE_UNCOVERED,
     DATASET_REFERENCE_UNDECLARED,
+    DATASET_REFERENCE_UNIDENTIFIED,
+    DATASET_REFERENCE_VERDICTS,
     DATASET_ROWS_DIVERGED,
     DATASET_ROWS_MATCH,
     DATASET_SCHEMA,
@@ -96,7 +99,11 @@ from packages.backtest.datasets import (
     write_manifest,
     write_rows_archive,
 )
-from packages.backtest.run_catalog import NO_DECLARED_CHECKSUM, DatasetReference
+from packages.backtest.run_catalog import (
+    NO_DECLARED_CHECKSUM,
+    NO_MANIFEST_IDENTITY,
+    DatasetReference,
+)
 from packages.backtest.warnings import row_geometry
 from packages.indicators import Candle
 from tests.unit.backtest_rows import INTERVAL, INTERVAL_NAME, T0, BarSpec, rows_of
@@ -1147,6 +1154,13 @@ def _copy_reference(reference: DatasetReference, **changes: object) -> DatasetRe
         declared_rows_sha256=cast(
             "str | None", changes.get("declared_rows_sha256", reference.declared_rows_sha256)
         ),
+        manifest_descriptor_sha256=cast(
+            "str | None",
+            changes.get("manifest_descriptor_sha256", reference.manifest_descriptor_sha256),
+        ),
+        manifest_facts_sha256=cast(
+            "str | None", changes.get("manifest_facts_sha256", reference.manifest_facts_sha256)
+        ),
     )
 
 
@@ -1222,10 +1236,117 @@ def test_ссылка_прогона_много_рядного_датасета_
 
 def test_исход_сверки_ссылки_покрыт() -> None:
     manifest = _build(_flat_rows(6))
-    verdict = reference_verdict([manifest], dataset_reference(manifest, label="прогон R1"))
+    reference = dataset_reference(manifest, label="прогон R1")
+    verdict = reference_verdict([manifest], reference)
     assert verdict.verdict == DATASET_REFERENCE_COVERED
     assert verdict.dataset_uids == (UID,)
     assert NO_DECLARED_CHECKSUM not in verdict.note
+    assert verdict.differing_digests == ()
+    assert "обеим половинам носителя" in verdict.note
+    assert "descriptor" in verdict.note
+    assert "facts" in verdict.note
+
+
+def test_ссылка_называет_манифест_обуими_половинами_и_это_второй_счёт() -> None:
+    """Конструктор ссылки по манифесту обязан назвать половины носителя, а не только сумму.
+
+    Пока отпечатков в ссылке нет, сверка отвечает только на вопрос «есть ли такой отрезок», и
+    ответ её не отличается от угадывания по метке (`ADR-092`).
+    """
+    manifest = _build(_flat_rows(6))
+    reference = dataset_reference(manifest, label="прогон R1")
+    assert reference.manifest_declared is True
+    assert reference.manifest_descriptor_sha256 == manifest.digest_descriptor()
+    assert reference.manifest_facts_sha256 == manifest.digest_facts()
+    assert reference.declared_rows_sha256 == manifest.facts.rows_sha256
+
+
+def test_исход_сверки_ссылки_названный_манифест_не_совпал_половинами() -> None:
+    """Отрезок тот же, сумма та же, а манифест другой — это отдельный исход, а не «покрыто».
+
+    Два прогона на одном отрезке, но по разным описаниям выгрузки (разный `extract_version`) дают
+    разные ряды: молчаливое «покрыто» здесь означало бы, что запись прогона сверяется с чем угодно.
+    """
+    first = _build(_flat_rows(6), dataset_uid="ds-first-001")
+    second = build_manifest(
+        dataset_uid="ds-second-002",
+        dataset_name=NAME,
+        created_at=T0,
+        extract_version="v2",
+        source=SOURCE,
+        rows=_dataset_rows(_moments(6), close=Decimal("106")),
+        interval_lengths=LENGTHS,
+    )
+    pinned = _copy_reference(
+        dataset_reference(first, label="прогон R1"),
+        manifest_descriptor_sha256="f" * 64,
+        manifest_facts_sha256="e" * 64,
+    )
+    verdict = reference_verdict([first, second], pinned)
+    assert verdict.verdict == DATASET_REFERENCE_IDENTITY_DIVERGED
+    assert set(verdict.dataset_uids) == {"ds-first-001", "ds-second-002"}
+    assert verdict.differing_digests == ("descriptor", "facts")
+    assert "descriptor" in verdict.note
+    assert "facts" in verdict.note
+
+    only_facts = _copy_reference(
+        dataset_reference(second, label="прогон R1"), manifest_facts_sha256="e" * 64
+    )
+    half = reference_verdict([first, second], only_facts)
+    assert half.verdict == DATASET_REFERENCE_IDENTITY_DIVERGED
+    assert half.differing_digests == ("facts",)
+
+
+def test_исход_сверки_ссылки_манифест_в_ссылке_не_назван() -> None:
+    """Сумма совпала, отрезок покрыт, а манифеста в ссылке нет — это не «покрыто».
+
+    Разница между двумя утверждениями ровно одна: «где-то есть такой отрезок» против «вот этот
+    датасет». Вторая половина требует названных отпечатков, и молча поставить её вместо первой
+    нельзя (`ADR-092`).
+    """
+    manifest = _build(_flat_rows(6))
+    blind = _copy_reference(
+        dataset_reference(manifest, label="прогон R1"),
+        manifest_descriptor_sha256=None,
+        manifest_facts_sha256=None,
+    )
+    verdict = reference_verdict([manifest], blind)
+    assert verdict.verdict == DATASET_REFERENCE_UNIDENTIFIED
+    assert verdict.dataset_uids == (UID,)
+    assert verdict.note.startswith(NO_MANIFEST_IDENTITY)
+    assert UID in verdict.note
+    assert verdict.differing_digests == ()
+
+
+def test_названный_манифест_разрешает_неоднозначность_двух_датасетов() -> None:
+    """Два манифеста описывают один отрезок по-разному: ссылка обязана назвать свой.
+
+    Пока манифест не назван, выбрать нечем (`ADR-086`); названный — сверяется половинами, и
+    неоднозначность исчезает ровно там, где у ссылки есть отпечатки.
+    """
+    first = _build(_flat_rows(6), dataset_uid="ds-first-001")
+    second = build_manifest(
+        dataset_uid="ds-second-002",
+        dataset_name=NAME,
+        created_at=T0,
+        extract_version="v2",
+        source=SOURCE,
+        rows=_dataset_rows(_moments(6), close=Decimal("106")),
+        interval_lengths=LENGTHS,
+    )
+    blind = _copy_reference(
+        dataset_reference(first, label="прогон R1"),
+        manifest_descriptor_sha256=None,
+        manifest_facts_sha256=None,
+    )
+    ambiguous = reference_verdict([first, second], blind)
+    assert ambiguous.verdict == DATASET_REFERENCE_AMBIGUOUS
+    assert ambiguous.dataset_uids == ("ds-first-001", "ds-second-002")
+    assert "2 датасетов" in ambiguous.note
+
+    pinned = reference_verdict([first, second], dataset_reference(first, label="прогон R1"))
+    assert pinned.verdict == DATASET_REFERENCE_COVERED
+    assert pinned.dataset_uids == ("ds-first-001",)
 
 
 def test_исход_сверки_ссылки_не_покрыт() -> None:
@@ -1252,17 +1373,6 @@ def test_исход_сверки_ссылки_длительность_инте�
     assert reference_verdict([manifest], slower).verdict == DATASET_REFERENCE_UNCOVERED
 
 
-def test_исход_сверки_ссылки_сумма_разошлась() -> None:
-    manifest = _build(_flat_rows(6))
-    forged = _copy_reference(
-        dataset_reference(manifest, label="прогон R1"), declared_rows_sha256="0" * 64
-    )
-    verdict = reference_verdict([manifest], forged)
-    assert verdict.verdict == DATASET_REFERENCE_DIVERGED
-    assert verdict.differing == ("checksum",)
-    assert UID in verdict.dataset_uids
-
-
 def test_исход_сверки_ссылки_один_отрезок_описывают_два_датасета() -> None:
     """Одинаковое покрытие и разные суммы — выбрать нечем, и это называется, а не угадывается."""
     first = _build(_flat_rows(6), dataset_uid="ds-first-001")
@@ -1275,33 +1385,63 @@ def test_исход_сверки_ссылки_один_отрезок_описы
         rows=_dataset_rows(_moments(6), close=Decimal("106")),
         interval_lengths=LENGTHS,
     )
-    verdict = reference_verdict([first, second], dataset_reference(first, label="прогон R1"))
+    blind = _copy_reference(
+        dataset_reference(first, label="прогон R1"),
+        manifest_descriptor_sha256=None,
+        manifest_facts_sha256=None,
+    )
+    verdict = reference_verdict([first, second], blind)
     assert verdict.verdict == DATASET_REFERENCE_AMBIGUOUS
     assert verdict.dataset_uids == ("ds-first-001", "ds-second-002")
     assert "2 датасетов" in verdict.note
+
+
+def test_исход_сверки_ссылки_манифест_назван_а_сумма_разошлась() -> None:
+    """Половины сошлись, а сумма — нет: расхождение суммы при названном манифесте названо.
+
+    Так бывает, когда отпечатки списаны с манифеста, а сумму прогон объявил свою: называть тут
+    «манифест не совпал» было бы наврать, а называть «покрыто» — спрятать расхождение.
+    """
+    manifest = _build(_flat_rows(6))
+    forged = _copy_reference(
+        dataset_reference(manifest, label="прогон R1"), declared_rows_sha256="0" * 64
+    )
+    verdict = reference_verdict([manifest], forged)
+    assert verdict.verdict == DATASET_REFERENCE_DIVERGED
+    assert verdict.differing == ("checksum",)
+    assert verdict.differing_digests == ()
+    assert "совпал половинами носителя" in verdict.note
+    assert UID in verdict.dataset_uids
 
 
 def test_исход_сверки_ссылки_сумма_не_объявлена_печатает_строку_карточки() -> None:
     """Второй формулировки «суммы нет» в репозитории нет: карточка и сверка печатают одну."""
     manifest = _build(_flat_rows(6))
     blind = _copy_reference(
-        dataset_reference(manifest, label="прогон R1"), declared_rows_sha256=None
+        dataset_reference(manifest, label="прогон R1"),
+        declared_rows_sha256=None,
+        manifest_descriptor_sha256=None,
+        manifest_facts_sha256=None,
     )
     verdict = reference_verdict([manifest], blind)
     assert verdict.verdict == DATASET_REFERENCE_UNDECLARED
     assert verdict.note.startswith(NO_DECLARED_CHECKSUM)
     assert verdict.dataset_uids == ()
+    assert blind.manifest_note() == NO_MANIFEST_IDENTITY
 
 
-def test_исходы_сверки_ссылок_различны_и_их_пять() -> None:
+def test_исходы_сверки_ссылок_различны_и_их_семь() -> None:
     seen = {
         DATASET_REFERENCE_COVERED,
         DATASET_REFERENCE_DIVERGED,
         DATASET_REFERENCE_AMBIGUOUS,
         DATASET_REFERENCE_UNCOVERED,
         DATASET_REFERENCE_UNDECLARED,
+        DATASET_REFERENCE_IDENTITY_DIVERGED,
+        DATASET_REFERENCE_UNIDENTIFIED,
     }
-    assert len(seen) == 5
+    assert len(seen) == 7
+    assert seen == set(DATASET_REFERENCE_VERDICTS)
 
 
 def test_исходы_сверки_не_могут_противоречить_своим_доказательствам() -> None:
@@ -1343,6 +1483,68 @@ def test_исходы_сверки_не_могут_противоречить_с
             dataset_uids=("ds-b", "ds-a"),
             differing=("checksum",),
             note="два датасета",
+        )
+
+
+def test_исходы_сверки_по_половинам_носителя_не_противоречат_доказательствам() -> None:
+    """Новые исходы (`ADR-092`) держат те же правила: без названных половин исход не существует.
+
+    «Манифест не совпал» без слова «где именно» не отвечает на вопрос, что переснимать; «манифест
+    не назван» без датасета-кандидата неотличим от «не покрыто»; половины не своего перечня —
+    вторая грамматика расхождения под видом первой.
+    """
+    with pytest.raises(DatasetSetupError, match="разошедшиеся половины носителя"):
+        DatasetReferenceVerdict(
+            verdict=DATASET_REFERENCE_IDENTITY_DIVERGED,
+            dataset_uids=(UID,),
+            differing=(),
+            note="не совпал",
+        )
+    with pytest.raises(DatasetSetupError, match="обязан называть датасеты-кандидаты"):
+        DatasetReferenceVerdict(
+            verdict=DATASET_REFERENCE_IDENTITY_DIVERGED,
+            dataset_uids=(),
+            differing=(),
+            note="не совпал",
+            differing_digests=("facts",),
+        )
+    with pytest.raises(DatasetSetupError, match="вне закрытого перечня"):
+        DatasetReferenceVerdict(
+            verdict=DATASET_REFERENCE_IDENTITY_DIVERGED,
+            dataset_uids=(UID,),
+            differing=(),
+            note="не совпал",
+            differing_digests=("row_count",),
+        )
+    with pytest.raises(DatasetSetupError, match="отсортированным"):
+        DatasetReferenceVerdict(
+            verdict=DATASET_REFERENCE_IDENTITY_DIVERGED,
+            dataset_uids=(UID,),
+            differing=(),
+            note="не совпал",
+            differing_digests=("facts", "descriptor"),
+        )
+    with pytest.raises(DatasetSetupError, match="не вправе называть половины носителя"):
+        DatasetReferenceVerdict(
+            verdict=DATASET_REFERENCE_COVERED,
+            dataset_uids=(UID,),
+            differing=(),
+            note="покрыто",
+            differing_digests=("facts",),
+        )
+    with pytest.raises(DatasetSetupError, match="обязан назвать датасет"):
+        DatasetReferenceVerdict(
+            verdict=DATASET_REFERENCE_UNIDENTIFIED,
+            dataset_uids=(),
+            differing=(),
+            note=NO_MANIFEST_IDENTITY,
+        )
+    with pytest.raises(DatasetSetupError, match="ровно ту же строку карточки"):
+        DatasetReferenceVerdict(
+            verdict=DATASET_REFERENCE_UNIDENTIFIED,
+            dataset_uids=(UID,),
+            differing=(),
+            note="манифеста нет как-то иначе",
         )
 
 
