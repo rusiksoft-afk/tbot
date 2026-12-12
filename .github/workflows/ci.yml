@@ -3445,8 +3445,7 @@ jobs:
             who_runs "$work/current.env" "$svc" "$(env_value "TBOT_${svc^^}_DIGEST" "$work/current.env")" current
           done
           # Чтение схемы кодом того же образа: metadata исполняемого кода, а не рабочего дерева.
-          compose "$work/current.env" exec -T web python - \
-            | tee "$work/orm-before.raw" <<'ORMREAD'
+          compose "$work/current.env" exec -T web python - <<'ORMREAD' | tee "$work/orm-before.raw"
           import sys
 
           from sqlalchemy import create_engine, select, text
@@ -3589,8 +3588,7 @@ jobs:
           # Главное: прежний код читает нынешнюю схему. Если нынешняя ревизия убрала или
           # переименовала нужное прежней версии, запрос откажет — и это ровно то нарушение
           # `TZ` §12.7, которое классификация операций обязана была поймать заранее.
-          compose "$work/rollback.env" exec -T web python - \
-            | tee "$work/orm-after.raw" <<'ORMREAD'
+          compose "$work/rollback.env" exec -T web python - <<'ORMREAD' | tee "$work/orm-after.raw"
           import sys
 
           from sqlalchemy import create_engine, select, text

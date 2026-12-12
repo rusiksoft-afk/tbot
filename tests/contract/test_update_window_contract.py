@@ -813,7 +813,10 @@ def _heredoc_block(code: str, marker: str) -> str:
     ]
     assert len(hits) == 1, f"heredoc {marker!r} в шаге встречается {len(hits)} раз, а ждался один"
     start, end = hits[0]
-    return code[start + len(f"<<'{marker}'") : end]
+    body = code[start + len(f"<<'{marker}'") : end]
+    # Снимаем хвост строки открывающего маркера (перенаправления и pipe): тело — это то,
+    # что читает интерпретатор, а не то, что дописано к команде в shell.
+    return body.split("\n", 1)[1] if "\n" in body else body
 
 
 def _exit_after(code: str, phrase: str) -> str:
@@ -928,9 +931,14 @@ def test_reper_bazy_chitaetsya_sql_a_prezhnii_set_ne_zovyot_alembic_current() ->
             "проба не печатает репер названной строкой: из вывода heredoc нельзя взять "
             "значение, и shell вынужден был бы заводить второго читателя"
         )
-        assert f"| tee \"{probe}\" <<'ORMREAD'" in code, (
+        assert f'| tee "{probe}"' in code, (
             f"вывод ORM-пробы шага {name} не сохранён в файл: репер тогда не извлечь, "
             "а лог прогона не является носителем значения"
+        )
+        assert block.lstrip().startswith("import sys"), (
+            f"тело ORM-пробы шага {name} начинается не с программы: here-document обязан "
+            "открываться сразу после читателя (`python - <<'ORMREAD'`), иначе here-document "
+            "становится перенаправлением stdin другой команды, а читатель читает пусто"
         )
         assert "print(rows[0])" not in block, (
             "репер печатается голым значением без метки: extraction из вывода смешал бы его "
@@ -989,6 +997,40 @@ def test_reper_bazy_chitaetsya_sql_a_prezhnii_set_ne_zovyot_alembic_current() ->
         assert "unreadable.append(" in code, (
             f"шаг {name} не складывает отказ чтения в накопитель: нечитаемая таблица "
             "выглядела бы прочитанной"
+        )
+    # Here-document обязан доставляться читателю, а не `tee`. Находка живого прогона CI
+    # (`48950977999`): строка вида `python - | tee файл <<'ORMREAD'` отдаёт here-document
+    # команде `tee` (это перенаправление stdin именно у неё), а `python -` получает пустой
+    # stdin и не исполняет ничего: проба чтения схемы исчезала молча, а краснел только
+    # guard единственности репера — то есть снятая проба выглядела как дефект замера.
+    for name, code, compose_env, probe in (
+        (
+            "\u043d\u044b\u043d\u0435\u0448\u043d\u0435\u0433\u043e \u043d\u0430\u0431\u043e\u0440\u0430",
+            code_current,
+            '"$work/current.env"',
+            "$work/orm-before.raw",
+        ),
+        (
+            "\u043d\u0430\u0431\u043e\u0440\u0430 \u043e\u0442\u043a\u0430\u0442\u0430",
+            code_rollback,
+            '"$work/rollback.env"',
+            "$work/orm-after.raw",
+        ),
+    ):
+        reader = f"compose {compose_env} exec -T web python - <<" + "'" + "ORMREAD" + "'"
+        assert reader in code, (
+            f"шаг {name} не читает схему here-document'ом, привязанным к `python -`: "
+            "здесь here-document уходит команде `tee`, а интерпретатор получает пустой stdin "
+            "и проба не исполняется вовсе (живой замер `48950977999`)"
+        )
+        assert f'| tee "{probe}"' in code, (
+            f"шаг {name} не сохраняет вывод пробы в {probe}: репер извлекался бы "
+            "из пересказа лога, а не из снятого вывода"
+        )
+        broken = f'| tee "{probe}" <<' + "'" + "ORMREAD" + "'"
+        assert broken not in code, (
+            f"шаг {name} вернулся к сломанной привязке here-document к `tee`: проба схемы "
+            "не запускается, а пустой счёт репера неотличим от отсутствующей миграции"
         )
     assert (
         'same_text "$work/reper-before.unique.txt" "$work/reper-after.unique.txt"' in code_rollback
