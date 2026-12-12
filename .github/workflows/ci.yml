@@ -3425,9 +3425,61 @@ jobs:
               raise SystemExit(1)
           print(f"кольцо ключей прочитано образом нынешнего набора: {describe_key_ring(path)}")
           KEKREAD
-          compose "$work/current.env" exec -T web alembic current > "$work/rev-before.raw"
-          tr -d '\r' < "$work/rev-before.raw" > "$work/rev-before.txt"
-          echo "ревизия базы до переключения: $(tr -d '[:space:]' < "$work/rev-before.txt")"
+          # Репер базы читается ДВУМЯ счётами: `alembic current` образа нынешнего набора (его
+          # собственная цепь знает все свои ревизии) и SQL-ом по таблице `alembic_version`. Второй
+          # счёт — единственный, доступный образу набора отката, когда репер схемы живёт впереди
+          # набора ревизий этого образа: `alembic current` такого образа отказывает текстом
+          # «Can't locate revision identified by '0008'» (замер 2026-12-10, прогон CI 48516533561).
+          # Порядок принят решением заказчика от 2026-12-12 (ask 5f8879d2-9549-4469-92ed-557da0be8f05,
+          # выбор no_migrate_sql_reper, `ADR-040` поправка 5): при откате `migrate` прежнего набора
+          # не запускается, репер базы читается SQL-ом, а равенство «ревизия базы равна голове
+          # ревизий прежнего образа» заменено направлением (поправка 4). Два счёта сверяются между
+          # собой: разойдутся — значит шаг читал не одно и то же.
+          compose "$work/current.env" exec -T web alembic current > "$work/rev-current-alembic.raw"
+          tr -d '\r' < "$work/rev-current-alembic.raw" > "$work/rev-current-alembic.txt"
+          if [ ! -s "$work/rev-current-alembic.txt" ]; then
+            echo "FAIL: alembic current образа нынешнего набора ответил пусто" >&2
+            exit 4
+          fi
+          compose "$work/current.env" exec -T web python - > "$work/rev-before.raw" <<'REPERSQL'
+          import sys
+
+          from sqlalchemy import create_engine, text
+
+          from packages.common.config import load_settings
+          from packages.common.db import sqlalchemy_url
+
+          settings = load_settings()
+          if settings.db_url is None:
+              print("FAIL: настройка db_url не прочитана: контейнер не видит секрет db_url",
+                    file=sys.stderr)
+              raise SystemExit(1)
+          # `db_url` — SecretStr (`packages/common/config.py`), как и в `migrations/env.py`:
+          # голый объект в URL превратился бы в нерабочую строку подключения.
+          engine = create_engine(sqlalchemy_url(settings.db_url.get_secret_value()))
+          with engine.connect() as connection:
+              rows = connection.execute(
+                  text("select version_num from alembic_version order by 1")
+              ).scalars().all()
+          if len(rows) != 1:
+              print(f"FAIL: репер базы: строк {len(rows)}, а должна быть ровно одна",
+                    file=sys.stderr)
+              raise SystemExit(1)
+          print(rows[0])
+          REPERSQL
+          tr -d '[:space:]' < "$work/rev-before.raw" > "$work/rev-before.txt"
+          reper_before=$(grep -oE '[0-9]{4}' "$work/rev-before.txt" | sort -u)
+          if [ "$(printf '%s\n' "$reper_before" | grep -c .)" -ne 1 ]; then
+            echo "FAIL: SQL-репер базы обязан быть ровно одним: $(tr -d '\n' < "$work/rev-before.raw")" >&2
+            exit 4
+          fi
+          if ! grep -oE '[0-9]{4}' "$work/rev-current-alembic.txt" | sort -u |
+               grep -xF "$reper_before"; then
+            echo "FAIL: alembic current нынешнего набора не называет SQL-репер $reper_before: $(tr -d '\n' < "$work/rev-current-alembic.txt")" >&2
+            exit 3
+          fi
+          echo "репер базы до переключения: $reper_before (счёт SQL; alembic current образа называет тот же токен)"
+          echo "основание порядка отката: ask 5f8879d2-9549-4469-92ed-557da0be8f05, выбор no_migrate_sql_reper (ADR-040 поправка 5): migrate прежнего набора при откате не запускается, репер читается SQL-ом, набор ревизий сверяется направлением"
           for svc in web jobs; do
             who_runs "$work/current.env" "$svc" "$(env_value "TBOT_${svc^^}_DIGEST" "$work/current.env")" current
           done
@@ -3550,13 +3602,87 @@ jobs:
               raise SystemExit(1)
           print(f"кольцо ключей прочитано образом набора отката: {describe_key_ring(path)}")
           KEKREAD
-          compose "$work/rollback.env" exec -T web alembic current > "$work/rev-after.raw"
-          tr -d '\r' < "$work/rev-after.raw" > "$work/rev-after.txt"
+          # Репер базы читается SQL-ом, а не `alembic current` образа отката: у прежнего набора
+          # в цепи нет ревизии, на которой стоит база, и `alembic current` такого образа отказывает
+          # текстом «Can't locate revision identified by '0008'» (замер 2026-12-10, прогон
+          # CI 48516533561). Принятый порядок — решение заказчика от 2026-12-12 (ask
+          # 5f8879d2-9549-4469-92ed-557da0be8f05, выбор no_migrate_sql_reper, `ADR-040` поправка 5):
+          # `migrate` прежнего набора при откате не запускается, репер читается SQL-ом, а требование
+          # равенства «ревизия базы равна голове ревизий прежнего образа» заменено направлением.
+          # Прежнее требование физически недостижимо на паре «схема впереди кода» (ADR-051 п. 12),
+          # и зелёного исхода у него не было ни разу.
+          compose "$work/rollback.env" exec -T web python - > "$work/rev-after.raw" <<'REPERSQL'
+          import sys
+
+          from sqlalchemy import create_engine, text
+
+          from packages.common.config import load_settings
+          from packages.common.db import sqlalchemy_url
+
+          settings = load_settings()
+          if settings.db_url is None:
+              print("FAIL: настройка db_url не прочитана: контейнер не видит секрет db_url",
+                    file=sys.stderr)
+              raise SystemExit(1)
+          # `db_url` — SecretStr (`packages/common/config.py`), как и в `migrations/env.py`:
+          # голый объект в URL превратился бы в нерабочую строку подключения.
+          engine = create_engine(sqlalchemy_url(settings.db_url.get_secret_value()))
+          with engine.connect() as connection:
+              rows = connection.execute(
+                  text("select version_num from alembic_version order by 1")
+              ).scalars().all()
+          if len(rows) != 1:
+              print(f"FAIL: репер базы: строк {len(rows)}, а должна быть ровно одна",
+                    file=sys.stderr)
+              raise SystemExit(1)
+          print(rows[0])
+          REPERSQL
+          tr -d '[:space:]' < "$work/rev-after.raw" > "$work/rev-after.txt"
           compose "$work/rollback.env" exec -T web alembic heads > "$work/heads-raw.txt"
           tr -d '\r' < "$work/heads-raw.txt" > "$work/heads-rollback.txt"
-          same_text "$work/rev-before.txt" "$work/rev-after.txt" "ревизия до переключения и после"
-          same_text "$work/rev-after.txt" "$work/heads-rollback.txt" \
-            "ревизия базы и голова ревизий прежнего образа"
+          # Пустой ответ `alembic heads` — отказ, а не «направление подтверждено»: цикл сравнения
+          # по пустому перечню голов не выполнился бы ни разу и напечатал бы зелёную строку.
+          heads_count=$(grep -oE '[0-9]{4}' "$work/heads-rollback.txt" | sort -u | grep -c . || true)
+          if [ "$heads_count" -eq 0 ]; then
+            echo "FAIL: голова ревизий прежнего образа не прочитана: alembic heads ответил пусто — направление набора ревизий сверять нечем" >&2
+            exit 4
+          fi
+          same_text "$work/rev-before.txt" "$work/rev-after.txt" \
+            "репер базы до переключения и после (оба счёта — SQL по alembic_version)"
+          reper=$(grep -oE '[0-9]{4}' "$work/rev-after.txt" | sort -u)
+          if [ "$(printf '%s\n' "$reper" | grep -c .)" -ne 1 ]; then
+            echo "FAIL: репер базы после переключения обязан быть ровно одним: $(tr -d '\n' < "$work/rev-after.raw")" >&2
+            exit 4
+          fi
+          if [ ! -s "$work/revisions-head.lines" ]; then
+            echo "FAIL: нет файла набора ревизий головы ветки — сравнивать направление нечем" >&2
+            exit 4
+          fi
+          if [ "$(grep -cE "^${reper}_" "$work/revisions-head.lines" || true)" -eq 0 ]; then
+            echo "FAIL: репер базы $reper не известен дереву ревизий головы ветки (слоты не пересобираются, ADR-022)" >&2
+            exit 3
+          fi
+          # Направление вместо равенства: голова прежнего образа обязана (1) лежать в цепи
+          # ревизий нынешней головы ветки и (2) не быть впереди репера базы. Равенства здесь нет
+          # и быть не может: «схема впереди кода» — названное состояние, а не отказ, и именно
+          # поэтому `migrate` прежнего набора при откате не запускается. Обратное направление
+          # красное: образ отката принёс бы ревизию, которой база не исполняла, — понижение репера
+          # это восстановление из копии (`docs/runbook/restore-db.md`), а не окно обновления.
+          for head in $(grep -oE '[0-9]{4}' "$work/heads-rollback.txt" | sort -u); do
+            if [ "$(grep -cE "^${head}_" "$work/revisions-head.lines" || true)" -eq 0 ]; then
+              echo "FAIL: голова ревизий прежнего образа $head не в цепи ревизий головы ветки" >&2
+              exit 3
+            fi
+            if [ $((10#$head)) -gt $((10#$reper)) ]; then
+              echo "FAIL: прежний набор впереди репера базы ($head > $reper): откат требовал бы понижения репера — это восстановление из копии (docs/runbook/restore-db.md)" >&2
+              exit 3
+            fi
+            if [ $((10#$head)) -lt $((10#$reper)) ]; then
+              echo "названное состояние «схема впереди кода»: репер базы $reper, голова прежнего образа $head; migrate прежнего набора при откате не запускается"
+            fi
+          done
+          echo "направление набора ревизий сверено: голова прежнего образа не впереди репера базы $reper"
+          echo "основание порядка отката: ask 5f8879d2-9549-4469-92ed-557da0be8f05, выбор no_migrate_sql_reper (ADR-040 поправка 5)"
           # Главное: прежний код читает нынешнюю схему. Если нынешняя ревизия убрала или
           # переименовала нужное прежней версии, запрос откажет — и это ровно то нарушение
           # `TZ` §12.7, которое классификация операций обязана была поймать заранее.
@@ -3607,13 +3733,14 @@ jobs:
           {
             echo "репетиция учебного отката версии (T-704, ADR-040 поправка 1): образы обоих"
             echo "наборов получены по digest, web и jobs переключены на набор отката, прежний код"
-            echo "прочитал нынешнюю схему, том базы и ревизия не тронуты."
+            echo "прочитал нынешнюю схему, том базы не тронут, репер базы совпал до и после."
             cat "$work/switch.txt"
             echo "образы до переключения:"
             sed 's/^/  /' "$work/current-images.txt"
             echo "образы после переключения:"
             sed 's/^/  /' "$work/rollback-images.txt"
-            echo "ревизия базы до: $(tr -d '[:space:]' < "$work/rev-before.txt"), после: $(tr -d '[:space:]' < "$work/rev-after.txt")"
+            echo "репер базы до переключения: $(tr -d '[:space:]' < "$work/rev-before.txt"), после: $(tr -d '[:space:]' < "$work/rev-after.txt") (оба счёта — SQL по alembic_version)"
+            echo "набор ревизий прежнего образа не впереди репера базы; migrate прежнего набора при откате не запускался."
             echo "репетиция НЕ закрывает разворот на живой ВМ (T-717) и не измеряет RTO площадки."
           } | tee "$work/verdict.txt"
 

@@ -805,6 +805,165 @@ def test_kolco_klyuchey_chitayut_oba_nabora_a_ne_tolko_shemu() -> None:
     ), "без пробы прежним образом остаётся недоказанным, что откат не ломает работу с ключами"
 
 
+def _rehearsal_step_code(marker: str) -> str:
+    """Код шага репетиции без комментариев: запрет в комментарии — объяснение, а не вызов."""
+    hits = [
+        str(step.get("run", ""))
+        for step in _rehearsal_steps()
+        if marker in str(step.get("name", ""))
+    ]
+    assert len(hits) == 1, f"в job`е репетиции шагов с именем, содержащим {marker!r}: {len(hits)}"
+    return "\n".join(line for line in hits[0].splitlines() if not line.lstrip().startswith("#"))
+
+
+def test_reper_bazy_chitaetsya_sql_a_prezhnii_set_ne_zovyot_alembic_current() -> None:
+    """Порядок отката при «схема впереди кода»: SQL-счёт репера, `migrate` не запускается.
+
+    Основание — решение заказчика от 2026-12-12 (ask `5f8879d2-9549-4469-92ed-557da0be8f05`,
+    выбор `no_migrate_sql_reper`, `ADR-040` поправка 5). Прежняя редакция шага требовала, чтобы
+    «ревизия базы» совпала с головой ревизий прежнего образа, и это требование физически
+    недостижимо на паре `d9540cd` (сборка `82bcc13`) ↔ `499cdc9` (`0008`): у прежнего образа в
+    цепи нет ревизии, на которой стоит база, и `alembic current` такого образа отказывает текстом
+    «Can't locate revision identified by '0008'» (замеры: красный прогон `48508964498`, зелёный
+    прогон `48516533561` с отказом ровно этого шага, протокол
+    `docs/acceptance/t-704-window-2026-12-10-deploy-build-stamp.md`). Состояние названо в
+    `ADR-051` п. 12; зелёного исхода у прежней редакции не было ни разу.
+
+    Принятое отношение держат три вещи: репер базы читается **двумя** счётами (SQL по
+    `alembic_version` и `alembic current` образа нынешнего набора, которые обязаны сойтись),
+    `migrate` прежнего набора при откате не запускается вовсе, а отношение наборов ревизий —
+    направление (`поправка 4`), а не равенство. Понижение репера базы при этом красное и ведёт в
+    `docs/runbook/restore-db.md`, а не в окно обновления: направление остаётся проверяемым,
+    а не снятым.
+    """
+    mark = WINDOW.ROLLBACK_REPER_DECISION_MARK
+    assert "5f8879d2-9549-4469-92ed-557da0be8f05" in mark, (
+        "отметка решения о порядке отката обязана называть ask заказчика: без него решение "
+        "выглядит выбором агента"
+    )
+    assert "no_migrate_sql_reper" in mark, (
+        "отметка решения обязана называть выбор заказчика: без выбора непонятно, какой из "
+        "перечисленных вариантов принят"
+    )
+    assert (SCRIPTS / "update_window.py").read_text(encoding="utf-8").count(
+        "ROLLBACK_REPER_DECISION_MARK"
+    ) >= 3, (
+        "отметка решения обязана жить в политике одним значением и читаться планом окна, "
+        "`--rollback-plan` и этим контрактом: перечень мест не должен разъезжаться"
+    )
+
+    code_current = _rehearsal_step_code("нынешний набор:")
+    code_rollback = _rehearsal_step_code("прежний набор:")
+
+    # Шаг набора отката не имеет права трогать ни схему, ни состояние базы.
+    for banned in ("alembic current", "run --rm migrate", "downgrade"):
+        assert banned not in code_rollback, (
+            f"шаг набора отката зовёт {banned!r}: у прежнего образа нет в цепи ревизии, на которой "
+            "стоит база, и отказ `alembic` выдаётся за расхождение набора, а не за названное "
+            "состояние «схема впереди кода» (`ADR-051` п. 12)"
+        )
+
+    # Второй счёт репера — SQL по `alembic_version`: он исполняется и нынешним, и прежним
+    # образом, и оба обращения к базе делают ровно одно чтение с ожидаемым числом строк.
+    for name, code in (("нынешнего набора", code_current), ("набора отката", code_rollback)):
+        assert "select version_num from alembic_version order by 1" in code, (
+            f"шаг {name} не читает репер базы SQL-ом: без второго счёта «репер» — это "
+            "ответ инструмента, а не положение базы"
+        )
+        assert (
+            code.count("REPERSQL") == 2
+        ), "heredoc чтения репера обязан быть открыт и закрыт одним блоком"
+        assert 'text("select version_num from alembic_version order by 1")' in code, (
+            "SQL обязан быть параметром `text()`: голый `connection.execute(str)` отвергается "
+            "SQLAlchemy, и шаг отказывал бы до замера"
+        )
+        assert "get_secret_value" in code, (
+            "`db_url` — SecretStr (`packages/common/config.py`), как в `migrations/env.py`: "
+            "подстановка объекта вместо значения дала бы нерабочий DSN, а не замер репера"
+        )
+        assert "sqlalchemy_url(" in code, (
+            "DSN обязан собираться общим слоем `packages.common.db.sqlalchemy_url`: своя "
+            "грамматика схемы подключения разошлась бы с приложением (`ADR-006`)"
+        )
+        assert "строк {len(rows)}, а должна быть ровно одна" in code, (
+            "пустой или многоголовый репер не отличается от прочитанного значения: у пустого "
+            "перечня «репера нет» неотлично от «репер не прочитан» "
+        )
+
+    # Два счёта сверяются между собой: расходится — шаг читал не одно и то же.
+    assert "rev-current-alembic.txt" in code_current, "счёт `alembic current` не сохранён"
+    assert "ответил пусто" in code_current, "пустой ответ `alembic current` не назван отказом"
+    assert "не называет SQL-репер" in code_current, (
+        "расхождение двух счётов репера не названо словом: молчаливое чтение разных положений "
+        "выглядит зелёным"
+    )
+    assert 'grep -c .)" -ne 1' in code_current, (
+        "единственность SQL-репера в шаге нынешнего набора не проверяется: две строки "
+        "`alembic_version` выглядели бы одним репером"
+    )
+    assert 'grep -c .)" -ne 1' in code_rollback, (
+        "единственность SQL-репера в шаге набора отката не проверяется: расщеплённая строка "
+        "базы выглядела бы согласованной"
+    )
+
+    # Relation «ревизия базы = голова прежнего образа» не вернулась, а сравнение до/после —
+    # обоими SQL-счётами, названными словами.
+    assert 'same_text "$work/rev-after.txt" "$work/heads-rollback.txt"' not in code_rollback, (
+        "в шаг вернулось равенство репера базы и головы ревизий прежнего образа: оно недостижимо "
+        "на паре «схема впереди кода», и job краснеет без дефекта (замер `48508964498`)"
+    )
+    assert 'same_text "$work/rev-before.txt" "$work/rev-after.txt"' in code_rollback, (
+        "репер базы до переключения и после не сверяется: переезд репера под откатом выглядел бы "
+        "зелёным"
+    )
+    assert (
+        "оба счёта — SQL по alembic_version" in code_rollback
+    ), "сравнение до/после не называет, какими именно счётами оно снято"
+    assert (
+        "alembic heads" in code_rollback
+    ), "набор ревизий прежнего образа не читается: направление сверять нечем"
+
+    # Направление: голова прежнего образа обязана лежать в цепи нынешней головы ветки и не быть
+    # впереди репера базы. Обратное направление — красное, и его слово ведёт в ранбук восстановления.
+    for statement in (
+        'grep -cE "^${head}_" "$work/revisions-head.lines"',
+        'grep -cE "^${reper}_" "$work/revisions-head.lines"',
+        "$((10#$head)) -gt $((10#$reper))",
+        "$((10#$head)) -lt $((10#$reper))",
+        "grep -oE '[0-9]{4}' \"$work/heads-rollback.txt\" | sort -u | grep -c .",
+    ):
+        assert statement in code_rollback, f"снят сам замер направления: нет строки {statement!r}"
+    for refusal in (
+        "не в цепи ревизий головы ветки",
+        "впереди репера базы",
+        "требовал бы понижения репера",
+        "восстановление из копии (docs/runbook/restore-db.md)",
+        "не известен дереву ревизий головы ветки",
+        "обязан быть ровно одним",
+        "alembic heads ответил пусто",
+        "направление набора ревизий сверять нечем",
+    ):
+        assert refusal in code_rollback, f"отказ направления {refusal!r} из шага пропал"
+    assert 'if [ ! -s "$work/revisions-head.lines" ]' in code_rollback, (
+        "файл набора ревизий головы ветки не guard'ится: сравнение направления шло бы по пустому "
+        "файлу и легальный набор выглядел бы чужим"
+    )
+    assert "схема впереди кода" in code_rollback, (
+        "названное состояние «схема впереди кода» не напечатано строкой доклада: читатель "
+        "зелёного прогона не узнает, почему равенства репера и головы прежнего образа нет"
+    )
+    assert (
+        "migrate прежнего набора при откате не запускается" in code_rollback
+    ), "принятый порядок не напечатан строкой доклада: отсутствие `migrate` выглядит случайностью"
+    assert (
+        mark in code_current
+    ), "шаг нынешнего набора не называет основание порядка отката (решение заказчика и выбор)"
+    assert mark in code_rollback, (
+        "шаг набора отката не называет основание порядка отката: принятый порядок выглядит "
+        "выбором агента"
+    )
+
+
 def test_repetsiya_otpochena_v_politike_ranbuke_i_ci_odnim_imenem() -> None:
     runbook = (ROOT / "docs" / "runbook" / "deploy.md").read_text(encoding="utf-8")
     assert WINDOW.REHEARSAL_CI_JOB in runbook, (
