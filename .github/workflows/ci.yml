@@ -3441,50 +3441,12 @@ jobs:
             echo "FAIL: alembic current образа нынешнего набора ответил пусто" >&2
             exit 4
           fi
-          compose "$work/current.env" exec -T web python - > "$work/rev-before.raw" <<'REPERSQL'
-          import sys
-
-          from sqlalchemy import create_engine, text
-
-          from packages.common.config import load_settings
-          from packages.common.db import sqlalchemy_url
-
-          settings = load_settings()
-          if settings.db_url is None:
-              print("FAIL: настройка db_url не прочитана: контейнер не видит секрет db_url",
-                    file=sys.stderr)
-              raise SystemExit(1)
-          # `db_url` — SecretStr (`packages/common/config.py`), как и в `migrations/env.py`:
-          # голый объект в URL превратился бы в нерабочую строку подключения.
-          engine = create_engine(sqlalchemy_url(settings.db_url.get_secret_value()))
-          with engine.connect() as connection:
-              rows = connection.execute(
-                  text("select version_num from alembic_version order by 1")
-              ).scalars().all()
-          if len(rows) != 1:
-              print(f"FAIL: репер базы: строк {len(rows)}, а должна быть ровно одна",
-                    file=sys.stderr)
-              raise SystemExit(1)
-          print(rows[0])
-          REPERSQL
-          tr -d '[:space:]' < "$work/rev-before.raw" > "$work/rev-before.txt"
-          reper_before=$(grep -oE '[0-9]{4}' "$work/rev-before.txt" | sort -u)
-          if [ "$(printf '%s\n' "$reper_before" | grep -c .)" -ne 1 ]; then
-            echo "FAIL: SQL-репер базы обязан быть ровно одним: $(tr -d '\n' < "$work/rev-before.raw")" >&2
-            exit 4
-          fi
-          if ! grep -oE '[0-9]{4}' "$work/rev-current-alembic.txt" | sort -u |
-               grep -xF "$reper_before"; then
-            echo "FAIL: alembic current нынешнего набора не называет SQL-репер $reper_before: $(tr -d '\n' < "$work/rev-current-alembic.txt")" >&2
-            exit 3
-          fi
-          echo "репер базы до переключения: $reper_before (счёт SQL; alembic current образа называет тот же токен)"
-          echo "основание порядка отката: ask 5f8879d2-9549-4469-92ed-557da0be8f05, выбор no_migrate_sql_reper (ADR-040 поправка 5): migrate прежнего набора при откате не запускается, репер читается SQL-ом, набор ревизий сверяется направлением"
           for svc in web jobs; do
             who_runs "$work/current.env" "$svc" "$(env_value "TBOT_${svc^^}_DIGEST" "$work/current.env")" current
           done
           # Чтение схемы кодом того же образа: metadata исполняемого кода, а не рабочего дерева.
-          compose "$work/current.env" exec -T web python - <<'ORMREAD'
+          compose "$work/current.env" exec -T web python - \
+            | tee "$work/orm-before.raw" <<'ORMREAD'
           import sys
 
           from sqlalchemy import create_engine, select, text
@@ -3505,10 +3467,16 @@ jobs:
           engine = create_engine(sqlalchemy_url(settings.db_url.get_secret_value()))
           unreadable: list[str] = []
           with engine.connect() as connection:
-              revision = connection.execute(
+              rows = connection.execute(
                   text("select version_num from alembic_version order by 1")
               ).scalars().all()
-              print(f"ревизия базы: {','.join(revision) or 'строки alembic_version нет'}")
+              if len(rows) != 1:
+                  print(
+                      f"FAIL: SQL-репер базы обязан быть ровно одним: строк {len(rows)}",
+                      file=sys.stderr,
+                  )
+                  raise SystemExit(1)
+              print(f"репер базы: {rows[0]}")
               for table in Base.metadata.sorted_tables:
                   try:
                       connection.execute(select(*table.columns).limit(0))
@@ -3525,6 +3493,22 @@ jobs:
           if unreadable:
               raise SystemExit(1)
           ORMREAD
+          # Репер базы называет та же ORM-проба, что читает схему: отдельного читателя
+          # нет, SQL-обращение одно. `alembic current` образа — второй независимый счёт.
+          sed -n 's/^репер базы: //p' "$work/orm-before.raw" | tr -d ' \r' > "$work/reper-before.txt"
+          sort -u "$work/reper-before.txt" > "$work/reper-before.unique.txt"
+          if [ "$(grep -c . "$work/reper-before.unique.txt" || true)" -ne 1 ]; then
+            echo "FAIL: SQL-репер базы обязан быть ровно одним: $(tr '\n' ' ' < "$work/orm-before.raw")" >&2
+            exit 4
+          fi
+          reper_before=$(cat "$work/reper-before.unique.txt")
+          if ! grep -oE '[0-9]{4}' "$work/rev-current-alembic.txt" | sort -u |
+               grep -xF "$reper_before"; then
+            echo "FAIL: alembic current нынешнего набора не называет SQL-репер $reper_before: $(tr -d '\n' < "$work/rev-current-alembic.txt")" >&2
+            exit 4
+          fi
+          echo "основание порядка отката: ask 5f8879d2-9549-4469-92ed-557da0be8f05, выбор no_migrate_sql_reper (ADR-040 поправка 5): migrate нынешнего набора не запускается, репер читается SQL-ом по alembic_version, а сверка — направление набора ревизий"
+          echo "репер базы до переключения: $reper_before (счёт SQL; alembic current образа называет тот же токен)"
 
       - name: 'переключение на набор отката (форма команды с площадки) и замер окна'
         run: |
@@ -3602,22 +3586,20 @@ jobs:
               raise SystemExit(1)
           print(f"кольцо ключей прочитано образом набора отката: {describe_key_ring(path)}")
           KEKREAD
-          # Репер базы читается SQL-ом, а не `alembic current` образа отката: у прежнего набора
-          # в цепи нет ревизии, на которой стоит база, и `alembic current` такого образа отказывает
-          # текстом «Can't locate revision identified by '0008'» (замер 2026-12-10, прогон
-          # CI 48516533561). Принятый порядок — решение заказчика от 2026-12-12 (ask
-          # 5f8879d2-9549-4469-92ed-557da0be8f05, выбор no_migrate_sql_reper, `ADR-040` поправка 5):
-          # `migrate` прежнего набора при откате не запускается, репер читается SQL-ом, а требование
-          # равенства «ревизия базы равна голове ревизий прежнего образа» заменено направлением.
-          # Прежнее требование физически недостижимо на паре «схема впереди кода» (ADR-051 п. 12),
-          # и зелёного исхода у него не было ни разу.
-          compose "$work/rollback.env" exec -T web python - > "$work/rev-after.raw" <<'REPERSQL'
+          # Главное: прежний код читает нынешнюю схему. Если нынешняя ревизия убрала или
+          # переименовала нужное прежней версии, запрос откажет — и это ровно то нарушение
+          # `TZ` §12.7, которое классификация операций обязана была поймать заранее.
+          compose "$work/rollback.env" exec -T web python - \
+            | tee "$work/orm-after.raw" <<'ORMREAD'
           import sys
 
-          from sqlalchemy import create_engine, text
+          from sqlalchemy import create_engine, select, text
+          from sqlalchemy.exc import SQLAlchemyError
 
           from packages.common.config import load_settings
           from packages.common.db import sqlalchemy_url
+          from packages.storage import models as _models
+          from packages.storage.base import Base
 
           settings = load_settings()
           if settings.db_url is None:
@@ -3627,17 +3609,43 @@ jobs:
           # `db_url` — SecretStr (`packages/common/config.py`), как и в `migrations/env.py`:
           # голый объект в URL превратился бы в нерабочую строку подключения.
           engine = create_engine(sqlalchemy_url(settings.db_url.get_secret_value()))
+          unreadable: list[str] = []
           with engine.connect() as connection:
               rows = connection.execute(
                   text("select version_num from alembic_version order by 1")
               ).scalars().all()
-          if len(rows) != 1:
-              print(f"FAIL: репер базы: строк {len(rows)}, а должна быть ровно одна",
-                    file=sys.stderr)
+              if len(rows) != 1:
+                  print(
+                      f"FAIL: SQL-репер базы обязан быть ровно одним: строк {len(rows)}",
+                      file=sys.stderr,
+                  )
+                  raise SystemExit(1)
+              print(f"репер базы: {rows[0]}")
+              for table in Base.metadata.sorted_tables:
+                  try:
+                      connection.execute(select(*table.columns).limit(0))
+                  except SQLAlchemyError as exc:
+                      unreadable.append(f"{table.name}: {type(exc).__name__}: {str(exc)[:180]}")
+          print(
+              f"модуль моделей образа: {_models.__name__}: таблиц {len(Base.metadata.sorted_tables)}, "
+              f"не читается {len(unreadable)}"
+          )
+          for note in unreadable:
+              print(note, file=sys.stderr)
+          if unreadable:
               raise SystemExit(1)
-          print(rows[0])
-          REPERSQL
-          tr -d '[:space:]' < "$work/rev-after.raw" > "$work/rev-after.txt"
+          ORMREAD
+          # Репер базы называет та же ORM-проба прежнего набора, что читает схему:
+          # отдельного читателя нет, SQL-обращение одно (ADR-040 поправка 5).
+          sed -n 's/^репер базы: //p' "$work/orm-after.raw" | tr -d ' \r' > "$work/reper-after.txt"
+          sort -u "$work/reper-after.txt" > "$work/reper-after.unique.txt"
+          if [ "$(grep -c . "$work/reper-after.unique.txt" || true)" -ne 1 ]; then
+            echo "FAIL: репер базы после переключения обязан быть ровно одним: $(tr '\n' ' ' < "$work/orm-after.raw")" >&2
+            exit 4
+          fi
+          reper=$(cat "$work/reper-after.unique.txt")
+          same_text "$work/reper-before.unique.txt" "$work/reper-after.unique.txt" \
+            "репер базы до переключения и после (оба счёта — SQL по alembic_version)"
           compose "$work/rollback.env" exec -T web alembic heads > "$work/heads-raw.txt"
           tr -d '\r' < "$work/heads-raw.txt" > "$work/heads-rollback.txt"
           # Пустой ответ `alembic heads` — отказ, а не «направление подтверждено»: цикл сравнения
@@ -3645,13 +3653,6 @@ jobs:
           heads_count=$(grep -oE '[0-9]{4}' "$work/heads-rollback.txt" | sort -u | grep -c . || true)
           if [ "$heads_count" -eq 0 ]; then
             echo "FAIL: голова ревизий прежнего образа не прочитана: alembic heads ответил пусто — направление набора ревизий сверять нечем" >&2
-            exit 4
-          fi
-          same_text "$work/rev-before.txt" "$work/rev-after.txt" \
-            "репер базы до переключения и после (оба счёта — SQL по alembic_version)"
-          reper=$(grep -oE '[0-9]{4}' "$work/rev-after.txt" | sort -u)
-          if [ "$(printf '%s\n' "$reper" | grep -c .)" -ne 1 ]; then
-            echo "FAIL: репер базы после переключения обязан быть ровно одним: $(tr -d '\n' < "$work/rev-after.raw")" >&2
             exit 4
           fi
           if [ ! -s "$work/revisions-head.lines" ]; then
@@ -3681,50 +3682,9 @@ jobs:
               echo "названное состояние «схема впереди кода»: репер базы $reper, голова прежнего образа $head; migrate прежнего набора при откате не запускается"
             fi
           done
-          echo "направление набора ревизий сверено: голова прежнего образа не впереди репера базы $reper"
+          echo "набор голов прежнего образа прочитан: $heads_count"
           echo "основание порядка отката: ask 5f8879d2-9549-4469-92ed-557da0be8f05, выбор no_migrate_sql_reper (ADR-040 поправка 5)"
-          # Главное: прежний код читает нынешнюю схему. Если нынешняя ревизия убрала или
-          # переименовала нужное прежней версии, запрос откажет — и это ровно то нарушение
-          # `TZ` §12.7, которое классификация операций обязана была поймать заранее.
-          compose "$work/rollback.env" exec -T web python - <<'ORMREAD'
-          import sys
-
-          from sqlalchemy import create_engine, select, text
-          from sqlalchemy.exc import SQLAlchemyError
-
-          from packages.common.config import load_settings
-          from packages.common.db import sqlalchemy_url
-          from packages.storage import models as _models
-          from packages.storage.base import Base
-
-          settings = load_settings()
-          if settings.db_url is None:
-              print("FAIL: настройка db_url не прочитана: контейнер не видит секрет db_url",
-                    file=sys.stderr)
-              raise SystemExit(1)
-          # `db_url` — SecretStr (`packages/common/config.py`), как и в `migrations/env.py`:
-          # голый объект в URL превратился бы в нерабочую строку подключения.
-          engine = create_engine(sqlalchemy_url(settings.db_url.get_secret_value()))
-          unreadable: list[str] = []
-          with engine.connect() as connection:
-              revision = connection.execute(
-                  text("select version_num from alembic_version order by 1")
-              ).scalars().all()
-              print(f"ревизия базы: {','.join(revision) or 'строки alembic_version нет'}")
-              for table in Base.metadata.sorted_tables:
-                  try:
-                      connection.execute(select(*table.columns).limit(0))
-                  except SQLAlchemyError as exc:
-                      unreadable.append(f"{table.name}: {type(exc).__name__}: {str(exc)[:180]}")
-          print(
-              f"модуль моделей образа: {_models.__name__}: таблиц {len(Base.metadata.sorted_tables)}, "
-              f"не читается {len(unreadable)}"
-          )
-          for note in unreadable:
-              print(note, file=sys.stderr)
-          if unreadable:
-              raise SystemExit(1)
-          ORMREAD
+          echo "направление набора ревизий сверено: голова прежнего образа не впереди репера базы $reper"
 
       - name: 'вердикт репетиции'
         run: |

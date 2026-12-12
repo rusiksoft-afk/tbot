@@ -805,6 +805,28 @@ def test_kolco_klyuchey_chitayut_oba_nabora_a_ne_tolko_shemu() -> None:
     ), "без пробы прежним образом остаётся недоказанным, что откат не ломает работу с ключами"
 
 
+def _heredoc_block(code: str, marker: str) -> str:
+    """Тело heredoc с маркером `marker`: то, что исполняется внутри контейнера."""
+    hits = [
+        (code.index(f"<<'{marker}'"), code.index(f"\n{marker}\n"))
+        for _ in range(code.count(f"<<'{marker}'"))
+    ]
+    assert len(hits) == 1, f"heredoc {marker!r} в шаге встречается {len(hits)} раз, а ждался один"
+    start, end = hits[0]
+    return code[start + len(f"<<'{marker}'") : end]
+
+
+def _exit_after(code: str, phrase: str) -> str:
+    """Первый `exit N` после строки, назвавшей отказ: код возврата — часть правила."""
+    lines = code.splitlines()
+    hits = [n for n, line in enumerate(lines) if phrase in line]
+    assert len(hits) == 1, f"отказ {phrase!r} встречается в шаге {len(hits)} раз, а ждался один"
+    for line in lines[hits[0] + 1 : hits[0] + 5]:
+        if line.strip().startswith("exit "):
+            return line.strip()
+    raise AssertionError(f"у отказа {phrase!r} нет шага `exit` в пределах четырёх строк")
+
+
 def _rehearsal_step_code(marker: str) -> str:
     """Код шага репетиции без комментариев: запрет в комментарии — объяснение, а не вызов."""
     hits = [
@@ -863,31 +885,56 @@ def test_reper_bazy_chitaetsya_sql_a_prezhnii_set_ne_zovyot_alembic_current() ->
             "состояние «схема впереди кода» (`ADR-051` п. 12)"
         )
 
-    # Второй счёт репера — SQL по `alembic_version`: он исполняется и нынешним, и прежним
-    # образом, и оба обращения к базе делают ровно одно чтение с ожидаемым числом строк.
-    for name, code in (("нынешнего набора", code_current), ("набора отката", code_rollback)):
-        assert "select version_num from alembic_version order by 1" in code, (
-            f"шаг {name} не читает репер базы SQL-ом: без второго счёта «репер» — это "
-            "ответ инструмента, а не положение базы"
+    # Репер базы читает та же ORM-проба, что читает схему: отдельного читателя нет,
+    # SQL-обращение к `alembic_version` ровно одно на шаг. Строги здесь — внутри heredoc:
+    # без ожидания ровно одной строки пустой репер неотличим от прочитанного значения.
+    for name, code, probe in (
+        ("нынешнего набора", code_current, "$work/orm-before.raw"),
+        ("набора отката", code_rollback, "$work/orm-after.raw"),
+    ):
+        assert code.count("ORMREAD") == 2, (
+            f"heredoc ORM-пробы шага {name} не открыт и не закрыт одним блоком "
+            f"(маркеров: {code.count('ORMREAD')})"
         )
-        assert (
-            code.count("REPERSQL") == 2
-        ), "heredoc чтения репера обязан быть открыт и закрыт одним блоком"
-        assert 'text("select version_num from alembic_version order by 1")' in code, (
-            "SQL обязан быть параметром `text()`: голый `connection.execute(str)` отвергается "
-            "SQLAlchemy, и шаг отказывал бы до замера"
+        block = _heredoc_block(code, "ORMREAD")
+        assert block.count("select version_num from alembic_version") == 1, (
+            f"шаг {name} читает `alembic_version` не одним SQL-обращением: второй читатель "
+            "или второй запрос дали бы два разных положения базы без расхождения"
         )
-        assert "get_secret_value" in code, (
-            "`db_url` — SecretStr (`packages/common/config.py`), как в `migrations/env.py`: "
-            "подстановка объекта вместо значения дала бы нерабочий DSN, а не замер репера"
+        assert 'text("select version_num from alembic_version order by 1")' in block, (
+            "SQL обязан быть параметром `text()` с закреплённым порядком: голый "
+            "`connection.execute(str)` отвергается SQLAlchemy, а порядок без `order by` "
+            "непереставляем только по случайности"
         )
-        assert "sqlalchemy_url(" in code, (
-            "DSN обязан собираться общим слоем `packages.common.db.sqlalchemy_url`: своя "
-            "грамматика схемы подключения разошлась бы с приложением (`ADR-006`)"
+        assert "sqlalchemy_url(settings.db_url.get_secret_value())" in block, (
+            "DSN обязан собираться общим слоем `packages.common.db.sqlalchemy_url` из "
+            "`get_secret_value()` (`ADR-006`, `migrations/env.py`): объект SecretStr вместо "
+            "значения дал бы нерабочий DSN, а не замер репера, и то же значение нельзя достать "
+            "штатным способом из другого места heredoc"
         )
-        assert "строк {len(rows)}, а должна быть ровно одна" in code, (
-            "пустой или многоголовый репер не отличается от прочитанного значения: у пустого "
-            "перечня «репера нет» неотлично от «репер не прочитан» "
+        assert "rows = connection.execute(" in block, (
+            "ORM-проба не берёт строки репера в переменную: проверка единственности тогда "
+            "не о чём"
+        )
+        assert "if len(rows) != 1:" in block, (
+            "единственность репера внутри пробы не проверяется: пустая таблица или две "
+            "головы выглядели бы штатным прогоном"
+        )
+        assert 'f"FAIL: SQL-репер базы обязан быть ровно одним: строк {len(rows)}"' in block, (
+            "пустой или многоголовый репер не назван словом: у пустого перечня «репера нет» "
+            "неотлично от «репер не прочитан»"
+        )
+        assert 'print(f"репер базы: {rows[0]}")' in block, (
+            "проба не печатает репер названной строкой: из вывода heredoc нельзя взять "
+            "значение, и shell вынужден был бы заводить второго читателя"
+        )
+        assert f"| tee \"{probe}\" <<'ORMREAD'" in code, (
+            f"вывод ORM-пробы шага {name} не сохранён в файл: репер тогда не извлечь, "
+            "а лог прогона не является носителем значения"
+        )
+        assert "print(rows[0])" not in block, (
+            "репер печатается голым значением без метки: extraction из вывода смешал бы его "
+            "с остальными строками пробы"
         )
 
     # Два счёта сверяются между собой: расходится — шаг читал не одно и то же.
@@ -897,14 +944,6 @@ def test_reper_bazy_chitaetsya_sql_a_prezhnii_set_ne_zovyot_alembic_current() ->
         "расхождение двух счётов репера не названо словом: молчаливое чтение разных положений "
         "выглядит зелёным"
     )
-    assert 'grep -c .)" -ne 1' in code_current, (
-        "единственность SQL-репера в шаге нынешнего набора не проверяется: две строки "
-        "`alembic_version` выглядели бы одним репером"
-    )
-    assert 'grep -c .)" -ne 1' in code_rollback, (
-        "единственность SQL-репера в шаге набора отката не проверяется: расщеплённая строка "
-        "базы выглядела бы согласованной"
-    )
 
     # Relation «ревизия базы = голова прежнего образа» не вернулась, а сравнение до/после —
     # обоими SQL-счётами, названными словами.
@@ -912,10 +951,83 @@ def test_reper_bazy_chitaetsya_sql_a_prezhnii_set_ne_zovyot_alembic_current() ->
         "в шаг вернулось равенство репера базы и головы ревизий прежнего образа: оно недостижимо "
         "на паре «схема впереди кода», и job краснеет без дефекта (замер `48508964498`)"
     )
-    assert 'same_text "$work/rev-before.txt" "$work/rev-after.txt"' in code_rollback, (
+    for name, code, probe, srctxt, uniq in (
+        (
+            "\u043d\u044b\u043d\u0435\u0448\u043d\u0435\u0433\u043e \u043d\u0430\u0431\u043e\u0440\u0430",
+            code_current,
+            "$work/orm-before.raw",
+            "$work/reper-before.txt",
+            "$work/reper-before.unique.txt",
+        ),
+        (
+            "\u043d\u0430\u0431\u043e\u0440\u0430 \u043e\u0442\u043a\u0430\u0442\u0430",
+            code_rollback,
+            "$work/orm-after.raw",
+            "$work/reper-after.txt",
+            "$work/reper-after.unique.txt",
+        ),
+    ):
+        assert f"sed -n 's/^репер базы: //p' \"{probe}\" | tr -d ' \\r'" in code, (
+            f"шаг {name} не берёт репер из вывода ORM-пробы: мол, «значение есть в логе» — "
+            "это не счёт, а пересказ"
+        )
+        assert f'sort -u "{srctxt}" > "{uniq}"' in code, (
+            f"шаг {name} не сводит репер к множеству токенов: единственность проверялась бы "
+            "по сырым строкам вывода"
+        )
+        assert f'[ "$(grep -c . "{uniq}" || true)" -ne 1 ]' in code, (
+            f"единственность репера в шаге {name} не проверяется после извлечения: две строки "
+            "`alembic_version` выглядели бы одним репером"
+        )
+    assert (
+        'same_text "$work/reper-before.unique.txt" "$work/reper-after.unique.txt"' in code_rollback
+    ), (
         "репер базы до переключения и после не сверяется: переезд репера под откатом выглядел бы "
         "зелёным"
     )
+    assert 'if [ "$heads_count" -eq 0 ]; then' in code_rollback, (
+        "пустой ответ `alembic heads` не отделён от прочитанного набора: цикл сравнения по "
+        "пустому перечню голов не выполнился бы ни разу и напечатал бы зелёную строку"
+    )
+    assert (
+        "if ! grep -oE " + "'" + "[0-9]{4}" + "'" + ' "$work/rev-current-alembic.txt" | sort -u |'
+        in code_current
+    ), (
+        "сверка двух счётов репера не отрицательная (`! grep`): инверсия превращает расхождение "
+        "в зелёную строку, а совпадение — в отказ"
+    )
+    assert 'grep -xF "$reper_before"' in code_current, (
+        "второй счёт сверяется не точным совпадением строки: подстрока `000` прошла бы как "
+        "полный токен"
+    )
+    for phrase, expected in (
+        ("голова ревизий прежнего образа не прочитана", "exit 4"),
+        ("репер базы после переключения обязан быть ровно одним", "exit 4"),
+        ("не известен дереву ревизий головы ветки", "exit 3"),
+        ("не в цепи ревизий головы ветки", "exit 3"),
+        ("($head > $reper)", "exit 3"),
+        ("требовал бы понижения репера", "exit 3"),
+    ):
+        assert _exit_after(code_rollback, phrase) == expected, (
+            f"отказ {phrase!r} имеет код не {expected}: коды возврата шага — замкнутый набор "
+            "`ADR-040` (`3` — набор ревизий, `4` — предпосылка не измерена), и подмена кода "
+            "превращает отказ предпосылки в расхождение набора"
+        )
+    for echo in (
+        'echo "основание порядка отката: ask 5f8879d2-9549-4469-92ed-557da0be8f05, выбор '
+        "no_migrate_sql_reper (ADR-040 поправка 5): migrate нынешнего набора не запускается, "
+        'репер читается SQL-ом по alembic_version, а сверка — направление набора ревизий"',
+        'echo "репер базы до переключения: $reper_before (счёт SQL; alembic current образа '
+        'называет тот же токен)"',
+    ):
+        assert echo in code_current, f"строка доклада шага нынешнего набора изменена: {echo[:60]!r}"
+    for echo in (
+        'echo "основание порядка отката: ask 5f8879d2-9549-4469-92ed-557da0be8f05, выбор '
+        'no_migrate_sql_reper (ADR-040 поправка 5)"',
+        'echo "направление набора ревизий сверено: голова прежнего образа не впереди репера базы '
+        '$reper"',
+    ):
+        assert echo in code_rollback, f"строка доклада шага набора отката изменена: {echo[:60]!r}"
     assert (
         "оба счёта — SQL по alembic_version" in code_rollback
     ), "сравнение до/после не называет, какими именно счётами оно снято"
@@ -962,6 +1074,80 @@ def test_reper_bazy_chitaetsya_sql_a_prezhnii_set_ne_zovyot_alembic_current() ->
         "шаг набора отката не называет основание порядка отката: принятый порядок выглядит "
         "выбором агента"
     )
+
+    assert (
+        "tr -d " + "'" + "\\r" + "'" + ' < "$work/heads-raw.txt" > "$work/heads-rollback.txt"'
+        in code_rollback
+    ), (
+        "из вывода `alembic heads` не снят CR: токен с `\\r` не совпадёт ни с одной строкой "
+        "набора ревизий, и направление отказажет без дефекта"
+    )
+    for name, code, catline in (
+        ("нынешнего набора", code_current, 'reper_before=$(cat "$work/reper-before.unique.txt")'),
+        ("набора отката", code_rollback, 'reper=$(cat "$work/reper-after.unique.txt")'),
+    ):
+        assert catline in code, (
+            f"шаг {name} не берёт единственный токен репера в переменную: дальше сравнение "
+            "направления шло бы по пустому значению"
+        )
+    assert 'if [ ! -s "$work/rev-current-alembic.txt" ]; then' in code_current, (
+        "пустой ответ `alembic current` не guard'ится отдельной ветвью: второй счёт молча "
+        "отсутствовал бы, а сверка двух счётов выглядела бы односторонней"
+    )
+    assert (
+        "for head in $(grep -oE '[0-9]{4}' \"$work/heads-rollback.txt\" | sort -u); do"
+        in code_rollback
+    ), (
+        "множество голов прежнего образа не перечисляется общим токеном: цикл направления "
+        "прошёл бы по пустому перечню и напечатал бы зелёную строку"
+    )
+
+    assert 'echo "набор голов прежнего образа прочитан: $heads_count"' in code_rollback, (
+        "число прочитанных голов не напечатано: зелёный прогон не показывает, сколько голов "
+        "прежнего образа участвовало в сверке направления"
+    )
+
+
+def test_plan_okna_i_tekst_politiki_nazyvayut_prinyatyy_poryadok_otsenki_repera(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Порядок отката живёт не только в shell шага: его называет план окна и текст политики.
+
+    Матрица подмен среза (`ADR-093`, сноска о волне `U`) показала две дыры: подмена слова
+    «не запускается» в тексте политики и подмена формулировки «направлением, а не равенством»
+    оставляли CI зелёным — шаг репетиции продолжал отказывать, а человек, читающий
+    `--plan`/`--rollback-plan`, получал противоположное отношение. План окна — тот же
+    носитель отношения, что и шаг: слово решено один раз и читается обоими входами.
+    """
+    tool = (SCRIPTS / "update_window.py").read_text(encoding="utf-8")
+    for phrase in (
+        "migrate прежнего набора при откате не запускается",
+        "репер базы читается SQL-ом по таблице alembic_version",
+        "направление (поправка 4), не равенство",
+        "понижение репера базы",
+        "направлением, а не равенством",
+        "репер базы читается SQL-ом,",
+    ):
+        assert phrase in tool, (
+            f"текст политики окна перестал называть отношение «{phrase}»: тот же порядок "
+            "читают план окна, `--rollback-plan` и шаг репетиции, и расхождение слов — это "
+            "расхождение правила, а не прозы"
+        )
+
+    capsys.readouterr()
+    assert WINDOW.print_plan() == WINDOW.CODE_OK
+    printed = capsys.readouterr().out
+    for phrase in (
+        "не запускается",
+        "репер базы читается SQL-ом",
+        "направлением, а не равенством",
+        "поправка 5",
+        WINDOW.ROLLBACK_REPER_DECISION_MARK,
+    ):
+        assert phrase in printed, (
+            f"план окна не печатает «{phrase}»: принятое решение заказчика перестаёт быть "
+            "видимым тому, кто открывает окно по `--plan`"
+        )
 
 
 def test_repetsiya_otpochena_v_politike_ranbuke_i_ci_odnim_imenem() -> None:
