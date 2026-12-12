@@ -1414,6 +1414,107 @@ def test_исход_сверки_ссылки_манифест_назван_а_�
     assert UID in verdict.dataset_uids
 
 
+def test_исход_сверки_без_названного_манифеста_и_разошедшаяся_сумма_названа() -> None:
+    """Форма «сумма есть, манифест не назван» обязана различать «сумма совпала» и «разошлась».
+
+    Ветвь «манифест не назван» отвечает и на сумму: без неё подмена суммы в ссылке прогона
+    выглядела бы «покрыто», а исход «суммы разошлись» остался бы достижимым только при
+    названном манифесте — то есть ровно там, где его и так видно.
+    """
+    manifest = _build(_flat_rows(6))
+    blind = _copy_reference(
+        dataset_reference(manifest, label="прогон R1"),
+        manifest_descriptor_sha256=None,
+        manifest_facts_sha256=None,
+        declared_rows_sha256="0" * 64,
+    )
+    verdict = reference_verdict([manifest], blind)
+    assert verdict.verdict == DATASET_REFERENCE_DIVERGED
+    assert verdict.dataset_uids == (UID,)
+    assert verdict.differing == ("checksum",)
+    assert verdict.differing_digests == ()
+    assert "сумма строк разнилась" in verdict.note
+
+
+def test_манифест_с_двумя_отрезками_покрытия_остаётся_кандидатом_по_одному_из_них() -> None:
+    """Кандидатом делает **любое** совпадение отрезка: второй ряд того же датасета не мешает.
+
+    Замена «хотя бы один отрезок» на «все отрезки» превратила бы прогон на датасете, который
+    приносит ещё и другой интервал, в «данные вне датасета» — и молча сняла бы половину
+    сверки, потому что кандидатов просто не стало бы.
+    """
+    short = _dataset_rows(_moments(6), interval=INTERVAL_NAME)
+    wide = _dataset_rows(_moments(4, step=2 * INTERVAL), interval="5m")
+    multi = build_manifest(
+        dataset_uid=UID,
+        dataset_name=NAME,
+        created_at=T0,
+        extract_version=EXTRACT_VERSION,
+        source=SOURCE,
+        rows=(*short, *wide),
+        interval_lengths={INTERVAL_NAME: INTERVAL, "5m": 2 * INTERVAL},
+    )
+    assert len(multi.facts.ranges) == 2
+
+    single = _build(_flat_rows(6))
+    link = dataset_reference(single, label="прогон R3")
+    verdict = reference_verdict([multi], link)
+    assert verdict.verdict == DATASET_REFERENCE_IDENTITY_DIVERGED
+    assert verdict.dataset_uids == (UID,)
+    # `descriptor` описывает саму выгрузку (идентификатор, имя, срок, источник), а `facts` —
+    # измеренную часть: у второго датасета она другая, поэтому разошёлась ровно она.
+    assert verdict.differing_digests == ("facts",)
+    assert "разошлись половины носителя" in verdict.note
+
+
+def test_охрана_исхода_отвергает_половину_вне_перечня_половин() -> None:
+    """Слово расхождения обязано называть половину того носителя, о котором идёт речь.
+
+    `differing` — словарь расхождений *измеренной* части (`coverage`/`gaps`/`checksum`);
+    приписать ему чужое имя — значит напечатать отказ, который отвечает на другой вопрос.
+    """
+    with pytest.raises(DatasetSetupError) as error:
+        DatasetReferenceVerdict(
+            verdict=DATASET_REFERENCE_DIVERGED,
+            dataset_uids=(UID,),
+            differing=("checksum", "coverage_extra"),
+            note="расхождение суммы названо",
+        )
+    assert "вне закрытого перечня половин" in str(error.value)
+
+
+def test_охрана_исхода_требует_строку_карточки_у_исхода_без_объявленной_суммы() -> None:
+    """«Суммы нет» печатается одной строкой на репозиторий: и карточка, и охрана исхода.
+
+    Второй формулировки быть не может — иначе страница и сверка отвечали бы разными словами
+    об одном и том же отсутствии значения.
+    """
+    with pytest.raises(DatasetSetupError) as error:
+        DatasetReferenceVerdict(
+            verdict=DATASET_REFERENCE_UNDECLARED,
+            dataset_uids=(),
+            differing=(),
+            note="сверять сумму не с чем, датасет не выбирали",
+        )
+    assert "обязан печатать ту же строку, что и карточка прогона" in str(error.value)
+
+
+def test_охрана_исхода_требует_называть_границу_словами() -> None:
+    """Исход без объяснения — не исход: пустая строка отвергается, а не печатается.
+
+    Пустая `note` лишает проверяющего ответа «почему сверки не было», и страница показала бы
+    verdict без причины.
+    """
+    with pytest.raises(DatasetSetupError) as error:
+        DatasetReferenceVerdict(
+            verdict=DATASET_REFERENCE_UNCOVERED,
+            dataset_uids=(),
+            differing=(),
+            note="   ",
+        )
+    assert "обязан называть границу словами" in str(error.value)
+
+
 def test_исход_сверки_ссылки_сумма_не_объявлена_печатает_строку_карточки() -> None:
     """Второй формулировки «суммы нет» в репозитории нет: карточка и сверка печатают одну."""
     manifest = _build(_flat_rows(6))

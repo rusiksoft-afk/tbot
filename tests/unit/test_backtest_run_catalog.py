@@ -969,6 +969,45 @@ def test_drobnaya_dlitelnost_parametra_ne_pomeshchaetsya_v_zapis() -> None:
     assert "целым числом секунд" in str(error.value)
 
 
+def test_odna_svecha_i_dve_svechi_proveryayutsya_na_granice_pravila() -> None:
+    """Обе ветви границ ряда мерятся ровно на границе: одна свеча и две свечи.
+
+    `rows == 1` с равными границами — законно, `rows == 2` с равными границами — переворот
+    (период не читается). Передвинуть границу правила на единицу нельзя: двухсвечный ряд с
+    совпавшими границами прошёл бы молча, а односвечный начал бы отказывать там, где он прав.
+    """
+    rows = row_set()
+
+    lonely = replace(reference(rows), rows=1, first_bar_ts=rows[0].ts, last_bar_ts=rows[0].ts)
+    assert lonely.rows == 1
+    assert lonely.first_bar_ts == lonely.last_bar_ts
+
+    with pytest.raises(RunCatalogSetupError) as lonely_bounds:
+        replace(lonely, last_bar_ts=rows[0].ts + DAY)
+    assert "одна свеча, а границы разные" in str(lonely_bounds.value)
+
+    pair = replace(reference(rows), rows=2, first_bar_ts=rows[0].ts, last_bar_ts=rows[1].ts)
+    assert pair.rows == 2
+    assert pair.last_bar_ts > pair.first_bar_ts
+
+    with pytest.raises(RunCatalogSetupError) as flat_bounds:
+        replace(pair, last_bar_ts=rows[0].ts)
+    assert "границы ряда перевёрнуты" in str(flat_bounds.value)
+
+
+def test_pustaya_stroka_znacheniya_parametra_vosstanavlivaetsya_strokoy(tmp_path: Path) -> None:
+    """Пустая строка значения — это значение, а не «значения нет».
+
+    Грамматика значений различает `None` и `""`: свести второе к первому — значит потерять
+    объявленное значение оператора и прочитать запись другим смыслом, не заметив подмены.
+    """
+    item = built(parameters=MappingProxyType({"blank_option": ""}))
+    published(tmp_path, item)
+    restored = read_record(runs_dir(tmp_path), item.run_uid)
+    assert restored.parameters["blank_option"] == ""
+    assert isinstance(restored.parameters["blank_option"], str)
+
+
 def test_ssylka_na_ryad_bez_checksummy_pechataetsya_slavami() -> None:
     """«Суммы нет» — строка, а не пустая клетка: ряд ни с чем не сверялся (`ADR-034` приём)."""
     rows = row_set()
@@ -1083,6 +1122,9 @@ def test_manifest_nazyvaetsya_paroy_otpechatkov_a_ne_odnoy_polovinoy() -> None:
             manifest_facts_sha256="c" * 64,
         )
     assert "или пустым" in str(wrong_type.value)
+    # Число знаков названо и в отказе про тип: «из 64 знаков» — та же граница, что и
+    # «ровно 64 шестнадцатеричными» ниже; перенумеровать её можно только вместе с обоими текстами.
+    assert "из 64 знаков" in str(wrong_type.value)
 
 
 def test_manifest_nazvan_a_summa_ne_obyavlena_otvergaetsya() -> None:
@@ -1177,6 +1219,25 @@ def test_poloy_otpechatok_poloviny_manifesta_otvergaetsya_na_chtenii(tmp_path: P
     with pytest.raises(RunCatalogRecordError) as error:
         read_record(catalog_of(path), item.run_uid)
     assert "descriptor" in str(error.value)
+    assert "из 64 знаков" in str(error.value)
+
+
+def test_otpechatok_poloviny_korotche_granicy_lovit_chtenie(tmp_path: Path) -> None:
+    """Строка отпечатка короче границы читается отказом с тем же числом, что и конструктор.
+
+    Читатель и писатель держат одну грамматику отпечатка: если бы читатель принимал короткое
+    значение, подменённый (усечённый) отпечаток прошёл бы в запись как законный.
+    """
+    item = pinned_record()
+
+    def short(payload: dict[str, Any]) -> None:
+        payload["inputs"]["dataset"]["manifest_facts_sha256"] = "c" * 63
+
+    path = tampered_pinned(tmp_path, item, short)
+    with pytest.raises(RunCatalogRecordError) as error:
+        read_record(catalog_of(path), item.run_uid)
+    assert "facts" in str(error.value)
+    assert "ровно 64 шестнадцатеричными" in str(error.value)
 
 
 def test_poloviny_manifesta_bezjanny_hranyatsya_odnoy_grammatikoy(tmp_path: Path) -> None:
