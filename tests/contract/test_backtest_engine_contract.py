@@ -5748,6 +5748,12 @@ def test_чисел_границ_этого_оформления_и_носите
     assert (
         len(rows) >= MIN_RUN_LINK_FLOOR_ROWS
     ), f"строк таблицы границ {len(rows)}, а граница {MIN_RUN_LINK_FLOOR_ROWS}"
+    assert len(RUN_LINK_FLOOR_NAMES) == MIN_RUN_LINK_FLOOR_ROWS, (
+        "пол числа строк таблицы границ обязан равняться числу названных гейтом границ:"
+        " понизить пол, не пересняв перечень, нельзя"
+    )
+    missing = sorted(set(RUN_LINK_FLOOR_NAMES) - {name for name, _ in rows})
+    assert not missing, f"описание перестало называть границу гейта: {missing}"
     unknown = sorted({name for name, _ in rows} - set(RUN_LINK_FLOOR_NAMES))
     assert not unknown, f"описание назвало границу, которой гейт не держит: {unknown}"
     wrong = []

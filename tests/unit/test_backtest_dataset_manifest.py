@@ -1467,6 +1467,32 @@ def test_манифест_с_двумя_отрезками_покрытия_ос
     assert "разошлись половины носителя" in verdict.note
 
 
+def test_охрана_исхода_требует_отсортированных_перечней_без_повторов() -> None:
+    """Перечни датасетов и половин носителя — список по порядку: порядок входит в значение.
+
+    Тот же набор в другом порядке или с повтором — другое утверждение: страницу нельзя было бы
+    сверить со следующим прогоном, а отпечаток ссылки не отвечал бы на вопрос «те ли половины».
+    """
+    with pytest.raises(DatasetSetupError) as unsorted_uids:
+        DatasetReferenceVerdict(
+            verdict=DATASET_REFERENCE_COVERED,
+            dataset_uids=("ds-second-002", "ds-first-001"),
+            differing=(),
+            note="ряд покрыт, расхождений нет",
+        )
+    assert "отсортированным и без повторов" in str(unsorted_uids.value)
+
+    with pytest.raises(DatasetSetupError) as doubled_halves:
+        DatasetReferenceVerdict(
+            verdict=DATASET_REFERENCE_IDENTITY_DIVERGED,
+            dataset_uids=(UID,),
+            differing=(),
+            note="манифест не совпал, половины названы",
+            differing_digests=("facts", "facts"),
+        )
+    assert "отсортированным и без повторов" in str(doubled_halves.value)
+
+
 def test_охрана_исхода_отвергает_половину_вне_перечня_половин() -> None:
     """Слово расхождения обязано называть половину того носителя, о котором идёт речь.
 
