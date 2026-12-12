@@ -979,6 +979,17 @@ def test_reper_bazy_chitaetsya_sql_a_prezhnii_set_ne_zovyot_alembic_current() ->
             f"единственность репера в шаге {name} не проверяется после извлечения: две строки "
             "`alembic_version` выглядели бы одним репером"
         )
+        # Накопитель нечитаемых таблиц обязан существовать и пополняться: находка волн `X` и
+        # `G` матрицы — снятая строка инициализации и переименование накопителя оставляли CI
+        # зелёным, а проба теряла отказы чтения только на площадке.
+        assert "unreadable: list[str] = []" in code, (
+            f"шаг {name} не заводит накопитель нечитаемых таблиц: проба обязана перечислить "
+            "отношения, которые она не прочитала, а не молчать о них"
+        )
+        assert "unreadable.append(" in code, (
+            f"шаг {name} не складывает отказ чтения в накопитель: нечитаемая таблица "
+            "выглядела бы прочитанной"
+        )
     assert (
         'same_text "$work/reper-before.unique.txt" "$work/reper-after.unique.txt"' in code_rollback
     ), (
@@ -1000,6 +1011,40 @@ def test_reper_bazy_chitaetsya_sql_a_prezhnii_set_ne_zovyot_alembic_current() ->
         "второй счёт сверяется не точным совпадением строки: подстрока `000` прошла бы как "
         "полный токен"
     )
+    # Снятый `|| true` у счётчика — не косметика: при `set -o pipefail` конвейер с пустым
+    # входом обрывает шаг до строки отказа, и «замер не состоялся» выглядит сбоем CI
+    # (находки волны `B`: обе строки проходили прежними проверками как подстроки).
+    for statement in (
+        "heads_count=$(grep -oE "
+        + "'"
+        + "[0-9]{4}"
+        + "'"
+        + ' "$work/heads-rollback.txt" | sort -u | grep -c . || true)',
+        'if [ "$(grep -cE "^${head}_" "$work/revisions-head.lines" || true)" -eq 0 ]; then',
+        'if [ "$(grep -cE "^${reper}_" "$work/revisions-head.lines" || true)" -eq 0 ]; then',
+    ):
+        assert statement in code_rollback, (
+            "счёт сводится к строке без `|| true`: при пустом входе конвейер отказывает под "
+            f"`set -o pipefail`, и шаг обрывается до отказа-слова: нет строки {statement!r}"
+        )
+
+    # Оба чтения набора — своей строкой (находки волны `X`): снятый вызов `alembic heads` или
+    # `alembic current` оставлял guard'ы на месте, а прежняя проверка искала только подстроку.
+    assert (
+        'compose "$work/rollback.env" exec -T web alembic heads > "$work/heads-raw.txt"'
+        in code_rollback
+    ), (
+        "набор ревизий прежнего образа читается не этой строкой: без него направление сверять "
+        "нечем, а снятое чтение неотлично от пустого guard'а"
+    )
+    assert (
+        'compose "$work/current.env" exec -T web alembic current > "$work/rev-current-alembic.raw"'
+        in code_current
+    ), (
+        "второй счёт репера (вывод `alembic current` нынешнего образа) не читается этой "
+        "строкой: сверка двух счётов стала бы односторонней"
+    )
+
     for phrase, expected in (
         ("голова ревизий прежнего образа не прочитана", "exit 4"),
         ("репер базы после переключения обязан быть ровно одним", "exit 4"),
@@ -1109,6 +1154,7 @@ def test_reper_bazy_chitaetsya_sql_a_prezhnii_set_ne_zovyot_alembic_current() ->
 
 
 def test_plan_okna_i_tekst_politiki_nazyvayut_prinyatyy_poryadok_otsenki_repera(
+    tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Порядок отката живёт не только в shell шага: его называет план окна и текст политики.
@@ -1148,6 +1194,23 @@ def test_plan_okna_i_tekst_politiki_nazyvayut_prinyatyy_poryadok_otsenki_repera(
             f"план окна не печатает «{phrase}»: принятое решение заказчика перестаёт быть "
             "видимым тому, кто открывает окно по `--plan`"
         )
+
+    # Предложение плана окна читается целиком, а не словами-подстроками: находка волны `U` —
+    # «понижение репера базы» стало «понижением схемы», и прежний пол по подстроке молчал,
+    # потому что то же словосочетание стоит в других строках того же файла.
+    assert "Без копии окно не начинается" in printed, (
+        "план окна перестал печатать запрет окна без копии: откат по образам не восстанавливает "
+        "схему, и это правило читается планом"
+    )
+    assert _run(tmp_path, "--rollback-plan") == WINDOW.CODE_OK
+    flat = " ".join(capsys.readouterr().out.split())
+    assert (
+        "понижение репера базы — это восстановление из копии (`docs/runbook/restore-db.md`)" in flat
+    ), (
+        "`--rollback-plan` перестал печатать предложение о понижении репера базы целиком: "
+        "принятый порядок читается этим планом, и снятое предложение — это снятое правило, "
+        "а не потерянная проза"
+    )
 
 
 def test_repetsiya_otpochena_v_politike_ranbuke_i_ci_odnim_imenem() -> None:
