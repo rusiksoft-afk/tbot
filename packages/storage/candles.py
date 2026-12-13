@@ -59,7 +59,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any, Final
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import Tuple, and_, func, select
 from sqlalchemy.dialects.postgresql import Insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError
@@ -454,13 +454,26 @@ def _row_from_record(record: CandleRecord) -> CandleRow:
 def build_upsert_statement(row: CandleRow) -> Insert:
     """Собрать один оператор `INSERT … ON CONFLICT … DO UPDATE SET … WHERE … RETURNING`.
 
-    Предикат `WHERE` решает, можно ли править хранимую строку (`ADR-098` п. 5). Правка разрешена
-    в двух случаях и только в двух: хранимая строка **не подтверждена** источником (её уточняют)
-    либо доставленная строка **подтверждена** (закрытая свеча заменяет незакрытую). Единственная
-    отсекаемая комбинация — «хранимая закрыта, а доставленная нет»: понижение закрытой свечи до
-    незакрытой недопустимо, потому что закрытость и есть признак того, что ряд вообще мог попасть
-    в индикаторный слой и в бэктест (`ADR-056` п. 5). `candles.is_complete` — хранимая строка,
-    `excluded.is_complete` — доставленная.
+    Предикат `WHERE` решает, можно ли править хранимую строку (`ADR-098` п. 5). Он склеен из
+    двух условий, и оба обязаны быть в операторе:
+
+    1. `candles.is_complete IS NOT true` — правит только **неподтверждённую** хранимую строку.
+       Подтверждённая (закрытая) свеча не правится ничем: ни незакрытой доставкой (это понижение,
+       §4.4: незакрытая свеча не участвует в сигналах и в бэктесте), ни «уточнёнными» ценами —
+       иначе значения уже отданного ряда перестали бы быть детерминированными (`AC-market-data-03`)
+       и прогон `ADR-056` перестал бы воспроизводиться.
+    2. `(...) IS DISTINCT FROM (...)` по всем семи колонкам тела — правкой считается только
+       различие значений. Без этого условия повтор равного ряда выглядит как изменённая строка:
+       оператор вернул строку, база записала новый виток тех же значений — и слой назвал бы замену
+       там, где замены не было, либо отказался бы (`CANDLE_WRITE_COUNT_DIVERGED`) на законной
+       повторной доставке. Кортежи сравнения строятся из того же перечня `CANDLE_PAYLOAD_COLUMNS`,
+       что и `SET`: второй список колонок тела разошёлся бы с ним молча.
+
+    Начертание предиката фиксирует оффлайновая проверка текстом скомпилированного оператора:
+    инвертированные и неполные варианты живая база принимает молча и называет правку исполненной —
+    это измерено прогонами `CI 49175819044` (понесло понижение) и `CI 49178445267` (понесло правку
+    подтверждённого ряда другим значением цены) на шаге «ряды свечей и партиции по месяцам на
+    живой базе».
 
     Публично, но не для вызова из других слоёв: исполнитель — `upsert_candle`, а этот сборщик
     нужен оффлайновой сверке. Оператор собран отдельно от исполнения (`.returning()`
@@ -479,9 +492,16 @@ def build_upsert_statement(row: CandleRow) -> Insert:
     return inserted.on_conflict_do_update(
         index_elements=list(CANDLE_KEY_COLUMNS),
         set_={name: getattr(excluded, name) for name in CANDLE_PAYLOAD_COLUMNS},
-        where=or_(
+        where=and_(
             CandleRecord.is_complete.isnot(True),
-            excluded.is_complete.is_(True),
+            # Кортежи строятся из одного перечня `CANDLE_PAYLOAD_COLUMNS`: сравнение обязано
+            # читать ровно те же колонки, что `SET`, — второй список колонок тела разошёлся бы
+            # с ним молча.
+            Tuple(
+                *[getattr(CandleRecord, name) for name in CANDLE_PAYLOAD_COLUMNS]
+            ).is_distinct_from(
+                Tuple(*[getattr(excluded, name) for name in CANDLE_PAYLOAD_COLUMNS])
+            ),
         ),
     )
 
