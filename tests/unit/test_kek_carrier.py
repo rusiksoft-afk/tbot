@@ -633,9 +633,7 @@ def test_дефект_прав_источника_назван_и_отсылае
     gate_verdict: Any = deploy_policy.GateVerdict
 
     def broken_verdict(_context: object) -> object:
-        return gate_verdict(
-            ok=False, detail="KEK_MODE: мировые биты", failure_severity="fatal"
-        )
+        return gate_verdict(ok=False, detail="KEK_MODE: мировые биты", failure_severity="fatal")
 
     monkeypatch.setattr(deploy_policy, "evaluate_kek_file", broken_verdict)
     code, text = run_main(
