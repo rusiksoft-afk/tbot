@@ -1,0 +1,181 @@
+{% extends "base.html" %}
+{# Карточка одного прогона бэктеста (§9.3 п. 19, §11.4; T-506 срез R2, ADR-097).
+
+   Все значения — из одной прочитанной записи носителя (`ADR-080`): разметка не пересобирает
+   метрики, не сравнивает отпечатки и не вычисляет вердикты. Четыре кода §11.4 идут в порядке
+   перечня ТЗ, потому что порядок держит носитель (`WarningReport.__post_init__` сверяет состав
+   и порядок с `WARNING_CODES`), а не алфавит.
+
+   Вердикты кодов и гейта `PRODUCTION_USE` подписаны и окрашены закрытыми отображениями
+   `apps/web/ui_labels.py` — разметка не складывает класс из значения и не переводит доменные
+   слова (`ADR-044` п. 3). Рядом с неизмеримым `GAPS_IN_DATA` напечатана геометрия ряда из самой
+   записи: это то, что измеримо без носителя торговых сессий (`T-205`).
+
+   Раздел «чего здесь нет» перечислен кодом (`CARD_REMAINDERS`), а не сочинён разметкой: каждая
+   граница обязана называть основание, иначе она читается как недоделка, а не как половина среза.
+   Подтверждения оператора и состояния «предупреждение закрыто» в разделе нет: позиция заказчика
+   от 2026-12-07 относит признак носителю записи, а имени события журнала §8.7 под него не
+   заведено (`ADR-025` держит реестр закрытым). #}
+{% block content %}
+<h1>{{ page_title }}</h1>
+<p class="page-note">{{ placard }}</p>
+<p class="field-hint">Прогон {{ run_uid }}</p>
+
+{% if state_note %}
+<p class="page-note">{{ state_note }}</p>
+{% else %}
+
+<h2 class="section-title">Идентификация прогона</h2>
+<table class="data-table">
+  <caption>Половины значения и момент выпуска: вход читается по отпечатку входа, результат — по
+    отпечатку результата (§11.4)</caption>
+  <tbody>
+    {% for row in identity_rows %}
+    <tr>
+      <th scope="row">{{ row.label }}</th>
+      <td>{{ row.value }}{% if row.note %}<p class="field-hint">{{ row.note }}</p>{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+
+<h2 class="section-title">Данные прогона</h2>
+<table class="data-table">
+  <caption>Объявленные половины ссылки на ряд и исход сверки с каталогом манифестов
+    (носитель `ADR-092`)</caption>
+  <tbody>
+    {% for row in dataset_rows %}
+    <tr>
+      <th scope="row">{{ row.label }}</th>
+      <td>{{ row.value }}{% if row.note %}<p class="field-hint">{{ row.note }}</p>{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+
+<h2 class="section-title">Геометрия ряда</h2>
+<table class="data-table">
+  <caption>Числа самой записи: они стоят рядом с кодом `GAPS_IN_DATA`, который остаётся
+    неизмеренным без носителя торговых сессий</caption>
+  <tbody>
+    {% for row in geometry_rows %}
+    <tr>
+      <th scope="row">{{ row.label }}</th>
+      <td>{{ row.value }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+<p class="field-hint">{{ gaps_note }}</p>
+
+<h2 class="section-title">Модель исполнения и параметры</h2>
+<table class="data-table">
+  <caption>Правила модели (`§11.2`, значения подаёт оператор) и скалярные параметры стратегии
+    с идентификатором точки поиска (`ADR-087`)</caption>
+  <tbody>
+    {% for row in configuration_rows %}
+    <tr>
+      <th scope="row">{{ row.label }}</th>
+      <td>{{ row.value }}</td>
+    </tr>
+    {% endfor %}
+    {% for row in parameter_rows %}
+    <tr>
+      <th scope="row">{{ row.label }}</th>
+      <td>{{ row.value }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+
+<h2 class="section-title">Метрики (§11.2)</h2>
+<table class="data-table">
+  <caption>Скалярный набор с единицей и версией формул; отсутствие значения называется причиной, а
+    не нулём</caption>
+  <thead>
+    <tr>
+      <th scope="col">Метрика</th>
+      <th scope="col">Значение</th>
+      <th scope="col">Единица</th>
+      <th scope="col">Причина отсутствия</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for row in scalar_rows %}
+    <tr>
+      <th scope="row">{{ row.name }}</th>
+      <td>{{ row.value }}</td>
+      <td>{{ row.unit }}</td>
+      <td>{{ row.absent_reason }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+<table class="data-table">
+  <caption>Ряды метрик: названо число точек, сами точки на карточке не печатаются — их место на
+    графике (половина `R3`)</caption>
+  <thead>
+    <tr>
+      <th scope="col">Ряд</th>
+      <th scope="col">Точек</th>
+      <th scope="col">Единица</th>
+      <th scope="col">Причина отсутствия</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for row in series_rows %}
+    <tr>
+      <th scope="row">{{ row.name }}</th>
+      <td>{{ row.points }}</td>
+      <td>{{ row.unit }}</td>
+      <td>{{ row.absent_reason }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+
+<h2 class="section-title">Предупреждения (§11.4)</h2>
+<table class="data-table">
+  <caption>По одному исходу на каждый код перечня ТЗ, в порядке перечня; неизмеренный код
+    называется состоянием, а не пустой клеткой</caption>
+  <thead>
+    <tr>
+      <th scope="col">Код</th>
+      <th scope="col">Исход</th>
+      <th scope="col">Измерено</th>
+      <th scope="col">Причины</th>
+      <th scope="col">Строка для карточки</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for row in warning_rows %}
+    <tr>
+      <th scope="row">{{ row.code }}<p class="field-hint">{{ row.code_label }}</p></th>
+      <td>
+        <span class="{{ row.verdict_class }}">{{ row.verdict_label }}</span>
+        <p class="field-hint">{{ row.verdict_hint }}</p>
+      </td>
+      <td>{{ row.measured }}</td>
+      <td>{{ row.reasons | join(", ") }}</td>
+      <td>{{ row.detail }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+<p>Допуск в торговлю: <span class="{{ gate_class }}">{{ gate_label }}</span></p>
+<p class="field-hint">{{ gate_boundary }}</p>
+
+<h2 class="section-title">Чего здесь нет</h2>
+<table class="data-table">
+  <caption>Границы раздела с основаниями — перечнем их держит код раздела, а не разметка</caption>
+  <tbody>
+    {% for item in remainders %}
+    <tr>
+      <th scope="row">{{ item[0] }}</th>
+      <td>{{ item[1] }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endblock %}

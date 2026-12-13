@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{# Список записей прогонов бэктеста (§9.3 п. 19, §11.4; T-506 срез R2, ADR-097).
+
+   Разметка ничего не считает: `shown`/`total` приходят из обработчика, потому что «показано окно»
+   и «сколько записей в каталоге» — два разных ответа, и второй знает только носитель
+   (`catalog_records` читает каталог одним обходом). Порядок строк — порядок имён прогонов, то есть
+   порядок выпуска (`ADR-080`); второго сортирующего слоя здесь нет.
+
+   Плашка §11.4 напечатана текстом носителя (`WARNING_DISCLAIMER`): раздел не имеет права
+   переформулировать отказ от гарантии, поэтому строка не живёт в разметке (`ADR-062` п. 6).
+
+   Вердикт гейта — сигнатурная пара из закрытого отображения `apps/web/ui_labels.py`: имя класса
+   называет вердикт, а не цвет, и разметка не складывает класс из значения (`ADR-044` п. 3).
+   Пустая клетка метрики — общий знак `NO_DATA_LABEL`: у метрики есть названная причина отсутствия,
+   она читается в карточке, и подменять её нулём слой не вправе (`ADR-060` п. 2). #}
+{% block content %}
+<h1>{{ page_title }}</h1>
+<p class="page-note">{{ placard }}</p>
+
+{% if boundary_note %}
+<p class="page-note">{{ boundary_note }}</p>
+{% endif %}
+
+{% if rows %}
+<table class="data-table">
+  <caption>Записи прогонов: показано {{ shown }} из {{ total }}; окно страницы — {{ window }}
+    записей (§9.3 п. 19)</caption>
+  <thead>
+    <tr>
+      <th scope="col">Прогон</th>
+      <th scope="col">Экземпляр стратегии</th>
+      <th scope="col">Интервал</th>
+      <th scope="col">Период ряда</th>
+      <th scope="col">Чистая прибыль</th>
+      <th scope="col">Максимальная просадка</th>
+      <th scope="col">Сделок</th>
+      <th scope="col">Допуск в торговлю (§11.4)</th>
+      <th scope="col">Поднятых предупреждений</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for row in rows %}
+    <tr>
+      <th scope="row"><a href="{{ row.address }}">{{ row.run_uid }}</a></th>
+      <td>{{ row.strategy_id }}</td>
+      <td>{{ row.interval }}</td>
+      <td>{{ row.period }}</td>
+      <td>{{ row.net_profit }}</td>
+      <td>{{ row.max_drawdown }}</td>
+      <td>{{ row.total_trades }}</td>
+      <td><span class="{{ row.gate_class }}">{{ row.gate_label }}</span></td>
+      <td>{{ row.raised_count }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% if truncated %}
+<p class="field-hint">{{ truncation_note }}</p>
+{% endif %}
+{% else %}
+<p>{{ empty_note }}</p>
+{% endif %}
+{% endblock %}

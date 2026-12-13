@@ -107,6 +107,10 @@ _OUTBOX_COLUMNS: Final[frozenset[str]] = frozenset(
 NOTICE_LOGIN_CALLS: Final[dict[str, int]] = {
     # `admin_security.py` — ноль: раздел журнала только читает носитель и не порождает решений
     # порога уведомлений (`ADR-048` п. 7).
+    # `backtests.py` — три нуля: раздел §9.3 п. 19 (`T-506` `R2`, `ADR-097`) читает файловый
+    # носитель записей прогонов и не спрашивает порог уведомления, не пишет журнал и не читает
+    # `web_audit_outbox` — у просмотра карточки прогона повода `§8.7` нет (`ADR-028` п. 7).
+    "backtests.py": 0,
     "admin_security.py": 0,
     "admin_users.py": 0,
     "invitations.py": 0,
@@ -119,6 +123,10 @@ NOTICE_LOGIN_CALLS: Final[dict[str, int]] = {
 
 #: Точка повода «расход резервного кода»: один вход расходом кода (§8.2, `ADR-016` п. 9).
 NOTICE_BACKUP_CALLS: Final[dict[str, int]] = {
+    # `backtests.py` — три нуля: раздел §9.3 п. 19 (`T-506` `R2`, `ADR-097`) читает файловый
+    # носитель записей прогонов и не спрашивает порог уведомления, не пишет журнал и не читает
+    # `web_audit_outbox` — у просмотра карточки прогона повода `§8.7` нет (`ADR-028` п. 7).
+    "backtests.py": 0,
     "admin_security.py": 0,
     "admin_users.py": 0,
     "invitations.py": 0,
@@ -133,6 +141,10 @@ NOTICE_BACKUP_CALLS: Final[dict[str, int]] = {
 #: означала бы два пути чтения («раздел сказал „пусто“, а разбор нашёл строки» — тот же порядок,
 #: что у `ADR-025` п. 7 для журнала).
 NOTICE_READ_CALLS: Final[dict[str, int]] = {
+    # `backtests.py` — три нуля: раздел §9.3 п. 19 (`T-506` `R2`, `ADR-097`) читает файловый
+    # носитель записей прогонов и не спрашивает порог уведомления, не пишет журнал и не читает
+    # `web_audit_outbox` — у просмотра карточки прогона повода `§8.7` нет (`ADR-028` п. 7).
+    "backtests.py": 0,
     "admin_security.py": 0,
     "admin_users.py": 0,
     "invitations.py": 0,

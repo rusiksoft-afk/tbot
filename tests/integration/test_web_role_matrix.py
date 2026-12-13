@@ -58,6 +58,7 @@ from apps.web.routes.admin_users import (
     ADMIN_USERS_NOTE,
     ADMIN_USERS_PATH,
 )
+from apps.web.routes.backtests import BACKTEST_RUN_PATH, BACKTESTS_PATH
 from apps.web.routes.notifications import ADMIN_NOTIFICATIONS_PATH
 from apps.web.security.authorization import DENIAL_BODY
 from apps.web.security.csrf import CSRF_FORM_FIELD, csrf_token_for
@@ -274,6 +275,22 @@ ROUTE_POLICY: Final[dict[tuple[str, str], Policy]] = {
         "журнал решений порога уведомлений (§8.7, `T-116`, `ADR-028`): страница только "
         "читает `web_audit_outbox`, мутаций нет, поэтому CSRF-цепочка не участвует "
         "(`ADR-008`); канал доставки не заведён (`T-714`), и раздел не обещает отправку",
+    ),
+    (BACKTESTS_PATH, "GET"): Policy(
+        TIER_ADMIN,
+        frozenset({200}),
+        "список записей прогонов (§9.3 п. 19, `T-506` `R2`, `ADR-097`): раздел только читает "
+        "файловый носитель, мутаций нет, поэтому CSRF-цепочка не участвует (`ADR-008`); пустой "
+        "каталог и не подключённый носитель отвечают `200` названным состоянием — «записей нет» и "
+        "«носителя нет» различаются текстом, а не кодом",
+    ),
+    (BACKTEST_RUN_PATH, "GET"): Policy(
+        TIER_ADMIN,
+        frozenset({404}),
+        "карточка прогона (§9.3 п. 19, `ADR-097`): матрица обращается к шаблонному адресу как к "
+        "литералу, поэтому честный ответ — `404` «такой записи нет»; содержательные состояния "
+        "(запись есть, запись не читается) держат проверки `tests/integration/"
+        "test_web_backtest_pages.py`, а не эта строка",
     ),
     (ADMIN_SECURITY_PATH, "GET"): Policy(
         TIER_ADMIN,

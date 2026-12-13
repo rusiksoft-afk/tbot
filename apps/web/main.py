@@ -50,6 +50,7 @@ from apps.web.http_metrics import HttpMetricsMiddleware
 from apps.web.navigation import CONSOLE_NAVIGATION, NAVIGATION_GLOBAL
 from apps.web.routes import admin_security as admin_security_routes
 from apps.web.routes import admin_users as admin_routes
+from apps.web.routes import backtests as backtests_routes
 from apps.web.routes import invitations as invitation_routes
 from apps.web.routes import login as login_routes
 from apps.web.routes import notifications as notification_routes
@@ -207,6 +208,14 @@ def create_app(settings: Settings) -> FastAPI:
     # (`KEK_FILE_STATE`): набор ключей при каждом запросе открывает этот же модуль, а
     # интеграционные проверки подменяют путь временным файлом.
     app.state.kek_file = settings.kek_file
+    #: Пути файловых каталогов носителя записей прогонов (§11.4, `ADR-080`, `ADR-092`). Значения
+    #: **не** читаются из `Settings` и по умолчанию не подставляются: процесса, который публикует
+    #: записи, в боевом контуре ещё нет, а путь по умолчанию выглядел бы как «носитель заведён».
+    #: Пока значения `None`, страницы раздела называют границу словами (`ADR-097`); исполнитель
+    #: прогонов и оффлайн-проверки подставляют сюда `Path`. Имена атрибутов держат константами
+    #: модуля маршрутов (`RUNS_DIR_STATE`, `DATASETS_DIR_STATE`).
+    app.state.backtest_runs_dir = None
+    app.state.backtest_datasets_dir = None
 
     app.include_router(login_routes.router)
     app.include_router(session_routes.router)
@@ -216,6 +225,7 @@ def create_app(settings: Settings) -> FastAPI:
     app.include_router(admin_routes.router)
     app.include_router(admin_security_routes.router)
     app.include_router(notification_routes.router)
+    app.include_router(backtests_routes.router)
 
     @app.middleware("http")
     async def _trace_middleware(request: Any, call_next: Any) -> Any:

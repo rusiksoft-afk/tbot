@@ -23,6 +23,18 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Final, Literal
 
+from packages.backtest.warnings import (
+    PRODUCTION_USE_BLOCKED,
+    PRODUCTION_USE_CLEAN,
+    PRODUCTION_USE_UNMEASURED,
+    WARNING_CLEAR,
+    WARNING_FORCED_EXITS,
+    WARNING_FRAGILE,
+    WARNING_GAPS_IN_DATA,
+    WARNING_LOOKAHEAD_DISABLED,
+    WARNING_RAISED,
+    WARNING_UNMEASURED,
+)
 from packages.common.clock import to_msk
 from packages.identity.authorization import ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER
 from packages.identity.backup_codes import RecoveryState
@@ -270,6 +282,122 @@ def backup_code_state(state: RecoveryState) -> CodeState:
     if state.needs_regeneration:
         return "regenerate"
     return "available"
+
+
+# ─── коды предупреждений §11.4 и гейт `PRODUCTION_USE` (§9.3 п. 19, `T-506` срез `R2`) ──────
+
+#: Подписи четырёх кодов предупреждений `TZ` §11.4. Набор держит носитель
+#: (`packages.backtest.run_catalog.WARNING_CODE_CATALOG`), а не этот модуль: равность перечней
+#: сверяет контракт `tests/contract/test_web_design_tokens_contract.py`. Вторая таблица кодов в
+#: веб-слое разошлась бы с первым носителем при первой же правке — того же порядка запрещены две
+#: копии меток состояний (`ADR-046`) и две копии подписей ролей.
+WARNING_CODE_LABELS: Final[dict[str, str]] = {
+    WARNING_FORCED_EXITS: "принудительные выходы",
+    WARNING_LOOKAHEAD_DISABLED: "заглядывание вперёд отключено",
+    WARNING_GAPS_IN_DATA: "разрывы в торговых сессиях",
+    WARNING_FRAGILE: "неустойчивые параметры",
+}
+
+#: Что означает вердикт кода (§9.2 «состояние объясняется, а не показывается»). Три вердикта
+#: держит носитель (`WARNING_VERDICTS`); слова здесь — представление, а не второе правило:
+#: решение о вердикте принимает `packages.backtest.warnings.warning_run_counts`.
+WARNING_VERDICT_LABELS: Final[dict[str, str]] = {
+    WARNING_RAISED: "поднято",
+    WARNING_CLEAR: "не поднято",
+    WARNING_UNMEASURED: "не измерено",
+}
+
+WARNING_VERDICT_HINTS: Final[dict[str, str]] = {
+    WARNING_RAISED: (
+        "прогон дошёл до ситуации, которую §11.4 требует показывать; причины перечислены строкой "
+        "ниже, и именно они блокируют выход в торговлю"
+    ),
+    WARNING_CLEAR: (
+        "код измерен на этом прогоне и ничего не нашёл; это измеренный факт прогона, а не "
+        "отсутствие правила"
+    ),
+    WARNING_UNMEASURED: (
+        "кода невозможно измерить на этом прогоне: у слоя нет носителя признака; пустая клетка "
+        "выглядела бы как «проблем нет», поэтому состояние называется словом"
+    ),
+}
+
+#: Класс сигнатурной пары вердикта кода (§9.2). Имя называет вердикт, а не цвет; значение вне
+#: закрытого набора получает нейтральный класс — сломанные данные должны быть видны.
+WARNING_VERDICT_CSS_CLASSES: Final[dict[str, str]] = {
+    WARNING_RAISED: "warn-raised",
+    WARNING_CLEAR: "warn-clear",
+    WARNING_UNMEASURED: "warn-unmeasured",
+}
+WARNING_VERDICT_CSS_UNKNOWN: Final = "warn-unknown"
+
+#: Подписи гейта `PRODUCTION_USE` (§11.4 «запрещать вывод в production при поднятых
+#: предупреждениях»). Слово `clean` намеренно не читается как «разрешено»: гейт отвечает на вопрос
+#: «есть ли поднятые предупреждения», а подтверждение оператора — отдельная половина (`ADR-062`,
+#: позиция заказчика от 2026-12-07).
+PRODUCTION_USE_LABELS: Final[dict[str, str]] = {
+    PRODUCTION_USE_BLOCKED: "запрещено",
+    PRODUCTION_USE_UNMEASURED: "не подтверждено",
+    PRODUCTION_USE_CLEAN: "поднятых предупреждений нет",
+}
+
+PRODUCTION_USE_HINTS: Final[dict[str, str]] = {
+    PRODUCTION_USE_BLOCKED: (
+        "§11.4: хотя бы один код поднят — вывод этого прогона в реальную торговлю запрещён"
+    ),
+    PRODUCTION_USE_UNMEASURED: (
+        "хотя бы один код не измерен: запрещать нельзя, но и подтверждать нечем — состояние "
+        "названо, а не сведено к «всё хорошо»"
+    ),
+    PRODUCTION_USE_CLEAN: (
+        "все четыре кода измерены и ничего не подняли; это ответ гейта §11.4, а не разрешение "
+        "торговать: подтверждения оператора в носителе ещё нет"
+    ),
+}
+
+PRODUCTION_USE_CSS_CLASSES: Final[dict[str, str]] = {
+    PRODUCTION_USE_BLOCKED: "gate-blocked",
+    PRODUCTION_USE_UNMEASURED: "gate-unmeasured",
+    PRODUCTION_USE_CLEAN: "gate-clean",
+}
+PRODUCTION_USE_CSS_UNKNOWN: Final = "gate-unknown"
+
+
+def warning_code_label(code: str) -> str:
+    """Подпись кода `§11.4`; код вне перечня носителя печатается как есть, а не подписывается домыслом."""
+    return WARNING_CODE_LABELS.get(code) or f"вне описанного набора: {code}"
+
+
+def warning_verdict_label(verdict: str) -> str:
+    """Метка вердикта кода; значение вне закрытого набора печатается как есть."""
+    return WARNING_VERDICT_LABELS.get(verdict) or f"вне описанного набора: {verdict}"
+
+
+def warning_verdict_hint(verdict: str) -> str:
+    """Объяснение вердикта кода; для значения вне набора объяснения нет намеренно."""
+    hint = WARNING_VERDICT_HINTS.get(verdict)
+    return hint if hint is not None else f"Вердикт «{verdict}» вне описанного набора."
+
+
+def warning_verdict_css_class(verdict: str) -> str:
+    """Класс пары вердикта кода; значение вне набора получает нейтральный класс."""
+    return WARNING_VERDICT_CSS_CLASSES.get(verdict) or WARNING_VERDICT_CSS_UNKNOWN
+
+
+def production_use_label(verdict: str) -> str:
+    """Метка гейта `PRODUCTION_USE`; значение вне закрытого набора печатается как есть."""
+    return PRODUCTION_USE_LABELS.get(verdict) or f"вне описанного набора: {verdict}"
+
+
+def production_use_hint(verdict: str) -> str:
+    """Объяснение гейта; для значения вне набора объяснения нет намеренно."""
+    hint = PRODUCTION_USE_HINTS.get(verdict)
+    return hint if hint is not None else f"Вердикт гейта «{verdict}» вне описанного набора."
+
+
+def production_use_css_class(verdict: str) -> str:
+    """Класс пары гейта; значение вне набора получает нейтральный класс."""
+    return PRODUCTION_USE_CSS_CLASSES.get(verdict) or PRODUCTION_USE_CSS_UNKNOWN
 
 
 def human_moment(moment: datetime | None) -> str:

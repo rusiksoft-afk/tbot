@@ -509,6 +509,48 @@ code {
   color: var(--tbot-neutral);
 }
 
+/* Сигнатурные пары кодов предупреждений `§11.4` и гейта `PRODUCTION_USE` (§9.3 п. 19,
+   `T-506` срез `R2`, `ADR-097`). Префиксы разделены: `warn-` держит исход одного кода, `gate-` —
+   вердикт всего гейта `REQ-backtest-03`; смешать их в одном префиксе — значит потерять различие
+   «один код поднят» и «вывод в торговлю запрещён» на одной странице. Имена классов называют
+   вердикт, а не цвет, и выбирает их код по закрытым отображениям
+   `apps/web/ui_labels.WARNING_VERDICT_CSS_CLASSES` и `PRODUCTION_USE_CSS_CLASSES`; цвет —
+   повторение слова, подпись рядом (§9.2 «чтобы смысл не зависел от цвета»). Красного
+   `--tbot-loss` у этих состояний нет намеренно: §9.2 держит убыток за торговлей, а поднятое
+   предупреждение и запрет вывода — предупреждение, и именно это видно из слов. Классы
+   `warn-unknown` и `gate-unknown` нейтральные: страница не красит выдуманным цветом то, чего
+   закрытый перечень носителя не описывал, но и не прячет поломку (§9.4). */
+.warn-raised,
+.warn-clear,
+.warn-unmeasured,
+.warn-unknown,
+.gate-blocked,
+.gate-unmeasured,
+.gate-clean,
+.gate-unknown {
+  border: var(--tbot-border-width) solid currentColor;
+  border-radius: var(--tbot-radius);
+  padding: 0 var(--tbot-space-sm);
+  white-space: nowrap;
+}
+
+.warn-clear,
+.gate-clean {
+  color: var(--tbot-profit);
+}
+
+.warn-raised,
+.gate-blocked,
+.gate-unmeasured {
+  color: var(--tbot-warning);
+}
+
+.warn-unmeasured,
+.warn-unknown,
+.gate-unknown {
+  color: var(--tbot-neutral);
+}
+
 /* ─── хуки разметки страниц (§9.1: подписи и группы, не «шаблонизатор») ──────────────────────
    Каждый класс ниже — хук, а не способ покрасить конкретный элемент: правила берут значения из
    переменных и не содержат ни литералов цвета, ни `!important`, ни размеров вне токенов. Класс,
