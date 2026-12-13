@@ -6138,9 +6138,9 @@ PAGE_ROW_FIELDS_097: Final = MappingProxyType(
             ("strategy_id", "str"),
             ("interval", "str"),
             ("period", "str"),
-            ("net_profit", "str"),
-            ("max_drawdown", "str"),
-            ("total_trades", "str"),
+            ("net_result", "str"),
+            ("drawdown_max_depth", "str"),
+            ("trades_completed", "str"),
             ("gate_label", "str"),
             ("gate_class", "str"),
             ("raised_count", "str"),
@@ -6166,6 +6166,17 @@ PAGE_ROW_FIELDS_097: Final = MappingProxyType(
         ),
     }
 )
+
+#: Пара «поле списка → имя метрики `§11.2»`. Отдельный реестр заведён из-за находки матрицы
+#: подмен (`ADR-097`, поправка 1): страница спрашивала `net_profit`, `max_drawdown` и
+#: `total_trades`, которых в наборе метрик нет, и три клетки списка печатали пустоту.
+PAGE_LIST_METRICS_097: Final = (
+    ("net_result", "net_result"),
+    ("drawdown_max_depth", "drawdown_max_depth"),
+    ("trades_completed", "trades_completed"),
+)
+
+MIN_PAGE_LIST_METRICS_097: Final = 3
 
 #: Ключи контекста страниц: набор замкнут, лишний или пропавший ключ красит контракт
 #: (шаблон читает именно эти имена).
@@ -6234,6 +6245,7 @@ PAGE_DOCSTRINGS_097: Final = MappingProxyType(
         "_state_dir": ("пустым значением по умолчанию",),
         "_carrier_records": ("Половинчатого перечня страница не печатает никогда",),
         "_interval_text": ("минуты целиком", "второго перечня интервалов"),
+        "_list_row": ("набора `§11.2`",),
         "_scalar_value": ("вне закрытого набора",),
         "_measured_text": ("у кода без числа единицы нет намеренно",),
         "_warning_rows": ("а не по алфавиту",),
@@ -6316,6 +6328,59 @@ def test_числа_границ_и_кодов_ответов_раздела_с�
             f"{ast.unparse(value) if value else None}"
         )
         assert value.value == expected, f"{name}: обязан быть равен {expected}"
+
+
+def test_имена_метрик_списка_лежат_в_наборе_метрик_и_соответствуют_полям() -> None:
+    """Каждая клетка списка ищется по имени метрики из `§11.2`, а не по выдуманному имени.
+
+    Проверка держит три вещи: поле `ListRow` обязан заполнять поиск по записи, имя обязано
+    быть литералом и лежать в `METRIC_NAMES` носителя метрик, и пара «поле → имя» обязана
+    совпасть с реестром. Именно этого не хватало в первом срезе: имена `net_profit`,
+    `max_drawdown` и `total_trades` не принадлежат набору, и список печатал пустоту там, где
+    запись держит числа.
+    """
+    module = _page_layer_tree()
+    вызовы = [
+        node
+        for node in ast.walk(module)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "ListRow"
+    ]
+    assert len(вызовы) == 1, f"список собирает `ListRow` не в одном месте: {len(вызовы)}"
+    поля: dict[str, str] = {}
+    для_полей = {имя_поля for имя_поля, _ in PAGE_LIST_METRICS_097}
+    for ключ in вызовы[0].keywords:
+        if ключ.arg not in для_полей:
+            continue
+        значение = ключ.value
+        функция = значение.func if isinstance(значение, ast.Call) else None
+        имя_функции = функция.id if isinstance(функция, ast.Name) else None
+        assert имя_функции == "_scalar_value", (
+            f"поле {ключ.arg}: обязано заполняться поиском метрики в записи, а не "
+            f"{ast.unparse(значение)}"
+        )
+        аргументы = значение.args if isinstance(значение, ast.Call) else []
+        assert len(аргументы) == 2, f"поле {ключ.arg}: у поиска метрики должно быть два аргумента"
+        литерал = аргументы[1]
+        assert isinstance(
+            литерал, ast.Constant
+        ), f"поле {ключ.arg}: имя метрики обязано быть литералом, а не {ast.unparse(литерал)}"
+        поля[ключ.arg] = str(литерал.value)
+    assert (
+        len(поля) == len(для_полей) == MIN_PAGE_LIST_METRICS_097
+    ), f"у списка три метрики, а найдено {len(поля)}: {sorted(поля)}"
+    фактические = tuple(sorted(поля.items()))
+    эталон = tuple(sorted(PAGE_LIST_METRICS_097))
+    assert (
+        фактические == эталон
+    ), f"пара «поле → имя метрики» разошлась с реестром: {фактические} != {эталон}"
+    имена = {имя for _, имя in PAGE_LIST_METRICS_097}
+    assert len(имена) == len(PAGE_LIST_METRICS_097), "реестр метрик списка содержит дубль"
+    вне_набора = sorted(имена - set(metrics.METRIC_NAMES))
+    assert (
+        not вне_набора
+    ), f"страница спрашивает метрики, которых нет в наборе `§11.2`: {вне_набора}"
 
 
 def test_числа_вне_констант_раздела_сверяются_формой_и_литералом() -> None:

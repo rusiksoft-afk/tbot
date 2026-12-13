@@ -366,7 +366,7 @@ def test_битая_запись_отвечает_500_названным_сос�
     assert response.status_code == UNREADABLE_STATUS, response.text
     assert CARD_UNREADABLE_NOTE in response.text
     assert FIRST_UID in response.text, "состояние не назвало, о каком прогоне речь"
-    assert "net_profit" not in response.text, "непрочитанная запись напечатала значения"
+    assert "net_result" not in response.text, "непрочитанная запись напечатала значения"
     for метка in _CARD_TABLE_MARKS:
         assert метка not in response.text, f"таблица {метка!r} напечатана без значений"
 
@@ -908,3 +908,109 @@ def test_разметка_карточки_не_печатает_пустых_п
         assert (
             подсказки == ожидаемо
         ), f"в таблице {заголовок!r} подсказок {подсказки}, ожидалось {ожидаемо}"
+
+
+_TH_COL_RE = re.compile(r'<th scope="col">(.*?)</th>', re.S)
+
+
+def _таблица_списка(html: str) -> tuple[tuple[str, ...], dict[str, tuple[str, ...]]]:
+    """Шапки колонок списка и клетки строк, собранные по идентификатору прогона.
+
+    У списка нет подписей строк (признак строки — ссылка на карточку), поэтому клетки читаются
+    по порядку шапок. Проход по таблицам один: `<table>` с шапкой «Чистая прибыль» в разделе
+    ровно одна.
+    """
+    for тело in _TABLE_RE.findall(html):
+        шапки = tuple(_норма(шапка) for шапка in _TH_COL_RE.findall(тело))
+        if "Чистая прибыль" not in шапки:
+            continue
+        строки: dict[str, tuple[str, ...]] = {}
+        for строка in _TR_RE.findall(тело):
+            ссылка = _RUN_LINK_RE.search(строка)
+            if ссылка is None:
+                continue
+            зачин = re.search(r'<th scope="row">(.*?)</th>', строка, re.S)
+            клетки = tuple(_норма(клетка) for клетка in _TD_RE.findall(строка))
+            if зачин is not None:
+                клетки = (_норма(зачин.group(1)), *клетки)
+            assert len(клетки) == len(
+                шапки
+            ), f"строка {ссылка.group(1)}: клеток {len(клетки)}, шапок {len(шапки)}"
+            строки[ссылка.group(1)] = клетки
+        return шапки, строки
+    raise AssertionError("таблица списка прогонов не найдена")
+
+
+def test_клетки_метрик_в_списке_пересчитаны_из_файла_записи(
+    client: TestClient, store: MemoryStore, tmp_path: Path
+) -> None:
+    """Три метрики списка — те же значения, что в файле прогона, а не соседняя метрика.
+
+    Список берёт прибыль, просадку и число сделок поиском по имени метрики. Раньше ни одна
+    проба эти клетки не читала: подмена имени метрики или знака поиска печатала в списке
+    другое число, и это выглядело как «страница живая».
+    """
+    заострённая = built(run_uid=SECOND_UID, stability=overfit())
+    runs = _опубликовать(tmp_path, base_record(), заострённая)
+    _админ_и_каталог(client, store, runs)
+    ответ = client.get(BACKTESTS_PATH, headers=_headers())
+    assert ответ.status_code == 200, ответ.text
+    шапки, строки = _таблица_списка(ответ.text)
+    assert sorted(строки) == [FIRST_UID, SECOND_UID], "список напечатал не те прогоны"
+    for run_uid in (FIRST_UID, SECOND_UID):
+        сырая = _сырая_запись(runs, run_uid)
+        скаляры = {item["name"]: item for item in сырая["outcome"]["metrics"]["scalars"]}
+        assert len(скаляры) == len(сырая["outcome"]["metrics"]["scalars"])
+        клетки = строки[run_uid]
+        for метка, имя in (
+            ("Чистая прибыль", "net_result"),
+            ("Максимальная просадка", "drawdown_max_depth"),
+            ("Сделок", "trades_completed"),
+        ):
+            item = скаляры[имя]
+            ожидание = "—" if item["value"] is None else str(Decimal(item["value"]))
+            напечатано = клетки[шапки.index(метка)]
+            assert (
+                напечатано == ожидание
+            ), f"{run_uid}: {имя} = {item['value']!r}, в списке напечатано {напечатано!r}"
+        assert клетки[шапки.index("Экземпляр стратегии")] == сырая["inputs"]["strategy_id"]
+        assert all(клетки[шапки.index(метка)] for метка in ("Интервал", "Период ряда"))
+
+
+def test_клетки_сверки_ссылок_пересчитаны_каталогом_манифестов(
+    client: TestClient, store: MemoryStore, tmp_path: Path
+) -> None:
+    """Каталог манифестов подключён: четыре строки сверки печатают исход и пустоту словами.
+
+    Пустые перечни носитель сворачивает в общий знак пустоты; без этой пробы клетка могла
+    стать пустой строкой или молча пропасть вместе со всей строкой сверки.
+    """
+    runs = _опубликовать(tmp_path, base_record())
+    manifests = tmp_path / "datasets-empty"
+    manifests.mkdir()
+    _админ_и_каталог(client, store, runs, {DATASETS_DIR_STATE: manifests})
+    ответ = _карточка(client, FIRST_UID)
+    assert ответ.status_code == 200, ответ.text
+    таблицы = _таблицы(ответ.text)
+    assert _клетка(таблицы, "Объявленные половины ссылки", "Исход сверки ссылки") == (
+        DATASET_REFERENCE_UNCOVERED,
+    ), "исход сверки напечатан не словом носителя"
+    for метка in (
+        "Датасеты-кандидаты",
+        "Поля объявления, которые разошлись",
+        "Половины носителя, которые разошлись",
+    ):
+        assert _клетка(таблицы, "Объявленные половины ссылки", метка) == (
+            NO_DATA_LABEL,
+        ), f"пустая строка сверки {метка!r} напечатана не общим знаком пустоты"
+    блок = next(
+        body
+        for body in _TABLE_RE.findall(ответ.text)
+        if (caption := _CAPTION_RE.search(body))
+        and " ".join(caption.group(1).split())[:40].startswith("Объявленные половины ссылки")
+    )
+    подсказки = len(_HINT_RE.findall(блок))
+    assert подсказки == 3, (
+        f"пояснений об необъявленных суммах в таблице {подсказки}, ожидалось 3 — признак "
+        "«ряд ни с чем не сверялся» напечатан не на своей строке или пропал"
+    )

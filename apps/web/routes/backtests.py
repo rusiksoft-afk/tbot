@@ -200,9 +200,9 @@ class ListRow:
     strategy_id: str
     interval: str
     period: str
-    net_profit: str
-    max_drawdown: str
-    total_trades: str
+    net_result: str
+    drawdown_max_depth: str
+    trades_completed: str
     gate_label: str
     gate_class: str
     raised_count: str
@@ -308,6 +308,13 @@ def _raised_count(report: WarningReport) -> int:
 
 
 def _list_row(record: RunRecord) -> ListRow:
+    """Строка списка: имена трёх метрик взяты из набора `§11.2`, а не выдуманы страницей.
+
+    Находка матрицы подмен (`ADR-097`, поправка 1): страница спрашивала `net_profit`,
+    `max_drawdown` и `total_trades`, которых в наборе метрик нет, и все три клетки списка
+    печатали пустоту. Контракт сверяет эти имена с `METRIC_NAMES` носителя метрик и с
+    полями `ListRow` — второго перечня имён у раздела нет.
+    """
     return ListRow(
         run_uid=record.run_uid,
         address=f"{BACKTESTS_PATH}/{record.run_uid}",
@@ -315,9 +322,9 @@ def _list_row(record: RunRecord) -> ListRow:
         interval=_interval_text(record.dataset.interval_length),
         period=f"{human_moment(record.dataset.first_bar_ts)} — "
         f"{human_moment(record.dataset.last_bar_ts)}",
-        net_profit=_scalar_value(record, "net_profit"),
-        max_drawdown=_scalar_value(record, "max_drawdown"),
-        total_trades=_scalar_value(record, "total_trades"),
+        net_result=_scalar_value(record, "net_result"),
+        drawdown_max_depth=_scalar_value(record, "drawdown_max_depth"),
+        trades_completed=_scalar_value(record, "trades_completed"),
         gate_label=production_use_label(record.warnings.production_use),
         gate_class=production_use_css_class(record.warnings.production_use),
         raised_count=str(_raised_count(record.warnings)),
