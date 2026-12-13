@@ -22,6 +22,15 @@
 * **`gpg --symmetric --cipher-algo AES256`, фраза только через `--passphrase-file`** (приём
   `ADR-029`): значение фразы не попадает ни в argv (видно в `ps`), ни в stdout/stderr, ни в git,
   ни в журнал CI (`ADR-019`, «красное правило» `TZ` §8.4);
+`subprocess` в модуле — осознанная позиция, а не небрежность: пять подавлений bandit
+(`B404`×1 и `B603`×4) — единственные подавления среза, разрешённые **решением заказчика**
+от 2026-12-13 (ask `4d1586c0-7198-4d01-85f7-867c69af9a3f`, ответ `allow_nosec_19`); база
+подавлений переснята с 14 на 19 (`ADR-096` поправка 1, инвентаризация
+`docs/acceptance/m0-quality.md §2`, п. 15–19). Вызовы идут со `shell=False`, argv — закрытые
+списки этого же модуля, путь исполняемого — абсолютный из `shutil.which` (тот же приём, что у
+`scripts/{dev,deploy_check}.py`, чьи четыре `nosec` держат базу с `T-004`); замечание `B607`
+(частичный путь) не подавлено, а исключено самой формой вызова.
+
 * **фраза расшифровки живёт только вне боевой машины**: файл фразы существует только внутри
   временного каталога прогона (`O_CREAT|O_EXCL`, режим `0600`), обнуляется и снимается до выхода
   из программы; на носителе копии лежат только шифртекст, чек-сумма и манифест.
@@ -86,7 +95,7 @@ import json
 import os
 import re
 import shutil
-import subprocess
+import subprocess  # nosec B404 — argv ниже: фиксированные списки, бинарники из shutil.which, `shell` не используется (ADR-096 поправка 1: пять nosec разрешены решением заказчика 2026-12-13, база подавлений переснята 14 → 19)
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -493,7 +502,7 @@ def gpg_binary() -> str | None:
 
 
 def gpg_version(binary: str) -> str:
-    completed = subprocess.run(
+    completed = subprocess.run(  # nosec B603 — абсолютный путь из shutil.which, аргументы фиксированы
         [binary, "--version"],
         capture_output=True,
         text=True,
@@ -589,7 +598,7 @@ class GpgKit:
             return
         with (
             contextlib.suppress(OSError),
-            subprocess.Popen(
+            subprocess.Popen(  # nosec B603 — абсолютный путь из shutil.which, аргументы фиксированы
                 [gpgconf, "--homedir", ".", "--kill", "gpg-agent"],
                 cwd=self.home,
                 stdout=subprocess.PIPE,
@@ -624,7 +633,7 @@ def decrypt_outcome(kit: GpgKit, cipher_bytes: bytes) -> DecryptOutcome:
     каталога вовсе. При этом круговая сверка поднимает ровно те байты, которые легли на диск:
     шифртекст для неё перечитывается с записанного файла, а не берётся из памяти шифрования.
     """
-    process = subprocess.Popen(
+    process = subprocess.Popen(  # nosec B603 — base_command: абсолютный путь из shutil.which, argv фиксирован
         [*kit.base_command(), "--decrypt"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -918,7 +927,7 @@ def run_copy(
         kit = GpgKit(None, binary, phrase)
         try:
             cipher_part, sha_part, meta_part = part_paths
-            encryption = subprocess.run(
+            encryption = subprocess.run(  # nosec B603 — base_command: абсолютный путь из shutil.which, argv фиксирован
                 [
                     *kit.base_command(),
                     "--symmetric",
