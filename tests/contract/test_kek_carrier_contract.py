@@ -978,3 +978,377 @@ def test_сравнение_длины_фразы_одна_точка_и_стр�
     assert (
         empty[0].lineno < comparisons[0].lineno
     ), "пустая строка — одно слово, длинная — другое: порядок ветвей часть правила"
+
+
+# ─── закрытия находок матрицы подмен `ADR-096` R2: маркеры ветвей, счётчики, argv ─────────────
+
+
+def _normalized(expr: ast.expr) -> str:
+    """Одинаковое начертание разбираемого условия: скобки из unparse убраны намеренно.
+
+    `ast.unparse` расставляет лишние скобки по версиезависимым правилам; сравнение идёт по
+    начертанию без скобок, чтобы один и тот же носитель не давал расхождения на разных
+    интерпретаторах (CI Linux и dev-машина).
+    """
+    return ast.unparse(expr).replace("(", "").replace(")", "")
+
+
+EXPRESSIONS: Final = {_normalized(node) for node in ast.walk(TREE) if isinstance(node, ast.expr)}
+
+
+def _normalized_mark(mark: str) -> str:
+    """Маркер пишется со скобками для читаемости, а сверяется в той же норме, что и дерево."""
+    return mark.replace("(", "").replace(")", "")
+
+
+#: Условия ветвей носителя, которые гейт обязан видеть разобранными: снятие или ослабление
+#: любого из них красит голову, даже если поведенческая проба на подменённом дереве остаётся
+#: зелёной. Каждая строка — одно условие одной ветви; закрытый перечень запечатан числом.
+BRANCH_MARKS_096: Final[tuple[str, ...]] = (
+    "not isinstance(format_version, int) or isinstance(format_version, bool) or not isinstance(active_version, int) or isinstance(active_version, bool) or not isinstance(keys, list) or not keys",
+    "not isinstance(entry, dict) or not isinstance(entry.get('version'), int) or isinstance(entry.get('version'), bool)",
+    "not isinstance(data['artifact'], str) or not isinstance(data['source_path'], str)",
+    "not isinstance(data[key], int) or isinstance(data[key], bool) or cast(int, data[key]) < 0",
+    "not isinstance(data[key], str) or not DIGEST_RE.match(cast(str, data[key]))",
+    "not isinstance(versions, list) or not all(isinstance(item, int) and not isinstance(item, bool) for item in versions)",
+    "not isinstance(data, dict)",
+    "missing or extra",
+    "data['meta_version'] != META_VERSION",
+    "item.name.startswith(TEMP_PREFIX)",
+    "not item.is_file()",
+    "base and parse_stamp(base) is not None",
+    "not directory.exists()",
+    "directory.is_symlink()",
+    "not directory.is_dir()",
+    "resolved == clone_root or clone_root in resolved.parents",
+    "resolved == keys_dir or keys_dir in resolved.parents",
+    "resolved == secrets_dir or secrets_dir in resolved.parents",
+    "resolved == carrier or carrier in resolved.parents",
+    "path.stat().st_size > SOURCE_MAX_BYTES",
+    "process.stdout is None or process.stderr is None or process.stdin is None",
+    "gpgconf is None",
+    "len(stamps) > 1",
+    "cipher_count == 0",
+    "roundtrip.lifted is None or roundtrip.lifted[0] != source_hex or roundtrip.lifted[1] != len(data)",
+    "os.name == 'posix'",
+    "outcome.lifted is None",
+    "outcome.lifted[0] != str(manifest['source_sha256'])",
+    "outcome.lifted[1] != int(cast(int, manifest['source_bytes']))",
+    "any(path.exists() for path in final_paths)",
+    "path.exists()",
+    "encryption.returncode != 0",
+    "cipher_bytes == b''",
+    "published_verdict != KEK_TRIPLET_OK",
+    "verify_verdict != KEK_TRIPLET_OK",
+    "binary is None",
+    "code != 0",
+    "len(lines) != 1",
+    "raw == ''",
+    "line == ''",
+    "len(line) > PHRASE_MAX_CHARS",
+    "first != second",
+    "sys.stdin.isatty()",
+    "verdict not in ALL_VERDICTS",
+    "refusal.word in DIR_REFUSAL_WORDS + PHRASE_REFUSAL_WORDS + NAME_FORM_BROKEN,",
+    "tool == TOOL_COPY",
+    "line.strip()[:300]",
+    "parse_stamp(name) is None",
+    "name not in stamps",
+    "not stamps",
+    "name is not None",
+    "sys.exit(main())",
+)
+MIN_BRANCH_MARKS_096: Final = 52
+
+
+def test_ветви_носителя_заперты_разобранными_маркерами() -> None:
+    """Снятая или ослабленная ветвь красит CI даже без поведенческой пробы на ней."""
+    missing = [
+        _normalized_mark(mark)
+        for mark in BRANCH_MARKS_096
+        if _normalized_mark(mark) not in EXPRESSIONS
+    ]
+    assert not missing, f"условия ветвей пропали из дерева: {missing}"
+    assert (
+        len(BRANCH_MARKS_096) == MIN_BRANCH_MARKS_096
+    ), "закрытый перечень маркеров ветвей: число заперто; новый маркер — вместе с числом"
+
+
+def _itog_writes(function_name: str) -> list[ast.Call]:
+    node = func(function_name)
+    return [
+        call
+        for call in ast.walk(node)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == "write"
+        and call.args
+        and "ИТОГ " in ast.unparse(call.args[0])
+    ]
+
+
+def test_итоговых_строк_ровно_столько_сколько_ветвей_и_ни_одной_вне_своих_функций() -> None:
+    """Каждая ветвь обязана печатать свою строку `ИТОГ`; снятая строка — красная голова."""
+    counts = {
+        name: len(_itog_writes(name)) for name in ("run_copy", "run_verify", "run_lift", "main")
+    }
+    assert counts == {"run_copy": 14, "run_verify": 4, "run_lift": 10, "main": 2}, counts
+    stray: list[str] = []
+    for call in ast.walk(TREE):
+        if (
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Attribute)
+            and call.func.attr == "write"
+            and call.args
+            and "ИТОГ " in ast.unparse(call.args[0])
+            and enclosing_func_of(TREE, call) not in ("run_copy", "run_verify", "run_lift", "main")
+        ):
+            stray.append(ast.unparse(call)[:60])
+    assert not stray, f"строка `ИТОГ` вне четырёх инструментов: {stray}"
+
+
+#: Значения слов и вердиктов — литералы, а не имена констант: подмена значения константы
+#: на другое запертое значениеLeave перечни согласованными и поведенческие строки зелёными.
+WORD_VALUES_096: Final[dict[str, str]] = {
+    # вердикты
+    "KEK_COPY_OK": "KEK_COPY_OK",
+    "KEK_COPY_REFUSED": "KEK_COPY_REFUSED",
+    "KEK_COPY_UNMEASURED": "KEK_COPY_UNMEASURED",
+    "KEK_TRIPLET_OK": "KEK_TRIPLET_OK",
+    "KEK_TRIPLET_BROKEN": "KEK_TRIPLET_BROKEN",
+    "KEK_TRIPLET_UNMEASURED": "KEK_TRIPLET_UNMEASURED",
+    "KEK_LIFT_MATCHED": "KEK_LIFT_MATCHED",
+    "KEK_LIFT_DIFFERS": "KEK_LIFT_DIFFERS",
+    "KEK_LIFT_REFUSED": "KEK_LIFT_REFUSED",
+    "KEK_LIFT_UNMEASURED": "KEK_LIFT_UNMEASURED",
+    # каталог
+    "DIR_NOT_CREATED": "каталог_не_создан",
+    "DIR_NOT_DIRECTORY": "не_каталог",
+    "DIR_IS_SYMLINK": "симлинк_каталога",
+    "DIR_INSIDE_CLONE": "внутри_клона",
+    "DIR_INSIDE_KEYS": "внутри_каталога_ключей",
+    "DIR_INSIDE_SECRETS": "внутри_каталога_секретов",
+    "DIR_OVER_COPY_CARRIER": "поверх_перечня_копий",
+    # источник
+    "SRC_UNREADABLE": "источник_не_читается",
+    "SRC_DOCUMENT_BROKEN": "документ_источника_не_разбирается",
+    "SRC_TOO_LARGE": "источник_больше_границы",
+    "SRC_KEK_DEFECT": "права_источника_с_дефектом",
+    # фраза
+    "PHRASE_EMPTY": "фраза_пуста",
+    "PHRASE_TOO_LONG": "фраза_длиннее_границы",
+    "PHRASE_MISMATCH": "фразы_не_совпали",
+    "PHRASE_STDIN_UNREADABLE": "stdin_не_читается",
+    # переносчик
+    "GPG_MISSING": "gpg_не_найден",
+    "COPY_EXISTS": "копия_с_таким_именем_уже_есть",
+    "ENCRYPT_FAILED": "шифрование_не_состоялось",
+    "CIPHER_EMPTY": "шифртекст_пуст",
+    "ROUNDTRIP_DIFFERS": "круговая_сверка_разошлась",
+    "PUBLISH_FAILED": "публикация_не_состоялась",
+    "PUBLISH_NOT_MATCHED": "опубликованная_копия_не_сверилась",
+    # сверка и читатели
+    "NAME_FORM_BROKEN": "имя_не_по_грамматике",
+    "COMPANION_MISSING": "сопутствующий_файл_отсутствует",
+    "COMPANION_UNREADABLE": "сопутствующий_файл_не_читается",
+    "CIPHER_UNREADABLE": "шифртекст_не_читается",
+    "SHA_FORM_BROKEN": "чек_сумма_не_по_форме",
+    "SHA_DIFFERS": "чек_сумма_разошлась",
+    "META_UNREADABLE": "манифест_не_читается",
+    "META_FORM_BROKEN": "манифест_не_разбирается",
+    "META_CIPHER_SHA_DIFFERS": "отпечаток_манифеста_с_файлом_разошёлся",
+    "META_BYTES_DIFFERS": "размер_манифеста_с_файлом_разошёлся",
+    "META_ARTIFACT_DIFFERS": "имя_из_манифеста_с_файлом_разошлось",
+    # поднятие
+    "LIFT_NOT_NAMED": "поднятие_не_названо",
+    "LIFT_NOT_VERIFIED": "копия_не_сверена",
+    "LIFT_PHRASE_REJECTED": "фраза_отклонена",
+    "LIFT_DECRYPT_FAILED": "расшифрование_не_состоялось",
+    "LIFT_DIGEST_DIFFERS": "отпечаток_поднятия_разошёлся",
+    "LIFT_SIZE_DIFFERS": "размер_поднятия_разошёлся",
+    # форма манифеста
+    "META_VERSION": "kek-copy/1",
+}
+
+
+def test_значения_слов_вердиктов_и_форма_манифеста_заперты_литералами() -> None:
+    """Подмена значения константы другим запертым значением красна: таблица полна."""
+    values: list[str] = []
+    for name, value in WORD_VALUES_096.items():
+        assert getattr(kc, name) == value, name
+        values.append(value)
+    assert len(set(values)) == len(values), "значения слов обязаны быть попарно различны"
+    for group in (
+        kc.COPY_VERDICTS,
+        kc.VERIFY_VERDICTS,
+        kc.LIFT_VERDICTS,
+        kc.DIR_REFUSAL_WORDS,
+        kc.SRC_REFUSAL_WORDS,
+        kc.PHRASE_REFUSAL_WORDS,
+    ):
+        for value in group:
+            assert value in values, f"слово {value!r} вне таблицы запертых значений"
+
+
+def test_перечни_слов_каталога_источника_и_фразы_свёрнуты_литеральными_кортежами() -> None:
+    assert kc.DIR_REFUSAL_WORDS == (
+        "каталог_не_создан",
+        "не_каталог",
+        "симлинк_каталога",
+        "внутри_клона",
+        "внутри_каталога_ключей",
+        "внутри_каталога_секретов",
+        "поверх_перечня_копий",
+    )
+    assert kc.SRC_REFUSAL_WORDS == (
+        "источник_не_читается",
+        "документ_источника_не_разбирается",
+        "источник_больше_границы",
+        "права_источника_с_дефектом",
+    )
+    assert kc.PHRASE_REFUSAL_WORDS == (
+        "фраза_пуста",
+        "фраза_длиннее_границы",
+        "фразы_не_совпали",
+        "stdin_не_читается",
+    )
+
+
+def test_числа_носителя_заперты_литералами_объявлений() -> None:
+    wanted = {"GPG_WAIT_SECONDS": 15.0, "HASH_CHUNK_BYTES": 65536}
+    found: dict[str, object] = {}
+    for node in ast.walk(TREE):
+        if (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id in wanted
+            and isinstance(node.value, ast.Constant)
+        ):
+            found[node.target.id] = node.value.value
+    assert found == wanted, (
+        "числа ожидания gpg и размера чанка хэша — литералы объявления; "
+        "выведенное или сдвинутое число красит голову"
+    )
+
+
+def _subprocess_calls(attribute: str, keyword: str | None = None) -> list[ast.Call]:
+    out: list[ast.Call] = []
+    for node in ast.walk(TREE):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == attribute
+            and node.args
+            and isinstance(node.args[0], ast.List | ast.Tuple)
+            and (keyword is None or any(k.arg == keyword for k in node.keywords))
+        ):
+            out.append(node)
+    return out
+
+
+def argv_elts(call: ast.Call) -> list[ast.expr]:
+    """Список аргументов команды дочернего процесса с сужением типа в одном месте."""
+    argv = call.args[0]
+    assert isinstance(argv, ast.List | ast.Tuple)
+    return list(argv.elts)
+
+
+def test_наборы_аргументов_гпг_заперты_целиком_а_не_подстрокой() -> None:
+    """У утилизации и шифрования — запертый argv: снятый флаг красен, даже когда gpg проходит."""
+    encrypt = _subprocess_calls("run", keyword="input")
+    assert len(encrypt) == 1, "шифрование — единственный вызов с каналом stdin"
+    argv = argv_elts(encrypt[0])
+    assert isinstance(argv[0], ast.Starred), "прежний набор флагов — единственный источник"
+    assert [ast.unparse(item) for item in argv[1:]] == [
+        "'--symmetric'",
+        "f'--cipher-algo={GPG_CIPHER_ALGO}'",
+        "'-'",
+    ]
+
+    version_calls = [
+        call
+        for call in _subprocess_calls("run")
+        if [ast.unparse(e) for e in argv_elts(call)][-1] == "'--version'"
+    ]
+    assert len(version_calls) == 1
+
+    decrypt = _subprocess_calls("Popen", keyword="stdin")
+    assert len(decrypt) == 1
+    assert [ast.unparse(e) for e in argv_elts(decrypt[0])] == [
+        "*kit.base_command()",
+        "'--decrypt'",
+    ]
+    kill = [
+        call
+        for call in _subprocess_calls("Popen")
+        if ast.unparse(argv_elts(call)[-1]) == "'gpg-agent'"
+    ]
+    assert len(kill) == 1
+    assert [ast.unparse(e) for e in argv_elts(kill[0])] == [
+        "gpgconf",
+        "'--homedir'",
+        "'.'",
+        "'--kill'",
+        "'gpg-agent'",
+    ], "утилитарный вызов обязан называть, кого именно он снимает"
+
+
+def test_базовый_набор_флагов_гпг_замкнут_по_составу_и_порядку() -> None:
+    node = func("base_command")
+    lists = [n for n in ast.walk(node) if isinstance(n, ast.List)]
+    assert len(lists) == 1, "один закрытый список флагов на обе операции"
+    assert [ast.unparse(e) for e in lists[0].elts] == [
+        "self.binary",
+        "'--batch'",
+        "'--no-tty'",
+        "'--lock-never'",
+        "'--homedir'",
+        "'.'",
+        "'--pinentry-mode'",
+        "'loopback'",
+        "'--passphrase-file'",
+        "self.phrase_file.name",
+    ]
+
+
+#: Слова, которые отчёт обязан печатать вызовом `write` именно этим именем: подмена слова
+#: в строке отчёта (подстановка соседнего запертого слова) остаётся зелёной по поведению,
+#: но краснеет здесь — у отчёта оператора слова различимы.
+REPORT_WORDS_096: Final[tuple[str, ...]] = (
+    "GPG_MISSING",
+    "COPY_EXISTS",
+    "ENCRYPT_FAILED",
+    "CIPHER_EMPTY",
+    "ROUNDTRIP_DIFFERS",
+    "PUBLISH_FAILED",
+    "PUBLISH_NOT_MATCHED",
+    "LIFT_NOT_NAMED",
+    "LIFT_NOT_VERIFIED",
+    "LIFT_PHRASE_REJECTED",
+    "LIFT_DECRYPT_FAILED",
+    "LIFT_NOT_MATCHED_PLACEHOLDER",
+)
+
+
+def test_слова_отчёта_пишутся_в_отчёт_по_имени_а_не_прозой() -> None:
+    writes = [
+        call
+        for call in ast.walk(TREE)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == "write"
+    ]
+    for name in REPORT_WORDS_096[:-1]:
+        assert any(
+            any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(call)) for call in writes
+        ), f"слово {name} обязано печататься в отчёт в явном виде"
+    for name in ("LIFT_DIGEST_DIFFERS", "LIFT_SIZE_DIFFERS"):
+        appends = [
+            call
+            for call in ast.walk(TREE)
+            if isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Attribute)
+            and call.func.attr == "append"
+            and any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(call))
+        ]
+        assert appends, f"находка поднятия {name} обязано выставляться в ленту находок явно"
