@@ -6330,6 +6330,163 @@ def test_числа_границ_и_кодов_ответов_раздела_с�
         assert value.value == expected, f"{name}: обязан быть равен {expected}"
 
 
+def _page_string_literals(module: ast.Module) -> dict[str, str]:
+    """Именованные строковые константы модуля страниц: основание границы обязано быть одной из них."""
+    литералы: dict[str, str] = {}
+    for узел in module.body:
+        if not isinstance(узел, ast.AnnAssign) or not isinstance(узел.target, ast.Name):
+            continue
+        значение = узел.value
+        if значение is None or not isinstance(значение, ast.Constant):
+            continue
+        if isinstance(значение.value, str):
+            литералы[узел.target.id] = значение.value
+    return литералы
+
+
+def test_пары_границ_раздела_замкнуты_реестром_оснований() -> None:
+    """Каждая граница раздела обязана называться своим словом и иметь своё основание.
+
+    Подмена подписи границы другим доменным литералом красит контракт: таблица «Границы
+    раздела» — то, что человек читает вместо отсутствующей готовности.
+    """
+    module = _page_layer_tree()
+    assigns = [
+        node
+        for node in module.body
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "CARD_REMAINDERS"
+    ]
+    assert len(assigns) == 1, "перечень границ раздела заведён не одной константой"
+    value = assigns[0].value
+    assert isinstance(value, ast.Tuple), "перечень границ — литерал кортежа"
+    литералы = _page_string_literals(module)
+    pairs: list[tuple[str, str]] = []
+    for item in value.elts:
+        assert isinstance(item, ast.Tuple), "граница — пара «подпись → основание»"
+        assert len(item.elts) == 2, "граница — пара из двух элементов"
+        подпись, имя_основания = item.elts
+        assert isinstance(подпись, ast.Constant), "подпись границы — литерал слоя"
+        assert isinstance(подпись.value, str), "подпись границы — строковый литерал"
+        assert isinstance(имя_основания, ast.Name), "основание границы — именованная константа слоя"
+        assert имя_основания.id in литералы, "основание границы не найдено среди констант слоя"
+        pairs.append((str(подпись.value), литералы[имя_основания.id][:PAGE_REMAINDER_PREFIX_CHARS]))
+    assert pairs == list(
+        PAGE_REMAINDER_PAIRS_097
+    ), f"пары границ разъехались\nожидались: {PAGE_REMAINDER_PAIRS_097}\nв слое: {pairs}"
+    assert len(pairs) >= MIN_PAGE_REMAINDER_PAIRS_097, "границ раздела стало меньше"
+    for метка, основание in pairs:
+        if len(основание) != PAGE_REMAINDER_PREFIX_CHARS:
+            raise AssertionError(
+                f"мера основания границы {метка!r} = {len(основание)} знаков, "
+                f"ожидалось {PAGE_REMAINDER_PREFIX_CHARS}"
+            )
+
+
+#: Классы отказа читателя каталога манифестов, которые карточка обязана ловить и печатать клеткой
+#: (`ADR-097`, поправка 1). Находка матрицы подмен: ловушка на одну ветвь роняла страницу в 500,
+#: потому что `catalog_manifests` отказывает и `DatasetSetupError`, и `DatasetManifestError`.
+PAGE_CATALOG_REFUSAL_CLASSES_097: Final = ("DatasetError",)
+
+
+def test_отказ_читателя_каталога_ловится_слоем_и_называется_клеткой() -> None:
+    """Сборка строк ряда не имеет права ронять карточку: отказ называется пустотой и текстом.
+
+    Класс ловушки — имя из импортов слоя и из закрытого реестра: подмена на знакомую ветвь
+    (`DatasetSetupError`) оставляла код читаемым, а страницу — мёртвой на постороннем файле.
+    """
+    module = _page_layer_tree()
+    функции = {node.name: node for node in module.body if isinstance(node, ast.FunctionDef)}
+    функция = функции.get("_dataset_rows")
+    assert функция is not None, "сборка строк ряда пропала из слоя страницы"
+    обработчики = [
+        обработчик
+        for узел in ast.walk(функция)
+        if isinstance(узел, ast.Try)
+        for обработчик in узел.handlers
+    ]
+    assert обработчики, "у сборки строк ряда не осталось ни одной ловушки отказа читателя"
+    имена: set[str] = set()
+    for обработчик in обработчики:
+        тип = обработчик.type
+        assert тип is not None, "голая ловушка `except:` под запретом"
+        if isinstance(тип, ast.Name):
+            узлы: tuple[ast.expr, ...] = (тип,)
+        else:
+            assert isinstance(тип, ast.Tuple), "перечень классов ловушки — кортеж имён"
+            узлы = tuple(тип.elts)
+        for узел in узлы:
+            assert isinstance(узел, ast.Name), "класс отказа обязан быть именем импорта слоя"
+            имена.add(узел.id)
+    assert имена, "ловушка не называет класс отказа"
+    assert имена <= set(
+        PAGE_CATALOG_REFUSAL_CLASSES_097
+    ), f"классы ловушки {sorted(имена)} вне реестра {list(PAGE_CATALOG_REFUSAL_CLASSES_097)}"
+    for обработчик in обработчики:
+        тело = ast.unparse(обработчик)
+        assert "CardRow" in тело, "отказ читателя каталога не напечатан строкой таблицы"
+        assert "NO_DATA_LABEL" in тело, "отказ читателя каталога напечатан не знаком пустоты"
+        assert "error" in тело, "текст отказа читателя каталога не напечатан вторым счётом"
+
+
+def test_подписи_функций_слоя_замкнуты_реестром() -> None:
+    """Аннотации параметров и возврата каждой функции слоя заперты реестром контракта.
+
+    Укорочение `tuple[X, ...]` до `tuple[X,]` не меняет поведение прогона, поэтому держится
+    только этим реестром: перечень функций замкнут, лишняя или пропавшая функция красит CI.
+    """
+    module = _page_layer_tree()
+    functions = [node for node in ast.walk(module) if isinstance(node, ast.FunctionDef)]
+    names = {node.name for node in functions}
+    assert names == set(PAGE_SIGNATURES_097), (
+        "набор функций слоя разошёлся с реестром\n"
+        f"лишние: {sorted(names - set(PAGE_SIGNATURES_097))}\n"
+        f"пропавшие: {sorted(set(PAGE_SIGNATURES_097) - names)}"
+    )
+    assert len(functions) >= MIN_PAGE_SIGNATURES_097, "функций слоя стало меньше"
+    for node in functions:
+        params = tuple(
+            "" if arg.annotation is None else ast.unparse(arg.annotation) for arg in node.args.args
+        )
+        returns = "" if node.returns is None else ast.unparse(node.returns)
+        expected_params, expected_returns = PAGE_SIGNATURES_097[node.name]
+        assert (
+            params == expected_params
+        ), f"{node.name}: параметры разъехались\nожидались: {expected_params}\nв слое: {params}"
+        assert (
+            returns == expected_returns
+        ), f"{node.name}: возврат разъехались\nожидалось: {expected_returns!r}\nв слое: {returns!r}"
+
+
+def test_аннотации_констант_слоя_замкнуты_реестром() -> None:
+    """Аннотация каждой модульной константы заперта реестром: срез не теряет `Final` и форму."""
+    module = _page_layer_tree()
+    assigns = [
+        node
+        for node in module.body
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+    ]
+    got: dict[str, str] = {}
+    for node in assigns:
+        target = node.target
+        annotation = node.annotation
+        assert isinstance(target, ast.Name), "мишень аннотируемого присваивания — имя"
+        got[target.id] = ast.unparse(annotation)
+    assert set(got) == set(PAGE_ANNOTATIONS_097), (
+        "аннотируемые константы разошлись с реестром\n"
+        f"лишние: {sorted(set(got) - set(PAGE_ANNOTATIONS_097))}\n"
+        f"пропавшие: {sorted(set(PAGE_ANNOTATIONS_097) - set(got))}"
+    )
+    assert len(got) >= MIN_PAGE_ANNOTATIONS_097, "констант слоя стало меньше"
+    разъезд = {
+        name: (got[name], PAGE_ANNOTATIONS_097[name])
+        for name in got
+        if got[name] != PAGE_ANNOTATIONS_097[name]
+    }
+    assert not разъезд, f"аннотации констант подменены: {разъезд}"
+
+
 def test_имена_метрик_списка_лежат_в_наборе_метрик_и_соответствуют_полям() -> None:
     """Каждая клетка списка ищется по имени метрики из `§11.2`, а не по выдуманному имени.
 
@@ -6437,6 +6594,97 @@ def test_числа_вне_констант_раздела_сверяются_ф
         if isinstance(node, ast.JoinedStr) and " мин" in ast.unparse(node)
     ]
     assert unit, "ряд «Длительность интервала» обязан печатать единицу «мин» строкой записи"
+
+
+#: Пары «граница раздела → основание» таблицы «Границы раздела»: находка матрицы подмен
+#: (`ADR-097`, поправка 1) — подписи границ лежали в константе слоя, и подмена подписи другим
+#: доменным литералом не красила ничего: проверка сравнивала слой с ним самим.
+PAGE_REMAINDER_PAIRS_097: Final = (
+    (
+        "Запуск прогона из интерфейса",
+        "Планировщик прогонов (`ADR-088`) строит план и проверяет бюджеты, но прогон не и",
+    ),
+    (
+        "Таблица сделок и P&L по сделкам",
+        "Носитель записей (`ADR-080`) строк сделок не держит, а второго источника сделок ",
+    ),
+    (
+        "Кривая эквити с заштрихованной просадкой",
+        "Ряды `equity_curve`, `monthly_returns` и `daily_returns` в записи есть — ниже на",
+    ),
+    (
+        "Сравнение двух прогонов, подтверждение оператора",
+        "Слой сверяет отпечатки записей (`reproducibility_verdict`), а страницы сравнения",
+    ),
+)
+
+#: Мера основания границы: сравниваются первые 80 знаков основания. Длина меры заперта
+#: проверкой, чтобы сужение меры не выглядело зелёным.
+PAGE_REMAINDER_PREFIX_CHARS: Final = 80
+
+MIN_PAGE_REMAINDER_PAIRS_097: Final = 4
+
+#: Подписи функций слоя: параметры (по порядку) и возврат. Находка матрицы: укорочение
+#: `tuple[X, ...]` до `tuple[X,]` не меняло поведение прогона и оставалось зелёным — тип
+#: держит только `mypy`, а его ноги матрицы не читают.
+PAGE_SIGNATURES_097: Final = MappingProxyType(
+    {
+        "_state_dir": (("Request", "str"), "Path | None"),
+        "_carrier_records": (("Request",), "tuple[tuple[RunRecord, ...], str]"),
+        "_interval_text": (("timedelta",), "str"),
+        "_scalar_value": (("RunRecord", "str"), "str"),
+        "_raised_count": (("WarningReport",), "int"),
+        "_list_row": (("RunRecord",), "ListRow"),
+        "_measured_text": (("WarningItem",), "str"),
+        "_warning_rows": (("WarningReport",), "tuple[WarningRow, ...]"),
+        "_geometry_rows": (("RowGeometry",), "tuple[CardRow, ...]"),
+        "_manifest_rows": (("DatasetReferenceVerdict",), "tuple[CardRow, ...]"),
+        "_dataset_rows": (("RunRecord", "Path | None"), "tuple[CardRow, ...]"),
+        "_identity_rows": (("RunRecord",), "tuple[CardRow, ...]"),
+        "_configuration_rows": (("RunRecord",), "tuple[CardRow, ...]"),
+        "_parameter_rows": (("RunRecord",), "tuple[CardRow, ...]"),
+        "_scalar_rows": (("RunRecord",), "tuple[ScalarRow, ...]"),
+        "_series_rows": (("RunRecord",), "tuple[SeriesRow, ...]"),
+        "_card_state": (
+            ("Request", "Principal", "str", "str", "int"),
+            "HTMLResponse",
+        ),
+        "backtests_page": (("Request", "AdminSession"), "HTMLResponse"),
+        "_card_base": (("str", "str"), "dict[str, object]"),
+        "backtest_run_page": (("Request", "str", "AdminSession"), "HTMLResponse"),
+    }
+)
+
+MIN_PAGE_SIGNATURES_097: Final = 20
+
+#: Аннотации модульных констант слоя: аннотация `Final[tuple[tuple[str, str], ...]]` у
+#: перечня границ — тоже носитель правила, и её укорочение красит контракт.
+PAGE_ANNOTATIONS_097: Final = MappingProxyType(
+    {
+        "BACKTESTS_PATH": "Final",
+        "RUN_UID_SEGMENT": "Final",
+        "BACKTEST_RUN_PATH": "Final",
+        "RUNS_DIR_STATE": "Final",
+        "DATASETS_DIR_STATE": "Final",
+        "RUNS_PAGE_ROWS": "Final",
+        "LIST_EMPTY_NOTE": "Final",
+        "RUNS_DIR_UNSET_NOTE": "Final",
+        "TRUNCATION_NOTE": "Final",
+        "DATASETS_DIR_UNSET_NOTE": "Final",
+        "GAPS_IN_DATA_NOTE": "Final",
+        "CARD_ABSENT_NOTE": "Final",
+        "CARD_UNREADABLE_NOTE": "Final",
+        "ABSENT_STATUS": "Final",
+        "UNREADABLE_STATUS": "Final",
+        "REMAINDER_LAUNCH_NOTE": "Final",
+        "REMAINDER_TRADES_NOTE": "Final",
+        "REMAINDER_EQUITY_NOTE": "Final",
+        "REMAINDER_COMPARE_NOTE": "Final",
+        "CARD_REMAINDERS": "Final[tuple[tuple[str, str], ...]]",
+    }
+)
+
+MIN_PAGE_ANNOTATIONS_097: Final = 20
 
 
 def test_подписи_строк_карточки_замкнуты_реестром_по_таблицам_сборки() -> None:

@@ -38,7 +38,7 @@ import json
 import re
 import uuid
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Final, cast
@@ -75,11 +75,23 @@ from apps.web.ui_labels import (
     WARNING_VERDICT_LABELS,
     human_moment,
 )
-from packages.backtest.datasets import DATASET_REFERENCE_UNCOVERED
+from packages.backtest.datasets import (
+    DATASET_REFERENCE_DIVERGED,
+    DATASET_REFERENCE_IDENTITY_DIVERGED,
+    DATASET_REFERENCE_UNCOVERED,
+    DatasetError,
+    DatasetRow,
+    build_manifest,
+    run_record_verdict,
+    write_manifest,
+)
 from packages.backtest.run_catalog import (
     CARRIER_SCHEMA,
     NO_DECLARED_CHECKSUM,
+    RunCatalogError,
+    RunCatalogSetupError,
     RunRecord,
+    read_record,
     record_path,
     write_record,
 )
@@ -92,7 +104,12 @@ from packages.backtest.warnings import (
     WARNING_RAISED,
 )
 from packages.common.config import Settings
-from tests.contract.test_backtest_engine_contract import PAGE_ROW_LABELS_097
+from packages.indicators import Candle
+from tests.contract.test_backtest_engine_contract import (
+    PAGE_CONTEXT_KEYS_097,
+    PAGE_REMAINDER_PAIRS_097,
+    PAGE_ROW_LABELS_097,
+)
 from tests.integration.web_support import (
     TEST_PASSWORD,
     MemoryStore,
@@ -113,8 +130,33 @@ ADMIN_LOGIN: Final = "admin.backtests-r2"
 OPERATOR_LOGIN: Final = "operator.backtests-r2"
 VIEWER_LOGIN: Final = "viewer.backtests-r2"
 
+#: Третье имя прогона того же ряда: сверка проверяется на двух записях с разными половинами
+#: ссылки, а имя обязано быть по грамматике носителя и не совпадать с первыми двумя.
+ТРЕТИЙ_UID: Final = "run-2026-12-08-c1"
+
 #: Таблица раздела: подписи колонок и пустая клетка — теми же словами, что и слой подписей.
 LIST_LINK_HEADER: Final = "Переход"
+
+#: Служебные имена контекста страниц не имеют права печататься как значения (находка
+#: матрицы: пустые значения `_card_base` подменялись строкой с именем другого ключа).
+#: Перечень берётся из закрытого реестра контракта — второго списка имён нет.
+_CONTEXT_KEY_NAMES: Final = tuple(
+    sorted({ключ for ключи in PAGE_CONTEXT_KEYS_097.values() for ключ in ключи})
+)
+
+
+def _ключи_в_тексте(html: str) -> tuple[str, ...]:
+    """Служебные имена контекста, напечатанные в видимом тексте страницы словами.
+
+    Поиск словом, а не подстрокой: доменные имена значений (`return_total`,
+    `trades_completed`) содержат те же буквы, и подстрока выдала бы ложную находку.
+    """
+    видимый = _норма(html)
+    return tuple(
+        ключ
+        for ключ in _CONTEXT_KEY_NAMES
+        if re.search(rf"\b{re.escape(ключ)}\b", видимый) is not None
+    )
 
 
 @pytest.fixture
@@ -346,6 +388,36 @@ def test_отсутствующая_запись_и_имя_вне_граммат
     вне_грамматики = _карточка(client, "../../etc/passwd")
     assert вне_грамматики.status_code == ABSENT_STATUS, вне_грамматики.text
     assert DENIAL_BODY["detail"] not in вне_грамматики.text, "404 не обязан быть телом слоя допуска"
+    # Плашка сверяется целиком: вставленный внутрь знак или другой разделитель — это
+    # уже другая фраза, а не то же состояние, оформленное иначе.
+    assert (
+        _плашка(отсутствующая.text) == CARD_ABSENT_NOTE
+    ), f"плашка «записи нет» не равна основанию слоя: {_плашка(отсутствующая.text)!r}"
+    # Названное состояние транспорта: клиент сворачивает `..` в пути, и запрос с путевым
+    # мусором к маршруту не доходит — `404` отвечает маршрутизатор, а не слой раздела. Ветвь
+    # грамматики имени меряется отдельным односегментным именем ниже, иначе «проверили»
+    # относилось бы к нормализации адреса клиентом, а не к поведению страницы.
+    assert (
+        _PAGE_NOTE_RE.findall(вне_грамматики.text) == []
+    ), "запрос с путевым мусором доехал до маршрута: проба перестала мерить транспорт"
+    чужое_имя = _карточка(client, "run-2026-12-08-A1")
+    assert чужое_имя.status_code == ABSENT_STATUS, чужое_имя.text[:300]
+    with pytest.raises(RunCatalogSetupError) as отказ_грамматики:
+        record_path(runs, "run-2026-12-08-A1")
+    assert (
+        чужое_имя.text.count(CARD_ABSENT_NOTE) == 1
+    ), f"основание «записи нет» напечатано не один раз: {чужое_имя.text[:300]!r}"
+    # Сравнение точное, вместе с экранированием разметки: отказ носителя цитирует имя
+    # апострофами, а разметка печатает их escape-последовательностью.
+    плашка_чужого_имени = _плашка(чужое_имя.text)
+    ожидание = _норма(_html_экран(f"{CARD_ABSENT_NOTE} {отказ_грамматики.value}"))
+    assert (
+        плашка_чужого_имени == ожидание
+    ), f"плашка «имя не по грамматике» не равна основанию и отказу:\n{плашка_чужого_имени!r}\n{ожидание!r}"
+    assert "A1" in плашка_чужого_имени, "карточка не назвала само отвергнутое имя"
+    assert (
+        _ключи_в_тексте(чужое_имя.text) == ()
+    ), "служебные имена контекста напечатаны как значения"
 
 
 def test_битая_запись_отвечает_500_названным_состоянием_а_не_половиной_значений(
@@ -362,9 +434,14 @@ def test_битая_запись_отвечает_500_названным_сос�
     setattr(cast(FastAPI, client.app).state, RUNS_DIR_STATE, runs)
     _войти_до_full(client, store, ADMIN_LOGIN)
 
+    with pytest.raises(RunCatalogError) as отказ_чтения:
+        read_record(runs, FIRST_UID)
     response = _карточка(client, FIRST_UID)
     assert response.status_code == UNREADABLE_STATUS, response.text
-    assert CARD_UNREADABLE_NOTE in response.text
+    assert _плашка(response.text) == f"{CARD_UNREADABLE_NOTE} {отказ_чтения.value}", (
+        "плашка «запись не читается» не равна основанию и отказу носителя: "
+        f"{_плашка(response.text)!r}"
+    )
     assert FIRST_UID in response.text, "состояние не назвало, о каком прогоне речь"
     assert "net_result" not in response.text, "непрочитанная запись напечатала значения"
     for метка in _CARD_TABLE_MARKS:
@@ -627,6 +704,53 @@ def _метки(
     return _ищ(таблицы, заголовок)[0]
 
 
+_PAGE_NOTE_RE = re.compile(r'<p class="page-note">(.*?)</p>', re.S)
+_HINT_TEXT_RE = re.compile(r'<p class="field-hint">(.*?)</p>', re.S)
+
+
+def _html_экран(текст: str) -> str:
+    """То же экранирование, что делает разметка: сравнение значения с плашкой точное.
+
+    Отказ носителя цитирует имена апострофами и кавычками, а разметка печатает их
+    escape-последовательностями: наивное сравнение строк ловило бы экранирование, а не подмену.
+    """
+    результат = текст.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return результат.replace("'", "&#39;").replace('"', "&#34;")
+
+
+def _плашка(html: str) -> str:
+    """Плашка состояния карточки: страница печатает две `page-note` — плашку §11.4 и состояние.
+
+    Плашка §11.4 сверяется отдельной пробой, поэтому состояние — это тот блок, который не
+    равен эталону; две плашки состояния или ноль — отказ, а не «прочитали сколько смогли».
+    """
+    блоки = [_норма(текст) for текст in _PAGE_NOTE_RE.findall(html)]
+    эталон = _норма(WARNING_DISCLAIMER)
+    состояние = [блок for блок in блоки if блок != эталон]
+    assert len(блоки) == 2, f"плашек на странице {len(блоки)}, ожидалось две: {блоки}"
+    assert len(состояние) == 1, f"плашек состояния {len(состояние)}: {блоки}"
+    return состояние[0]
+
+
+def _пояснения(html: str, заголовок: str, метка: str) -> tuple[str, ...]:
+    """Пояснения (`field-hint`) строки таблицы: их текст — тоже значение, а не оформление."""
+    for тело in _TABLE_RE.findall(html):
+        шапка = _CAPTION_RE.search(тело)
+        if шапка is None or not " ".join(шапка.group(1).split())[:40].startswith(заголовок):
+            continue
+        for строка in _TR_RE.findall(тело):
+            метка_строки = _TH_ROW_RE.search(строка)
+            if метка_строки and _норма(метка_строки.group(1)) == метка:
+                return tuple(_норма(текст) for текст in _HINT_TEXT_RE.findall(строка))
+    raise AssertionError(f"строка {метка!r} таблицы {заголовок!r} не найдена")
+
+
+def _заголовок_карточки(html: str) -> str:
+    заголовок = re.search(r"<h1>(.*?)</h1>", html, re.S)
+    assert заголовок is not None, "у карточки нет `<h1>`"
+    return _норма(заголовок.group(1))
+
+
 def _клетка(
     таблицы: dict[str, tuple[tuple[str, ...], tuple[tuple[str, ...], ...]]],
     заголовок: str,
@@ -688,6 +812,11 @@ def test_подписи_таблиц_карточки_совпадают_с_ре
     assert _метки(таблицы, "Границы раздела") == tuple(
         граница.replace("&", "&amp;") for граница, _ in CARD_REMAINDERS
     )
+    # Второй счёт — реестром контракта: подмена подписи границы другим доменным литералом
+    # красит и слой, и страницу, а не только их взаимное сравнение.
+    assert _метки(таблицы, "Границы раздела") == tuple(
+        граница.replace("&", "&amp;") for граница, _ in PAGE_REMAINDER_PAIRS_097
+    ), "подписи границ раздела разошлись с реестром контракта"
 
 
 def test_значения_карточки_пересчитаны_из_файла_записи_вторым_счётом(
@@ -975,6 +1104,315 @@ def test_клетки_метрик_в_списке_пересчитаны_из_�
             ), f"{run_uid}: {имя} = {item['value']!r}, в списке напечатано {напечатано!r}"
         assert клетки[шапки.index("Экземпляр стратегии")] == сырая["inputs"]["strategy_id"]
         assert all(клетки[шапки.index(метка)] for метка in ("Интервал", "Период ряда"))
+
+
+# ─── состояния карточки и значения раздела по находкам матрицы подмен (`ADR-097`, поправка 1) ───
+
+
+def test_карточка_без_каталога_записей_называет_ту_же_границу_что_и_список(
+    client: TestClient, store: MemoryStore
+) -> None:
+    """`app.state.backtest_runs_dir` не выставлен: `404` с той же границей, что у списка.
+
+    До пробы ветвь «носителя нет» в карточке не исполнялась: снятая сборка состояния и подмена
+    константы в плашке оставляли страницу живой. Пустые значения `_card_base` не имеют права
+    напечатать служебное имя контекста вместо границы.
+    """
+    _войти_до_full(client, store, ADMIN_LOGIN)
+    ответ = _карточка(client, FIRST_UID)
+    assert ответ.status_code == ABSENT_STATUS, ответ.text[:300]
+    assert _плашка(ответ.text) == f"{CARD_ABSENT_NOTE} {RUNS_DIR_UNSET_NOTE}"
+    assert _заголовок_карточки(ответ.text) == "Прогон бэктеста"
+    for метка in _CARD_TABLE_MARKS:
+        assert метка not in ответ.text, f"таблица {метка!r} напечатана без носителя"
+    assert _ключи_в_тексте(ответ.text) == (), "служебные имена контекста напечатаны как значения"
+
+
+def test_пояснения_носителя_стоят_под_своими_подписями_своими_словами(
+    client: TestClient, store: MemoryStore, tmp_path: Path
+) -> None:
+    """Пояснение — часть значения строки: подмена его доменным литералом меняет смысл клетки.
+
+    Читатель теряет основание, по которому клетка пуста или названа состоянием ряда. Сравнение
+    идёт по строке таблицы: подпись строки и её `field-hint` неразделимы.
+    """
+    runs = _опубликовать(tmp_path, base_record())
+    манифесты = tmp_path / "каталог-пустой"
+    манифесты.mkdir()
+    _админ_и_каталог(client, store, runs, {DATASETS_DIR_STATE: манифесты})
+    ответ = _карточка(client, FIRST_UID)
+    assert ответ.status_code == 200, ответ.text[:300]
+
+    форма = _пояснения(ответ.text, "Половины значения", "Форма записи")
+    assert any(
+        "носитель отвергает запись иной формы" in текст for текст in форма
+    ), f"основание формы записи не напечатано: {форма}"
+    assert any(
+        "`ADR-092` п. 3" in текст for текст in форма
+    ), f"ссылка на носитель формы записи потеряна: {форма}"
+
+    строка = "Объявленные половины ссылки"
+    половины = _пояснения(ответ.text, строка, "Половины носителя, которые разошлись")
+    assert any(
+        "differing и differing_digests — разные вопросы" in текст for текст in половины
+    ), f"разделение двух вопросов сверки не напечатано: {половины}"
+    assert any(
+        "`ADR-092` п. 2" in текст for текст in половины
+    ), f"ссылка на половину носителя потеряна: {половины}"
+
+    таблица = _таблицы(ответ.text)
+    клетка = _клетка(таблица, строка, "Сумма строк ряда (объявлена прогоном)")
+    assert клетка == (NO_DECLARED_CHECKSUM,), f"незаявленная сумма названа не словом: {клетка}"
+    assert _пояснения(ответ.text, строка, "Сумма строк ряда (объявлена прогоном)") == (
+        NO_DECLARED_CHECKSUM,
+    ), "пояснение незаявленной суммы подменено"
+
+
+def test_каталог_манифестов_не_настроен_или_посторонняя_запись_названы_карточкой(
+    client: TestClient, store: MemoryStore, tmp_path: Path
+) -> None:
+    """Две ветви несостоявшейся сверки: каталога нет — граница, каталог читается отказом — отказ.
+
+    Ни та, ни другая ветвь не исполнялась ни одной пробой. Ловушка на одну ветвь отказа
+    (`DatasetSetupError` вместо `DatasetError`) роняла страницу на постороннем файле: читатель
+    каталога отказывает и `DatasetManifestError` — классом-соседом.
+    """
+    запись = base_record()
+    runs = _опубликовать(tmp_path, запись)
+
+    _админ_и_каталог(client, store, runs)
+    ответ = _карточка(client, FIRST_UID)
+    assert ответ.status_code == 200, ответ.text[:300]
+    строка = "Объявленные половины ссылки"
+    подписант = "Сверка ссылки с каталогом манифестов"
+    клетка = _клетка(_таблицы(ответ.text), строка, подписант)
+    assert клетка == (NO_DATA_LABEL,), f"несостоявшаяся сверка названа не пустотой: {клетка}"
+    assert _пояснения(ответ.text, строка, подписант) == (
+        DATASETS_DIR_UNSET_NOTE,
+    ), "граница ненастроенного каталога манифестов подменена"
+
+    сломанный = tmp_path / "каталог-сломанный"
+    сломанный.mkdir()
+    (сломанный / "посторонний.txt").write_text("не датасет", encoding="utf-8")
+    with pytest.raises(DatasetError) as отказ_каталога:
+        run_record_verdict(сломанный, запись)
+    _админ_и_каталог(client, store, runs, {DATASETS_DIR_STATE: сломанный})
+    ответ = _карточка(client, FIRST_UID)
+    assert ответ.status_code == 200, f"отказ читателя каталога уронил страницу: {ответ.text[:300]}"
+    клетка = _клетка(_таблицы(ответ.text), строка, подписант)
+    assert клетка == (NO_DATA_LABEL,), f"отказ читателя каталога назван не пустотой: {клетка}"
+    assert _пояснения(ответ.text, строка, подписант) == (
+        _норма(str(отказ_каталога.value)),
+    ), "текст отказа читателя каталога не напечатан вторым счётом"
+
+
+def _каталог_двух_кандидатов(tmp_path: Path) -> tuple[Path, str, str, str]:
+    """Настоящий каталог датасета: два манифеста на одном ряду — кандидатов ровно два.
+
+    Отрезок совпадает с рядом эталонной записи (`INSTR-M1`, сутки, четыре свечи июня): иначе
+    сверка сказала бы «отрезка нет» и клеток расхождения страница не напечатала бы вовсе.
+    """
+    каталог = tmp_path / "датасет-два-кандидата"
+    каталог.mkdir()
+    начало = datetime(2026, 6, 1, 10, 0, tzinfo=UTC)
+    ряд = tuple(
+        DatasetRow(
+            instrument_uid="INSTR-M1",
+            candle=Candle(
+                interval="1d",
+                ts=начало + timedelta(days=день),
+                open=Decimal("10"),
+                high=Decimal("11"),
+                low=Decimal("9"),
+                close=Decimal("10.5"),
+                volume=100 + день,
+                is_complete=True,
+            ),
+        )
+        for день in range(4)
+    )
+    # Отпечатки берём у первого манифеста: запись обязана называть ровно один из двух
+    # кандидатов, и второй счёт сверки обязан показать, что назван именно он, а не сосед.
+    дескриптор = факты = сумма = ""
+    for идентификатор in ("ds-2026-06-a", "ds-2026-06-b"):
+        манифест = build_manifest(
+            dataset_uid=идентификатор,
+            dataset_name="полный ряд 2026-06",
+            created_at=начало,
+            extract_version="extract-r2",
+            source="moscow-issuer",
+            rows=ряд,
+            interval_lengths={"1d": timedelta(days=1)},
+        )
+        write_manifest(каталог, манифест)
+        if идентификатор == "ds-2026-06-a":
+            дескриптор = манифест.digest_descriptor()
+            факты = манифест.digest_facts()
+            сумма = манифест.facts.rows_sha256
+    for значение in (дескриптор, факты, сумма):
+        assert значение, "каталог не опубликован целиком"
+    return каталог, дескриптор, факты, сумма
+
+
+def _ссылка(
+    запись: RunRecord, дескриптор: str | None, факты: str | None, сумма: str | None
+) -> RunRecord:
+    """Копия записи с названными половинами манифеста и объявленной суммой ряда."""
+    return dataclasses.replace(
+        запись,
+        dataset=dataclasses.replace(
+            запись.dataset,
+            manifest_descriptor_sha256=дескриптор,
+            manifest_facts_sha256=факты,
+            declared_rows_sha256=сумма,
+        ),
+    )
+
+
+def test_сверка_при_двух_кандидатах_печатает_полные_перечни_расхождений(
+    client: TestClient, store: MemoryStore, tmp_path: Path
+) -> None:
+    """Кандидаты и разошедшиеся половины — перечни через запятую, а не одна подпись.
+
+    На пустом каталоге перечни носителя пусты, и разделитель перечня подменялся другим доменным
+    литералом незаметно. Каталог настоящий: два манифеста на одном отрезке, поэтому клетка
+    обязана назвать оба идентификатора и обе половины носителя.
+    """
+    каталог, дескриптор, факты, сумма = _каталог_двух_кандидатов(tmp_path)
+    разошёлся = _ссылка(built(run_uid=SECOND_UID), "0" * 64, "1" * 64, сумма)
+    runs = _опубликовать(tmp_path, base_record(), разошёлся)
+    _админ_и_каталог(client, store, runs, {DATASETS_DIR_STATE: каталог})
+
+    строка = "Объявленные половины ссылки"
+    ответ = _карточка(client, разошёлся.run_uid)
+    assert ответ.status_code == 200, ответ.text[:300]
+    таблица = _таблицы(ответ.text)
+    assert _клетка(таблица, строка, "Исход сверки ссылки") == (
+        DATASET_REFERENCE_IDENTITY_DIVERGED,
+    ), "исход сверки напечатан не словом носителя"
+    assert _клетка(таблица, строка, "Датасеты-кандидаты") == (
+        "ds-2026-06-a, ds-2026-06-b",
+    ), "перечень кандидатов напечатан не списком через запятую"
+    assert _клетка(таблица, строка, "Поля объявления, которые разошлись") == (NO_DATA_LABEL,)
+    assert _клетка(таблица, строка, "Половины носителя, которые разошлись") == (
+        "descriptor, facts",
+    ), "перечень разошедшихся половин напечатан не списком через запятую"
+    сверка = run_record_verdict(каталог, разошёлся)
+    assert (
+        сверка.verdict == DATASET_REFERENCE_IDENTITY_DIVERGED
+    ), "носитель оценивает ссылку не тем исходом, что напечатан"
+    assert _клетка(_таблицы(ответ.text), "Половины значения", "Форма записи") == (CARRIER_SCHEMA,)
+
+    сумма_разошлась = _ссылка(built(run_uid=ТРЕТИЙ_UID), дескриптор, факты, "a" * 64)
+    вторая_папка = tmp_path / "второй-набор-записей"
+    вторая_папка.mkdir()
+    второй_каталог = runs_dir(вторая_папка)
+    write_record(второй_каталог, сумма_разошлась)
+    _админ_и_каталог(client, store, второй_каталог, {DATASETS_DIR_STATE: каталог})
+    ответ = _карточка(client, сумма_разошлась.run_uid)
+    assert ответ.status_code == 200, ответ.text[:300]
+    таблица = _таблицы(ответ.text)
+    assert _клетка(таблица, строка, "Исход сверки ссылки") == (DATASET_REFERENCE_DIVERGED,)
+    assert _клетка(таблица, строка, "Поля объявления, которые разошлись") == ("checksum",)
+    assert _клетка(таблица, строка, "Половины носителя, которые разошлись") == (NO_DATA_LABEL,)
+    assert _клетка(таблица, строка, "Датасеты-кандидаты") == (
+        "ds-2026-06-a",
+    ), "названный ссылке манифест не отсоединён от второго кандидата"
+
+
+def test_метрики_списка_при_отсутствующем_значении_печатают_пустоту(
+    client: TestClient, store: MemoryStore, tmp_path: Path
+) -> None:
+    """Метрик списка в записи нет: клетки печатают общий знак, а адрес и период — полные.
+
+    Подмена знака пустоты константой статуса или имени метрики на этой ветви не исполнялась:
+    на полном наборе метрик обе подмены оставались зелёными.
+    """
+    исход = base_record()
+    скаляры = tuple(
+        dataclasses.replace(item, value=None, absent_reason="ряд не дал этого показателя")
+        if item.name in ("net_result", "drawdown_max_depth", "trades_completed")
+        else item
+        for item in исход.metrics.scalars
+    )
+    пустой = dataclasses.replace(исход, metrics=dataclasses.replace(исход.metrics, scalars=скаляры))
+    runs = _опубликовать(tmp_path, пустой)
+    _админ_и_каталог(client, store, runs)
+
+    ответ = client.get(BACKTESTS_PATH, headers=_headers())
+    assert ответ.status_code == 200, ответ.text[:300]
+    шапки, строки = _таблица_списка(ответ.text)
+    assert sorted(строки) == [FIRST_UID], "список напечатал не тот прогон"
+    клетки = dict(zip(шапки, строки[FIRST_UID], strict=True))
+    for метка in ("Чистая прибыль", "Максимальная просадка", "Сделок"):
+        assert клетки[метка] == NO_DATA_LABEL, f"клетка {метка!r}: {клетки[метка]!r}"
+    assert _ссылки_списка(ответ.text) == [FIRST_UID], "адрес строки списка потерян"
+    assert клетки["Период ряда"] == (
+        f"{human_moment(пустой.dataset.first_bar_ts)} — {human_moment(пустой.dataset.last_bar_ts)}"
+    ), "период ряда собран не из отрезка записи"
+    карточка = _карточка(client, FIRST_UID)
+    assert (
+        клетки["Интервал"]
+        == _клетка(_таблицы(карточка.text), "Объявленные половины ссылки", "Интервал")[0]
+    ), "интервал строки списка разошёлся с интервалом карточки"
+    for статус in (str(ABSENT_STATUS), str(UNREADABLE_STATUS)):
+        assert статус not in ответ.text, f"статус {статус} напечатан клеткой значения"
+
+
+def test_ряд_метрик_с_причиной_отсутствия_печатает_её_клеткой(
+    client: TestClient, store: MemoryStore, tmp_path: Path
+) -> None:
+    """Ряд без точек обязан назвать причину: пустая строка молчала бы о несостоявшемся ряде."""
+    исход = base_record()
+    ряды = tuple(
+        dataclasses.replace(item, points=(), absent_reason="ряд не построен: сделок не было")
+        if item.name == "daily_returns"
+        else item
+        for item in исход.metrics.series
+    )
+    пустой_ряд = dataclasses.replace(исход, metrics=dataclasses.replace(исход.metrics, series=ряды))
+    runs = _опубликовать(tmp_path, пустой_ряд)
+    _админ_и_каталог(client, store, runs)
+
+    ответ = _карточка(client, пустой_ряд.run_uid)
+    assert ответ.status_code == 200, ответ.text[:300]
+    сырые = {
+        item["name"]: item
+        for item in _сырая_запись(runs, пустой_ряд.run_uid)["outcome"]["metrics"]["series"]
+    }
+    метки, клетки = _ищ(_таблицы(ответ.text), "Ряды метрик")
+    порядок = dict(zip(метки, клетки, strict=True))
+    assert len(порядок) == len(сырые), "таблица рядов печатает не все ряды записи"
+    for имя, сырой in сырые.items():
+        ожидание = (str(len(сырой["points"])), сырой["unit"], сырой["absent_reason"] or "")
+        assert порядок[имя] == ожидание, f"{имя}: напечатано {порядок[имя]!r}, в файле {сырой!r}"
+    assert (
+        порядок["daily_returns"][2] == "ряд не построен: сделок не было"
+    ), f"причина отсутствия ряда не напечатана: {порядок['daily_returns']!r}"
+
+
+def test_служебные_имена_контекста_не_печатаются_как_значения(
+    client: TestClient, store: MemoryStore, tmp_path: Path
+) -> None:
+    """Ни одно имя ключа контекста не имеет права попасть в текст страницы.
+
+    Значения по умолчанию `_card_base` (`gate_label`, `gate_class`, `gate_boundary`,
+    `formula_note`) подменялись строкой с именем другого ключа — страница печатала служебное
+    имя вместо границы. Проба читает список, карточку и состояние «носителя нет».
+    """
+    runs = _опубликовать(tmp_path, base_record())
+    _админ_и_каталог(client, store, runs)
+    ответы = [client.get(BACKTESTS_PATH, headers=_headers()), _карточка(client, FIRST_UID)]
+    # Третья страница — состояние «носителя нет»: каталог снимается из состояния приложения,
+    # иначе проба читала бы те же две страницы дважды.
+    setattr(cast(FastAPI, client.app).state, RUNS_DIR_STATE, None)
+    _войти_до_full(client, store, ADMIN_LOGIN)
+    ответы.append(_карточка(client, FIRST_UID))
+    for ответ in ответы:
+        assert ответ.status_code in (200, ABSENT_STATUS), ответ.text[:200]
+        assert (
+            _ключи_в_тексте(ответ.text) == ()
+        ), f"служебные имена контекста напечатаны как значения: {ответ.status_code}"
 
 
 def test_клетки_сверки_ссылок_пересчитаны_каталогом_манифестов(

@@ -68,8 +68,8 @@ from apps.web.ui_labels import (
     warning_verdict_label,
 )
 from packages.backtest.datasets import (
+    DatasetError,
     DatasetReferenceVerdict,
-    DatasetSetupError,
     run_record_verdict,
 )
 from packages.backtest.run_catalog import (
@@ -436,7 +436,12 @@ def _dataset_rows(record: RunRecord, datasets_dir: Path | None) -> tuple[CardRow
         return tuple(rows)
     try:
         verdict = run_record_verdict(datasets_dir, record)
-    except DatasetSetupError as error:
+    # Основание — `DatasetError`, а не одна его ветвь: читатель каталога отказывает и
+    # `DatasetSetupError` (каталога нет, путь не путь), и `DatasetManifestError` (каталог
+    # прочитан не полностью: посторонний файл, незавершённая публикация, чужой архив ряда).
+    # Подмена класса ловушки на уже знакомую ветвь роняла страницу в 500 вместо названного
+    # отказа — находка пробы `test_каталог_манифестов_посторонней_записью_назван_карточкой`.
+    except DatasetError as error:
         rows.append(CardRow("Сверка ссылки с каталогом манифестов", NO_DATA_LABEL, str(error)))
         return tuple(rows)
     rows.extend(_manifest_rows(verdict))
