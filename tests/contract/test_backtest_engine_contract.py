@@ -6209,10 +6209,6 @@ PAGE_CONTEXT_KEYS_097: Final = MappingProxyType(
             "warning_rows",
             "geometry_rows",
             "gaps_note",
-            "gate_label",
-            "gate_class",
-            "gate_boundary",
-            "formula_note",
             "remainders",
         ),
         "backtest_run_page": (
@@ -6227,7 +6223,6 @@ PAGE_CONTEXT_KEYS_097: Final = MappingProxyType(
             "gate_label",
             "gate_class",
             "gate_boundary",
-            "formula_note",
         ),
     }
 )

@@ -588,6 +588,12 @@ def _card_base(run_uid: str, state_note: str) -> dict[str, object]:
 
     Пустые наборы нужны, чтобы состояние «запись не читается» рисовало ту же страницу без
     таблиц: отдельная страница-исключение означала бы второй набор подписей о том же разделе.
+
+    Значений по умолчанию у строк гейта `§11.4` здесь нет: разметка печатает блок допуска только
+    в ветви «значения есть», где здоровый контур подставляет их сам, а в ветви «состояние»
+    (`{% if state_note %}`) блок не печатается вовсе. Четыре пустые строки в каркасе были
+    рядом, который нельзя проверить ничем: матрица подмен срезом `R2` показала, что подмена
+    каждого из них не меняет ни одной напечатанной страницы (`ADR-097` поправка 1 п. 6).
     """
     return {
         "state_note": state_note,
@@ -603,10 +609,6 @@ def _card_base(run_uid: str, state_note: str) -> dict[str, object]:
         "warning_rows": (),
         "geometry_rows": (),
         "gaps_note": GAPS_IN_DATA_NOTE,
-        "gate_label": "",
-        "gate_class": "",
-        "gate_boundary": "",
-        "formula_note": "",
         "remainders": CARD_REMAINDERS,
     }
 
@@ -662,7 +664,9 @@ def backtest_run_page(request: Request, run_uid: str, principal: AdminSession) -
         "gate_label": production_use_label(record.warnings.production_use),
         "gate_class": production_use_css_class(record.warnings.production_use),
         "gate_boundary": record.warnings.boundary,
-        "formula_note": record.formula_note(),
+        # `record.formula_note()` в контексте не нужен: значение печатает строка «Версия формул»
+        # того же набора (`ADR-060`), а отдельного места в разметке у него нет — ключ,
+        # который ничего не рисует, матрица подмен не отвечает ничем.
     }
     final: HTMLResponse = request.app.state.templates.TemplateResponse(
         request, "backtest_run.html", context
