@@ -4327,20 +4327,24 @@ CLAIM_WINDOWS: Final[tuple[ClaimWindow, ...]] = (
     ClaimWindow(
         "TIER_ADMIN",
         "tests/integration/test_web_role_matrix.py",
-        267,
-        373,
-        22,
-        "ответ заказчика 2026-12-06, ask 248c0fab-1e7a-41b0-a8bc-9d44ff641153: окно 267\u2013373 "
+        268,
+        390,
+        24,
+        "ответ заказчика 2026-12-06, ask 248c0fab-1e7a-41b0-a8bc-9d44ff641153 (окно 267\u2013373), "
+        "переснято ответом заказчика 2026-12-13, ask 89a9c4d5-f8c1-428c-8916-6a4498bfb6ca: окно "
+        "268\u2013390 "
         "матрицы "
         "допущений того же файла-мишени",
     ),
     ClaimWindow(
         "TIER_CEREMONY",
         "tests/integration/test_web_role_matrix.py",
-        160,
-        210,
+        161,
+        211,
         15,
-        "ответ заказчика 2026-12-06, ask 248c0fab-1e7a-41b0-a8bc-9d44ff641153: окно 160\u2013210 "
+        "ответ заказчика 2026-12-06, ask 248c0fab-1e7a-41b0-a8bc-9d44ff641153 (окно 160\u2013210), "
+        "переснято ответом заказчика 2026-12-13, ask 89a9c4d5-f8c1-428c-8916-6a4498bfb6ca: окно "
+        "161\u2013211 "
         "того же "
         "файла-мишени, где сущность стоит строка за строкой",
     ),
@@ -4372,6 +4376,11 @@ CLAIM_WINDOWS: Final[tuple[ClaimWindow, ...]] = (
 def customer_windows_intact() -> list[str]:
     """Две записи перечня, которые назвал заказчик, стоят с прежними границами и числами.
 
+    Две названные заказчиком записи стоят со своими границами и числами и сегодня: границы
+    `268–390` и `161–211` с числами 24 и 15 — результат явного ответа заказчика 2026-12-13
+    (ask `89a9c4d5-f8c1-428c-8916-6a4498bfb6ca`, ответ `rebase_windows`) на прежние значения
+    от 2026-12-06 (ask `248c0fab-1e7a-41b0-a8bc-9d44ff641153`), а не выбор агента.
+
     Прежние слои держали инвариант «записей ровно две» (`len(CLAIM_WINDOWS) == 2`). Срез
     `ADR-076` расширил домен перечня до объединения двух реестров притязаний по **значению
     заказчика** (ask `1f659ffe-0968-44bd-8193-b119a51c03b3`), и прежняя форма инварианта перестала
@@ -4381,8 +4390,8 @@ def customer_windows_intact() -> list[str]:
     тронуты».
     """
     wanted = {
-        ("TIER_ADMIN", "tests/integration/test_web_role_matrix.py", 267, 373, 22),
-        ("TIER_CEREMONY", "tests/integration/test_web_role_matrix.py", 160, 210, 15),
+        ("TIER_ADMIN", "tests/integration/test_web_role_matrix.py", 268, 390, 24),
+        ("TIER_CEREMONY", "tests/integration/test_web_role_matrix.py", 161, 211, 15),
     }
     seen = {(row.entity, row.source, row.first, row.last, row.declared) for row in CLAIM_WINDOWS}
     return [
@@ -5025,7 +5034,7 @@ MIN_WINDOW_NEW_DOMAIN_RECORDS: Final = 2
 MIN_WINDOW_DOMAINS: Final = 2
 MIN_WINDOW_FORM_SPAN_FREE_RECORDS: Final = 2
 MIN_WINDOW_COVERAGE_PERCENT: Final = 50
-MIN_WINDOW_OCCURRENCES_INSIDE_TOTAL: Final = 36
+MIN_WINDOW_OCCURRENCES_INSIDE_TOTAL: Final = 38
 MIN_WINDOW_FORM_FOREIGN_RECORDS: Final = 2
 MIN_WINDOW_FOREIGN_ZERO_RECORDS: Final = 2
 MIN_WINDOW_PAIRS_ABOVE_THRESHOLD_UNION: Final = 4
@@ -5349,9 +5358,11 @@ WINDOW_FOREIGN_CASES: tuple[WindowForeignCase, ...] = (
         window_entity="TIER_ADMIN",
         window_source="tests/integration/test_web_role_matrix.py",
         foreign_entity="web_audit_outbox",
-        line=275,
+        line=276,
         basis="замер 2026-12-07: сущность названа только доменом форм (`ADR-071`), и при "
-        "подсчёте чужих по объединению она попадает в окно 267–373, которое назвал заказчик",
+        "подсчёте чужих по объединению она попадает в окно матрицы допущений, которое назвал "
+        "заказчик (267–373, переснято 2026-12-13 на 268–390 ответом ask "
+        "89a9c4d5-f8c1-428c-8916-6a4498bfb6ca)",
     ),
     WindowForeignCase(
         window_entity="locked_until",
@@ -5443,9 +5454,14 @@ def test_домен_перечня_окон_объединяет_два_реес
     # `248c0fab-1e7a-41b0-a8bc-9d44ff641153`), переснимаются осознанно. Инвариант держится
     # **этим слоем** напрямую, а не только хелпером `customer_windows_intact`, который зовут
     # проверки прежних срезов: правка прежнего среза не имеет права сделать его пустым.
+    # Значения ниже — **те же две записи заказчика**, переснятые по явному ответу заказчика
+    # 2026-12-13 (ask `89a9c4d5-f8c1-428c-8916-6a4498bfb6ca`, ответ `rebase_windows`): окно
+    # остаётся «матрицей допущений того же файла-мишени», а границы сдвинулись, потому что
+    # закрытая проверка `ADR-065` обязала завести в матрице две строки яруса `TIER_ADMIN`
+    # (раздел `§9.3` п. 19, `ADR-097`). Молча, без этого ответа, числа здесь менять нельзя.
     customer_expected = {
-        ("TIER_ADMIN", "tests/integration/test_web_role_matrix.py", 267, 373, 22),
-        ("TIER_CEREMONY", "tests/integration/test_web_role_matrix.py", 160, 210, 15),
+        ("TIER_ADMIN", "tests/integration/test_web_role_matrix.py", 268, 390, 24),
+        ("TIER_CEREMONY", "tests/integration/test_web_role_matrix.py", 161, 211, 15),
     }
     customer_seen = {
         (row.entity, row.source, row.first, row.last, row.declared) for row in CLAIM_WINDOWS
@@ -5729,7 +5745,7 @@ def test_окно_не_накрывает_номера_названные_фор
 def test_чужие_вхождения_домена_форм_считаются_отдельно_и_названы_случаями() -> None:
     """Два счётчика чужих вхождений вместо одного: протокольный ноль и форменный один.
 
-    Объединение пар меняет счётчик чужих у действующей записи: `web_audit_outbox` на 275
+    Объединение пар меняет счётчик чужих у действующей записи: `web_audit_outbox` на 276
     попадает в окно `TIER_ADMIN`, а `register_address_failure` на 316 — в окно `locked_until`.
     Оба окна назвал заказчик, и оба содержательно отвечают на вопрос «куда уехало». Протокольный
     счётчик остаётся с потолком ноль (`ADR-070`), сущности, названные **только** доменом форм,
