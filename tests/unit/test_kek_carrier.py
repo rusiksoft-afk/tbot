@@ -558,10 +558,10 @@ def test_каталог_вместо_манифеста_назван_несос�
     make_triplet(directory)
     real_read_text = Path.read_text
 
-    def _fake_read_text(self: Path, *args: object, **kwargs: object) -> str:
+    def _fake_read_text(self: Path, encoding: str | None = None, errors: str | None = None) -> str:
         if self.name.endswith(".meta"):
             raise PermissionError
-        return real_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+        return real_read_text(self, encoding=encoding, errors=errors)
 
     monkeypatch.setattr(Path, "read_text", _fake_read_text)
     code, text = run_main(["--tool", "verify", "--out-dir", str(directory)])
