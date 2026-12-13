@@ -42,6 +42,7 @@ from typing import Any, Final
 import pytest
 
 from packages.common.config import Contour
+from packages.identity.audit import AUDIT_ACTIONS, validate_details
 from packages.strategy_engine import lifecycle as lc
 from packages.strategy_engine.contract import StrategyContractError
 from packages.strategy_engine.params import (
@@ -58,14 +59,29 @@ OTHER_UID: Final = "strategy-ta-0002"
 CREATED_AT: Final = datetime(2026, 12, 9, 6, 0, tzinfo=UTC)
 DAY: Final = timedelta(days=1)
 
-#: Закрытый перечень имён журнала, которые слой обязан называть при смене состояния.
-#: Сверяется с `AUDIT_ACTIONS` контрактом; здесь — что именно какой род ленты называет.
-AUDIT_BY_KIND: Final[dict[str, str | None]] = {
+#: Закрытый перечень имён журнала, которые слой обязан назвать при публикации записи ленты.
+#: Сверяется с `AUDIT_ACTIONS` контрактом; здесь — что именно какой род ленты называет. Роды
+#: `created`, `params_version` и шесть родов смены состояния получили имена дополнением к
+#: редакции 1.0 §8.7 (решение заказчика от 12.12.2026, пакет `30838030-e0ee-461e-9c82-8f21e66bae20`,
+#: ответ `add_contour_changed`, выбор `contour_plus_tape`; `ADR-094`).
+AUDIT_BY_KIND: Final[dict[str, str]] = {
     "started": lc.AUDIT_STARTED,
     "paused": lc.AUDIT_PAUSED,
     "stopped": lc.AUDIT_STOPPED,
     "contour_change": lc.AUDIT_CONTOUR_CHANGED,
+    "params_version": lc.AUDIT_PARAMS_VERSION_BUMPED,
+    "created": lc.AUDIT_TAPE_APPENDED,
+    "admitted": lc.AUDIT_STATE_CHANGED,
+    "archived": lc.AUDIT_STATE_CHANGED,
+    "risk_blocked": lc.AUDIT_STATE_CHANGED,
+    "faulted": lc.AUDIT_STATE_CHANGED,
+    "quarantined": lc.AUDIT_STATE_CHANGED,
+    "released": lc.AUDIT_STATE_CHANGED,
 }
+
+#: Роды ленты с одиночной строкой журнала читаются у носителя: второй список того же свойства
+#: разошёлся бы с правилом и перестал бы что-либо измерять.
+AUDIT_TAPE_ONLY_KINDS: Final[tuple[str, ...]] = lc.AUDIT_TAPE_ONLY_KINDS
 
 
 def declared_params(**overrides: object) -> dict[str, object]:
@@ -852,11 +868,154 @@ def test_подтверждение_totp_не_требующей_операци�
 
 
 def test_имена_журнала_заданы_правилом_а_не_прозой() -> None:
+    assert set(AUDIT_BY_KIND) == set(lc.EVENT_KINDS), (
+        "перечень имён по родам разошёлся с доменом родов ленты:"
+        f" без имени остались {sorted(set(lc.EVENT_KINDS) - set(AUDIT_BY_KIND))}"
+    )
     for kind, action in AUDIT_BY_KIND.items():
-        assert lc.TRANSITION_RULES[kind].audit_action == action
-    for kind in lc.AUDIT_NOT_REQUIRED_KINDS:
-        assert lc.TRANSITION_RULES[kind].audit_action is None
+        assert lc.kind_audit_name(kind) == action, kind
     assert set(AUDIT_BY_KIND.values()) == set(lc.AUDIT_REQUIRED_NAMES)
+    # Порождённые имена пересчитаны правилом и отсортированы, поэтому сверяются множеством и
+    # числом: сверка списком приравняла бы порядок перечня к порядку правила.
+    assert set(lc.AUDIT_PRODUCED_NAMES) == set(lc.AUDIT_REQUIRED_NAMES), (
+        "правило порождает имена не тот список, что требует §8.7:"
+        f" без производителя {sorted(set(lc.AUDIT_REQUIRED_NAMES) - set(lc.AUDIT_PRODUCED_NAMES))},"
+        f" лишние {sorted(set(lc.AUDIT_PRODUCED_NAMES) - set(lc.AUDIT_REQUIRED_NAMES))}"
+    )
+    assert len(lc.AUDIT_PRODUCED_NAMES) >= lc.MIN_AUDIT_PRODUCED_NAMES
+
+
+def running_tape_all(tmp_path: Path) -> Tape:
+    """Лента, прошёдшая **все** двенадцать родов записей: закрытое правило сверяется по домену.
+
+    Порядок построен таблицей переходов: `released` требует `TOTP` и выходит из приостановленных
+    состояний, `archived` — из `stopped`, `contour_change` и `params_version` — из `paused`.
+    Смена контура ведена в `production`: это единственный переход, которому `ADR-091` п. 6 даёт
+    свидетельство гейта (числа, которыми гейт измерял), и лента обязана нести это свидетельство.
+    """
+    carrier = carrier_of(tmp_path)
+    digest = publish(carrier)
+    tape = Tape(carrier)
+    tape.create(digest=digest, contour=Contour.PAPER.value)
+    tape.step("admitted", at=CREATED_AT + timedelta(minutes=5))
+    tape.step("started", at=CREATED_AT + timedelta(minutes=10))
+    tape.step("paused", at=CREATED_AT + timedelta(minutes=20))
+    day = timedelta(days=11)
+    tape.params(publish(carrier, ema_slow=27), at=CREATED_AT + timedelta(minutes=25))
+    tape.contour(
+        Contour.PRODUCTION.value,
+        at=day + CREATED_AT + timedelta(minutes=26),
+        runs=lc.MIN_GATE_BACKTEST_RUNS,
+    )
+    # Каждый вход в `running` из `paused` требует новой версии параметров (`REQ-strategy-engine-01`):
+    # пауза без новой версии не оправдывает допуск, и лента обязана строиться законным порядком.
+    for index, fault in enumerate(("faulted", "risk_blocked", "quarantined"), start=28):
+        shift = timedelta(minutes=28 + 30 * (index - 28))
+        tape.params(publish(carrier, ema_slow=index), at=day + CREATED_AT + shift)
+        tape.step("started", at=day + CREATED_AT + shift + timedelta(minutes=4))
+        tape.step(fault, at=day + CREATED_AT + shift + timedelta(minutes=8))
+        tape.step("released", at=day + CREATED_AT + shift + timedelta(minutes=12), totp=True)
+    tail = timedelta(minutes=124)
+    tape.params(publish(carrier, ema_slow=31), at=day + CREATED_AT + tail)
+    tape.step("started", at=day + CREATED_AT + tail + timedelta(minutes=3))
+    tape.step("stopped", at=day + CREATED_AT + tail + timedelta(minutes=7))
+    tape.step("archived", at=day + CREATED_AT + tail + timedelta(minutes=11))
+    return tape
+
+
+def test_закрытое_правило_строк_журнала_ленты_покрывает_каждый_род(tmp_path: Path) -> None:
+    """Каждая запись ленты обязана называть имена журнала, а не оставлять действие без следа.
+
+    Слой не пишет в `audit_log` (реестр и запись живут в `identity`/`storage`, а плагину
+    стратегии база и журнал запрещены, `REQ-strategy-engine-02`), но держит **правило**:
+    публикация записи ленты порождает строку публикации ленты плюс строку рода, если §8.7
+    назвал для него имя. Проверка идёт по всем двенадцати родам: снятая ветвь правила
+    (например «для `stopped` имени не даём») красит пробу, а не остаётся prose в оформлении.
+    """
+    tape = running_tape_all(tmp_path)
+    #: локальные перечни пробы обязаны совпадать с перечнями носителя: иначе проба
+    #: ходила бы по сокращённому набору родов, а носитель под этой проверкой молчал бы
+    assert (
+        AUDIT_TAPE_ONLY_KINDS == lc.AUDIT_TAPE_ONLY_KINDS
+    ), "локальный перечень родов с одиночной строкой журнала разошёлся с перечнем носителя"
+    assert set(AUDIT_BY_KIND) == set(
+        lc.EVENT_KINDS
+    ), "локальная таблица имён перестала накрывать все роды ленты"
+    named = {
+        kind: name for kind, name in AUDIT_BY_KIND.items() if kind in lc.AUDIT_NAME_BY_EXTRA_KIND
+    }
+    assert named == dict(
+        lc.AUDIT_NAME_BY_EXTRA_KIND
+    ), "локальная таблица имён разошлась с закрытым словарём носителя по значениям"
+    observed: dict[str, list[tuple[str, ...]]] = {}
+    for event in tape.events:
+        lines = lc.strategy_audit_lines(event)
+        assert len(lines) >= lc.MIN_STRATEGY_AUDIT_LINES, event.kind
+        actions = [line.action for line in lines]
+        assert len(set(actions)) == len(actions), f"дубль имени у рода {event.kind}: {actions}"
+        assert (
+            actions[-1] == lc.AUDIT_TAPE_APPENDED
+        ), f"строка публикации ленты у рода {event.kind} не последняя: {actions}"
+        expected: list[str] = []
+        kind_name = lc.kind_audit_name(event.kind)
+        if kind_name is not None and kind_name != lc.AUDIT_TAPE_APPENDED:
+            expected.append(kind_name)
+        expected.append(lc.AUDIT_TAPE_APPENDED)
+        assert actions == expected, f"род {event.kind}: правило дало {actions}, ждали {expected}"
+        for line in lines:
+            assert line.action in AUDIT_ACTIONS, f"имя вне закрытого реестра §8.7: {line.action}"
+            assert line.action in lc.AUDIT_REQUIRED_NAMES
+            assert (
+                line.entity == lc.AUDIT_ENTITY_NAME == "strategy"
+            ), "метка объекта журнала разошлась с той, что печатает §4.7"
+            assert line.entity_id == event.strategy_uid
+            assert type(line.details).__name__ == "mappingproxy", (
+                f"`details` рода {event.kind} отдано изменяемым словарём: правка после построения"
+                " записи разошлась бы с тем, что отдали в журнал"
+            )
+            assert (
+                tuple(line.details) == lc.AUDIT_LINE_KEYS
+            ), f"набор ключей `details` разошёлся с закрытым перечнем у рода {event.kind}"
+            assert line.details["event_seq"] == event.seq
+            assert line.details["event_kind"] == event.kind
+            assert line.details["event_digest"] == event.digest
+            # Политика значений журнала — общая с `identity`: имена и ключи обязан принять тот
+            # же разбор, что у записей `web` и решений порога (`ADR-025`, `ADR-028` п. 2).
+            validate_details(dict(line.details))
+        observed.setdefault(event.kind, []).append(tuple(actions))
+    assert set(observed) == set(lc.EVENT_KINDS), (
+        "правило проверено не по всем родам ленты: не хватает "
+        f"{sorted(set(lc.EVENT_KINDS) - set(observed))}"
+    )
+    for kind in AUDIT_TAPE_ONLY_KINDS:
+        assert set(observed[kind]) == {
+            (lc.AUDIT_TAPE_APPENDED,)
+        }, f"роду {kind} приписано больше строк, чем одно имя: {observed[kind]}"
+    for kind, action in AUDIT_BY_KIND.items():
+        if kind in AUDIT_TAPE_ONLY_KINDS:
+            continue
+        assert set(observed[kind]) == {
+            (action, lc.AUDIT_TAPE_APPENDED)
+        }, f"род {kind}: правило дало {observed[kind]}, ждали [{action}, tape_appended]"
+
+
+def test_строки_журнала_ленты_пересобираются_из_записи_а_не_из_памяти(tmp_path: Path) -> None:
+    """Две одинаковые записи дают одинаковые строки; изменённое поле меняет `details`.
+
+    Имена и `details` выводятся из самой записи ленты: их обязан породить и поднятй из
+    носителя экземпляр (`read_events`), иначе «правило» жило бы в памяти вызывающего слоя.
+    """
+    tape = running_tape(tmp_path)
+    original = tape.events[-1]
+    reread = lc.read_events(tape.carrier.events, UID)[-1]
+    assert lc.strategy_audit_lines(reread) == lc.strategy_audit_lines(original)
+    shifted = dataclasses.replace(original, state="paused")
+    first = lc.strategy_audit_lines(shifted)
+    assert first[-1].details["state"] == "paused"
+    assert first[-1].details["event_digest"] != original.digest
+    assert lc.strategy_audit_lines(dataclasses.replace(original, seq=original.seq)) == (
+        lc.strategy_audit_lines(original)
+    )
 
 
 # --- лента как единственный носитель состояния -----------------------------------------------
@@ -1733,22 +1892,38 @@ def test_открытый_список_слоя_держит_эталонный_
     assert not absent, f"открытый список называет имя, которого модуль не определяет: {absent}"
 
 
-def test_перечень_родов_без_журнала_совпадает_с_эталонным_составом() -> None:
-    assert lc.AUDIT_NOT_REQUIRED_KINDS == (
-        "created",
-        "params_version",
-        "admitted",
-        "archived",
-        "risk_blocked",
-        "faulted",
-        "quarantined",
-        "released",
-    )
+def test_перечень_родов_без_имени_из_таблицы_переходов_совпадает_с_эталонным_составом() -> None:
+    assert dict(lc.AUDIT_NAME_BY_EXTRA_KIND) == {
+        "created": lc.AUDIT_TAPE_APPENDED,
+        "params_version": lc.AUDIT_PARAMS_VERSION_BUMPED,
+        "admitted": lc.AUDIT_STATE_CHANGED,
+        "archived": lc.AUDIT_STATE_CHANGED,
+        "risk_blocked": lc.AUDIT_STATE_CHANGED,
+        "faulted": lc.AUDIT_STATE_CHANGED,
+        "quarantined": lc.AUDIT_STATE_CHANGED,
+        "released": lc.AUDIT_STATE_CHANGED,
+    }
     assert lc.AUDIT_REQUIRED_NAMES == (
         lc.AUDIT_STARTED,
         lc.AUDIT_PAUSED,
         lc.AUDIT_STOPPED,
         lc.AUDIT_CONTOUR_CHANGED,
+        lc.AUDIT_TAPE_APPENDED,
+        lc.AUDIT_PARAMS_VERSION_BUMPED,
+        lc.AUDIT_STATE_CHANGED,
+    )
+    assert lc.AUDIT_MISSING_NAMES == (), (
+        "разрыв реестра `§8.7` закрыт решением заказчика (`ADR-094`): пустой перечень — это"
+        " проверяемое состояние, а любое имя под ним значит, что реестр снова отстал от §4.7"
+    )
+    rule_named = {
+        kind: rule.audit_action
+        for kind, rule in lc.TRANSITION_RULES.items()
+        if rule.audit_action is not None
+    }
+    assert set(rule_named) & set(lc.AUDIT_NAME_BY_EXTRA_KIND) == set(), (
+        "имя рода живёт в двух носителях правила: "
+        f"{sorted(set(rule_named) & set(lc.AUDIT_NAME_BY_EXTRA_KIND))}"
     )
 
 

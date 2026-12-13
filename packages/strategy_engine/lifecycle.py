@@ -210,15 +210,43 @@ EVENT_KINDS: Final[tuple[str, ...]] = (
     "released",
 )
 
-#: Имена журнала аудита, которые обязана породить смена состояния (`TZ` §8.7 «старт/пауза/стоп
-#: стратегии», `REQ-arch-05` «запись в audit log» при смене контура). Слой этих имён **не импортирует**:
-#: реестр `AUDIT_ACTIONS` держит `packages/identity`, а плагин стратегии не имеет доступа к модулям
-#: `identity` (`REQ-strategy-engine-02`), поэтому имена заперты здесь текстом, а их существование
+#: Имена журнала аудита, которые обязана породить лента событий стратегии (`TZ` §8.7 после
+#: дополнения к редакции 1.0 от 12.12.2026 — `ADR-094`; `REQ-arch-05` «запись в audit log» при
+#: смене контура). Слой этих имён **не импортирует**: реестр `AUDIT_ACTIONS` держит
+#: `packages/identity`, а плагин стратегии не имеет доступа к модулям `identity`
+#: (`REQ-strategy-engine-02`), поэтому имена заперты здесь текстом, а их существование
 #: сверяет контрактом тест — тот же приём, что у кодов `R04`/`R29`.
 AUDIT_STARTED: Final = "strategy.started"
 AUDIT_PAUSED: Final = "strategy.paused"
 AUDIT_STOPPED: Final = "strategy.stopped"
 AUDIT_CONTOUR_CHANGED: Final = "strategy.contour_changed"
+AUDIT_TAPE_APPENDED: Final = "strategy.tape_appended"
+AUDIT_PARAMS_VERSION_BUMPED: Final = "strategy.params_version_bumped"
+AUDIT_STATE_CHANGED: Final = "strategy.state_changed"
+
+#: Имена журнала для родов записей ленты, у которых таблица переходов (`TRANSITION_RULES`)
+#: имени не держит: `created` и `params_version` — служебные записи ленты, а `admitted`,
+#: `archived`, `risk_blocked`, `faulted`, `quarantined`, `released` — смена состояния, не
+#: названная в §8.7 по роду. Дополнение к редакции 1.0 §8.7 (срез `ADR-094`) дало этим родам
+#: имя `strategy.state_changed` («смена состояния экземпляра стратегии, названная род записей
+#: ленты, отличных от запуска, паузы и остановки»), публикации ленты — `strategy.tape_appended`,
+#: а выпуску версии параметров — `strategy.params_version_bumped`. Второго словаря имён нет:
+#: роды `started`, `paused`, `stopped` и `contour_change` держит имя таблица переходов, а этот
+#: перечень покрывает ровно остальные роды `EVENT_KINDS`; замкнутость сверяет контракт, поэтому
+#: новый род ленты не сможет молча остаться без имени журнала.
+AUDIT_NAME_BY_EXTRA_KIND: Final[MappingProxyType[str, str]] = MappingProxyType(
+    {
+        "created": AUDIT_TAPE_APPENDED,
+        "params_version": AUDIT_PARAMS_VERSION_BUMPED,
+        "admitted": AUDIT_STATE_CHANGED,
+        "archived": AUDIT_STATE_CHANGED,
+        "risk_blocked": AUDIT_STATE_CHANGED,
+        "faulted": AUDIT_STATE_CHANGED,
+        "quarantined": AUDIT_STATE_CHANGED,
+        "released": AUDIT_STATE_CHANGED,
+    }
+)
+MIN_AUDIT_NAME_BY_EXTRA_KIND: Final = 8
 
 #: Имена, которые слой называет как обязательные для журнала: контракт сверяет каждое с
 #: `AUDIT_ACTIONS`, и пропажа имени из реестра красит CI, а не остаётся «будет потом».
@@ -227,30 +255,31 @@ AUDIT_REQUIRED_NAMES: Final[tuple[str, ...]] = (
     AUDIT_PAUSED,
     AUDIT_STOPPED,
     AUDIT_CONTOUR_CHANGED,
+    AUDIT_TAPE_APPENDED,
+    AUDIT_PARAMS_VERSION_BUMPED,
+    AUDIT_STATE_CHANGED,
 )
+MIN_AUDIT_REQUIRED_NAMES: Final = 7
 
-#: Разрыв закрытого реестра `§8.7`: ТЗ требует запись в журнал при смене контура (пункт §2:
-#: «смена контура — отдельная операция с подтверждением TOTP и записью в audit log»), но имени для
-#: этого события закрытый перечень §8.7 не называет, а правка закрытого перечня — решение заказчика,
-#: не выбор агента. Слой не придумывает имя молча и не выдаёт несуществующее за существующее: он
-#: держит требуемое имя отдельным перечнем **разрыва**, и контракт краснеет, если разрыв исчезнет
-#: из названия либо если под ним уедут три уже существующих имени журнала.
-AUDIT_MISSING_NAMES: Final[tuple[str, ...]] = (AUDIT_CONTOUR_CHANGED,)
+#: Число имён, которые обязано порождать закрытое правило. Сами имена перечислены ниже у
+#: правила и пересчитываются им: перечень-алиас `AUDIT_PRODUCED_NAMES = AUDIT_REQUIRED_NAMES`
+#: делал бы равенство «требует ⟺ порождает» тождеством, и снятая ветвь правила осталась бы
+#: зелёной (`ADR-091` п. 6: значения пересчитываются, а не хранятся вторым полем).
+MIN_AUDIT_PRODUCED_NAMES: Final = 7
 
-#: Роды ленты, у которых ТЗ журнала не требует: `created` и `params_version` обязана записать
-#: **лента событий** (§4.7 `REQ-strategy-engine-01`), а `admitted`, `archived`, `risk_blocked`,
-#: `faulted`, `quarantined`, `released` §8.7 не называет вовсе. Это названная граница перечня,
-#: а не забытость: придумать имя журналу для них — правка закрытого перечня §8.7, то есть ТЗ.
-AUDIT_NOT_REQUIRED_KINDS: Final[tuple[str, ...]] = (
-    "created",
-    "params_version",
-    "admitted",
-    "archived",
-    "risk_blocked",
-    "faulted",
-    "quarantined",
-    "released",
-)
+#: Разрыв закрытого реестра `§8.7` был назван срезом `R2` задачи `T-402` (`ADR-091` п. 5):
+#: ТЗ требует запись в журнал при смене контура («смена контура — отдельная операция с
+#: подтверждением TOTP и записью в audit log») и при каждой публикации записи ленты (§4.7), но
+#: закрытый перечень §8.7 имён для этих событий не называл, а правка закрытого перечня —
+#: решение заказчика, не выбор агента. Слой не придумывал имя молча и не выдавал
+#: несуществующее за существующее: он держал требуемое имя отдельным перечнем **разрыва**.
+#: **Разрыв закрыт решением заказчика от 12.12.2026** (пакет ответов
+#: `30838030-e0ee-461e-9c82-8f21e66bae20`, ответ `add_contour_changed`, выбор
+#: `contour_plus_tape`): четыре имени вписаны в §8.7 пометкой к редакции 1.0 и в реестр
+#: `AUDIT_ACTIONS` тем же срезом, оформленным `ADR-094`. Перечень остаётся в носителе пустым и
+#: обязано быть пустым: контракт краснеет, если под ним снова появится любое имя — это значит,
+#: что реестр §8.7 опять отстал от того, что требует §4.7, и молчать об этом нельзя.
+AUDIT_MISSING_NAMES: Final[tuple[str, ...]] = ()
 
 
 @dataclass(frozen=True)
@@ -1757,14 +1786,149 @@ def tape_stats(carrier_dir: Path) -> MappingProxyType[str, object]:
     )
 
 
+@dataclass(frozen=True)
+class StrategyAuditLine:
+    """Одна строка журнала аудита, которую порождает запись ленты событий стратегии.
+
+    Слой держит **правило именования** и набор идентификаторов, но не пишет в журнал: реестр
+    `AUDIT_ACTIONS` и запись в `audit_log` живут в `packages/identity` и `packages/storage`, а
+    плагин стратегии не имеет доступа к модулям `identity` и к базе (`REQ-strategy-engine-02`,
+    `ADR-091` п. 2). Вызывающий слой (контур `engine`) отдаёт этот кортеж в `make_record` /
+    `append_audit`, не переименовывая имя и не собирая `details` заново: иначе завёлся бы второй
+    носитель правила, и расхождение имени с реестром §8.7 перестало бы чем-либо измеряться.
+
+    `details` держит только идентификаторы, коды и целые счётчики — политика значений журнала
+    (`ADR-025`, `ADR-028` п. 2, `ADR-019`): ни версий правил, ни значений параметров, ни чего
+    либо похожего на секрет. Ключи и значения сверяются с политикой общей функцией
+    `packages.identity.audit.validate_details` — пробой юнит-проверки, потому что импорт
+    `identity` в этот слой запрещён.
+    """
+
+    action: str
+    entity: str
+    entity_id: str
+    details: Mapping[str, object]
+
+
+#: Имя `entity` и `details`-ключи строк журнала ленты событий. Один набор у обоих имён рода:
+#: вторая копия перечня ключей разошлась бы с первой, а читающая половина (страница журнала,
+#: `ADR-048`) опирается на те же имена клеток.
+AUDIT_ENTITY_NAME: Final = "strategy"
+AUDIT_LINE_KEYS: Final[tuple[str, ...]] = (
+    "event_seq",
+    "event_kind",
+    "strategy_kind",
+    "state_prev",
+    "state",
+    "contour_prev",
+    "contour",
+    "version",
+    "params_hash",
+    "params_hash_prev",
+    "totp_confirmed",
+    "event_digest",
+)
+MIN_AUDIT_LINE_KEYS: Final = 12
+#: Строки журнала на одну запись ленты: минимум одна — строка публикации ленты, и ещё одна —
+#: строка рода, если §8.7 назвал для него имя. Больше двух нет: `audit_log` append-only, и
+#: дублировать одно действие двумя именами одного рода значило бы плодить два носителя правила.
+MIN_STRATEGY_AUDIT_LINES: Final = 1
+
+
+def kind_audit_name(kind: object) -> str | None:
+    """Имя журнала, которое §8.7 назвал для рода записи ленты; `None` — если имени нет.
+
+    Имя рода перехода берётся из таблицы переходов (`TRANSITION_RULES`), а не из прозы: та же
+    таблица держит правило TOTP, и второе описание перехода разошлось бы с первым (`ADR-091`
+    п. 4). Роды, которых в таблице переходов нет, получают имя из `AUDIT_NAME_BY_EXTRA_KIND`:
+    их имена дал абзац к редакции 1.0 `§8.7` (`ADR-094`). Оба имени — из закрытого перечня
+    `AUDIT_REQUIRED_NAMES`; третьего словаря имён у слоя нет.
+    """
+    key = require_event_kind(kind)
+    if key in AUDIT_NAME_BY_EXTRA_KIND:
+        return AUDIT_NAME_BY_EXTRA_KIND[key]
+    return TRANSITION_RULES[key].audit_action
+
+
+def audit_actions_for_kind(kind: object) -> tuple[str, ...]:
+    """Имена журнала одной публикации ленты, в порядке строк: имя рода, затем публикация.
+
+    Единственный носитель порядка: `strategy_audit_lines` строит клетки по этому же кортежу,
+    поэтому «правило имён» и «правило строк» не могут разойтись. Имена берутся из закрытого
+    перечня `AUDIT_REQUIRED_NAMES`; третьего словаря имён у слоя нет.
+    """
+    name = kind_audit_name(kind)
+    if name is not None and name != AUDIT_TAPE_APPENDED:
+        return (name, AUDIT_TAPE_APPENDED)
+    return (AUDIT_TAPE_APPENDED,)
+
+
+#: Имена, которые правило реально порождает по всем родам ленты. Пересчитываются правилом, а не
+#: переписываются рукой: контракт сверяет их и с `AUDIT_REQUIRED_NAMES`, и с `AUDIT_ACTIONS`.
+AUDIT_PRODUCED_NAMES: Final[tuple[str, ...]] = tuple(
+    sorted({action for kind in EVENT_KINDS for action in audit_actions_for_kind(kind)})
+)
+
+
+#: Роды ленты, у которых имя рода совпадает с именем публикации: у них в журнал идёт ровно
+#: одна строка (`created`), а не пара «имя рода + публикация». Перечень выводится из закрытого
+#: отображения имён, а не переписывается вторым списком: второй перечень того же свойства
+#: разошёлся бы с правилом и перестал бы что-либо измерять.
+AUDIT_TAPE_ONLY_KINDS: Final[tuple[str, ...]] = tuple(
+    kind for kind in EVENT_KINDS if kind_audit_name(kind) == AUDIT_TAPE_APPENDED
+)
+
+
+def strategy_audit_lines(event: StrategyEvent) -> tuple[StrategyAuditLine, ...]:
+    """Закрытое правило: какие имена журнала порождает одна публикация записи ленты.
+
+    Порядок фиксированный: сначала строка рода (если §8.7 назвал для него имя), затем строка
+    публикации ленты. Оба имени обязаны быть в `AUDIT_REQUIRED_NAMES` — второго словаря имён
+    у слоя нет и заводить его нельзя.
+    """
+    actions = audit_actions_for_kind(event.kind)
+    lines: list[StrategyAuditLine] = []
+    details: dict[str, object] = {
+        "event_seq": event.seq,
+        "event_kind": event.kind,
+        "strategy_kind": event.strategy_kind,
+        "state_prev": event.state_prev,
+        "state": event.state,
+        "contour_prev": event.contour_prev,
+        "contour": event.contour,
+        "version": event.version,
+        "params_hash": event.params_hash,
+        "params_hash_prev": event.params_hash_prev,
+        "totp_confirmed": event.totp_confirmed,
+        "event_digest": event.digest,
+    }
+    for action in actions:
+        lines.append(
+            StrategyAuditLine(
+                action=action,
+                entity=AUDIT_ENTITY_NAME,
+                entity_id=event.strategy_uid,
+                details=MappingProxyType(details),
+            )
+        )
+    return tuple(lines)
+
+
 __all__ = [
     "AUDIT_CONTOUR_CHANGED",
+    "AUDIT_ENTITY_NAME",
+    "AUDIT_LINE_KEYS",
     "AUDIT_MISSING_NAMES",
-    "AUDIT_NOT_REQUIRED_KINDS",
+    "AUDIT_NAME_BY_EXTRA_KIND",
+    "AUDIT_PARAMS_VERSION_BUMPED",
     "AUDIT_PAUSED",
+    "AUDIT_PRODUCED_NAMES",
     "AUDIT_REQUIRED_NAMES",
     "AUDIT_STARTED",
+    "AUDIT_STATE_CHANGED",
     "AUDIT_STOPPED",
+    "AUDIT_TAPE_APPENDED",
+    "AUDIT_TAPE_ONLY_KINDS",
     "CANONICAL_FORM",
     "CONTOURS",
     "CONTOUR_BROKER_MUTATION",
@@ -1778,9 +1942,14 @@ __all__ = [
     "EVENT_SEQ_MAX",
     "EVENT_SEQ_WIDTH",
     "INSTANCE_STATES",
+    "MIN_AUDIT_LINE_KEYS",
+    "MIN_AUDIT_NAME_BY_EXTRA_KIND",
+    "MIN_AUDIT_PRODUCED_NAMES",
+    "MIN_AUDIT_REQUIRED_NAMES",
     "MIN_GATE_BACKTEST_RUNS",
     "MIN_GATE_PAPER_DAYS",
     "MIN_INSTANCE_STATES",
+    "MIN_STRATEGY_AUDIT_LINES",
     "REFUSAL_WORDS",
     "RUNNING_STATES",
     "SAME_STATE_KINDS",
@@ -1790,6 +1959,7 @@ __all__ = [
     "TRANSITION_RULES",
     "InstanceFacts",
     "ProductionGate",
+    "StrategyAuditLine",
     "StrategyContourRefused",
     "StrategyEvent",
     "StrategyEventRecordError",
@@ -1802,6 +1972,7 @@ __all__ = [
     "assert_contour_isolation",
     "assert_new_params_version",
     "assert_params_edit_allowed",
+    "audit_actions_for_kind",
     "canonical_event",
     "decode_event",
     "encode_event",
@@ -1810,6 +1981,7 @@ __all__ = [
     "event_text",
     "events_dir",
     "fold_instance",
+    "kind_audit_name",
     "paper_days_in_contour",
     "parse_event_text",
     "plan_contour_change",
@@ -1825,6 +1997,7 @@ __all__ = [
     "require_running",
     "require_state",
     "require_strategy_kind",
+    "strategy_audit_lines",
     "tape_instances",
     "tape_stats",
 ]

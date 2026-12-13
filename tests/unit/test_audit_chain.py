@@ -275,6 +275,15 @@ TZ_87_EVENTS: Final[dict[str, tuple[str, ...]]] = {
     "подключение/ротация/отзыв токена": ("token.connected", "token.rotated", "token.revoked"),
     "изменение лимитов риска": ("risk.limits_changed",),
     "старт/пауза/стоп стратегии": ("strategy.started", "strategy.paused", "strategy.stopped"),
+    # Дополнение к редакции 1.0 §8.7 (решение заказчика от 12.12.2026, пакет ответов
+    # `30838030-e0ee-461e-9c82-8f21e66bae20`, ответ `add_contour_changed`, выбор
+    # `contour_plus_tape`; оформление — `ADR-094`). Ключи обязано читать текстом этого
+    # дополнения: уйдут формулировки из ТЗ — упадёт проверка покрытия, а не реестр молча
+    # отстанет от ТЗ. Так закрыт названный разрыв `ADR-091` п. 5.
+    "смена контура экземпляра стратегии": ("strategy.contour_changed",),
+    "публикация записи ленты событий стратегии": ("strategy.tape_appended",),
+    "выпуск новой версии параметров экземпляра стратегии": ("strategy.params_version_bumped",),
+    "смена состояния экземпляра стратегии": ("strategy.state_changed",),
     "изменения kill-switch": ("risk.kill_switch_changed",),
     "изменения IP-allowlist": ("allowlist.changed",),
     "экспорт отчётов": ("report.exported",),

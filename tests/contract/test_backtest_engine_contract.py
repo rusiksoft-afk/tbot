@@ -1134,11 +1134,19 @@ ALLOWED_PROJECT_ROOTS: Final[dict[Path, frozenset[str]]] = {
 LIFECYCLE_CONSTANTS: Final[frozenset[str]] = frozenset(
     {
         "AUDIT_CONTOUR_CHANGED",
-        "AUDIT_NOT_REQUIRED_KINDS",
+        "AUDIT_ENTITY_NAME",
+        "AUDIT_LINE_KEYS",
+        "AUDIT_MISSING_NAMES",
+        "AUDIT_NAME_BY_EXTRA_KIND",
         "AUDIT_PAUSED",
+        "AUDIT_PARAMS_VERSION_BUMPED",
+        "AUDIT_PRODUCED_NAMES",
         "AUDIT_REQUIRED_NAMES",
         "AUDIT_STARTED",
+        "AUDIT_STATE_CHANGED",
         "AUDIT_STOPPED",
+        "AUDIT_TAPE_APPENDED",
+        "AUDIT_TAPE_ONLY_KINDS",
         "CANONICAL_FORM",
         "CONTOURS",
         "CONTOUR_BROKER_MUTATION",
@@ -1196,7 +1204,11 @@ LIFECYCLE_CONSTANTS: Final[frozenset[str]] = frozenset(
         "SUSPENDED_STATES",
         "TERMINAL_STATES",
         "TRANSITION_RULES",
-        "AUDIT_MISSING_NAMES",
+        "MIN_AUDIT_LINE_KEYS",
+        "MIN_AUDIT_NAME_BY_EXTRA_KIND",
+        "MIN_AUDIT_PRODUCED_NAMES",
+        "MIN_AUDIT_REQUIRED_NAMES",
+        "MIN_STRATEGY_AUDIT_LINES",
     }
 )
 
@@ -5228,6 +5240,63 @@ MIN_LIFECYCLE_REFUSAL_WORDS: Final[int] = 26
 MIN_LIFECYCLE_TOTP_RULES: Final[int] = 2
 MIN_LIFECYCLE_FLOOR_ROWS: Final[int] = 8
 
+#: Оформление закрытия разрыва (`ADR-094`): четыре имени, дата решения заказчика, идентификатор
+#: пакета его ответов и само слово о закрытии. Строки проверяются в обе стороны: в ТЗ (§8.7) и
+#: в оформлении — иначе «разрыв закрыт» осталось бы текстом одного документа, а не правкой ТЗ.
+ADR_094: Final = (
+    ROOT / "docs" / "adr" / "ADR-094-strategy-journal-names-amendment-and-tape-audit-writer.md"
+)
+ADR_094_FLOOR_SECTION: Final = "Границы среза (`ADR-094`)"
+MIN_LIFECYCLE_CLOSURE_NAMES: Final[int] = 4
+#: Дополнение §8.7 обязано называть каждое из четырёх имён **отдельным пунктом** перечня,
+#: сохранять закрывающую фразу о том, что прежние имена не переименованы, и упоминать имя
+#: смены контура дважды (пункт перечня + фраза об отдельном событии). Сверка множеством
+#: не отличила бы правку половины правки: пункт живёт, фраза ушла — или наоборот.
+MIN_TZ_CLOSURE_BULLETS: Final = 4
+MIN_TZ_CONTOUR_NAME_COUNT: Final = 2
+#: Ответы заказчика в §8.7 обязаны читаться закавыченными именами ответов: без кавычек подмена
+#: `add_contour_changed` на `add_contour_change` остаётся подстрокой текста и не красит голову.
+LIFECYCLE_CLOSURE_ANSWER_MARKS: Final[tuple[str, ...]] = (
+    "add_contour_changed",
+    "contour_plus_tape",
+)
+MIN_ADR_094_FLOOR_ROWS: Final[int] = 10
+#: Имена границ этого оформления: число каждой обязано совпасть с держателем — константой слоя
+#: или числом самого перечня проверок. Литералов в кортеже нет (AST-проба прежних слоёв).
+FLOOR_FORMS_094: Final[tuple[str, ...]] = (
+    "MIN_AUDIT_REQUIRED_NAMES",
+    "MIN_AUDIT_PRODUCED_NAMES",
+    "MIN_AUDIT_NAME_BY_EXTRA_KIND",
+    "MIN_AUDIT_LINE_KEYS",
+    "MIN_STRATEGY_AUDIT_LINES",
+    "MIN_LIFECYCLE_CLOSURE_NAMES",
+    "MIN_LIFECYCLE_CLOSURE_MARKS_COUNT",
+    "MIN_TZ_CLOSURE_BULLETS",
+    "MIN_TZ_CONTOUR_NAME_COUNT",
+    "MIN_ADR_094_FLOOR_ROWS",
+)
+TZ_SECURITY: Final = ROOT / "docs" / "tz" / "08-security-auth-2fa.md"
+LIFECYCLE_CLOSURE_NAMES: Final[tuple[str, ...]] = (
+    "strategy.contour_changed",
+    "strategy.tape_appended",
+    "strategy.params_version_bumped",
+    "strategy.state_changed",
+)
+LIFECYCLE_CLOSURE_MARKS: Final[tuple[str, ...]] = (
+    "30838030-e0ee-461e-9c82-8f21e66bae20",
+    "add_contour_changed",
+    "contour_plus_tape",
+    "ADR-094",
+    "12.12.2026",
+)
+#: Пометка правки ТЗ: закрытый перечень правится только заказчиком, и агентская правка обязана
+#: быть помечена к редакции — иначе «разрыв закрыт» не отличается от самовольной правки контракта.
+LIFECYCLE_CLOSURE_AMENDMENT: Final = "редакции 1.0"
+MIN_LIFECYCLE_CLOSURE_MARKS: Final[int] = 1
+#: Число оснований в закрытом перечне: усохший перечень красит голову, а не перестаёт требовать
+#: одно из оснований (тот же приём, что пол у перечня имён закрытия).
+MIN_LIFECYCLE_CLOSURE_MARKS_COUNT: Final = 5
+
 
 def test_домен_состояний_и_контуров_ленты_сверяются_с_текстом_ТЗ() -> None:
     """Домены читаются из `§4.7`, а не из памяти автора среза: правка ТЗ красит CI."""
@@ -5296,23 +5365,174 @@ def test_числа_гейта_читаются_из_текста_REQ_arch_06_а
         ), f"`{name}` получил значение по умолчанию: гейт обязан измерять, а не угадывать"
 
 
-def test_имена_журнала_ленты_сверяются_с_реестром_а_разрыв_назван() -> None:
-    """Три имени обязаны жить в `AUDIT_ACTIONS`, а четвёртое — быть названным разрывом `§8.7`."""
-    demanded = set(lifecycle_layer.AUDIT_REQUIRED_NAMES)
-    gap = set(lifecycle_layer.AUDIT_MISSING_NAMES)
-    assert gap == {
-        lifecycle_layer.AUDIT_CONTOUR_CHANGED
-    }, "разрыв реестра `§8.7` обязан называть ровно имя смены контура"
-    assert demanded - gap <= set(
-        AUDIT_ACTIONS
-    ), f"имена журнала вне закрытого реестра `§8.7`: {sorted(demanded - gap - set(AUDIT_ACTIONS))}"
-    assert lifecycle_layer.AUDIT_CONTOUR_CHANGED not in AUDIT_ACTIONS, (
-        "имя смены контура появилось в `AUDIT_ACTIONS` — разрыв закрыт решением заказчика,"
-        " и оформление среза обязано быть переснято вместе с ним"
+def test_имена_журнала_ленты_сверяются_с_реестром_а_разрыв_закрыт_решением_заказчика() -> None:
+    """Все семь имён обязаны жить в `AUDIT_ACTIONS`, а перечень разрыва — обязано быть пустым.
+
+    Срез `R2` задачи `T-402` (`ADR-091` п. 5) застал разрыв: §4.7 требует строку журнала при
+    смене контура и при каждой публикации записи ленты, а закрытый перечень §8.7 имён для этих
+    событий не называл, и слой не имел права их изобрести. Разрыв закрыт решением заказчика от
+    12.12.2026 (пакет `30838030-e0ee-461e-9c82-8f21e66bae20`, ответ `add_contour_changed`, выбор
+    `contour_plus_tape`): имена вписаны в §8.7 пометкой к редакции 1.0 и в реестр одним срезом,
+    оформленным `ADR-094`. Пустой перечень разрыва — не «потом», а проверяемое состояние: любое
+    имя под ним снова красит CI, потому что значит, что реестр §8.7 опять отстал от §4.7.
+    """
+    required = tuple(lifecycle_layer.AUDIT_REQUIRED_NAMES)
+    assert (
+        len(required) >= lifecycle_layer.MIN_AUDIT_REQUIRED_NAMES
+    ), f"имён журнала {len(required)}, а граница {lifecycle_layer.MIN_AUDIT_REQUIRED_NAMES}"
+    assert len(set(required)) == len(required), "в перечне обязательных имён появился дубль"
+    absent = sorted(set(required) - set(AUDIT_ACTIONS))
+    assert not absent, (
+        "имя ленты выпало из закрытого реестра `AUDIT_ACTIONS` — правка перечня §8.7 — решение"
+        f" заказчика не отменяет того, что слой обязан сверять каждое имя с реестром: {absent}"
     )
-    text = ADR_091.read_text(encoding="utf-8")
-    thin = [mark for mark in LIFECYCLE_GAP_MARKS if text.count(mark) < MIN_LIFECYCLE_GAP_MARKS]
-    assert not thin, f"оформление перестало называть разрыв `§8.7`: {thin}"
+    assert lifecycle_layer.AUDIT_MISSING_NAMES == (), (
+        "под перечнем разрыва `AUDIT_MISSING_NAMES` снова появилось имя — реестр §8.7 отстал от"
+        f" требования §4.7, и молчать об этом нельзя: {lifecycle_layer.AUDIT_MISSING_NAMES}"
+    )
+    undeclared = (
+        set(lifecycle_layer.EVENT_KINDS)
+        - set(lifecycle_layer.TRANSITION_RULES)
+        - set(lifecycle_layer.AUDIT_NAME_BY_EXTRA_KIND)
+    )
+    assert not undeclared, (
+        "род ленты не покрыт ни таблицей переходов, ни закрытым отображением имён — у него не "
+        f"будет имени журнала: {sorted(undeclared)}"
+    )
+    unnamed = [
+        kind for kind in lifecycle_layer.EVENT_KINDS if not lifecycle_layer.kind_audit_name(kind)
+    ]
+    assert not unnamed, (
+        "у рода ленты нет имени журнала, хотя §8.7 после дополнения к редакции 1.0 назвал имя"
+        f" для всех родов: {sorted(unnamed)}"
+    )
+    produced = set(lifecycle_layer.AUDIT_PRODUCED_NAMES)
+    assert produced == set(lifecycle_layer.AUDIT_REQUIRED_NAMES), (
+        "перечень порождаемых имён разошёлся с перечнем обязательных — имя реестра без"
+        f" производителя или имя правила вне реестра:"
+        f" {sorted(produced ^ set(lifecycle_layer.AUDIT_REQUIRED_NAMES))}"
+    )
+    assert len(produced) >= lifecycle_layer.MIN_AUDIT_PRODUCED_NAMES
+    assert (
+        len(lifecycle_layer.AUDIT_NAME_BY_EXTRA_KIND)
+        >= lifecycle_layer.MIN_AUDIT_NAME_BY_EXTRA_KIND
+    ), "закрытое отображение имён для родов вне таблицы переходов усохло ниже границы среза"
+    invented = set(lifecycle_layer.AUDIT_NAME_BY_EXTRA_KIND.values()) - set(
+        lifecycle_layer.AUDIT_REQUIRED_NAMES
+    )
+    assert (
+        not invented
+    ), f"слой изобрёл имя журнала вне своего закрытого перечня: {sorted(invented)}"
+
+
+def test_закрытое_правило_строк_журнала_ленты_замкнуто_и_имеет_основание() -> None:
+    """Правило «какие имена порождает публикация записи» заперто перечнем и обосновано ТЗ.
+
+    Имена обязан называть и §8.7 (ТЗ), и оформление среза (`ADR-094`): правка ТЗ красит CI,
+    а не оставляет слою право придумать имя по месту — ровно тот порядок, которым закрыт
+    разрыв `ADR-091` п. 5.
+    """
+    section = re.search(
+        r"## 8\.7 .*\n(.*?)(?=\n## )", TZ_SECURITY.read_text(encoding="utf-8"), re.S
+    )
+    assert section is not None, "в ТЗ нет секции 8.7 — сверка имён ленты потеряла основание"
+    body = re.sub(r"\s+", "", section.group(0))
+    bullets = set(re.findall(r"^- `([a-z_.]+)`", section.group(0), re.M))
+    lost = sorted(set(LIFECYCLE_CLOSURE_NAMES) - bullets)
+    assert not lost, f"имя выпало из перечня пунктов §8.7: {lost}"
+    named = sorted(set(LIFECYCLE_CLOSURE_NAMES) & bullets)
+    assert len(named) >= MIN_TZ_CLOSURE_BULLETS, (
+        f"пунктами перечня §8.7 названо лишь {len(named)} имён, а ждём"
+        f" {MIN_TZ_CLOSURE_BULLETS}: без пункта перечня имя не становится обязательным событием"
+    )
+    closing = re.search(
+        r"Имена `strategy\.started`, `strategy\.paused`, `strategy\.stopped`[^.]*"
+        r"не\s+переименовываются",
+        section.group(0),
+    )
+    assert closing is not None, (
+        "из §8.7 ушла закрывающая фраза о том, что прежние имена не переименованы: без неё"
+        " дополнение читается как замена перечня, а не как дополнение"
+    )
+    contour_mentions = section.group(0).count("strategy.contour_changed")
+    assert contour_mentions == MIN_TZ_CONTOUR_NAME_COUNT, (
+        f"`strategy.contour_changed` упоминается в §8.7 {contour_mentions} раз(а), а ждём ровно"
+        f" {MIN_TZ_CONTOUR_NAME_COUNT}: пункт перечня и фраза об отдельном событии"
+    )
+    assert len(LIFECYCLE_CLOSURE_MARKS) == MIN_LIFECYCLE_CLOSURE_MARKS_COUNT, (
+        f"перечень оснований закрытия усох до {len(LIFECYCLE_CLOSURE_MARKS)}: каждое основание"
+        " правки закрытого перечня обязано читаться в тексте §8.7"
+    )
+    for mark in LIFECYCLE_CLOSURE_MARKS:
+        assert mark in body, f"ТЗ §8.7 перестал называть основание своей правки: {mark}"
+        #: поиск ограниченным токеном: `add_contour_change` остаётся подстрокой
+        #: `add_contour_changed`, и без границы знак ответа считался бы названным
+        token_re = re.compile(
+            r"(?<![0-9A-Za-z_])" + re.escape(mark) + r"(?![0-9A-Za-z_])",
+        )
+        assert token_re.search(
+            section.group(0)
+        ), f"основание правки §8.7 названо лишь как часть другого токена: {mark}"
+    for mark in LIFECYCLE_CLOSURE_ANSWER_MARKS:
+        assert f"`{mark}`" in section.group(0), (
+            f"основание правки §8.7 читается только как подстрока ({mark}): ответ заказчика"
+            " обязан быть назван полным именем ответа, иначе подмена имени ответа незаметна"
+        )
+    assert re.sub(r"\s+", "", LIFECYCLE_CLOSURE_AMENDMENT) in body, (
+        "абзац дополнения §8.7 не помечен к редакции: агентская правка закрытого перечня обязана"
+        " быть названа пометкой, а не выглядеть выбором автора среза"
+    )
+    dated = ADR_091.read_text(encoding="utf-8")
+    thin_gap = [mark for mark in LIFECYCLE_GAP_MARKS if dated.count(mark) < MIN_LIFECYCLE_GAP_MARKS]
+    assert not thin_gap, (
+        "оформление `ADR-091` перестало называть объявленный им разрыв: датированная запись"
+        f" среза не имеет права исчезать вместе с закрытием: {thin_gap}"
+    )
+    assert "ADR-094" in dated, (
+        "`ADR-091` не указывает оформление, которым закрыт его разрыв: читатель остался бы с"
+        " позицией «имени нет», хотя имя вписано в §8.7"
+    )
+    adr = ADR_094.read_text(encoding="utf-8")
+    thin = [
+        mark for mark in LIFECYCLE_CLOSURE_MARKS if adr.count(mark) < MIN_LIFECYCLE_CLOSURE_MARKS
+    ]
+    assert not thin, f"оформление перестало называть основание закрытия разрыва: {thin}"
+    for name in LIFECYCLE_CLOSURE_NAMES:
+        assert name in adr, f"оформление `ADR-094` перестало называть имя {name}"
+    keys = lifecycle_layer.AUDIT_LINE_KEYS
+    assert (
+        len(keys) >= lifecycle_layer.MIN_AUDIT_LINE_KEYS
+    ), "перечень ключей `details` усох ниже границы среза"
+    assert len(set(keys)) == len(keys), "в перечне ключей `details` появился дубль"
+
+
+def test_границы_оформления_ADR_094_читаются_из_носителя() -> None:
+    """Таблица границ `ADR-094` обязана называть те же числа, что держат слой и проверки.
+
+    Оформление без машинной сверки чисел — это проза: снятый пол (`AUDIT_LINE_KEYS`,
+    `MIN_AUDIT_NAME_BY_EXTRA_KIND`) или опущенная строка таблицы оставили бы CI зелёным при
+    усохшем правиле, и «граница названа» перестало бы чем-либо измеряться.
+    """
+    text = ADR_094.read_text(encoding="utf-8")
+    section = text.split(ADR_094_FLOOR_SECTION, 1)[1].split("\n## ", 1)[0]
+    rows = re.findall(r"^\|\s*`([A-Z_0-9]+)`\s*\|\s*(\d+)\s*\|", section, re.MULTILINE)
+    assert rows, f"в оформлении нет таблицы границ раздела {ADR_094_FLOOR_SECTION!r}"
+    declared = {name: int(value) for name, value in rows}
+    assert (
+        len(rows) >= MIN_ADR_094_FLOOR_ROWS
+    ), f"строк таблицы границ {len(rows)}, а граница {MIN_ADR_094_FLOOR_ROWS}"
+    missing = sorted(set(FLOOR_FORMS_094) - set(declared))
+    assert not missing, f"граница не названа в таблице оформления: {missing}"
+    extra = sorted(set(declared) - set(FLOOR_FORMS_094))
+    assert not extra, f"таблица называет границу вне закрытого перечня проверки: {extra}"
+    wrong = []
+    for name in FLOOR_FORMS_094:
+        holder = getattr(lifecycle_layer, name, None)
+        if holder is None:
+            holder = globals().get(name)
+        if holder != declared[name]:
+            wrong.append(f"{name}: оформление пишет {declared[name]}, носитель — {holder!r}")
+    assert not wrong, "число оформления разъехалось с числом носителя: " + "; ".join(wrong)
 
 
 def test_слова_отказа_и_правила_TOTP_замкнуты_и_достижимы() -> None:
