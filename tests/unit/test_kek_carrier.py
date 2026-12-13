@@ -570,6 +570,32 @@ def test_каталог_вместо_манифеста_назван_несос�
     assert f"ИТОГ verify: {kc.KEK_TRIPLET_BROKEN}" in text
 
 
+def test_битый_json_манифеста_назван_формой_разборки(tmp_path: Path) -> None:
+    """Манифест, который не разбирается как JSON, называется формой, а не чтением."""
+    directory = carrier_dir(tmp_path)
+    make_triplet(directory)
+    (directory / f"{STAMP}.meta").write_text("{не json", encoding="utf-8", newline="\n")
+    code, text = run_main(["--tool", "verify", "--out-dir", str(directory)])
+    assert code == EXIT_ALERT
+    assert kc.META_FORM_BROKEN in text
+    assert f"ИТОГ verify: {kc.KEK_TRIPLET_BROKEN}" in text
+
+
+def test_манифест_не_отображение_назван_этим_словом(tmp_path: Path) -> None:
+    """Ряд `R024`: снятый отказ «манифест — не отображение» не прячется соседней ветвью.
+
+    Без этой пробы снятый `raise` превращал отказ в ветвь `не хватает […]`: слово то же,
+    а название дефекта — другое, и свёрка отвечала бы на другой вопрос.
+    """
+    directory = carrier_dir(tmp_path)
+    make_triplet(directory)
+    (directory / f"{STAMP}.meta").write_text("[]", encoding="utf-8", newline="\n")
+    code, text = run_main(["--tool", "verify", "--out-dir", str(directory)])
+    assert code == EXIT_ALERT
+    assert "манифест — не отображение" in text
+    assert "не хватает" not in text
+
+
 # ─── поднятие: порядок «свёрка до расшифровки» и различимость отказов ─────────────────────────
 
 
