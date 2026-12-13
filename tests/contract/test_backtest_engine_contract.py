@@ -6020,3 +6020,451 @@ def test_ADR_092_называет_формы_ссылки_и_её_остатки
     text = ADR_092.read_text(encoding="utf-8")
     thin = [mark for mark in RUN_LINK_MARKS if text.count(mark) < MIN_RUN_LINK_MARKER_MENTIONS]
     assert not thin, f"оформление перестало называть ядро среза: {thin}"
+
+
+# --- страницы раздела «Прогоны»: слова, подписи и числа слоя (`ADR-097` поправка 1) ---------
+#
+# Матрица подмен текста слоя `apps/web/routes/backtests.py` (`ADR-097` раздел 8) показала
+# системный пробел: проверки раздела держали подписи, домены и числа **импортами из самого
+# слоя**, поэтому подмена литерала у определения оставалась зелёной — слой ссылался сам на
+# себя. Реестры ниже держат те же значения литералами контракта: подмена слова, подписи,
+# ключа контекста, доменного вердикта или inline-числа красит CI, даже когда слой остался
+# внутренне непротиворечивым. Каждая строка реестра обязана встречаться в слое.
+
+PAGE_LAYER_097: Final = ROOT / "apps" / "web" / "routes" / "backtests.py"
+
+#: Отметки констант-фраз слоя: имя константы → подстрока, обязана стоять в её значении
+#: ровно один раз. Для четырёх имён-путей и состояний `app.state` подстрока обязана
+#: совпадать со значением целиком (`PAGE_PATH_NAMES_097`).
+PAGE_MARKS_097: Final = MappingProxyType(
+    {
+        "BACKTESTS_PATH": "/backtests",
+        "RUN_UID_SEGMENT": "run_uid",
+        "RUNS_DIR_STATE": "backtest_runs_dir",
+        "DATASETS_DIR_STATE": "backtest_datasets_dir",
+        "LIST_EMPTY_NOTE": "Это не «бэктесты не запускались»",
+        "RUNS_DIR_UNSET_NOTE": "«записей нет» и «носитель не подключён» — разные утверждения",
+        "TRUNCATION_NOTE": "скрытые записи — самые старые",
+        "DATASETS_DIR_UNSET_NOTE": "отсутствие сверки манифеста — названная граница",
+        "GAPS_IN_DATA_NOTE": "код остаётся неизмеренным",
+        "CARD_ABSENT_NOTE": "Ответ один для трёх случаев",
+        "CARD_UNREADABLE_NOTE": "Значения не печатаются",
+        "REMAINDER_LAUNCH_NOTE": "запуска с этой страницы нет",
+        "REMAINDER_TRADES_NOTE": "разошёлся бы с движком прогона",
+        "REMAINDER_EQUITY_NOTE": "график с заштрихованной просадкой",
+        "REMAINDER_COMPARE_NOTE": "страницы сравнения нет",
+    }
+)
+
+PAGE_PATH_NAMES_097: Final = frozenset(
+    {"BACKTESTS_PATH", "RUN_UID_SEGMENT", "RUNS_DIR_STATE", "DATASETS_DIR_STATE"}
+)
+
+#: Границы и коды ответов раздела — значения контракта, а не импорты слоя.
+PAGE_NUMBERS_097: Final = MappingProxyType(
+    {"RUNS_PAGE_ROWS": 20, "ABSENT_STATUS": 404, "UNREADABLE_STATUS": 500}
+)
+
+#: Подписи строк карточки, запертые по таблице сборки: имя функции слоя → кортеж подписей
+#: в порядке печати. Порядок — часть правила (колонки карточки обязан читать человек).
+PAGE_ROW_LABELS_097: Final = MappingProxyType(
+    {
+        "_identity_rows": (
+            "Идентификатор прогона",
+            "Форма записи",
+            "Момент выпуска записи",
+            "Экземпляр стратегии",
+            "Режим заглядывания вперёд",
+            "Версия формул",
+            "Отпечаток половины входа",
+            "Отпечаток половины результата",
+        ),
+        "_dataset_rows": (
+            "Метка датасета",
+            "Инструмент прогона",
+            "Интервал",
+            "Свечей в отрезке",
+            "Первая свеча отрезка",
+            "Последняя свеча отрезка",
+            "Сумма строк ряда (объявлена прогоном)",
+            "Половина описания манифеста",
+            "Половина контрольных значений манифеста",
+            "Сверка ссылки с каталогом манифестов",
+            "Сверка ссылки с каталогом манифестов",
+        ),
+        "_configuration_rows": (
+            "Начальный капитал",
+            "Наблюдений в году",
+            "Комиссия, б.п.",
+            "Минимальная комиссия",
+            "Комиссия за лот",
+            "Источник спреда",
+            "Постоянный спред, б.п.",
+            "Позиция в очереди",
+            "Предел участия",
+            "Проскальзывание рыночной заявки, б.п.",
+            "Правило гэпа",
+            "Корпоративные события",
+            "Реинвестирование дивидендов",
+            "Налог",
+        ),
+        "_geometry_rows": (
+            "Свечей в ряду",
+            "Первая свеча",
+            "Последняя свеча",
+            "Длительность интервала",
+            "Разрывов между соседними свечами",
+            "Баров подразумевается в разрывах",
+            "Наибольший шаг, в интервалах",
+        ),
+        "_manifest_rows": (
+            "Исход сверки ссылки",
+            "Датасеты-кандидаты",
+            "Поля объявления, которые разошлись",
+            "Половины носителя, которые разошлись",
+        ),
+    }
+)
+
+MIN_PAGE_ROW_LABELS_097: Final = 44
+
+#: Поля датаклассов вывода слоя с аннотациями: подмена имени поля красит контракт, а
+#: пустое значение по умолчанию у `CardRow.note` — обязанность слоя не печатать пояснение.
+PAGE_ROW_FIELDS_097: Final = MappingProxyType(
+    {
+        "ListRow": (
+            ("run_uid", "str"),
+            ("address", "str"),
+            ("strategy_id", "str"),
+            ("interval", "str"),
+            ("period", "str"),
+            ("net_profit", "str"),
+            ("max_drawdown", "str"),
+            ("total_trades", "str"),
+            ("gate_label", "str"),
+            ("gate_class", "str"),
+            ("raised_count", "str"),
+        ),
+        "CardRow": (("label", "str"), ("value", "str"), ("note", "str")),
+        "WarningRow": (
+            ("code", "str"),
+            ("code_label", "str"),
+            ("verdict", "str"),
+            ("verdict_label", "str"),
+            ("verdict_class", "str"),
+            ("verdict_hint", "str"),
+            ("measured", "str"),
+            ("detail", "str"),
+            ("reasons", "tuple[str, ...]"),
+        ),
+        "ScalarRow": (("name", "str"), ("value", "str"), ("unit", "str"), ("absent_reason", "str")),
+        "SeriesRow": (
+            ("name", "str"),
+            ("points", "str"),
+            ("unit", "str"),
+            ("absent_reason", "str"),
+        ),
+    }
+)
+
+#: Ключи контекста страниц: набор замкнут, лишний или пропавший ключ красит контракт
+#: (шаблон читает именно эти имена).
+PAGE_CONTEXT_KEYS_097: Final = MappingProxyType(
+    {
+        "backtests_page": (
+            "page_title",
+            "placard",
+            "rows",
+            "shown",
+            "total",
+            "hidden",
+            "truncated",
+            "window",
+            "boundary_note",
+            "empty_note",
+            "truncation_note",
+        ),
+        "_card_base": (
+            "state_note",
+            "page_title",
+            "placard",
+            "run_uid",
+            "identity_rows",
+            "dataset_rows",
+            "configuration_rows",
+            "parameter_rows",
+            "scalar_rows",
+            "series_rows",
+            "warning_rows",
+            "geometry_rows",
+            "gaps_note",
+            "gate_label",
+            "gate_class",
+            "gate_boundary",
+            "formula_note",
+            "remainders",
+        ),
+        "backtest_run_page": (
+            "identity_rows",
+            "dataset_rows",
+            "configuration_rows",
+            "parameter_rows",
+            "scalar_rows",
+            "series_rows",
+            "warning_rows",
+            "geometry_rows",
+            "gate_label",
+            "gate_class",
+            "gate_boundary",
+            "formula_note",
+        ),
+    }
+)
+
+#: Основания, названные докстрингами слоя: имя (модуль, класс или функция) → подстроки,
+#: которые обязаны стоять в его докстринге. Переписанный без основания докстринг красит CI.
+PAGE_DOCSTRINGS_097: Final = MappingProxyType(
+    {
+        "__module__": ("§9.3 п. 19", "§11.4", "ничего не"),
+        "ListRow": ("три числа результата", "подменяется нулём"),
+        "CardRow": ("подпись → значение"),
+        "WarningRow": ("Один код `§11.4`"),
+        "ScalarRow": ("Скалярная метрика `§11.2`"),
+        "SeriesRow": ("Сам ряд страница не печатает"),
+        "_state_dir": ("пустым значением по умолчанию",),
+        "_carrier_records": ("Половинчатого перечня страница не печатает никогда",),
+        "_interval_text": ("минуты целиком", "второго перечня интервалов"),
+        "_scalar_value": ("вне закрытого набора",),
+        "_measured_text": ("у кода без числа единицы нет намеренно",),
+        "_warning_rows": ("а не по алфавиту",),
+        "_geometry_rows": ("рядом с неизмеримым `GAPS_IN_DATA`",),
+        "_manifest_rows": ("словами носителя",),
+        "_dataset_rows": ("`NO_DECLARED_CHECKSUM`",),
+        "_configuration_rows": ("не подставляет «значения по умолчанию»",),
+        "_card_state": ("запись не читается",),
+        "backtests_page": ("окно последних `RUNS_PAGE_ROWS`",),
+        "_card_base": ("отдельная страница-исключение",),
+        "backtest_run_page": ("сверка ссылки — одним вызовом `run_record_verdict`",),
+    }
+)
+
+
+def _page_layer_tree() -> ast.Module:
+    return tree(PAGE_LAYER_097)
+
+
+def _page_module_constants(module: ast.Module) -> dict[str, ast.expr]:
+    values: dict[str, ast.expr] = {}
+    for node in module.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if node.value is not None:
+                values[node.target.id] = node.value
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    values[target.id] = node.value
+    return values
+
+
+def _page_function(module: ast.Module, name: str) -> ast.FunctionDef:
+    for node in module.body:
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return node
+    raise AssertionError(f"в слое страниц нет функции {name!r}: {PAGE_LAYER_097}")
+
+
+def test_слова_страниц_раздела_заперты_значениями_контракта_а_не_импортами_слоя() -> None:
+    """Подмена фразы раздела не может остаться зелёной: отметки живут литералами контракта."""
+    module = _page_layer_tree()
+    constants = _page_module_constants(module)
+    missing = [name for name in PAGE_MARKS_097 if name not in constants]
+    assert not missing, f"константы фраз раздела пропали из слоя: {missing}"
+    extra = sorted(
+        name
+        for name, value in constants.items()
+        if isinstance(value, ast.Constant)
+        and isinstance(value.value, str)
+        and name not in PAGE_MARKS_097
+        and not name.startswith("_")
+    )
+    assert not extra, f"в слое появилась необъяснённая строковая константа: {extra}"
+    marks: dict[str, str] = {}
+    texts: dict[str, str] = {}
+    for name, mark in PAGE_MARKS_097.items():
+        value = constants[name]
+        assert isinstance(value, ast.Constant), f"{name}: значение обязано быть литералом"
+        text = value.value
+        assert isinstance(text, str), f"{name}: значение обязано быть строковым литералом"
+        if name in PAGE_PATH_NAMES_097:
+            assert text == mark, f"{name}: значение обязано совпадать с контрактом: {text!r}"
+        else:
+            assert text.count(mark) == 1, f"{name}: отметка встречается не один раз: {mark!r}"
+        marks[name] = mark
+        texts[name] = text
+    pairs = [(a, b) for a in marks for b in marks if a < b]
+    clash = [(a, b) for a, b in pairs if marks[a] in texts[b] or marks[b] in texts[a]]
+    assert not clash, f"отметки двух констант совпали — подмена одной стала бы невидимой: {clash}"
+
+
+def test_числа_границ_и_кодов_ответов_раздела_сверяются_литералами() -> None:
+    """Граница окна и два кода ответа читаются контрактом числами, а не импортом из слоя."""
+    constants = _page_module_constants(_page_layer_tree())
+    for name, expected in PAGE_NUMBERS_097.items():
+        value = constants.get(name)
+        assert isinstance(value, ast.Constant), (
+            f"{name}: обязан быть литералом {expected}, а не "
+            f"{ast.unparse(value) if value else None}"
+        )
+        assert value.value == expected, f"{name}: обязан быть равен {expected}"
+
+
+def test_числа_вне_констант_раздела_сверяются_формой_и_литералом() -> None:
+    """Минуты интервала и счётчик `raised` — inline-числа: их подмена красит контракт."""
+    module = _page_layer_tree()
+    interval = _page_function(module, "_interval_text")
+    divs = [
+        node
+        for node in ast.walk(interval)
+        if isinstance(node, ast.BinOp)
+        and isinstance(node.op, ast.FloorDiv)
+        and isinstance(node.right, ast.Constant)
+        and node.right.value == 60
+    ]
+    assert (
+        len(divs) == 1
+    ), "перевод интервала в минуты обязан быть ровно одним `// 60` внутри `total_seconds()`"
+    assert any(
+        isinstance(node, ast.Attribute) and node.attr == "total_seconds"
+        for node in ast.walk(interval)
+    ), "минуты обязан считать `total_seconds()` записи, а не своё число"
+    raised = _page_function(module, "_raised_count")
+    sums = [
+        node
+        for node in ast.walk(raised)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "sum"
+        and len(node.args) == 1
+        and isinstance(node.args[0], ast.comprehension) is False
+    ]
+    assert len(sums) == 1, "`_raised_count` обязан остаться единственным `sum(...)`"
+    generator = sums[0].args[0]
+    assert isinstance(
+        generator, ast.GeneratorExp
+    ), "`_raised_count` обязан остаться `sum` по генератору"
+    ones = [
+        node for node in ast.walk(generator) if isinstance(node, ast.Constant) and node.value == 1
+    ]
+    assert len(ones) == 1, "единица счётчика `raised` подменена: {ast.unparse(generator)}"
+    geometry = _page_function(module, "_geometry_rows")
+    minute_divs = [
+        node
+        for node in ast.walk(geometry)
+        if isinstance(node, ast.BinOp)
+        and isinstance(node.op, ast.Div)
+        and isinstance(node.right, ast.Constant)
+        and node.right.value == 60
+    ]
+    assert len(minute_divs) == 1, "длительность интервала обязана печататься одним делением на 60"
+    unit = [
+        node
+        for node in ast.walk(geometry)
+        if isinstance(node, ast.JoinedStr) and " мин" in ast.unparse(node)
+    ]
+    assert unit, "ряд «Длительность интервала» обязан печатать единицу «мин» строкой записи"
+
+
+def test_подписи_строк_карточки_замкнуты_реестром_по_таблицам_сборки() -> None:
+    """Каждая таблица карточки обязана печатать ровно свои подписи в своём порядке."""
+    module = _page_layer_tree()
+    total = 0
+    for name, expected in PAGE_ROW_LABELS_097.items():
+        func = _page_function(module, name)
+        labels: list[str] = []
+        for node in ast.walk(func):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "CardRow"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                labels.append(node.args[0].value)
+        assert (
+            tuple(labels) == expected
+        ), f"{name}: подписи разъехались\nожидались: {expected}\nв слое: {tuple(labels)}"
+        total += len(labels)
+    assert (
+        total >= MIN_PAGE_ROW_LABELS_097
+    ), f"подписей карточки стало меньше {MIN_PAGE_ROW_LABELS_097}: {total}"
+    plain = [label for labels in PAGE_ROW_LABELS_097.values() for label in labels]
+    duplicates = sorted({label for label in plain if plain.count(label) > 1})
+    assert duplicates == [
+        "Сверка ссылки с каталогом манифестов"
+    ], f"повторы подписи вне названного места: {duplicates}"
+
+
+def test_поля_строк_вывода_и_их_аннотации_сверяются_реестром() -> None:
+    """Подмена имени поля строки вывода красит контракт, а не тихо меняет шаблон."""
+    module = _page_layer_tree()
+    names = set(PAGE_ROW_FIELDS_097)
+    present = {node.name for node in module.body if isinstance(node, ast.ClassDef)}
+    assert names <= present, f"датаклассов вывода не хватает: {sorted(names - present)}"
+    for name, expected in PAGE_ROW_FIELDS_097.items():
+        klass = next(
+            node for node in module.body if isinstance(node, ast.ClassDef) and node.name == name
+        )
+        got: list[tuple[str, str]] = []
+        defaults: dict[str, ast.expr] = {}
+        for node in klass.body:
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                got.append((node.target.id, ast.unparse(node.annotation)))
+                if node.value is not None:
+                    defaults[node.target.id] = node.value
+        assert tuple(got) == expected, f"{name}: поля разъехались: {tuple(got)}"
+        if name == "CardRow":
+            assert "note" in defaults, "у CardRow.note обязан остаться пустой литерал по умолчанию"
+            note_default = defaults["note"]
+            assert isinstance(note_default, ast.Constant), "пояснение — литерал"
+            assert (
+                note_default.value == ""
+            ), "пояснение карточки обязано быть пустым по умолчанию, а не значением-меткой"
+
+
+def test_ключи_контекста_страниц_замкнуты_реестром_и_полны() -> None:
+    """Шаблон читает названные ключи: лишние и пропавшие ключи контекста красят CI."""
+    module = _page_layer_tree()
+    for name, expected in PAGE_CONTEXT_KEYS_097.items():
+        func = _page_function(module, name)
+        dicts = [
+            tuple(key.value for key in node.keys if isinstance(key, ast.Constant))
+            for node in ast.walk(func)
+            if isinstance(node, ast.Dict)
+            and len(node.keys) >= 4
+            and all(
+                isinstance(key, ast.Constant) and isinstance(key.value, str) for key in node.keys
+            )
+        ]
+        assert dicts, f"{name}: в слое не осталось словарного литерала контекста"
+        wrong = [keys for keys in dicts if set(keys) != set(expected) or keys != expected]
+        assert (
+            not wrong
+        ), f"{name}: ключи контекста разъехались\nожидались: {expected}\nв слое: {wrong}"
+
+
+def test_докстринги_слоя_раздела_называют_основания_а_не_переписываются_без_следа() -> None:
+    """Снятая фраза основания в докстринге — красная строка, а не косметика."""
+    module = _page_layer_tree()
+    docs: dict[str, str] = {"__module__": ast.get_docstring(module) or ""}
+    for node in module.body:
+        if isinstance(node, ast.ClassDef | ast.FunctionDef):
+            docs[node.name] = ast.get_docstring(node) or ""
+    missing: list[str] = []
+    for name, claims in PAGE_DOCSTRINGS_097.items():
+        doc = docs.get(name)
+        assert doc, f"докстринг {name} пропал из слоя"
+        for claim in claims:
+            if claim not in doc:
+                missing.append(f"{name}: {claim!r}")
+    assert not missing, f"докстринги слоя потеряли названные основания: {missing}"

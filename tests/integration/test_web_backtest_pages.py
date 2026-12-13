@@ -34,11 +34,14 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import re
 import uuid
 from collections.abc import Iterator
+from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
-from typing import Final, cast
+from typing import Any, Final, cast
 
 import pytest
 from fastapi import FastAPI
@@ -70,10 +73,12 @@ from apps.web.ui_labels import (
     WARNING_CODE_LABELS,
     WARNING_VERDICT_CSS_CLASSES,
     WARNING_VERDICT_LABELS,
+    human_moment,
 )
 from packages.backtest.datasets import DATASET_REFERENCE_UNCOVERED
 from packages.backtest.run_catalog import (
     CARRIER_SCHEMA,
+    NO_DECLARED_CHECKSUM,
     RunRecord,
     record_path,
     write_record,
@@ -87,6 +92,7 @@ from packages.backtest.warnings import (
     WARNING_RAISED,
 )
 from packages.common.config import Settings
+from tests.contract.test_backtest_engine_contract import PAGE_ROW_LABELS_097
 from tests.integration.web_support import (
     TEST_PASSWORD,
     MemoryStore,
@@ -534,3 +540,371 @@ def test_раздел_не_принимает_мутаций(
     for адрес in (BACKTESTS_PATH, BACKTEST_RUN_PATH.replace("{run_uid}", FIRST_UID)):
         ответ = client.post(адрес, headers=_headers(), follow_redirects=False)
         assert ответ.status_code == 405, f"{адрес}: {ответ.status_code}"
+
+
+# ─── второй счёт напечатанного (`ADR-097` поправка 1, раздел 8 оформления) ────────────────────
+#
+# Матрица подмен текста слоя (`ADR-097` раздел 8) показала системный пробел: прежние пробы
+# держали подписи таблиц, доменные слова, ключи контекста и числа **импортами из того же
+# модуля**, поэтому подмена литерала у определения оставалась зелёной — слой ссылался сам на
+# себя. Здесь ожидание строится заново, независимо от слоя: файл прогона разбирается `json`
+# вторым счётом, подписи таблиц читает реестр контракта (`PAGE_ROW_LABELS_097`, литералы
+# контракта), а слова вердиктов и единицы названы литералами этого файла.
+
+
+#: Порядок кодов `§11.4` — литералом здесь: перечень носителя обязан с ним совпасть, и эта же
+#: строка ловит подмену порядка в слое.
+_WARNING_ORDER: Final = ("FRAGILE", "GAPS_IN_DATA", "FORCED_EXITS", "LOOKAHEAD_DISABLED")
+
+#: Подпись строки правил → имя в файле записи: подмена имени правила в слое красит пробу,
+#: потому что значение ищется в разобранном файле по имени, а не берётся «пятой строкой».
+_FILL_LABEL_TO_RAW_NAME: Final = (
+    ("Комиссия, б.п.", "commission_flat_bps"),
+    ("Минимальная комиссия", "commission_min_fee"),
+    ("Комиссия за лот", "commission_per_lot_fee"),
+    ("Источник спреда", "spread_source"),
+    ("Постоянный спред, б.п.", "spread_constant_bps"),
+    ("Позиция в очереди", "queue_position"),
+    ("Предел участия", "participation_cap"),
+    ("Проскальзывание рыночной заявки, б.п.", "market_slippage_bps"),
+    ("Правило гэпа", "gap_rule"),
+    ("Корпоративные события", "corporate_actions"),
+    ("Реинвестирование дивидендов", "dividends_reinvest"),
+    ("Налог", "tax"),
+)
+
+#: Слова исходов — литералом здесь, а не отображением слоя: подмена слова в слое красит пробу.
+_VERDICT_WORDS: Final = {"raised": "поднято", "clear": "не поднято", "unmeasured": "не измерено"}
+
+_TABLE_RE = re.compile(r'<table class="data-table">(.*?)</table>', re.S)
+_CAPTION_RE = re.compile(r"<caption>(.*?)</caption>", re.S)
+_TR_RE = re.compile(r"<tr>(.*?)</tr>", re.S)
+_TH_ROW_RE = re.compile(r'<th scope="row">(.*?)(?:<p class="field-hint">|</th>)', re.S)
+_TD_RE = re.compile(r"<td>(.*?)</td>", re.S)
+_TAG_RE = re.compile(r"<[^>]+>")
+_HINT_RE = re.compile(r'<p class="field-hint">')
+
+
+def _норма(text: str) -> str:
+    return " ".join(_TAG_RE.sub(" ", text).split())
+
+
+def _таблицы(html: str) -> dict[str, tuple[tuple[str, ...], tuple[tuple[str, ...], ...]]]:
+    """Заголовок таблицы (первые 40 знаков) → подписи строк и их клетки в порядке печати."""
+    таблицы: dict[str, tuple[tuple[str, ...], tuple[tuple[str, ...], ...]]] = {}
+    for body in _TABLE_RE.findall(html):
+        caption = _CAPTION_RE.search(body)
+        if caption is None:
+            continue
+        заголовок = " ".join(caption.group(1).split())[:40]
+        метки: list[str] = []
+        клетки: list[tuple[str, ...]] = []
+        for row in _TR_RE.findall(body):
+            th = _TH_ROW_RE.search(row)
+            if th is None:
+                continue
+            метки.append(_норма(th.group(1)))
+            клетки.append(
+                tuple(
+                    _норма(re.split(r'<p class="field-hint">', td)[0]) for td in _TD_RE.findall(row)
+                )
+            )
+        таблицы[заголовок] = (tuple(метки), tuple(клетки))
+    return таблицы
+
+
+def _ищ(
+    таблицы: dict[str, tuple[tuple[str, ...], tuple[tuple[str, ...], ...]]], заголовок: str
+) -> tuple[tuple[str, ...], tuple[tuple[str, ...], ...]]:
+    подходящие = [ключ for ключ in таблицы if ключ.startswith(заголовок)]
+    assert len(подходящие) == 1, f"таблица {заголовок!r} найдена не одна: {sorted(таблицы)}"
+    return таблицы[подходящие[0]]
+
+
+def _метки(
+    таблицы: dict[str, tuple[tuple[str, ...], tuple[tuple[str, ...], ...]]], заголовок: str
+) -> tuple[str, ...]:
+    return _ищ(таблицы, заголовок)[0]
+
+
+def _клетка(
+    таблицы: dict[str, tuple[tuple[str, ...], tuple[tuple[str, ...], ...]]],
+    заголовок: str,
+    метка: str,
+) -> tuple[str, ...]:
+    метки, клетки = _ищ(таблицы, заголовок)
+    подходит = [клетки for ключ, клетки in zip(метки, клетки, strict=True) if ключ == метка]
+    assert len(подходит) == 1, f"строка {метка!r} в таблице {заголовок!r} найдена не одна: {метки}"
+    return подходит[0]
+
+
+def _сырая_запись(runs: Path, run_uid: str) -> dict[str, Any]:
+    """Файл прогона вторым независимым счётом: `json`, а не носитель записей."""
+    document = json.loads((runs / run_uid / "record.json").read_text(encoding="utf-8"))
+    assert isinstance(document, dict), "файл прогона обязан быть объектом JSON"
+    return cast("dict[str, Any]", document)
+
+
+def _админ_и_каталог(
+    client: TestClient, store: MemoryStore, runs: Path, extra: dict[str, object] | None = None
+) -> None:
+    state = cast(FastAPI, client.app).state
+    setattr(state, RUNS_DIR_STATE, runs)
+    for name, значение in (extra or {}).items():
+        setattr(state, name, значение)
+    _войти_до_full(client, store, ADMIN_LOGIN)
+
+
+def test_подписи_таблиц_карточки_совпадают_с_реестром_контракта_по_порядку(
+    client: TestClient, store: MemoryStore, tmp_path: Path
+) -> None:
+    """Карточка печатает ровно те подписи и в том порядке, что названы реестром контракта.
+
+    До этой пробы порядок колонок карточки никто не читал: подмена подписи или перестановка
+    строк оставляла зелёным и слой, и проверки (подписи сравнивались импортом того же слоя).
+    """
+    runs = _опубликовать(tmp_path, base_record())
+    _админ_и_каталог(client, store, runs)
+    ответ = _карточка(client, FIRST_UID)
+    assert ответ.status_code == 200, ответ.text
+    таблицы = _таблицы(ответ.text)
+    сырая = _сырая_запись(runs, FIRST_UID)
+
+    assert _метки(таблицы, "Половины значения") == PAGE_ROW_LABELS_097["_identity_rows"]
+    assert _метки(таблицы, "Числа самой записи") == PAGE_ROW_LABELS_097["_geometry_rows"]
+    сверка = "Сверка ссылки с каталогом манифестов"
+    вне_сверки = tuple(метка for метка in PAGE_ROW_LABELS_097["_dataset_rows"] if метка != сверка)
+    assert _метки(таблицы, "Объявленные половины ссылки") == (
+        *вне_сверки,
+        сверка,
+    ), "каталог манифестов не подключён: сверка печатается одной строкой"
+    assert _метки(таблицы, "Правила модели") == PAGE_ROW_LABELS_097["_configuration_rows"] + tuple(
+        f"Параметр {item['name']}" for item in сырая["inputs"]["parameters"]
+    )
+    assert _метки(таблицы, "По одному исходу") == _WARNING_ORDER
+    assert (
+        tuple(WARNING_CODES) == _WARNING_ORDER
+    ), "перечень кодов §11.4 разошёлся с литералом пробы"
+    assert _метки(таблицы, "Границы раздела") == tuple(
+        граница.replace("&", "&amp;") for граница, _ in CARD_REMAINDERS
+    )
+
+
+def test_значения_карточки_пересчитаны_из_файла_записи_вторым_счётом(
+    client: TestClient, store: MemoryStore, tmp_path: Path
+) -> None:
+    """Значение стоит ровно под своей подписью: метка и значение взяты из файла независимо.
+
+    Подмена пары «метка → значение» в слое (значение из соседней строки, другой идентификатор
+    датасета, другое число свечей) раньше не красила ничего: пробы читали только сами подписи.
+    """
+    runs = _опубликовать(tmp_path, base_record())
+    _админ_и_каталог(client, store, runs)
+    ответ = _карточка(client, FIRST_UID)
+    assert ответ.status_code == 200, ответ.text
+    таблицы = _таблицы(ответ.text)
+    сырая = _сырая_запись(runs, FIRST_UID)
+    датасет = сырая["inputs"]["dataset"]
+    геометрия = сырая["outcome"]["warnings"]["row_geometry"]
+
+    assert _клетка(таблицы, "Половины значения", "Идентификатор прогона") == (
+        сырая["identity"]["run_uid"],
+    )
+    assert _клетка(таблицы, "Половины значения", "Форма записи") == (сырая["carrier_schema"],)
+    assert _клетка(таблицы, "Половины значения", "Режим заглядывания вперёд") == (
+        сырая["inputs"]["look_ahead_mode"],
+    )
+    assert _клетка(таблицы, "Объявленные половины ссылки", "Половина описания манифеста") == (
+        NO_DECLARED_CHECKSUM,
+    ), "необъявленная половина манифеста напечатана не словом носителя"
+    assert _клетка(
+        таблицы, "Объявленные половины ссылки", "Сумма строк ряда (объявлена прогоном)"
+    ) == (NO_DECLARED_CHECKSUM,), "необъявленная сумма ряда напечатана не словом носителя"
+    assert _клетка(таблицы, "Половины значения", "Версия формул") == (
+        сырая["outcome"]["formula_version"],
+    )
+    assert _клетка(таблицы, "Половины значения", "Экземпляр стратегии") == (
+        сырая["inputs"]["strategy_id"],
+    )
+    assert _клетка(таблицы, "Объявленные половины ссылки", "Метка датасета") == (датасет["label"],)
+    assert _клетка(таблицы, "Объявленные половины ссылки", "Инструмент прогона") == (
+        датасет["instrument_uid"],
+    )
+    assert _клетка(таблицы, "Объявленные половины ссылки", "Интервал") == (
+        f"{датасет['interval_seconds'] // 60} мин",
+    )
+    assert _клетка(таблицы, "Объявленные половины ссылки", "Свечей в отрезке") == (
+        str(датасет["rows"]),
+    )
+    assert _клетка(таблицы, "Объявленные половины ссылки", "Первая свеча отрезка") == (
+        human_moment(datetime.fromisoformat(датасет["first_bar_ts"])),
+    )
+    assert _клетка(таблицы, "Объявленные половины ссылки", "Последняя свеча отрезка") == (
+        human_moment(datetime.fromisoformat(датасет["last_bar_ts"])),
+    )
+    assert _клетка(таблицы, "Числа самой записи", "Свечей в ряду") == (str(геометрия["bars"]),)
+    assert _клетка(таблицы, "Числа самой записи", "Длительность интервала") == (
+        f"{геометрия['interval_seconds'] / 60} мин",
+    )
+    assert _клетка(таблицы, "Числа самой записи", "Разрывов между соседними свечами") == (
+        str(геометрия["holes"]),
+    )
+    assert _клетка(таблицы, "Числа самой записи", "Баров подразумевается в разрывах") == (
+        str(геометрия["missing_bars"]),
+    )
+    assert _клетка(таблицы, "Числа самой записи", "Наибольший шаг, в интервалах") == (
+        str(геометрия["largest_step_multiple"]),
+    )
+
+
+def test_числа_правил_метрик_и_рядов_карточки_совпадают_с_файлом_записи(
+    client: TestClient, store: MemoryStore, tmp_path: Path
+) -> None:
+    """Каждая клетка таблицы правил, метрик и рядов — своё значение из файла, а не соседнее.
+
+    Скалярный набор печатается целиком (27 метрик `§11.2`), ряды — с числом точек: подмена
+    имени метрики или числа точек меняет признак значения, а не оформление.
+    """
+    runs = _опубликовать(tmp_path, base_record())
+    _админ_и_каталог(client, store, runs)
+    ответ = _карточка(client, FIRST_UID)
+    assert ответ.status_code == 200, ответ.text
+    таблицы = _таблицы(ответ.text)
+    сырая = _сырая_запись(runs, FIRST_UID)
+
+    assert _клетка(таблицы, "Правила модели", "Начальный капитал") == (
+        str(Decimal(сырая["inputs"]["initial_equity"])),
+    )
+    assert _клетка(таблицы, "Правила модели", "Наблюдений в году") == (
+        str(сырая["inputs"]["annual_observations"]),
+    )
+    для_правил = {item["name"]: item for item in сырая["inputs"]["fill_model"]}
+    assert len(для_правил) == len(_FILL_LABEL_TO_RAW_NAME), "набор правил в файле неполон"
+    for метка, имя in _FILL_LABEL_TO_RAW_NAME:
+        item = для_правил[имя]
+        assert _клетка(таблицы, "Правила модели", метка) == (
+            str(item["value"]),
+        ), f"правило {имя!r} напечатано не своим значением"
+
+    метки, клетки = _ищ(таблицы, "Скалярный набор")
+    скаляры = сырая["outcome"]["metrics"]["scalars"]
+    assert метки == tuple(item["name"] for item in скаляры), "скалярный набор усечён или пересобран"
+    for item, клетка in zip(скаляры, клетки, strict=True):
+        ожидание = (
+            "—" if item["value"] is None else str(Decimal(item["value"])),
+            item["unit"] or "",
+            item["absent_reason"] or "",
+        )
+        assert клетка == ожидание, f"метрика {item['name']!r}: {клетка} != {ожидание}"
+
+    метки, клетки = _ищ(таблицы, "Ряды метрик")
+    ряды = сырая["outcome"]["metrics"]["series"]
+    assert метки == tuple(item["name"] for item in ряды), "перечень рядов разошёлся с записью"
+    for item, клетка in zip(ряды, клетки, strict=True):
+        assert клетка[0] == str(
+            len(item["points"])
+        ), f"ряд {item['name']!r}: точек {len(item['points'])}, напечатано {клетка[0]!r}"
+
+
+def test_исходы_кодов_и_счётчик_поднятых_в_списке_сверены_с_файлом(
+    client: TestClient, store: MemoryStore, tmp_path: Path
+) -> None:
+    """Слова исходов `§11.4` и число поднятых предупреждений — из файла, а не из слоя.
+
+    Число поднятых в списке — единственный признак «предупреждений было N»: его подмена
+    (константа, другой признак сравнения) раньше не красила ничего.
+    """
+    заострённая = built(run_uid=SECOND_UID, stability=overfit())
+    runs = _опубликовать(tmp_path, base_record(), заострённая)
+    _админ_и_каталог(client, store, runs)
+
+    карточка = _карточка(client, SECOND_UID)
+    assert карточка.status_code == 200, карточка.text
+    таблицы = _таблицы(карточка.text)
+    сырая = _сырая_запись(runs, SECOND_UID)
+    метки, клетки = _ищ(таблицы, "По одному исходу")
+    items = сырая["outcome"]["warnings"]["items"]
+    assert метки == tuple(item["code"] for item in items), "порядок кодов в карточке разошёлся"
+    for item, клетка in zip(items, клетки, strict=True):
+        assert (
+            _VERDICT_WORDS[item["verdict"]] in клетка[0]
+        ), f"код {item['code']!r}: исход {item['verdict']!r} напечатан не своим словом"
+        if item["measured"] is None:
+            измерение = "—"
+        elif item["unit"] is None:
+            измерение = f"{item['measured']} — единицы нет: код измеряется парой режимов"
+        else:
+            измерение = f"{item['measured']} {item['unit']}"
+        assert клетка[1] == измерение, (
+            f"код {item['code']!r}: измерение {item['measured']!r} с единицей {item['unit']!r} "
+            "напечатано не так"
+        )
+
+    список = client.get(BACKTESTS_PATH, headers=_headers())
+    assert список.status_code == 200, список.text
+    for run_uid in (FIRST_UID, SECOND_UID):
+        подъём = sum(
+            1
+            for item in _сырая_запись(runs, run_uid)["outcome"]["warnings"]["items"]
+            if item["verdict"] == "raised"
+        )
+        блок = список.text[список.text.index(f'href="/backtests/{run_uid}"') :]
+        assert (
+            f">{подъём}</td>" in блок
+        ), f"{run_uid}: поднятых предупреждений {подъём}, клетка списка называет другое"
+
+
+def test_окно_списка_ровно_из_границы_усечения_не_печатает(
+    client: TestClient, store: MemoryStore, tmp_path: Path
+) -> None:
+    """Ровно `RUNS_PAGE_ROWS` записей: показаны все, строки усечения нет, числа равны.
+
+    Граница «записей ровно столько, сколько окно» — отдельное состояние: при `>` и `>=`
+    в слое список вёл бы себя по-разному, и на 21 записи этого не видно.
+    """
+    items = [
+        dataclasses.replace(base_record(), run_uid=f"run-2026-12-08-d{i:02d}")
+        for i in range(1, RUNS_PAGE_ROWS + 1)
+    ]
+    runs = _опубликовать(tmp_path, *items)
+    _админ_и_каталог(client, store, runs)
+    ответ = client.get(BACKTESTS_PATH, headers=_headers())
+    assert ответ.status_code == 200, ответ.text
+    assert len(_ссылки_списка(ответ.text)) == RUNS_PAGE_ROWS, "окно отсекло запись из границы"
+    assert TRUNCATION_NOTE not in ответ.text, "усечение напечатано там, где прятать нечего"
+    assert f"показано {RUNS_PAGE_ROWS} из {RUNS_PAGE_ROWS}" in ответ.text, ответ.text[:400]
+
+
+def test_разметка_карточки_не_печатает_пустых_подписей_и_пояснений_от_пустоты(
+    client: TestClient, store: MemoryStore, tmp_path: Path
+) -> None:
+    """Ни пустой подписи, ни пояснения под пустым значением: `note` обязан оставаться пустым.
+
+    Непустое значение по умолчанию у `CardRow.note` печатало бы под каждой строкой лишний
+    `field-hint`, и раньше это считалось косметикой.
+    """
+    runs = _опубликовать(tmp_path, base_record())
+    _админ_и_каталог(client, store, runs)
+    ответ = _карточка(client, FIRST_UID)
+    assert ответ.status_code == 200, ответ.text
+    assert '<th scope="row"></th>' not in ответ.text, "пустая подпись строки карточки"
+    таблицы = _таблицы(ответ.text)
+    for заголовок in ("Половины значения", "Числа самой записи"):
+        метки, клетки = _ищ(таблицы, заголовок)  # пояснения у строк идентификации есть — слой
+        assert метки, f"в таблице {заголовок!r} нет ни одной строки"
+        assert all(метка for метка in метки), f"пустая подпись строки: {метки}"
+        for метка, клетка in zip(метки, клетки, strict=True):
+            assert клетка, f"строка {метка!r} напечатала ноль клеток"
+            assert клетка[0], f"строка {метка!r} напечатала пустое значение"
+    for заголовок in ("Числа самой записи", "Правила модели", "По одному исходу"):
+        блок = next(
+            body
+            for body in _TABLE_RE.findall(ответ.text)
+            if (caption := _CAPTION_RE.search(body))
+            and " ".join(caption.group(1).split())[:40].startswith(заголовок)
+        )
+        подсказки = len(_HINT_RE.findall(блок))
+        ожидаемо = 8 if заголовок == "По одному исходу" else 0
+        assert (
+            подсказки == ожидаемо
+        ), f"в таблице {заголовок!r} подсказок {подсказки}, ожидалось {ожидаемо}"
