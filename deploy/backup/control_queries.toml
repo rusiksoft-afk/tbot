@@ -187,7 +187,13 @@ sql = "select coalesce(record_digest, '-') from strategy_events order by id desc
 [[query]]
 name = "candles_partitioning"
 tier = "hard"
-sql = "select c.relkind || ':' || (select count(*) from pg_inherits i join pg_class p on p.oid = i.inhparent where p.relname = 'candles')::text from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relname = 'candles'"
+# `relkind::text` обязателен: `relkind` — псевдотип `"char"` (одна буква), и для него `||`
+# неоднозначен: «operator is not unique: "char" || unknown» (замер CI `49173549745`, шаг
+# «бэкап: дамп, шифрование до записи, манифест» — отказывал весь шаг, а не одна строка).
+# Значение — `p:<число партиций>`; число снимается в момент дампа и сверяется с той же
+# копией при восстановлении (`ADR-029` п. 13), поэтому рост партиций между копиями ему
+# не мешает: каждая копия несёт свои значения.
+sql = "select c.relkind::text || ':' || (select count(*) from pg_inherits i where i.inhparent = c.oid)::text from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relname = 'candles'"
 
 [[query]]
 name = "candles_checks"

@@ -137,6 +137,24 @@ _CANARY_OTHER: Final = "t.Yy2Xx3Ww4Vv5Uu6Tt7Ss8Rr9"
 #: маска показать не вправе.
 _CANARY_BODY: Final = _CANARY_TOKEN[4:-2]
 
+#: Разложенное по месяцам отношение ревизии `0013` (`ADR-098`, `T-204` срез `R1`): единственное
+#: отношение схемы с `relkind = 'p'` на сегодняшний день. Проба обхода сажает канареечное значение
+#: именно в его партицию — так проверка «всей схемы» остаётся проверкой и после партиционирования.
+_PARTITIONED_PARENT: Final = "candles"
+
+#: Имя партиции пробы и границы её окна. Границы — литералы, а не параметры: `CREATE TABLE …
+#: PARTITION OF … FOR VALUES FROM … TO …` — обычное utility-выражение, и параметров в нём сервер
+#: не принимает (замер локального разбора: `parameters are not allowed in queries returning...`).
+#: Окно взято в 2035 году: ни одна законная партиция переносчика (`packages/storage/partitions.py`,
+#: потолок `MAX_PARTITION_MONTHS_PER_CALL`) сюда не зайдёт, а уборка пробы не может стереть чужую.
+_PROBE_PARTITION: Final = "candles_dump_probe"
+_PROBE_PARTITION_FROM: Final = "2035-01-01 00:00:00+00"
+_PROBE_PARTITION_TO: Final = "2035-02-01 00:00:00+00"
+
+#: Код отказа PostgreSQL «неверный объект для команды»: `COPY … TO STDOUT` по партиционированной
+#: таблице отказывает именно им (`cannot copy from partitioned table`).
+_WRONG_OBJECT_TYPE: Final = "42809"
+
 
 def _ring(active: int) -> KeyRing:
     document = json.dumps(
@@ -320,17 +338,51 @@ def _schema_stream(conn: psycopg.Connection[Any]) -> bytes:
     утечка живёт в соседних отношениях (тексты отказов, `details` журнала), и именно там её ищут
     позже всего.
     """
+    return b"".join(_table_stream(conn, relation) for relation in _schema_relations(conn))
+
+
+def _schema_relations(conn: psycopg.Connection[Any]) -> list[str]:
+    r"""Перечень отношении, которые обходит `_schema_stream`.
+
+    `relkind = 'r'` — это и обычные таблицы, и **листовые партиции** разложенных отношений
+    (`ADR-098`, ревизия `0013`, `T-204` срез `R1`). Разложенный родитель (`relkind = 'p'`) в
+    перечень не входит: `COPY … TO STDOUT` по партиционированной таблице отказывает
+    `WrongObjectType` с текстом `cannot copy from partitioned table` — это ограничение сервера,
+    а не выбор среза (замер CI `49173549745`, job `миграции`: прежний обход `relkind IN ('r','p')`
+    падал на `candles`, которого ни в одной прежней проверке этого файла не было).
+
+    Покрытие при этом не сужается: строк у разложенного отношения нет своих — они лежат в
+    партициях, а партиции в перечне (у пустого разложенного отношения строк нет вовсе, и читать
+    нечего). Иностранные партиции (`relkind = 'f'`) перечнем не читаются: их у схемы `public` нет,
+    а `COPY` по иностранной таблице требует стороннего сервера — это названная граница, а не
+    пропуск.
+    """
     relations = [
         str(row[0])
         for row in conn.execute(
             "SELECT c.relname FROM pg_class c "
             "JOIN pg_namespace n ON n.oid = c.relnamespace "
-            "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') "
+            "WHERE n.nspname = 'public' AND c.relkind = 'r' "
             "ORDER BY c.relname"
         ).fetchall()
     ]
     assert relations, "в схеме `public` нет ни одной таблицы: схема не развёрнута"
-    return b"".join(_table_stream(conn, relation) for relation in relations)
+    return relations
+
+
+def _copy_stream_error(conn: psycopg.Connection[Any], relation: str) -> tuple[str, str]:
+    """Пара `sqlstate` + текст отказа для `COPY … TO STDOUT`, который обязан состояться.
+
+    Откат после отказа обязателен: соединение остаётся в состоянии `INERROR`, и следующая команда
+    выдала бы `PipelineAborted` вместо настоящей причины.
+    """
+    try:
+        _table_stream(conn, relation)
+    except psycopg.Error as exc:
+        conn.rollback()
+        diag = getattr(exc, "diag", None)
+        return (str(getattr(diag, "sqlstate", "") or ""), str(exc))
+    raise AssertionError(f"ожидался отказ COPY по {relation!r}, а поток собрался")
 
 
 def _violations(
@@ -540,6 +592,80 @@ def test_поиск_в_выгрузке_не_пустой_и_ловит_откр
         "собран неверно"
     )
     assert cipher.hex().encode() in _table_stream(db)
+
+
+def test_обход_схемы_накрывает_партиции_а_разложенный_родитель_не_читается(
+    db: psycopg.Connection[Any],
+) -> None:
+    r"""Граница «всей схемы» после `0013`: разложенный родитель не читается, а его партиции — обязаны.
+
+    Без этой пробы перечисление отношении можно сузить молча: например, взять идиому
+    `relpartbound IS NULL` из `apps/jobs/integrity.py` (там она считает **объём** родителя и
+    намеренно пропускает партиции, потому что объём партиции входит в объём родителя), и поток
+    перестал бы видеть строки, лежащие в партициях, — включая открытое значение, посаженное в
+    партицию. Проверка сажает канареечное значение в настоящую партицию настоящего отношения и
+    требует найти его в потоке по схеме.
+
+    Держатся три факта: отказ `COPY` по родителю (физическая причина, по которой его нельзя
+    читать, и она обязана называться своим кодом, а не «базой отказало»), отсутствие родителя в
+    перечне обхода и присутствие в перечне партиции вместе со значением в потоке.
+
+    DDL партиции и строка выполняются **без** `_run`: тот фиксирует транзакцию, а зафиксированная
+    партиция пережила бы прогон и досталась следующей живой проверке того же job'а — переносчик
+    `packages/storage/partitions.py` заводит партиции сам и по своей процедуре (`ADR-098` п. 6), а
+    чужая партиция месяца сделала бы его шаг несверяемым. Транзакция фикстуры откатывает и партицию,
+    и строку, поэтому уборка по маркеру их не касается.
+    """
+    sqlstate, message = _copy_stream_error(db, _PARTITIONED_PARENT)
+    assert (
+        sqlstate == _WRONG_OBJECT_TYPE
+    ), f"отказ COPY по разложенному родителю назван кодом {sqlstate!r}, а не {_WRONG_OBJECT_TYPE}"
+    assert (
+        "cannot copy from partitioned table" in message
+    ), f"отказ COPY по {_PARTITIONED_PARENT!r} назван иначе: {message!r}"
+    parent_kind = _fetchone(
+        db, "SELECT relkind FROM pg_class WHERE relname = %s", (_PARTITIONED_PARENT,)
+    )[0]
+    assert str(parent_kind) == "p", (
+        f"{_PARTITIONED_PARENT} в схеме имеет relkind {parent_kind!r}: отношение перестало быть "
+        "разложенным по месяцам, и перечисление обхода теряет смысл"
+    )
+    assert _PARTITIONED_PARENT not in _schema_relations(
+        db
+    ), "разложенный родитель в перечне обхода: читать обязаны партиции, а не родителя"
+
+    ddl = sql.SQL("CREATE TABLE {} PARTITION OF {} FOR VALUES FROM ({}) TO ({})").format(
+        sql.Identifier(_PROBE_PARTITION),
+        sql.Identifier(_PARTITIONED_PARENT),
+        sql.Literal(_PROBE_PARTITION_FROM),
+        sql.Literal(_PROBE_PARTITION_TO),
+    )
+    db.execute(ddl)
+    db.execute(
+        sql.SQL(
+            "INSERT INTO {} (uid, interval, ts, open, high, low, close, volume, is_complete, "
+            "source) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+        ).format(sql.Identifier(_PARTITIONED_PARENT)),
+        (
+            f"{_USER_MARKER}-dump-probe",
+            "1d",
+            _PROBE_PARTITION_FROM,
+            "1.00000000",
+            "2.00000000",
+            "0.50000000",
+            "1.50000000",
+            7,
+            False,
+            _CANARY_BODY,
+        ),
+    )
+    assert _PROBE_PARTITION in _schema_relations(db), (
+        "партиция месяца не попала в перечень обхода: строки разложенного отношения в поток по "
+        "всей схеме не уедут никогда"
+    )
+    assert _CANARY_BODY.encode() in _schema_stream(
+        db
+    ), "значение из партиции не видно в потоке по схеме: обход читает не партиции"
 
 
 # ─── домены §4.2 и владелец: база, а не приложение ─────────────────────────────────────────────
