@@ -60,6 +60,7 @@ from decimal import Decimal
 from typing import Any, Final
 
 from sqlalchemy import and_, func, or_, select
+from sqlalchemy.dialects.postgresql import Insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -450,6 +451,41 @@ def _row_from_record(record: CandleRecord) -> CandleRow:
     )
 
 
+def build_upsert_statement(row: CandleRow) -> Insert:
+    """Собрать один оператор `INSERT … ON CONFLICT … DO UPDATE SET … WHERE … RETURNING`.
+
+    Предикат `WHERE` решает, можно ли править хранимую строку (`ADR-098` п. 5). Правка разрешена
+    в двух случаях и только в двух: хранимая строка **не подтверждена** источником (её уточняют)
+    либо доставленная строка **подтверждена** (закрытая свеча заменяет незакрытую). Единственная
+    отсекаемая комбинация — «хранимая закрыта, а доставленная нет»: понижение закрытой свечи до
+    незакрытой недопустимо, потому что закрытость и есть признак того, что ряд вообще мог попасть
+    в индикаторный слой и в бэктест (`ADR-056` п. 5). `candles.is_complete` — хранимая строка,
+    `excluded.is_complete` — доставленная.
+
+    Публично, но не для вызова из других слоёв: исполнитель — `upsert_candle`, а этот сборщик
+    нужен оффлайновой сверке. Оператор собран отдельно от исполнения (`.returning()`
+    навешивает исполнитель), а оффлайновая
+    половинка сверяет его **текст**, не
+    подходя к базе: два счёта одного правила (текстовый и живой). Иначе «правило в слое»
+    неотлично от «правило задумано»: инвертированный предикат
+    (`excluded.is_complete IS NOT true`) живая база принимает молча и называет правку исполненной
+    — это измерено первым живым прогоном `CI 49175819044` на шаге «ряды свечей и партиции по
+    месяцам на живой базе», где закрытая свеча понизилась до незакрытой, а вердикт слоя назвал
+    правку заменой.
+    """
+    inserted = pg_insert(CandleRecord).values(**row.as_values())
+    # `excluded` — именованная ссылка на строку, которую оператор пытался бы вставить.
+    excluded = inserted.excluded
+    return inserted.on_conflict_do_update(
+        index_elements=list(CANDLE_KEY_COLUMNS),
+        set_={name: getattr(excluded, name) for name in CANDLE_PAYLOAD_COLUMNS},
+        where=or_(
+            CandleRecord.is_complete.isnot(True),
+            excluded.is_complete.is_(True),
+        ),
+    )
+
+
 def upsert_candle(session: Session, row: CandleRow) -> CandleWriteOutcome:
     """Доставить ряд: вставить, заменить или оставить — вердиктом и строкой отношения.
 
@@ -468,20 +504,9 @@ def upsert_candle(session: Session, row: CandleRow) -> CandleWriteOutcome:
     бессмысленно — это обязанность вызывающего слоя, а не здесь.
     """
     stored_before = _read_candle(session, row.uid, row.interval, row.ts)
-
-    upsert = pg_insert(CandleRecord).values(**row.as_values())
-    upsert = upsert.on_conflict_do_update(
-        index_elements=list(CANDLE_KEY_COLUMNS),
-        set_={name: getattr(upsert.excluded, name) for name in CANDLE_PAYLOAD_COLUMNS},
-        # `candles.is_complete` — хранимая строка, `excluded.is_complete` — доставленная.
-        # Правка разрешена, если хоть одна из них незакрыта: закрытая → незакрытая — единственная
-        # комбинация, которую `WHERE` отсекает.
-        where=or_(
-            CandleRecord.is_complete.is_(False),
-            upsert.excluded.is_complete.is_(False),
-        ),
+    statement = build_upsert_statement(row).returning(
+        *[getattr(CandleRecord, name) for name in CANDLE_ROW_FIELDS]
     )
-    statement = upsert.returning(*[getattr(CandleRecord, name) for name in CANDLE_ROW_FIELDS])
 
     try:
         result = session.execute(statement)

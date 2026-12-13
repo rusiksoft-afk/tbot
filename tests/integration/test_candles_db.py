@@ -417,11 +417,13 @@ def test_родитель_разложен_а_ключом_партиции_ос
             f"`candles` имеет relkind {relkind!r}, а не `p`: партиционирование по месяцам "
             "теряется молча, и ретенция §4.12 становится недостижимой"
         )
+        # `partstrat` — имя колонки каталога в PostgreSQL 16 (`partstrategy` сервер не знает и
+        # подсказывает именно `partstrat`; находка `CI 49175819044`).
         part_columns = connection.execute(
             "select a.attname from pg_partitioned_table pt"
             "  join pg_class c on c.oid = pt.partrelid"
             "  join pg_attribute a on a.attrelid = c.oid and a.attnum = any (pt.partattrs)"
-            " where c.relname = 'candles' and pt.partstrategy = 'r'"
+            " where c.relname = 'candles' and pt.partstrat = 'r'"
         ).fetchall()
         names = [str(row[0]) for row in part_columns]
         assert names == [
@@ -720,6 +722,11 @@ def test_охраны_базы_отклоняют_ряд_названным_ог
     Ряд подаётся прямым SQL — так выглядит ручная правка или будущий загрузчик, у которого нет
     слоя. Имя ограничения в диагностике обязательно: иначе проверка зелена при чужом ограничении
     с похожим текстом (`ADR-051`, `ADR-095` приём).
+
+    Имена `CHECK` у разложенного отношения наследуются партициями без изменения, а имя индекса
+    первичного ключа база генерирует на каждой партиции своё — и в диагностике дубля показывает
+    именно его. Поэтому для `CHECK` ожидание читается прямо, а для ключа — двумя счётчиками:
+    имя индекса партиции из диагностики и имя родительского ограничения из каталога.
     """
     uid = _uid()
     случаи = (
@@ -766,7 +773,41 @@ def test_охраны_базы_отклоняют_ряд_названным_ог
         f"sqlstate={getattr(дубль, 'sqlstate', None)}: {дубль}"
     )
     named = getattr(getattr(дубль, "diag", None), "constraint_name", None)
-    assert named == _PK, f"дубль ключа назван ограничением {named!r}, а ожидание — `{_PK}`"
+    # Разложенное отношение: индекс первичного ключа живёт на партиции, и база в диагностике
+    # называет имя **индекса партиции** (`candles_201701_pkey`), а не имя родительского
+    # ограничения `pk_candles`. Это находка первого живого прогона `CI 49175819044`: при
+    # работающей защите от дублей ожидание `pk_candles` краснело. Имя родителя читается вторым
+    # независимым счётчиком — иначе проверка перестала бы отвечать за имя, которое задал слой
+    # миграции, и `ON CONFLICT` носителя остался бы без подтверждённого индекса.
+    дети = [
+        str(row[0])
+        for row in admin_connection.execute(
+            "select c.relname from pg_inherits h"
+            "  join pg_class c on c.oid = h.inhrelid"
+            "  join pg_class p on p.oid = h.inhparent"
+            "  join pg_namespace n on n.oid = p.relnamespace"
+            " where n.nspname = 'public' and p.relname = 'candles'"
+        ).fetchall()
+    ]
+    assert named in {f"{child}_pkey" for child in дети}, (
+        f"дубль ключа назван {named!r}: это не имя индекса партиции отношения `candles` "
+        f"(партиции: {sorted(дети)}), значит ряд снят другой защитой"
+    )
+    assert named == f"{carrier.partition_name('201701')}_pkey", (
+        f"дубль ряда {_MOMENT.isoformat()} назван {named!r}, а ряд лежит в партиции "
+        f"{carrier.partition_name('201701')!r}: защита от дублей подтверждена не той партицией"
+    )
+    родительское_имя = _scalar(
+        admin_connection,
+        "select con.conname from pg_constraint con"
+        "  join pg_class c on c.oid = con.conrelid"
+        "  join pg_namespace n on n.oid = c.relnamespace"
+        " where n.nspname = 'public' and c.relname = 'candles' and con.contype = 'p'",
+    )
+    assert str(родительское_имя) == _PK, (
+        f"первичный ключ родителя называется {родительское_имя!r}, а срез задавал `{_PK}`: "
+        "`ON CONFLICT (uid, interval, ts)` носителя привязан к этому ограничению"
+    )
 
 
 def test_окно_чтения_полуюинтервал_а_перевёрнутое_называется_отказом(session: Session) -> None:
