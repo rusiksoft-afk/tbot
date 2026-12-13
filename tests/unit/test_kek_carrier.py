@@ -1156,6 +1156,9 @@ def run_copy_probe(
         fixed = datetime(2026, 1, 1, 1, 2, 3, tzinfo=UTC)
         monkeypatch.setattr(kc, "now_utc", lambda: fixed)
     tmp_path.mkdir(parents=True, exist_ok=True)
+    # на POSIX mkdir под штатной umask печатает 755, а страж каталога
+    # требует ровно 700 (прецедент замера ADR-085 про mktemp); на Windows no-op
+    tmp_path.chmod(0o700)
     directory = carrier_dir(tmp_path)
     source = make_source(tmp_path)
     feed(monkeypatch, f"{TEST_PHRASE}\n{TEST_PHRASE}\n")
@@ -1203,6 +1206,7 @@ def test_круговая_сверка_отказывается_до_публи�
     fake_roundtrip(monkeypatch, lifted=lifted)
     parent = tmp_path / "rt"
     parent.mkdir()
+    parent.chmod(0o700)
     code, text, directory = run_copy_probe(parent, monkeypatch)
     assert code == EXIT_UNEXPECTED
     assert kc.ROUNDTRIP_DIFFERS in text
@@ -1227,6 +1231,7 @@ def test_полная_копия_на_подставном_гпг_печатае
     monkeypatch.setattr(kc, "decrypt_outcome", fake)
     parent = tmp_path / "ok"
     parent.mkdir()
+    parent.chmod(0o700)
     directory = carrier_dir(parent)
     source = make_source(parent)
     source_slot.append(source)
@@ -1288,6 +1293,7 @@ def test_сбой_публикации_назван_числом_перенес�
 
     parent = tmp_path / "pub"
     parent.mkdir()
+    parent.chmod(0o700)
     directory = carrier_dir(parent)
     source = make_source(parent)
     source_slot.append(source)
@@ -1318,6 +1324,7 @@ def test_файл_копии_появился_во_время_прогона_н�
     fake_gpg_runner(monkeypatch)
     directory_parent = tmp_path / "race"
     directory_parent.mkdir()
+    directory_parent.chmod(0o700)
     directory = carrier_dir(directory_parent)
     source = make_source(directory_parent)
     stamp = kc.format_stamp(fixed)
@@ -1367,6 +1374,7 @@ def test_свёрка_с_финального_места_отказывает_п
     )
     directory_parent = tmp_path / "postverify"
     directory_parent.mkdir()
+    directory_parent.chmod(0o700)
     directory = carrier_dir(directory_parent)
     source = make_source(directory_parent)
     source_payload.append(source)
