@@ -285,7 +285,17 @@ def _rejected(
 
     Попытка идёт внутри `SAVEPOINT`: откат транзакта отменил бы и `SET ROLE`, и вторая попытка
     ушла бы уже под ролью владельца — отказ перестал бы проверяться (`ADR-051` приём).
+
+    Соединение владельца схемы — в `autocommit=True` (файлу прав нужны собственные `BEGIN`/`COMMIT`),
+    а `SAVEPOINT` вне транзактного блока сервер отвергает `25P01` (замер CI `49063597308`: пять проб
+    этой группы падали на `psycopg.errors.NoActiveSQLTransaction`, а не на ожидаемом отказе). Для
+    такого соединения вокруг попытки открывается явный транзит: `BEGIN`/`COMMIT` литеральные — тот же
+    приём, что `BEGIN`/`ROLLBACK` в `test_postgres_roles.py`. Для обычной сессии (`SET ROLE` уже открыл
+    транзит) лишних границ не появляется, и откат транзита по-прежнему не выполняется.
     """
+    outer_transaction = bool(getattr(connection, "autocommit", False))
+    if outer_transaction:
+        connection.execute("BEGIN")
     connection.execute("SAVEPOINT tape_probe")
     captured: psycopg.Error | None = None
     try:
@@ -295,6 +305,8 @@ def _rejected(
     finally:
         connection.execute("ROLLBACK TO SAVEPOINT tape_probe")
         connection.execute("RELEASE SAVEPOINT tape_probe")
+        if outer_transaction:
+            connection.execute("COMMIT")
 
     assert captured is not None, f"{what}: отказ не получен — запрос выполнился без ошибки"
     actual = getattr(captured, "sqlstate", None)
