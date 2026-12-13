@@ -85,6 +85,20 @@ name = "credentials_checks"
 tier = "hard"
 sql = "select count(*) from pg_constraint where conname like 'ck_credentials%'"
 
+# `strategy_events` (`T-402` срез `R6b`, `ADR-095`, ревизия `0012`): в жёстком ярусе — только
+# стражи структуры, а не отпечаток строк. Страж однократной публикации (`ADR-091` п. 10,
+# `ADR-095` п. 3): без индекса `(strategy_id, seq)` копия вернула бы ленту, где у одного номера
+# два варианта, и свёртка прочитала бы другое состояние экземпляра (§4.7).
+[[query]]
+name = "strategy_events_guard_indexes"
+tier = "hard"
+sql = "select count(*) from pg_indexes where schemaname = 'public' and indexname in ('ix_strategy_events_instance_seq', 'ix_strategy_events_ts')"
+
+[[query]]
+name = "strategy_events_checks"
+tier = "hard"
+sql = "select count(*) from pg_constraint where conname in ('ck_strategy_events_seq_positive', 'ck_strategy_events_record_digest_format', 'ck_strategy_events_kind_not_blank')"
+
 [[query]]
 name = "users_count"
 tier = "advisory"
@@ -146,3 +160,19 @@ sql = "select count(*) from web_audit_outbox"
 name = "web_audit_outbox_max_id"
 tier = "advisory"
 sql = "select coalesce(max(id), 0) from web_audit_outbox"
+
+# Лента событий стратегии (`ADR-095`): счётчик и голова — счётчики дописываемой таблицы, поэтому
+# ярус `advisory` по той же причине, что у `audit_log`: между снятием значений и дампом контур
+# `engine` мог дописать законную строку, и валить прогон из-за этого нельзя (`ADR-029` п. 6,
+# `docs/HANDOFF.md §1.61` п. 6). Отпечатка строк ленты в жёстком ярусе нет намеренно: строки
+# ленты растут в бою, а «строка не правлена» уже измеряется колонкой `record_digest` самой
+# таблицы (`ADR-025`) и свёрткой слоя — второго счётчика в манифесте заводить нельзя.
+[[query]]
+name = "strategy_events_count"
+tier = "advisory"
+sql = "select count(*) from strategy_events"
+
+[[query]]
+name = "strategy_events_head_digest"
+tier = "advisory"
+sql = "select coalesce(record_digest, '-') from strategy_events order by id desc limit 1"

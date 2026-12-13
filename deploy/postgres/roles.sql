@@ -82,6 +82,13 @@ REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 -- «миграции → `roles.sql` → приложение» (`ADR-018` п. 4, `AGENTS.md`).
 ALTER TABLE audit_log OWNER TO CURRENT_USER;
 ALTER TABLE web_audit_outbox OWNER TO CURRENT_USER;
+-- Третьей таблицей реестра append-only стала `strategy_events` (лента событий экземпляра
+-- стратегии §4.7, `T-402` срез `R6b`, ревизия `0012`, `ADR-095`): её создаёт сама ревизия,
+-- поэтому для неё тоже обязательны обе строки — возврат владения здесь и отзыв прав в п. 4.2
+-- ниже. Отличие от двух прежних таблиц названо в `ADR-095` п. 6: правка строки меняет здесь
+-- не доказательство, а само состояние экземпляра (его перечитывает свёртка ленты), поэтому
+-- отзыв нужен до подъёма контура `engine`, а не вместе с ним.
+ALTER TABLE strategy_events OWNER TO CURRENT_USER;
 
 -- 3) Все таблицы текущей схемы: полный DML.
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO tbot_app;
@@ -120,6 +127,21 @@ REVOKE UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE audit_log FROM tbo
 --      становиться целью внешних ключей, правящих эти строки.
 GRANT SELECT, INSERT ON TABLE web_audit_outbox TO tbot_app;
 REVOKE UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE web_audit_outbox FROM tbot_app;
+
+-- 4.2) Третья таблица реестра — `strategy_events` (лента событий стратегии, TZ §4.7,
+--      `ADR-095`, ревизия `0012`). Смысл отзыва тот же, что у двух журналов: §4.7 говорит
+--      «состояние и лента правке не поддаются», а состояние этого экземпляра нигде больше не
+--      лежит — его перечитывает свёртка ленты, поэтому правка строки была бы правкой состояния
+--      в обход переходов §4.7 и гейта `paper → production` (`REQ-arch-06`). Здесь отзыв закрывает
+--      и находку `R2` (`ADR-091` п. 10): «лента публикуется один раз» держится не только
+--      уникальным индексом `(strategy_id, seq)` (он против повторной вставки), но и отсутствием
+--      `UPDATE`/`DELETE` (против переписывания уже опубликованного номера).
+--      `REFERENCES` отзывается по той же причине, что у журналов: ленту нельзя делать целью
+--      внешнего ключа, строки которого кто-то правит. Явная выдача `SELECT`/`INSERT` нужна по
+--      той же причине, что и для `web_audit_outbox`: после возврата владения владельцу раздача
+--      DML из п. 3 на эту таблицу не распространяется.
+GRANT SELECT, INSERT ON TABLE strategy_events TO tbot_app;
+REVOKE UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE strategy_events FROM tbot_app;
 
 -- 5) Таблицы, которые появятся в следующих ревизиях, получают полный DML автоматически.
 --    Без этого новая таблица была бы невидима для приложения до ближайшего ручного `GRANT`.

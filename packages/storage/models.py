@@ -34,6 +34,14 @@
    принимает любые байты — замер `ADR-043`, повторный замер живой половиной `ADR-051`), и
    `repr()` модели шифртекста не печатает (`AC-credentials-05` (2)).
 
+6. **У ленты событий стратегии не может быть двух записей под одним номером.**
+   `ix_strategy_events_instance_seq` — уникальный индекс по паре `strategy_id` + `seq`: лента одного
+   экземпляра обязана публиковаться по одному разу на номер (§4.7, `REQ-arch-05`, `T-402` `R6b`),
+   иначе одна и та же смена состояния, опубликованная дважды, молча меняет свёртку состояния.
+   Правку и удаление отзывает роль: `strategy_events` входит в
+   `packages.storage.base.APPEND_ONLY_TABLES`, и `deploy/postgres/roles.sql` п. 4.2 не даёт роли
+   приложения `UPDATE`/`DELETE`/`TRUNCATE`.
+
 Вещественных типов в схеме нет (§4.11, `REQ-storage-02`) — за этим следит
 `tests/contract/test_identity_schema.py`.
 """
@@ -717,6 +725,126 @@ class WebAuditOutbox(Base):
     # Политика деталей та же, что у журнала: целые числа, коды и идентификаторы, но не значения
     # учётных данных и не адрес как значение (`ADR-025` п. 2).
     details: Mapped[dict[str, Any] | None] = mapped_column(JSONB())
+
+
+#: Имена охран ленты событий (§4.7, `ADR-095` п. 3): каждое имя живёт в одном месте.
+#: `ix_strategy_events_instance_seq` — охрана «одна публикация на номер»: нарушение даёт `23505`,
+#: а имя ограничения читателю отдаёт диагностика драйвера (тот же приём, что частичный уникальный
+#: индекс `ix_audit_log_hash_prev_linked` из `ADR-025`); `ix_strategy_events_ts` — окно перечня
+#: записей за период. Имена `ck_strategy_events_*` раскрывает `NAMING_CONVENTION` из коротких имён
+#: `__table_args__`, поэтому их повторять негде и незачем.
+TAPE_GUARD_INDEX_NAME: Final = "ix_strategy_events_instance_seq"
+TAPE_MOMENT_INDEX_NAME: Final = "ix_strategy_events_ts"
+
+
+class StrategyEventRecord(Base):
+    """Строка ленты событий экземпляра стратегии (TZ §4.7, `REQ-arch-05`, задача `T-402` `R6b`).
+
+    Лента — единственный носитель состояния, версии параметров и контура экземпляра: колонки
+    «состояние» здесь нет намеренно, её пересчитывает свёртка `fold_instance` того же слоя, чей
+    документ записывается в `payload`. У схемы поэтому ровно три обязанности, и все три держит
+    база, а не порядок вызовов приложения.
+
+    - **одна публикация на номер** — `ix_strategy_events_instance_seq`, уникальный по паре
+      `strategy_id` + `seq`. Без него находка `R2` (`ADR-091` п. 10) остаётся словами: две записи
+      под одним номером меняют свёртку состояния, и «лента не правлена» нечем проверить;
+    - **номер начинается с `1`** — `ck_strategy_events_seq_positive`: нулевой номер означал бы
+      запись раньше первой, а отрицательный файловая грамматика имени ленты разобрала бы в
+      другое число;
+    - **отпечаток записи по грамматике** — `ck_strategy_events_record_digest_format` (64 знака
+      `[0-9a-f]`) — независимый счёт «строка не правлена» (`ADR-025`).
+
+    Род записи (`kind`) база проверяет только на непустоту: закрытый перечень родов держит слой
+    `packages.strategy_engine.lifecycle`, и второй перечень значений в схеме неизбежно разошёлся
+    бы с ним. Внешнего ключа на `strategies` нет: отношения учётных записей стратегий этим срезом
+    не заводятся, и ссылка вела бы в несуществующую таблицу — граница названа `ADR-095` п. 4.
+    """
+
+    __tablename__ = "strategy_events"
+    __table_args__ = (
+        CheckConstraint("seq >= 1", name="seq_positive"),
+        CheckConstraint("record_digest ~ '^[0-9a-f]{64}$'", name="record_digest_format"),
+        CheckConstraint("kind <> ''", name="kind_not_blank"),
+        Index(TAPE_GUARD_INDEX_NAME, "strategy_id", "seq", unique=True),
+        Index(TAPE_MOMENT_INDEX_NAME, "ts"),
+        {
+            "comment": (
+                "Лента событий экземпляра стратегии: единственный носитель его состояния, "
+                "версии параметров и контура (§4.7, REQ-arch-05). Строка публикуется один раз "
+                "(уникальный индекс (strategy_id, seq)); правка и удаление у роли приложения "
+                "отозваны (deploy/postgres/roles.sql п. 4.2). Состояние экземпляра нигде не "
+                "хранится: его пересчитывает свёртка ленты."
+            )
+        },
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger,
+        Identity(always=False),
+        primary_key=True,
+        comment=(
+            "Суррогатный номер строки ленты (§4.7 `id bigserial`). Ряд ленты инвариантен к "
+            "времени, поэтому получает нативный identity — тот же приём, что `audit_log` и "
+            "`web_audit_outbox`. Приложение значение не подаёт."
+        ),
+    )
+    strategy_id: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        comment=(
+            "Идентификатор экземпляра стратегии: имя колонки взято из §4.7, значением служит "
+            "`strategy_uid` формы ленты `strategy-event/1` (`st-<12 hex>`), которое приносит "
+            "писатель, а не генерирует база."
+        ),
+    )
+    seq: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        comment=(
+            "Порядковый номер записи в ленте своего экземпляра, начиная с 1 "
+            "(`strategy-event/1.seq`). Отступление от эскиза §4.7: без колонки две записи "
+            "экземпляра с одним `ts` неразличимы, а «одна публикация на номер» нечем удерживать."
+        ),
+    )
+    ts: Mapped[datetime] = mapped_column(
+        TIMESTAMPTZ,
+        nullable=False,
+        comment=(
+            "Момент публикации записи (колонка `ts` из §4.7): хранится с таймзоной, как везде в "
+            "схеме (§4 «общие правила»)."
+        ),
+    )
+    kind: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        comment=(
+            "Род записи из закрытого перечня `strategy-event/1` (колонка `kind text` из §4.7). "
+            "Перечень держит слой ленты; база сверяет только непустоту — второго перечня родов "
+            "в схеме быть не может."
+        ),
+    )
+    record_digest: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        comment=(
+            "Отпечаток канонического тела записи (sha256, 64 hex). Отступление от эскиза §4.7: "
+            "независимый счёт «строка не правлена» (`ADR-025`); выводит его слой ленты."
+        ),
+    )
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        nullable=False,
+        comment=(
+            "Документ записи `strategy-event/1` целиком, включая `gate`-свидетельство гейта "
+            "paper → production и неизменяемые `details` (§4.7 `payload jsonb`)."
+        ),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<StrategyEventRecord strategy_id={self.strategy_id!r} seq={self.seq!r} "
+            f"kind={self.kind!r} ts={self.ts!r} digest={self.record_digest[:8]!r}…>"
+        )
 
 
 class RateBucket(Base):
