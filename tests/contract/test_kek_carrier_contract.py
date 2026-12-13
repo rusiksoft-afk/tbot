@@ -1056,9 +1056,10 @@ BRANCH_MARKS_096: Final[tuple[str, ...]] = (
     "name not in stamps",
     "not stamps",
     "name is not None",
+    "args.expect_owner is not None",
     "sys.exit(main())",
 )
-MIN_BRANCH_MARKS_096: Final = 52
+MIN_BRANCH_MARKS_096: Final = 53
 
 
 def test_ветви_носителя_заперты_разобранными_маркерами() -> None:
@@ -1352,3 +1353,62 @@ def test_слова_отчёта_пишутся_в_отчёт_по_имени_а
             and any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(call))
         ]
         assert appends, f"находка поднятия {name} обязано выставляться в ленту находок явно"
+
+
+#: Контрольные вызовы носителя: снятие самого вызова не меняет наблюдаемого поведения
+#: на машине прогонщика (долговечность записи, каналы процессов, режим файла, место вызова
+#: стража каталога), и только реестр вызовов делает снятие видимым. Приём — тот же, что
+#: `DATASET_GUARD_CALLS` у `ADR-089` и стеки аргументов gpg выше. Каждая пара —
+#: (функция, вызов как написан); закрытый перечень запечатан числом.
+CALL_MARKS_096: Final[tuple[tuple[str, str], ...]] = (
+    ("shred_phrase", "handle.flush()"),
+    ("shred_phrase", "os.fsync(handle.fileno())"),
+    ("write_bytes_atomic", "handle.flush()"),
+    ("write_bytes_atomic", "os.fsync(handle.fileno())"),
+    ("write_text_atomic", "handle.flush()"),
+    ("write_text_atomic", "os.fsync(handle.fileno())"),
+    ("decrypt_outcome", "process.stdin.close()"),
+    ("decrypt_outcome", "process.stdout.close()"),
+    ("run_copy", "check_out_dir(directory)"),
+    ("run_verify", "check_out_dir(directory)"),
+    ("run_lift", "check_out_dir(directory)"),
+    # число режима опубликованного шифртекста — часть маркера: `0o600` в десятичной
+    # норме `ast.unparse` — это 384, и сдвиг `0o600 → 0o644` (ряд `N010`) выносит вызов
+    # из перечня: мировое чтение красит голову даже на машине без POSIX-бита прав
+    ("run_copy", "final_paths[0].chmod(384)"),
+)
+MIN_CALL_MARKS_096: Final = 12
+
+
+def test_контролируемые_вызовы_стоят_в_своих_функциях() -> None:
+    """Снятый или переписанный вызов контроля красен без поведенческой пробы."""
+    missing: list[str] = []
+    for function_name, mark in CALL_MARKS_096:
+        node = func(function_name)
+        printed = [ast.unparse(n) for n in ast.walk(node) if isinstance(n, ast.Call)]
+        if mark not in printed:
+            missing.append(f"{function_name}: {mark}")
+    assert not missing, f"контрольные вызовы пропали или переписаны: {missing}"
+    assert (
+        len(CALL_MARKS_096) == MIN_CALL_MARKS_096
+    ), "закрытый перечень контролируемых вызовов: число заперто; новый вызов — вместе с числом"
+
+
+def test_сообщение_исключения_строится_запертым_выражением() -> None:
+    """Отчёт печатает `refusal.word`, поэтому снятое сообщение видно только здесь (ряд `X002`)."""
+    cls = next(
+        node
+        for node in ast.walk(TREE)
+        if isinstance(node, ast.ClassDef) and node.name == "CarrierRefusal"
+    )
+    init = next(
+        node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "__init__"
+    )
+    printed = [
+        ast.unparse(node)
+        for node in ast.walk(init)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "__init__"
+    ]
+    assert printed == ["super().__init__(word if not detail else f'{word}: {detail}')"], printed

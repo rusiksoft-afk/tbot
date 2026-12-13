@@ -451,6 +451,125 @@ def test_чужие_имена_докладываются_и_не_трогают
     assert (directory / "kek-bad-name.gpg").is_file()
 
 
+def test_многоточие_чужих_имён_мерится_на_ровном_пределе_пяти(tmp_path: Path) -> None:
+    """Граница `…` списка — строгое `> 5`: на пяти именах многоточия быть не должно.
+
+    Ряд `K058` матрицы подмен переводил сравнение на `>=`; проба с шестью именами
+    этого не видела (многоточие оставалось законным), и ровно поэтому заведена
+    проба на самой границе — пять имён без `…` и шесть с `…`.
+    """
+    directory = carrier_dir(tmp_path)
+    make_triplet(directory)
+    for index in range(5):
+        (directory / f"чужое-{index}.bin").write_bytes(b"x")
+    code, text = run_main(["--tool", "verify", "--out-dir", str(directory)])
+    assert code == EXIT_OK
+    assert "чужих имён в каталоге 5 (" in text
+    assert " …" not in text
+
+    (directory / "чужое-5.bin").write_bytes(b"x")
+    code, text = run_main(["--tool", "verify", "--out-dir", str(directory)])
+    assert code == EXIT_OK
+    assert "чужих имён в каталоге 6 (" in text
+    assert " …)" in text
+
+
+def test_каталог_с_временным_именем_не_считается_чужим_именем(tmp_path: Path) -> None:
+    """Снятие `continue` по временному префиксу (ряд `P001`) выдало бы этот каталог как чужое имя."""
+    directory = carrier_dir(tmp_path)
+    make_triplet(directory)
+    (directory / f"{kc.TEMP_PREFIX}ostalos").mkdir()
+    code, text = run_main(["--tool", "verify", "--out-dir", str(directory)])
+    assert code == EXIT_OK
+    assert "чужих имён" not in text
+    assert f"ИТОГ verify: {kc.KEK_TRIPLET_OK}; копий: 1; код 0" in text
+
+
+def test_текст_исключения_несёт_слово_и_детали() -> None:
+    """Отказ обязан называть слово и детали в тексте (ряд `X002`: снятый `super().__init__`).
+
+    Отчёт оператора печатает `refusal.word`, поэтому снятое сообщение остаётся невидимым
+    для CLI-проб; текст исключения — второй носитель тех же слов.
+    """
+    plain = kc.CarrierRefusal(kc.DIR_NOT_CREATED)
+    assert str(plain) == kc.DIR_NOT_CREATED
+    detailed = kc.CarrierRefusal(kc.CIPHER_UNREADABLE, "kek-x.gpg: PermissionError")
+    assert str(detailed) == f"{kc.CIPHER_UNREADABLE}: kek-x.gpg: PermissionError"
+    assert detailed.word == kc.CIPHER_UNREADABLE
+
+
+def test_гет_терминал_читает_фразу_и_называет_несостоявшееся_чтение(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ветвь терминала (`R001`): `getpass` отказывает — отказ называется словом канала.
+
+    Без пробы снятый `raise` в ветви `getpass` уходил в `UnboundLocalError`, а домен
+    не-терминала (CI, прогон с каналом) эту ветвь не видит вовсе.
+    """
+
+    class _Tty:
+        def isatty(self) -> bool:
+            return True
+
+    def _boom(_prompt: str) -> str:
+        raise EOFError
+
+    source = make_source(tmp_path)
+    directory = carrier_dir(tmp_path)
+    monkeypatch.setattr("sys.stdin", _Tty())
+    monkeypatch.setattr("getpass.getpass", _boom)
+    code, text = run_main(
+        [
+            "--tool",
+            "copy",
+            "--out-dir",
+            str(directory),
+            "--kek-file",
+            str(source),
+            "--expect-owner",
+            "any",
+        ]
+    )
+    assert code == EXIT_USAGE
+    assert kc.PHRASE_STDIN_UNREADABLE in text
+    assert f"ИТОГ copy: {kc.KEK_COPY_REFUSED}" in text
+
+
+def test_пустой_файл_чек_суммы_назван_формой_со_счетом_строк(tmp_path: Path) -> None:
+    """Ноль строк в `sha256` — форма с числом строк (ряд `R019`: снятый `raise`)."""
+    directory = carrier_dir(tmp_path)
+    make_triplet(directory)
+    (directory / f"{STAMP}.sha256").write_text("", encoding="utf-8")
+    code, text = run_main(["--tool", "verify", "--out-dir", str(directory)])
+    assert code == EXIT_ALERT
+    assert kc.SHA_FORM_BROKEN in text
+    assert "строк 0, нужна одна" in text
+
+
+def test_каталог_вместо_манифеста_назван_несостоявшимся_чтением(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Манифест, который не читается (ряд `R024`), называется чтением, а не формой.
+
+    Подставный читатель — тот же приём, что `_VanishingCopy` у `ADR-085`: на машине без
+    POSIX-бита прав нечитаемый файл недостижим, а ветвь `OSError` обязана быть измерена.
+    """
+    directory = carrier_dir(tmp_path)
+    make_triplet(directory)
+    real_read_text = Path.read_text
+
+    def _fake_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        if self.name.endswith(".meta"):
+            raise PermissionError
+        return real_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", _fake_read_text)
+    code, text = run_main(["--tool", "verify", "--out-dir", str(directory)])
+    assert code == EXIT_ALERT
+    assert kc.META_UNREADABLE in text
+    assert f"ИТОГ verify: {kc.KEK_TRIPLET_BROKEN}" in text
+
+
 # ─── поднятие: порядок «свёрка до расшифровки» и различимость отказов ─────────────────────────
 
 
@@ -526,6 +645,9 @@ def test_имя_не_по_грамматике_и_неизвестное_имя_
     assert code == EXIT_USAGE
     assert kc.KEK_TRIPLET_UNMEASURED in text
     assert "не по грамматике копии" not in text
+    # названная копия без тройки обязана быть названа отдельной строкой отчёта:
+    # без неё снятый `write` (ряд `X092`) прятал находку, оставляя зелёным только `ИТОГ`
+    assert f"kek-copy kek-20990101T000000Z: полного набора имён в {directory} нет" in text
 
 
 # ─── каталог: закрытый перечень отказов ───────────────────────────────────────────────────────
