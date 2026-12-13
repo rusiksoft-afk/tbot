@@ -176,3 +176,27 @@ sql = "select count(*) from strategy_events"
 name = "strategy_events_head_digest"
 tier = "advisory"
 sql = "select coalesce(record_digest, '-') from strategy_events order by id desc limit 1"
+
+# Свечи (`T-204` срез `R1`, ревизия `0013`, `ADR-098`). Жёсткие страховки здесь — про форму
+# отношения, а не про содержание: котировки растут непрерывно, и отпечаток строк в жёстком ярусе
+# был бы тем самым «валить прогон из-за законной строки», которого ярус `advisory` и избегает
+# (`docs/HANDOFF.md §1.61` п. 6). Форма же меняется только ревизией, поэтому её потеря читается
+# отказом: «дамп восстановился, но `candles` перестал быть разложенным по месяцам» неотличим от
+# успеха ни по одному другому счётчику, а ретенция `TZ` §4.12 (снимать месяц партицией, никогда не
+# `DELETE` партициями) на неразложенном отношении недостижима.
+[[query]]
+name = "candles_partitioning"
+tier = "hard"
+sql = "select c.relkind || ':' || (select count(*) from pg_inherits i join pg_class p on p.oid = i.inhparent where p.relname = 'candles')::text from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relname = 'candles'"
+
+[[query]]
+name = "candles_checks"
+tier = "hard"
+sql = "select count(*) from pg_constraint where conname in ('pk_candles', 'ck_candles_uid_not_blank', 'ck_candles_interval_not_blank', 'ck_candles_source_not_blank', 'ck_candles_range_ordered', 'ck_candles_volume_non_negative')"
+
+# Счётчик рядов — `advisory`: между снятием значений и дампом контур сбора котировок мог дописать
+# законную свечу (та же причина, что у `audit_log_count` и `strategy_events_count`).
+[[query]]
+name = "candles_count"
+tier = "advisory"
+sql = "select count(*) from candles"

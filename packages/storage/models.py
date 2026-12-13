@@ -42,6 +42,16 @@
    `packages.storage.base.APPEND_ONLY_TABLES`, и `deploy/postgres/roles.sql` п. 4.2 не даёт роли
    приложения `UPDATE`/`DELETE`/`TRUNCATE`.
 
+7. **Ряд рыночных данных не имеет права на дубль и не может быть партицирован «как получится».**
+   `candles` — первая таблица схемы, разложенная по месяцам (`PARTITION BY RANGE (ts)`, TZ §4.4):
+   ключ партиционирования входит в первичный ключ `(uid, interval, ts)`, и иначе PostgreSQL
+   отказывает и в ключе строки, и в выборе партиции. Первичный ключ держит базу, а правило
+   «дописать или заменить» — носитель `packages/storage/candles.py` (`REQ-market-data-03`,
+   `AC-market-data-03`). Партиции здесь нет ни одной намеренно: их набор зависит от момента, а
+   ревизия обязана быть детерминированной; их заводит `packages/storage/partitions.py`
+   (`ensure_partitions`, TZ §4.12) и только роль-владелица схемы — у роли приложения `CREATE`
+   на схему отозван (`ADR-018`). Граница и порядок разворота — `ADR-098`.
+
 Вещественных типов в схеме нет (§4.11, `REQ-storage-02`) — за этим следит
 `tests/contract/test_identity_schema.py`.
 """
@@ -50,6 +60,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Any, Final
 
 from sqlalchemy import (
@@ -69,7 +80,7 @@ from sqlalchemy import (
     Uuid,
     text,
 )
-from sqlalchemy.dialects.postgresql import CITEXT, INET, JSONB
+from sqlalchemy.dialects.postgresql import CITEXT, INET, JSONB, NUMERIC
 from sqlalchemy.orm import Mapped, mapped_column, validates
 
 from packages.common.crypto import describe_envelope, ensure_envelope
@@ -1125,4 +1136,156 @@ class Credential(Base):
             f"Credential(id={self.id!r}, owner_id={self.owner_id!r}, kind={self.kind!r}, "
             f"state={self.state!r}, mask={self.mask!r}, key_version={self.key_version!r}, "
             "token_cipher=<шифртекст не печатается>)"
+        )
+
+
+# --- рыночные данные (TZ §4.4) -----------------------------------------------------------
+
+#: Имя индекса покрытия: `TZ` §4.4 пишет его шаблоном `candles_<interval>_idx`, а здесь он один
+#: на все интервалы с ведущей колонкой `interval` — иначе индекс умножился бы на каждую
+#: партицию (`ADR-098` п. 4). `INCLUDE (uid)` сохранено дословно.
+CANDLES_INTERVAL_INDEX_NAME: Final = "ix_candles_interval_ts"
+
+
+class CandleRecord(Base):
+    """Строка рыночных данных: свеча `(uid, interval, ts)` (TZ §4.4, `T-204`, `ADR-098`).
+
+    Отношение разложено по месяцам по колонке `ts` (`PARTITION BY RANGE (ts)`). Три вещи
+    закреплены здесь специально.
+
+    - **дубль ряда исключён схемой.** Первичный ключ ровно тот, что требует
+      `REQ-market-data-03`: `(uid, interval, ts)`. Ключ партиционирования обязан входить в
+      ключ строки, поэтому партключ и ключ ряда совпали, а не заведены двумя разными
+      ограничениями.
+    - **перевёрнутого диапазона цен быть не может** — `ck_candles_range_ordered`
+      (`low <= high`). Индикаторный слой (`packages/indicators/series.py`) и модель
+      исполнения (`ADR-059`) считают `high`/`low` границами, и перевёрнутый ряд отравляет
+      и сигнал, и бэктест. Тело свечи внутри диапазона остаётся правилом слоя: второй копии
+      этого правила в схеме нет (`ADR-098` п. 5).
+    - **пустого опознавателя ряда быть не может** — `ck_candles_uid_not_blank`,
+      `ck_candles_interval_not_blank`, `ck_candles_source_not_blank`. Имена интервалов и
+      каналы источника базой не перечисляются: закрытые перечни держат слой источника данных
+      и будущие писатели (`T-205`, `T-206`), а второй перечень в схеме разошёлся бы с ними
+      (прецедент `ADR-095` п. 3).
+
+    Правил записи здесь нет намеренно: `ON CONFLICT DO UPDATE`, отказ от понижения закрытой
+    свечи до незакрытой, отказ от пустого объёма при чтении и границы `numeric(20,8)` держит
+    носитель `packages/storage/candles.py`, а не порядок вызовов. Прав `CREATE` у роли
+    приложения нет, поэтому и партиции отношение получает только от роли-владельца
+    (`ADR-018`, `ADR-098` п. 6).
+    """
+
+    __tablename__ = "candles"
+    __table_args__ = (
+        CheckConstraint("uid <> ''", name="uid_not_blank"),
+        CheckConstraint("interval <> ''", name="interval_not_blank"),
+        CheckConstraint("source is null or source <> ''", name="source_not_blank"),
+        CheckConstraint("low <= high", name="range_ordered"),
+        CheckConstraint("volume is null or volume >= 0", name="volume_non_negative"),
+        Index(CANDLES_INTERVAL_INDEX_NAME, "interval", "ts", postgresql_include=["uid"]),
+        {
+            "comment": (
+                "Свечи рыночных данных: строка (uid, interval, ts) из §4.4. Отношение "
+                "партиционировано по месяцам (PARTITION BY RANGE (ts)), партиции заводит "
+                "packages/storage/partitions.py ролью-владельцем схемы, ретенция старых "
+                "партиций — DETACH и выгрузка, не DELETE (§4.12). Повторная доставка той же "
+                "свечи не создаёт дублей (REQ-market-data-03): носитель пишет "
+                "ON CONFLICT DO UPDATE, ключ держит базу."
+            ),
+            "postgresql_partition_by": "RANGE (ts)",
+        },
+    )
+
+    uid: Mapped[str] = mapped_column(
+        Text,
+        primary_key=True,
+        comment=(
+            "Идентификатор инструмента (`instrument_uid`), колонка `uid text` из §4.4. "
+            "Значение приносит источник, база его не генерирует. Внешнего ключа на каталог "
+            "инструментов нет: отношения `instruments` в схеме пока нет (`T-203`)."
+        ),
+    )
+    interval: Mapped[str] = mapped_column(
+        Text,
+        primary_key=True,
+        comment=(
+            "Имя интервала (колонка `interval text` из §4.4), значение из перечня §3.7. "
+            "Перечень держит слой источника данных, схема проверяет только непустоту."
+        ),
+    )
+    ts: Mapped[datetime] = mapped_column(
+        TIMESTAMPTZ,
+        primary_key=True,
+        comment=(
+            "Начало свечи, UTC (§4.4). Колонка входит и в первичный ключ, и в ключ "
+            "партиционирования: PostgreSQL требует, чтобы ключ партиции входил в ключ строки."
+        ),
+    )
+    open: Mapped[Decimal] = mapped_column(
+        NUMERIC(20, 8),
+        nullable=False,
+        comment="Цена открытия, numeric(20,8) по §4.4 (REQ-storage-02: без вещественных типов).",
+    )
+    high: Mapped[Decimal] = mapped_column(
+        NUMERIC(20, 8),
+        nullable=False,
+        comment=(
+            "Цена максимума за свечу. Отступление от эскиза §4.4 (колонки сокращены и не "
+            "помечены как not null) с основанием: свеча без цены не является свечой, а "
+            "«ещё не закрыта» выражено колонкой is_complete."
+        ),
+    )
+    low: Mapped[Decimal] = mapped_column(
+        NUMERIC(20, 8),
+        nullable=False,
+        comment="Цена минимума за свечу; не может быть выше high (ck_candles_range_ordered).",
+    )
+    close: Mapped[Decimal] = mapped_column(
+        NUMERIC(20, 8),
+        nullable=False,
+        comment=(
+            "Цена закрытия свечи. Для незакрытой свечи (is_complete = false) это последняя "
+            "наблюдаемая цена, и в сигналы она не идёт ровно потому, что is_complete ложна."
+        ),
+    )
+    volume: Mapped[int | None] = mapped_column(
+        BigInteger,
+        nullable=True,
+        comment=(
+            "Объём (§4.4: volume bigint). Пустое значение остаётся пустым: у части "
+            "инструментов объёма нет, а подмена пустоты нулём превратила бы «значения нет» "
+            "в «торгов не было»."
+        ),
+    )
+    is_complete: Mapped[bool] = mapped_column(
+        Boolean(),
+        server_default=text("true"),
+        nullable=False,
+        comment=(
+            "Свеча подтверждена источником (§4.4, REQ-market-data-03). Правило отбора закрытых "
+            "свечей живёт одной точкой packages/indicators/series.py (ADR-056 п. 5)."
+        ),
+    )
+    source: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment=(
+            "Канал, принёсший строку (загрузчик истории, стрим котировок, ручная правка). "
+            "Закрытый перечень каналов держит слой источника: у этого среза производителя нет "
+            "ни у одного значения (T-205, T-206)."
+        ),
+    )
+
+    def __repr__(self) -> str:
+        """`repr()` называет ключ ряда и цену закрытия, но не весь набор цен.
+
+        Ряд рыночных данных попадает в журналы отладки и в исключения SQLAlchemy. Открытым
+        здесь нечем делиться только в одном смысле: цены инструмента — не секрет, а вот
+        полный набор значений в публичном артефакте прогонов не нужен (`ADR-019`), и
+        `repr` обязан быть коротким и опознающим: ключ ряда плюс закрытие и признак
+        закрытости.
+        """
+        return (
+            f"CandleRecord(uid={self.uid!r}, interval={self.interval!r}, ts={self.ts!r}, "
+            f"close={self.close!r}, is_complete={self.is_complete!r})"
         )
