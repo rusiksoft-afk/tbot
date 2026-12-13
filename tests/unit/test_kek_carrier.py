@@ -22,7 +22,7 @@ import shutil
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 import pytest
 
@@ -55,7 +55,7 @@ def run_main(args: list[str]) -> tuple[int, str]:
     return code, stream.getvalue()
 
 
-def feed(monkeypatch, text: str) -> None:
+def feed(monkeypatch: pytest.MonkeyPatch, text: str) -> None:
     """Подставной stdin: не терминал, значит чтение — строками канала (тот же путь, что в CI)."""
     monkeypatch.setattr("sys.stdin", io.StringIO(text))
 
@@ -76,6 +76,9 @@ def make_source(tmp_path: Path) -> Path:
         ),
         encoding="utf-8",
     )
+    # Linux: норма `ADR-041` запрещает мировые биты на файле ключей; на Windows
+    # chmod — no-op, и разбор политик там сам объявляет замер неизмеримым.
+    source.chmod(0o600)
     return source
 
 
@@ -85,7 +88,7 @@ def carrier_dir(tmp_path: Path) -> Path:
     return directory
 
 
-def copy_triplet(tmp_path: Path, monkeypatch) -> tuple[Path, str, Path]:
+def copy_triplet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str, Path]:
     directory = carrier_dir(tmp_path)
     source = make_source(tmp_path)
     feed(monkeypatch, f"{TEST_PHRASE}\n{TEST_PHRASE}\n")
@@ -152,7 +155,9 @@ def make_triplet(
 
 
 @needs_gpg
-def test_копия_создана_свёрена_и_поднята_одной_фразой(tmp_path: Path, monkeypatch) -> None:
+def test_копия_создана_свёрена_и_поднята_одной_фразой(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     directory, stamp, _ = copy_triplet(tmp_path, monkeypatch)
     names = sorted(item.name for item in directory.iterdir())
     assert names == [f"{stamp}.gpg", f"{stamp}.meta", f"{stamp}.sha256"]
@@ -182,7 +187,9 @@ def test_копия_создана_свёрена_и_поднята_одной_�
 
 
 @needs_gpg
-def test_на_носителе_нет_открытого_ключевого_материала(tmp_path: Path, monkeypatch) -> None:
+def test_на_носителе_нет_открытого_ключевого_материала(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     directory, _, _ = copy_triplet(tmp_path, monkeypatch)
     for item in directory.iterdir():
         payload = item.read_bytes()
@@ -192,7 +199,7 @@ def test_на_носителе_нет_открытого_ключевого_ма
 
 @needs_gpg
 def test_фраза_отклонена_отличается_от_несостоявшегося_расшифрования(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     directory, stamp, _ = copy_triplet(tmp_path, monkeypatch)
     feed(monkeypatch, f"{TEST_WRONG_PHRASE}\n")
@@ -206,7 +213,7 @@ def test_фраза_отклонена_отличается_от_несосто�
 
 @needs_gpg
 def test_мусорный_шифртекст_называется_несостоявшимся_расшифрованием(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     directory = carrier_dir(tmp_path)
     make_triplet(directory)  # целостная тройка, но «шифртекст» — не OpenPGP-поток
@@ -220,7 +227,7 @@ def test_мусорный_шифртекст_называется_несосто
 
 @needs_gpg
 def test_временный_каталог_прогона_не_оставляет_файлов_после_копии(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # домашний каталог `gpg` живёт в системном временном каталоге (сокет агента
     # внутри него — замер предела пути в оформлении среза), поэтому следим и за
@@ -228,8 +235,12 @@ def test_временный_каталог_прогона_не_оставляе�
     created: list[Path] = []
     real_mkdtemp = tempfile.mkdtemp
 
-    def spy(*args: object, **kwargs: object) -> str:
-        path = Path(real_mkdtemp(*args, **kwargs))
+    def spy(
+        suffix: str | None = None,
+        prefix: str | None = None,
+        dir: str | None = None,
+    ) -> str:
+        path = Path(real_mkdtemp(suffix=suffix, prefix=prefix, dir=dir))
         created.append(path)
         return str(path)
 
@@ -245,7 +256,7 @@ def test_временный_каталог_прогона_не_оставляе�
 
 @needs_gpg
 def test_дубликат_метки_отказывает_и_не_оставляет_второго_комплекта(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     directory, stamp, source = copy_triplet(tmp_path, monkeypatch)
     fixed = datetime.strptime(stamp[len("kek-") :], "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
@@ -269,7 +280,9 @@ def test_дубликат_метки_отказывает_и_не_оставля
 
 
 @needs_gpg
-def test_фразы_при_создании_не_совпали_и_шифрования_не_было(tmp_path: Path, monkeypatch) -> None:
+def test_фразы_при_создании_не_совпали_и_шифрования_не_было(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     directory = carrier_dir(tmp_path)
     source = make_source(tmp_path)
     feed(monkeypatch, "длинная фраза проверки\nдругая фраза проверки\n")
@@ -292,7 +305,9 @@ def test_фразы_при_создании_не_совпали_и_шифров�
 
 
 @needs_gpg
-def test_закрытый_канал_назван_несостоявшимся_чтением(tmp_path: Path, monkeypatch) -> None:
+def test_закрытый_канал_назван_несостоявшимся_чтением(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     directory = carrier_dir(tmp_path)
     source = make_source(tmp_path)
     feed(monkeypatch, "")
@@ -429,7 +444,7 @@ def test_чужие_имена_докладываются_и_не_трогают
 
 
 def test_поднятие_отказывается_над_несвёренной_копией_до_какой_либо_фразы(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     directory = carrier_dir(tmp_path)
     make_triplet(directory, sha_hex="0" * 64)
@@ -442,7 +457,9 @@ def test_поднятие_отказывается_над_несвёренной
 
 
 @needs_gpg
-def test_пустая_фраза_отказывает_словом_границы(tmp_path: Path, monkeypatch) -> None:
+def test_пустая_фраза_отказывает_словом_границы(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     directory = carrier_dir(tmp_path)
     make_triplet(directory)
     feed(monkeypatch, "\n")
@@ -452,7 +469,9 @@ def test_пустая_фраза_отказывает_словом_границ�
     assert kc.KEK_LIFT_REFUSED in text
 
 
-def test_граница_длины_фразы_мерится_на_самой_границе(tmp_path: Path, monkeypatch) -> None:
+def test_граница_длины_фразы_мерится_на_самой_границе(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     directory = carrier_dir(tmp_path)
     make_triplet(directory)
     monkeypatch.setattr(kc, "gpg_binary", lambda: None)
@@ -541,6 +560,7 @@ def test_источник_выше_границы_отказывает_а_ров
     source = tmp_path / "kek.json"
 
     source.write_bytes(b"x" * (kc.SOURCE_MAX_BYTES + 1))
+    source.chmod(0o600)
     code, text = run_main(
         [
             "--tool",
@@ -587,6 +607,7 @@ def test_нечитаемый_json_источника_назван_формой(
     directory = carrier_dir(tmp_path)
     source = tmp_path / "kek.json"
     source.write_text("это не json", encoding="utf-8")
+    source.chmod(0o600)
     code, text = run_main(
         [
             "--tool",
@@ -604,13 +625,15 @@ def test_нечитаемый_json_источника_назван_формой(
 
 
 def test_дефект_прав_источника_назван_и_отсылает_к_эталоном_починки(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     directory = carrier_dir(tmp_path)
     source = make_source(tmp_path)
 
-    def broken_verdict(_context: object) -> deploy_policy.GateVerdict:
-        return deploy_policy.GateVerdict(
+    gate_verdict: Any = deploy_policy.GateVerdict
+
+    def broken_verdict(_context: object) -> object:
+        return gate_verdict(
             ok=False, detail="KEK_MODE: мировые биты", failure_severity="fatal"
         )
 

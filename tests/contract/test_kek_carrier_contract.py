@@ -66,7 +66,7 @@ def run_main(args: list[str]) -> tuple[int, str]:
     return code, stream.getvalue()
 
 
-def feed(monkeypatch, text: str) -> None:
+def feed(monkeypatch: pytest.MonkeyPatch, text: str) -> None:
     monkeypatch.setattr("sys.stdin", io.StringIO(text))
 
 
@@ -254,19 +254,22 @@ def test_каждое_слово_отказа_используется_а_не_�
     ), "перечни слов отказа не пересекаются"
     constant_names: dict[str, str] = {}
     for stmt in TREE.body:
+        targets: list[ast.Name] = []
+        value: ast.expr | None = None
         if isinstance(stmt, ast.Assign):
             targets = [t for t in stmt.targets if isinstance(t, ast.Name)]
+            value = stmt.value
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             targets = [stmt.target]
-        else:
-            continue
+            value = stmt.value
         if (
-            isinstance(stmt.value, ast.Constant)
-            and isinstance(stmt.value.value, str)
-            and stmt.value.value in seen
+            value is not None
+            and isinstance(value, ast.Constant)
+            and isinstance(value.value, str)
+            and value.value in seen
         ):
             for target in targets:
-                constant_names[target.id] = stmt.value.value
+                constant_names[target.id] = value.value
     assert len(constant_names) >= len(seen)
     assert (
         set(constant_names.values()) == seen
@@ -338,7 +341,7 @@ def test_в_argv_дочернего_процесса_нет_ни_одного_а
 
 
 def test_файл_фразы_создан_исключением_с_режимом_и_затёрт_до_снятия(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     kit = kc.GpgKit(tmp_path, "gpg", "фраза пробы")
     try:
@@ -379,9 +382,9 @@ def test_файл_фразы_создан_исключением_с_режимо
         real_unlink = pathlib.Path.unlink
         seen: dict[str, bytes] = {}
 
-        def spy(self: pathlib.Path, *args: object, **kwargs: object) -> None:
+        def spy(self: pathlib.Path, missing_ok: bool = False) -> None:
             seen[str(self)] = self.read_bytes()
-            real_unlink(self, *args, **kwargs)
+            real_unlink(self, missing_ok=missing_ok)
 
         monkeypatch.setattr(pathlib.Path, "unlink", spy)
         kit.shred_phrase()
@@ -726,10 +729,10 @@ def test_неполная_тройка_видно_а_чужие_имена_то�
 
 
 def test_семь_отказов_каталога_достижимы_и_названы_своим_словом(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tmp_path / "out"
-    cases: list[tuple[str, Path, bool, list[tuple[object, object]]]] = [
+    cases: list[tuple[str, Path, bool, list[tuple[str, Path]]]] = [
         (kc.DIR_NOT_CREATED, tmp_path / "нет-такого", False, []),
         (kc.DIR_NOT_DIRECTORY, tmp_path / "файл", True, []),
         (kc.DIR_INSIDE_CLONE, ROOT / "deploy", True, []),
@@ -754,7 +757,7 @@ def test_семь_отказов_каталога_достижимы_и_назв
     for word, target, must_exist, patches in cases:
         assert target.exists() == must_exist, f"подмена пути для {word} не соответствует случаю"
         for attribute, value in patches:
-            monkeypatch.setattr(deploy_policy, str(attribute), Path(value))
+            monkeypatch.setattr(deploy_policy, attribute, value)
         code, text = run_main(["--tool", "verify", "--out-dir", str(target)])
         assert code == kc.EXIT_USAGE, (word, text)
         assert word in text, (word, text)
@@ -813,7 +816,9 @@ def test_оформление_обязано_называть_найденную
 # ─── инструменты: порядок слов и таблица «вердикт → код» ────────────────────────────────────
 
 
-def test_lift_сверка_обязательно_до_фразы_и_до_расшифрования(tmp_path: Path, monkeypatch) -> None:
+def test_lift_сверка_обязательно_до_фразы_и_до_расшифрования(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     lift = func("run_lift")
     verify = call_sites(lift, "verify_one")
     phrase = call_sites(lift, "read_phrase")
@@ -838,7 +843,9 @@ def test_lift_сверка_обязательно_до_фразы_и_до_рас
     assert kc.PHRASE_TOO_LONG not in text
 
 
-def test_фраза_предшествует_поиску_гпг_и_отделы_кодов_заперты(tmp_path: Path, monkeypatch) -> None:
+def test_фраза_предшествует_поиску_гпг_и_отделы_кодов_заперты(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     directory = carrier_dir(tmp_path)
     make_triplet(directory)
 
@@ -894,8 +901,18 @@ def test_копия_отказывает_на_битом_документе_и_�
         ),
         encoding="utf-8",
     )
+    source.chmod(0o600)
     code, text = run_main(
-        ["--tool", "copy", "--out-dir", str(directory), "--kek-file", str(source)]
+        [
+            "--tool",
+            "copy",
+            "--out-dir",
+            str(directory),
+            "--kek-file",
+            str(source),
+            "--expect-owner",
+            "any",
+        ]
     )
     assert code == kc.EXIT_ALERT
     assert kc.SRC_DOCUMENT_BROKEN in text
