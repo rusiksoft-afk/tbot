@@ -1030,6 +1030,7 @@ def test_выборка_недоведённых_исключает_заверш
         admin_connection,
         "select count(*) from history_jobs where uid = %s and state in "
         "('pending','in_progress','failed')",
+        (uid,),
     )
     assert second == 2, f"прямой SQL насчитал {second}, носитель — 2: счётчики разошлись"
 
