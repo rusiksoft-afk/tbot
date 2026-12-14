@@ -1826,7 +1826,7 @@ def _фрагменты_сообщения(вызов: ast.Call) -> tuple[str, .
             if id(узел) in запасные:
                 continue
             текст = узел.value
-            if len(текст) >= 8 and any(символ.isalpha() for символ in текст):
+            if текст:
                 вывод.append(текст)
     return tuple(вывод)
 
@@ -1879,6 +1879,34 @@ def test_отчёт_об_ограничении_кончается_сообще�
 # Тексты отказов: закрытый реестр фрагментов
 # ---------------------------------------------------------------------------
 
+DOCSTRING_FIRST_LINE_CLAIMS: Final[dict[str, str]] = {
+    "<module>": "Носитель строк чекпойнта range-загрузки истории: повторный вызов продолжает с названной позиции.",
+    "HistoryJobError": "Отказ носителя: слово из закрытого перечня и объяснение без значения строки целиком.",
+    "HistoryJobKey": "Натуральный ключ задания: инструмент, интервал и **объявленный** диапазон.",
+    "HistoryJobResult": "Исход операции: вердикт, причина и **прочитанная** строка после операции.",
+    "HistoryJobRow": "Прочитанная строка задания: ключ, позиция, состояние, причина и момент последней правки.",
+    "_read_row": "Чтение по натуральному ключу с `populate_existing`.",
+    "_require_progress_in_range": "Позиция чекпойнта обязана лежать внутри объявленного диапазона.",
+    "_write_refusal": "Отказ базы — словом из закрытого перечня, а не текстом драйвера.",
+    "advance_history_job_checkpoint": "Шаг чекпойнта: новая позиция обязана быть строго впереди хранимой.",
+    "begin_history_job": "Перевести объявленный диапазон в работу: `pending → in_progress` или `failed → in_progress`.",
+    "build_advance_guard": "Охрана шага чекпойнта: только взятое в работу состояние и только строго вперёд.",
+    "build_advance_statement": "Оператор шага чекпойнта: `SET checkpoint_ts` под охраной и с `RETURNING` вторым счётом.",
+    "build_open_statement": "Оператор объявления диапазона: `ON CONFLICT DO NOTHING` по натуральному ключу §4.4.",
+    "build_state_guard": "Охрана перехода: строка обязана быть в том состоянии, из которого мы выходим.",
+    "build_state_statement": "Оператор перехода состояния: `SET` наивен ровно на колонки тела `HISTORY_JOB_PAYLOAD_COLUMNS`.",
+    "count_history_job_rows": "Число строк того же набора отдельным запросом — второй счёт против `open_history_job_rows`.",
+    "fail_history_job": "`pending`/`in_progress → failed` с названной причиной (`REQ-market-data-02`).",
+    "find_history_job": "Одна строка по натуральному ключу; `None` — «строки нет», а не «строку не смотрели».",
+    "finish_history_job": "`in_progress → finished`: конец диапазона доказан позицией чекпойнта.",
+    "key_conditions": "Один предикат натурального ключа на все места записи и чтения (`ADR-098` п. 13).",
+    "open_history_job": "Объявить диапазон загрузки: повторный вызов за то же объявление не создаёт дублей.",
+    "open_history_job_rows": "Недоведённые диапазоны инструмента и интервала — в порядке конца диапазона.",
+    "resume_moment": "Откуда продолжать загрузку: с чекпойнта, а если его нет — с начала диапазона.",
+    "set_history_job_state": "Переход состояния по замкнутой таблице `HISTORY_JOB_TRANSITIONS`.",
+}
+
+
 MESSAGE_FRAGMENT_CLAIMS: Final[dict[str, tuple[str, ...]]] = {
     "HistoryJobError.__init__|": ("причина отказа вне закрытого перечня: ",),
     "HistoryJobResult.__post_init__|": (
@@ -1892,17 +1920,21 @@ MESSAGE_FRAGMENT_CLAIMS: Final[dict[str, tuple[str, ...]]] = {
         "причина остановки прочитана пустой строкой: база этого не допускает (`ck_history_jobs_error_not_blank`), а здесь это значит, что значение теряется между базой и читателем",
         "чекпойнт ",
         " вне объявленного диапазона [",
+        ", ",
         "): база держит это ограничением `ck_history_jobs_checkpoint_inside_range`, а здесь это означает, что прочитано значение, которого быть не могло",
     ),
     "_require_moment|HISTORY_JOB_MOMENT_BEFORE_FLOOR": (
+        " = ",
         " раньше пола ",
         ": моменты до него — почти всегда ошибка разрядности (секунды вместо микросекунд), и такое объявление диапазона требовало бы партиций, которых никто не создаёт (тот же пол, что у ряда свечи — `ADR-098` п. 4)",
     ),
     "_require_moment|HISTORY_JOB_MOMENT_NOT_AWARE": (
+        " = ",
         ": момент обязан быть `datetime`",
         ": момент без пояса. Колонка — `timestamptz`, и база приняла бы такое значение, выставив часовой пояс сессии: одна и та же граница диапазона стала бы разным моментом в разных соединениях, а сравнение чекпойнта с `to_ts` (основа `AC-market-data-02`) перестало бы быть сверкой (§2.7, §4 «общие правила»)",
     ),
     "_require_name|": (
+        " = ",
         ": опознаватель строки обязан быть непустой строкой — по нему загрузчик приходит повторно (`AC-market-data-02`)",
     ),
     "_require_name|HISTORY_JOB_NAME_TOO_LONG": (
@@ -1922,6 +1954,7 @@ MESSAGE_FRAGMENT_CLAIMS: Final[dict[str, tuple[str, ...]]] = {
     ),
     "_require_range|HISTORY_JOB_RANGE_REVERSED": (
         "диапазон [",
+        ", ",
         ") пуст или перевёрнут: верхняя граница обязана быть позже нижней, иначе «загрузка завершена» получилась бы из пропуска, а не из работы (`ck_history_jobs_range_ordered`)",
     ),
     "_require_reason|HISTORY_JOB_REASON_BLANK": (
@@ -1940,14 +1973,21 @@ MESSAGE_FRAGMENT_CLAIMS: Final[dict[str, tuple[str, ...]]] = {
     "_write_refusal|HISTORY_JOB_CONSTRAINT_UNRECOGNIZED": (
         "отношение `history_jobs` отклонило строку ",
         " по нарушению ",
+        " (код ",
         "): ожидались только `pk_history_jobs`, уникальный ключ и девять CHECK формы строки; подставлять под чужое нарушение слово перехода состояния нельзя",
     ),
-    "_write_refusal|HISTORY_JOB_CONSTRAINT_VIOLATED": (" отклонена ограничением ",),
+    "_write_refusal|HISTORY_JOB_CONSTRAINT_VIOLATED": (
+        "строка ",
+        " отклонена ограничением ",
+        " (код ",
+        "): ",
+    ),
     "advance_history_job_checkpoint|HISTORY_JOB_PROGRESS_NOT_ALLOWED": (
         "чекпойнт нельзя двигать в состоянии ",
         ": прогресс измеряется только у ",
         " (`ck_history_jobs_pending_has_no_progress` и терминальность `finished`)",
         "чекпойнт не сдвинулся: состояние строки ",
+        " — ",
         ", а шаг чекпойнта разрешён у ",
         " (охрана `WHERE` не пропустила правку)",
     ),
@@ -1956,6 +1996,7 @@ MESSAGE_FRAGMENT_CLAIMS: Final[dict[str, tuple[str, ...]]] = {
         " чекпойнт ",
         " вместо ",
         ": второй счёт не совпал с первым",
+        "пуст",
         "оператор шага чекпойнта вернул ",
         " строк вместо одной или нуля: натуральный ключ обязан давать ровно одну строку",
         "охрана не пропустила правку, но в строке ",
@@ -1971,6 +2012,7 @@ MESSAGE_FRAGMENT_CLAIMS: Final[dict[str, tuple[str, ...]]] = {
     ),
     "count_history_job_rows|HISTORY_JOB_READ_COUNT_UNMEASURED": (
         "запрос числа строк ",
+        "/",
         " не вернул значения: счёт не состоялся, а не «ноль» (`ADR-098` п. 7)",
     ),
     "open_history_job|HISTORY_JOB_OPEN_COUNT_DIVERGED": (
@@ -1991,20 +2033,25 @@ MESSAGE_FRAGMENT_CLAIMS: Final[dict[str, tuple[str, ...]]] = {
         " завершённым: чекпойнт ",
         " не равен концу диапазона ",
         ". То же утверждение держит `ck_history_jobs_finished_has_progress` (`AC-market-data-02`)",
+        "пуст",
     ),
     "set_history_job_state|HISTORY_JOB_STATE_CONCURRENT_CHANGE": (
         "охрана перехода не пропустила правку: хотели ",
+        " → ",
         ", а в строке ",
         ". Состояние менял кто-то ещё; выбор единственного держателя строки — контур `engine` (`T-402` `R7`), а не молчаливая перезапись (`ADR-099` п. 6)",
     ),
     "set_history_job_state|HISTORY_JOB_STATE_FINISHED_IS_FINAL": (
+        "строка ",
         " уже в терминальном состоянии ",
         ": завершённую загрузку нельзя снова брать в работу — для другого периода нужно другое объявление диапазона (`ADR-099` п. 5)",
     ),
     "set_history_job_state|HISTORY_JOB_STATE_TRANSITION_REFUSED": (
         "переход ",
+        " → ",
         " отсутствует в замкнутой таблице HISTORY_JOB_TRANSITIONS; из ",
         " разрешено ",
+        "ничего",
     ),
     "set_history_job_state|HISTORY_JOB_WRITE_COUNT_DIVERGED": (
         "оператор перехода вернул ",
@@ -2054,6 +2101,8 @@ def _фрагменты_по_ошибке(ошибка: BaseException, слов�
         return ()
     #: запасные значения из `X or «слова»` не требуются в выводе: они выставляются только
     #: когда собственного значения нет
+    #: запасные значения (`X or «слова»` и обе ветви тернарника) не требуются в выводе:
+    #: они подставляются только при своём состоянии значения
     запасные: set[int] = set()
     for узел in ast.walk(сообщение):
         if isinstance(узел, ast.BoolOp):
@@ -2061,13 +2110,17 @@ def _фрагменты_по_ошибке(ошибка: BaseException, слов�
                 for вложенный in ast.walk(значение):
                     if isinstance(вложенный, ast.Constant) and isinstance(вложенный.value, str):
                         запасные.add(id(вложенный))
+        if isinstance(узел, ast.IfExp):
+            for вложенный in ast.walk(узел):
+                if isinstance(вложенный, ast.Constant) and isinstance(вложенный.value, str):
+                    запасные.add(id(вложенный))
     фрагменты: list[str] = []
     for узел in ast.walk(сообщение):
         if isinstance(узел, ast.Constant) and isinstance(узел.value, str):
             текст = узел.value
             if id(узел) in запасные:
                 continue
-            if len(текст) >= 8 and any(буква.isalpha() for буква in текст):
+            if текст:
                 фрагменты.append(текст)
     return tuple(фрагменты)
 
@@ -2126,7 +2179,52 @@ def test_тексты_отказов_сверены_закрытым_реест�
     )
     for ключ, фрагменты in sorted(MESSAGE_FRAGMENT_CLAIMS.items()):
         assert факт[ключ] == фрагменты, f"текст отказа {ключ!r} разошёлся с реестром"
+    #: замеры головы: 28 сайтов отказа и 102 литеральных фрагмента; пол ниже замера
     assert len(MESSAGE_FRAGMENT_CLAIMS) >= 28, "число сайтов отказа не имеет права осесть"
     assert (
-        sum(len(фрагменты) for фрагменты in MESSAGE_FRAGMENT_CLAIMS.values()) >= 85
+        sum(len(фрагменты) for фрагменты in MESSAGE_FRAGMENT_CLAIMS.values()) >= 100
     ), "число записанных фрагментов текста не имеет права осесть"
+
+
+def _докстринги_носителя() -> dict[str, str]:
+    """Первые строки docstring носителя: ключ — цепочка владельцев."""
+    вывод: dict[str, str] = {}
+
+    def обойти(узел: ast.AST, префикс: str) -> None:
+        if isinstance(узел, ast.Module | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            текст = ast.get_docstring(узел)
+            if текст:
+                вывод[префикс or "<module>"] = текст.splitlines()[0]
+        for потомок in ast.iter_child_nodes(узел):
+            if isinstance(потомок, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                обойти(потомок, f"{префикс}.{потомок.name}" if префикс else потомок.name)
+            else:
+                обойти(потомок, префикс)
+
+    обойти(_TREE, "")
+    return вывод
+
+
+def test_документация_слоя_сверяется_закрытым_реестром_первых_строк() -> None:
+    """Первая строка каждого docstring записана реестром и сверяется деревом.
+
+    Находка матрицы (семейство `S`): docstring функции заменялся другим литералом того же
+    носителя — в том числе чужой строкой документации, — а оффлайн-половина этого не видела:
+    она сверяла слова отказа и числа границ, но не прозу. Реестр
+    `DOCSTRING_FIRST_LINE_CLAIMS` закрытый: правка первой строки требует правки записи,
+    новый docstring без записи красит гейт, снятая строка — тоже.
+    """
+    факт = _докстринги_носителя()
+    разошлось = [
+        f"{ключ}: записано {DOCSTRING_FIRST_LINE_CLAIMS.get(ключ)!r}, в носителе {факт.get(ключ)!r}"
+        for ключ in sorted(set(факт) | set(DOCSTRING_FIRST_LINE_CLAIMS))
+        if факт.get(ключ) != DOCSTRING_FIRST_LINE_CLAIMS.get(ключ)
+    ]
+    assert not разошлось, "первые строки документации разошлись: " + "; ".join(разошлось)
+    assert (
+        len(DOCSTRING_FIRST_LINE_CLAIMS) >= 24
+    ), "число записанных первых строк не имеет права осесть"
+    #: пол на один ниже замера: самая короткая первая строка носителя — 51 знак
+    assert all(
+        len(строка) >= 50 for строка in DOCSTRING_FIRST_LINE_CLAIMS.values()
+    ), "короткая первая строка не объясняет, для чего объект"
