@@ -49,21 +49,23 @@ SLICE_TEST_FILES: tuple[str, ...] = (
     "tests/unit/test_trading_schedule_rows.py",
 )
 
-#: Полы по файлам проверок: замер среза — 17/28/18/13/18. Пол ниже замера назван оформлением;
-#: падение числа проверок в файле красит CI (приём `ADR-088` «файл проверок среза выпал»).
+#: Полы по файлам проверок: стоят ровно на замере поправки 1 — 17/32/19/14/22 (сумма 104).
+#: Пол на замере назван оформлением (`ADR-100` раздел 13): снятая проба красит CI, а законное
+#: слияние двух проб требует осознанной правки поля и таблицы границ (`ADR-099` приём «пол ровно
+#: на замере»). Замер первого среза был 17/28/18/13/18.
 SLICE_FILE_TEST_FLOORS: MappingProxyType[str, int] = MappingProxyType(
     {
-        "tests/unit/test_instrument_catalog_guards.py": 16,
-        "tests/unit/test_instrument_card.py": 30,
-        "tests/unit/test_instrument_admission.py": 18,
-        "tests/unit/test_trading_status_rows.py": 13,
-        "tests/unit/test_trading_schedule_rows.py": 20,
+        "tests/unit/test_instrument_catalog_guards.py": 17,
+        "tests/unit/test_instrument_card.py": 32,
+        "tests/unit/test_instrument_admission.py": 19,
+        "tests/unit/test_trading_status_rows.py": 14,
+        "tests/unit/test_trading_schedule_rows.py": 22,
     }
 )
 
 MIN_LAYER_FILES = 6
 MIN_SLICE_TEST_FILES = 5
-MIN_SLICE_UNIT_TESTS = 100
+MIN_SLICE_UNIT_TESTS = 104
 MIN_GATE_CHECKS = 30
 MIN_WORD_CONSTANTS = 66
 MIN_LAYER_RAISES = 80
