@@ -222,6 +222,18 @@ CARRIER_QUERY_MARKS: Final[dict[str, int]] = {
 CARRIER_SOURCE_MARKS: Final[dict[str, int]] = {
     "order_by(CandleRecord.ts)": 1,
     "index_elements=list(CANDLE_KEY_COLUMNS)": 1,
+    # Разбор отказа базы: код, имя ограничения и сообщение читаются одним способом. Подмена
+    # связки `or` на `and` оставила бы отказ без слова причины (`ADR-098` п. 7).
+    'str(getattr(error.orig, "sqlstate", "") or "")': 1,
+    'str(getattr(diag, "constraint_name", "") or "")': 1,
+    'getattr(diag, "message_default", "") or getattr(error.orig, "args", "")': 1,
+    # Второй счёт строки: оператор возвращает ряд, а читатель окна превращает строку отношения
+    # в ряд слоя. Снятый вызов оставил бы читателю объекты отношения.
+    "tuple(_row_from_record(item) for item in records)": 1,
+    "select(func.count())": 1,
+    ".select_from(CandleRecord)": 1,
+    "scalar_one_or_none()": 2,
+    "return int(value)": 1,
 }
 
 #: Выражения одного оператора `INSERT … ON CONFLICT … DO UPDATE SET … WHERE` называются полным

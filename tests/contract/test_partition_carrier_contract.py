@@ -189,10 +189,29 @@ PARTITION_SOURCE_MARKS: Final[dict[str, int]] = {
     "text(_CHILDREN_SQL)": 1,
     "text(_TABLE_SQL)": 2,
     "text(statement)": 1,
+    # Разбор отказа DDL: код состояния и сообщение читаются одним способом (`ADR-098` п. 7).
+    'str(getattr(error.orig, "sqlstate", "") or "")': 1,
+    'str(getattr(diag, "message_default", "") or "")': 1,
+    'getattr(diag, "message_default", "") or ""': 1,
+}
+
+#: Ключи привязки каталожных запросов — по месту вызова: снятый ключ (`parent_oid`,
+#: `name_pattern`, `name`) означал бы запрос без фильтра, а не отказ.
+PARTITION_BIND_KEYS: Final[dict[tuple[str, ...], int]] = {
+    ("parent",): 1,
+    ("parent_oid", "name_pattern"): 1,
+    ("name",): 2,
 }
 
 #: Арифметика месяца: граница года, шаг месяца, курсор перечня.
 PARTITION_EXPRESSION_MARKS: Final[dict[str, int]] = {
+    # Запрос числа рядов месяца: полуюинтервал `[начало, конец)` — те же границы, что у партиции.
+    "CandleRecord.ts >= start": 1,
+    "CandleRecord.ts < end": 1,
+    # Границы партиции из каталога приходят без пояса: слой обязан подставить UTC, иначе сравнение
+    # с моментом ряда сорвётся на типе, а не на правиле.
+    "start.replace(tzinfo=UTC)": 1,
+    "end.replace(tzinfo=UTC)": 1,
     "datetime(1990, 1, 1, tzinfo=UTC)": 1,
     "datetime(year, month, 1, tzinfo=UTC)": 1,
     "datetime(year + 1, 1, 1, tzinfo=UTC)": 1,
@@ -400,6 +419,23 @@ def test_арифметика_месяца_названа_текстом() -> No
             f"арифметика {mark!r} встречается {occurrences} раз(а), ожидание {expected}: граница"
             " года и шаг месяца не имеют права менять форму молча"
         )
+
+
+def test_ключи_привязки_каталожных_запросов_названы_по_месту_вызова() -> None:
+    sites: dict[tuple[str, ...], int] = {}
+    for node in ast.walk(CARRIER_TREE):
+        if (
+            isinstance(node, ast.Call)
+            and ast.unparse(node.func) == "session.execute"
+            and len(node.args) > 1
+            and isinstance(node.args[1], ast.Dict)
+        ):
+            keys = tuple(key.value for key in node.args[1].keys if isinstance(key, ast.Constant))
+            sites[keys] = sites.get(keys, 0) + 1
+    assert sites == PARTITION_BIND_KEYS, (
+        f"ключи привязки разошлись с реестром: в переносчике {sites!r}, в реестре"
+        f" {PARTITION_BIND_KEYS!r} — запрос без ключа привязки считал бы весь каталог"
+    )
 
 
 def test_ключи_разбора_отказа_базы_названы() -> None:
