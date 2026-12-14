@@ -29,8 +29,11 @@
   прецедент `ADR-051` п. 5);
 * **что держит база и что держит носитель — разделено замером**: прямое `UPDATE`, понижающее
   чекпойнт внутри `in_progress`, база принимает (в схеме такого запрета нет намеренно), а носитель
-  на том же состоянии отказывает своим словом после перечитывания. Молчание здесь означало бы,
-  что «чекпойнт не понижается» — обещание носителя, которое нельзя выдать за обещание базы.
+  после перечитывания докладывает «показано» с причиной — «равно» для повтора того же значения и
+  «не впереди» для шага назад — и правки ряда не вносит (`updated_at` остаётся на месте). Отказ
+  носителя (`HISTORY_JOB_PROGRESS_NOT_ALLOWED`) говорит о другом: о состоянии, которому чекпойнт
+  не принадлежит. Молчание здесь означало бы, что «чекпойнт не понижается» — обещание носителя,
+  которое нельзя выдать за обещание базы.
 
 Чего здесь сознательно нет: самого загрузчика истории и producers строк (`T-205`, `T-206` `R2`),
 истории выполненных диапазонов (это второй срез задачи `T-206`) и планировщика
@@ -55,7 +58,8 @@ from typing import Any, Final
 
 import psycopg
 import pytest
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import Engine, create_engine, event, text
+from sqlalchemy.engine.interfaces import DBAPIConnection
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
@@ -67,6 +71,8 @@ from packages.storage.models import (  # имена состояний эксп�
     HISTORY_JOB_FINISHED_STATE,
     HISTORY_JOB_IN_PROGRESS_STATE,
     HISTORY_JOB_PENDING_STATE,
+    HISTORY_JOB_STATE_INDEX_NAME,
+    HISTORY_JOB_UNIQUE_KEY_NAME,
 )
 
 _DB_URL = os.environ.get("TBOT_DB_URL", "")
@@ -83,6 +89,13 @@ _INSUFFICIENT_PRIVILEGE: Final = "42501"
 #: Имена охран и ключа — те же, что называет ревизия `0011`; каталог базы сверяется с ними.
 _UNIQUE_KEY: Final = "uq_history_jobs_uid_interval_from_ts_to_ts"
 _INDEX: Final = "ix_history_jobs_uid_interval_state"
+#: Как каталог печати печатает тело ключа и определение индекса. `interval` — зарезервированное
+#: слово, поэтому каталог обязан писать его в двойных кавычках: текст задаёт база, а не слой, и
+#: порядок колонок сверяют вторым счётом — по каталогу, где кавычков нет (`ADR-098` п. 15).
+_UNIQUE_KEY_DEFINITION: Final = 'UNIQUE (uid, "interval", from_ts, to_ts)'
+_INDEX_DEFINITION: Final = (
+    f'CREATE INDEX {_INDEX} ON public.history_jobs USING btree (uid, "interval", state)'
+)
 _CHECKS: Final = (
     "ck_history_jobs_uid_not_blank",
     "ck_history_jobs_interval_not_blank",
@@ -114,6 +127,9 @@ _INTERVAL: Final = "1d"
 #: сбора истории, а строки этого файла убираются до того, как job перейдёт к следующему шагу.
 _SINCE: Final = datetime(2017, 1, 1, tzinfo=UTC)
 _MIDDLE: Final = datetime(2017, 2, 15, tzinfo=UTC)
+#: Позиция **позади** `_MIDDLE`, но внутри объявленного диапазона: проба «шаг назад» обязана
+#: отказывать предикатом носителя, а не охраной `ck_history_jobs_checkpoint_inside_range`.
+_BEFORE_MIDDLE: Final = datetime(2017, 2, 1, tzinfo=UTC)
 _UNTIL: Final = datetime(2017, 3, 31, tzinfo=UTC)
 _LATER: Final = datetime(2017, 3, 30, tzinfo=UTC)
 _OUTSIDE: Final = datetime(2019, 5, 1, tzinfo=UTC)
@@ -197,15 +213,32 @@ def app_session(engine: Engine) -> Iterator[Session]:
 
     Отдельный вход не используется намеренно: пароля у роли приложения в тестовой базе нет
     (значения — секреты, `ADR-004`), а `SET ROLE` проверяет ровно те же объектные права.
+
+    Роль ставится на **новом** соединении отдельного движка, а не `exec_driver_sql` на заранее
+    взятом соединении общего движка. Находка первого живого прогона `49231776015`: во втором
+    случае сеанс живёт внутри соединения и его `commit()` не доходит до базы — роль приложения
+    вставила ряд, носитель по `RETURNING` доложил `вставлено` и сдвинутый чекпойнт, а соединение
+    владельца схемы насчитало **ноль** строк. Разрыв «носитель сказал, что записал, а записи
+    никто не видит» ловят именно два независимых счёта этого файла.
     """
-    connection = engine.connect()
-    connection.exec_driver_sql(f'set role "{_APP_ROLE}"')
-    current = Session(bind=connection)
+    app_engine = create_engine(engine.url, pool_pre_ping=True)
+
+    def _set_app_role(dbapi_connection: DBAPIConnection, _record: object) -> None:
+        """`SET ROLE` на каждом новом соединении этого движка: роль живёт всё его время."""
+        cursor = dbapi_connection.cursor()
+        cursor.execute(f'set role "{_APP_ROLE}"')
+        cursor.close()
+
+    event.listen(app_engine, "connect", _set_app_role)
     try:
-        yield current
+        current = Session(bind=app_engine)
+        try:
+            yield current
+        finally:
+            current.rollback()
+            current.close()
     finally:
-        current.rollback()
-        connection.close()
+        app_engine.dispose()
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -270,6 +303,18 @@ def _checkpoint_of(connection: psycopg.Connection[tuple[Any, ...]], uid: str) ->
     assert значение is None or isinstance(значение, datetime), (
         f"колонка `checkpoint_ts` вернула {type(значение).__name__}, а не момент: тип читается "
         "из каталога отдельной пробой, а здесь важен сам факт UTC-момента"
+    )
+    return значение
+
+
+def _updated_at_of(connection: psycopg.Connection[tuple[Any, ...]], uid: str) -> datetime:
+    """Свежесть ряда — третий счёт: исход «показано» не имеет права её двигать."""
+    значение = _scalar(
+        connection, "select updated_at from history_jobs where uid = %s order by id", (uid,)
+    )
+    assert isinstance(значение, datetime), (
+        f"`updated_at` вернула {type(значение).__name__}, а не момент: мерить «правки строки не "
+        "было» нечем"
     )
     return значение
 
@@ -351,16 +396,20 @@ def _raw_open(
 def test_номиналы_типы_и_пустые_значения_держит_база(
     app_role: str, admin_connection: psycopg.Connection[tuple[Any, ...]]
 ) -> None:
-    """Восемь колонок из §4.4 с двумя добавленными; пустые значения — только у двух колонок.
+    """Девять колонок отношения: семь из строки эскиза §4.4 плюс `id` и `updated_at`.
 
-    Типы читаются из `information_schema`, а не из текста ревизии: оффлайновая сверка DDL
-    показывает, что **написано**, этот шаг показывает, что **создалось** после `upgrade head`.
+    Типы, пустые значения и ширина читаются из `information_schema` пятью полями, а не из текста
+    ревизии: оффлайновая сверка DDL показывает, что **написано**, этот шаг показывает, что
+    **создалось** после `upgrade head`. Пустые значения законны только у `checkpoint_ts` и `error`,
+    а пустая `character_maximum_length` у всех колонок доказывает, что база ничего не сузила до
+    `varchar(n)`: предельные длины разбирает слой, а не схема (`ADR-099` п. 4).
     """
     del app_role
     found = {
-        str(row[0]): (str(row[1]), str(row[2]), str(row[3]), str(row[4] or ""))
+        str(row[0]): (str(row[1]), str(row[4] or ""), str(row[2]), str(row[3] or ""))
         for row in admin_connection.execute(
-            "select column_name, data_type, is_nullable, column_default"
+            "select column_name, data_type, is_nullable, column_default,"
+            "       character_maximum_length"
             "  from information_schema.columns"
             "  where table_schema = 'public' and table_name = 'history_jobs'"
         ).fetchall()
@@ -390,6 +439,11 @@ def test_номиналы_типы_и_пустые_значения_держит
         f"пустые значения разрешены у {sorted(nullable)}: законно отсутствие прогресса "
         "(`checkpoint_ts`) и отсутствие причины (`error`), всё остальное обязано быть названо"
     )
+    widths = {имя: значение[1] for имя, значение in found.items() if значение[1]}
+    assert not widths, (
+        f"каталог показывает ширину у {sorted(widths)}: §4.4 называет `text` и `timestamptz`, а"
+        " `varchar(n)` сузил бы домен молча — предельные длины разбирает слой (`ADR-099` п. 4)"
+    )
     assert "now()" in found["updated_at"][3], (
         f"у `updated_at` нет заводского значения `now()` (получено {found['updated_at'][3]!r}): "
         "свежесть чекпойнта нечем измерить, а правка слоя обязана обновлять её сама (`onupdate`)"
@@ -412,11 +466,30 @@ def test_уникальный_ключ_это_четыре_колонки_клю
     assert len(signature) == 1, f"ожидался один уникальный ключ, получено {len(signature)}"
     имя, definition = str(signature[0][0]), str(signature[0][1])
     assert имя == _UNIQUE_KEY, f"уникальный ключ называется {имя!r}, ожидание — `{_UNIQUE_KEY}`"
-    assert definition == (f"UNIQUE ({', '.join(carrier.HISTORY_JOB_KEY_COLUMNS[1:])})"), (
+    assert definition == _UNIQUE_KEY_DEFINITION, (
         f"уникальный ключ разобран как {definition!r}, а ожидание — четыре колонки натурального "
         "ключа из четырёх колонок строки эскиза §4.4 в этом порядке"
     )
-
+    assert _UNIQUE_KEY == HISTORY_JOB_UNIQUE_KEY_NAME, (
+        "имя ключа в проверке разошлось с именем из модели: каталог сверялся бы не с тем именем,"
+        " которое заводит ревизия `0011`"
+    )
+    # второй счёт — сами колонки ключа по `conkey`: порядок без кавычков печати
+    key_columns = [
+        str(row[0])
+        for row in admin_connection.execute(
+            "select a.attname from pg_constraint c"
+            "  cross join lateral unnest(c.conkey) with ordinality as k(attnum, ord)"
+            "  join pg_attribute a on a.attrelid = c.conrelid and a.attnum = k.attnum"
+            " where c.conrelid = 'history_jobs'::regclass and c.contype = 'u'"
+            " order by k.ord"
+        ).fetchall()
+    ]
+    assert tuple(key_columns) == carrier.HISTORY_JOB_KEY_COLUMNS, (
+        f"натуральный ключ собран из колонок {key_columns}, ожидание — "
+        f"{list(carrier.HISTORY_JOB_KEY_COLUMNS)} в этом порядке: `AC-market-data-02` требует"
+        " уникальный индекс по объявленному диапазону, а не по суррогату"
+    )
     # суррогат не может быть ключом: две вставки одного диапазона different id обязаны конфликтовать
     uid = _uid()
     _raw_open(admin_connection, uid)
@@ -440,6 +513,11 @@ def test_индекс_перечисления_инструмента_и_сос�
     Единственная массовая выборка носителя фильтрует по `uid`, `interval` и состоянию
     (`ADR-099` п. 7); без индекса эта выборка деградировала бы в полный скан таблицы заданий,
     и «стоимость страницы» была бы обещанием без носителя.
+
+    Текст определения печатает база: `CREATE INDEX` заглавными — так пишет ревизия, и `interval`
+    в двойных кавычках, потому что это зарезервированное слово. Порядок колонок сверяется
+    **вторым** счётом — по каталогу `pg_index`/`pg_attribute`, где кавычков нет; состав
+    уникальных индексов показывает, что ключ §4.4 — ограничение, а не отдельный индекс.
     """
     определение = admin_connection.execute(
         "select indexdef from pg_indexes where schemaname = 'public'"
@@ -447,11 +525,41 @@ def test_индекс_перечисления_инструмента_и_сос�
         (_INDEX,),
     ).fetchone()
     assert определение is not None, f"индекс `{_INDEX}` не найден в каталоге"
-    assert str(определение[0]) == (
-        f"create index {_INDEX} on public.history_jobs using btree (uid, interval, state)"
-    ), (
+    assert str(определение[0]) == _INDEX_DEFINITION, (
         f"индекс разобран как {str(определение[0])!r}: порядок колонок обязан соответствовать "
         "предикату единственной массовой выборки носителя (uid, interval, state)"
+    )
+    assert _INDEX == HISTORY_JOB_STATE_INDEX_NAME, (
+        "имя индекса в проверке разошлось с именем из модели: каталог сверялся бы не с тем именем,"
+        " которое заводит ревизия `0011`"
+    )
+    columns = [
+        str(row[0])
+        for row in admin_connection.execute(
+            "select a.attname from pg_index i"
+            "  join pg_class c on c.oid = i.indexrelid"
+            "  cross join lateral unnest(i.indkey::int4[]) with ordinality as k(attnum, ord)"
+            "  join pg_attribute a on a.attrelid = i.indrelid and a.attnum = k.attnum::smallint"
+            " where i.indrelid = 'history_jobs'::regclass and c.relname = %s"
+            " order by k.ord",
+            (_INDEX,),
+        ).fetchall()
+    ]
+    assert tuple(columns) == ("uid", "interval", "state"), (
+        f"порядок колонок индекса из каталога: {columns}: предикат единственной массовой выборки"
+        " носителя — `uid`, `interval`, состояние; индекс по другому порядку её не держит"
+    )
+    unique_indexes = [
+        str(row[0])
+        for row in admin_connection.execute(
+            "select c.relname from pg_index i join pg_class c on c.oid = i.indexrelid"
+            " where i.indrelid = 'history_jobs'::regclass and i.indisunique"
+            " order by c.relname"
+        ).fetchall()
+    ]
+    assert unique_indexes == ["pk_history_jobs", _UNIQUE_KEY], (
+        f"уникальные индексы отношения: {unique_indexes}: ключ §4.4 обязан быть ограничением"
+        " уникальности со своим единственным индексом, а `id` — только первичным ключом"
     )
 
 
@@ -620,15 +728,23 @@ def test_чекпойнт_за_объявленным_диапазоном_от�
     )
 
 
-def test_понижение_чекпойнта_база_принимает_а_носитель_отказывается(
+def test_понижение_чекпойнта_база_принимает_а_носитель_позицию_не_двигает(
     admin_connection: psycopg.Connection[tuple[Any, ...]], session: Session
 ) -> None:
     """Граница «что держит база, а что — носитель» измерена, а не описана словами.
 
     В схеме запрета понижать чекпойнт внутри `in_progress` нет намеренно (`ADR-099` п. 5):
-    база хранит форму строки, а правило单调ности держит закрытый предикат `UPDATE … WHERE`
+    база хранит форму строки, а правило монотонности держит закрытый предикат `UPDATE … WHERE`
     носителя. Проверка обязана показать **обе** половины: иначе текст оформления про
     «чекпойнт не понижается» выглядел бы обещанием базы, которого она не даёт.
+
+    Первая живая половина (`49231776015`) показала и вторую половину границы: на шаге назад
+    носитель не поднимает отказа, а докладывает вердикт «показано» с причиной — «равно» для
+    повтора того же значения и «не впереди» для шага назад. Отказ
+    (`HISTORY_JOB_PROGRESS_NOT_ALLOWED`) у носителя про другое: состояние, которому чекпойнт не
+    принадлежит. Замер читается после прямого `UPDATE` без правки ряда: перечитывание идёт с
+    `populate_existing`, поэтому чужое понижение видно, а `updated_at` обязана остаться на месте
+    — правки строки не было.
     """
     uid = _uid()
     key = _key(uid)
@@ -646,16 +762,37 @@ def test_понижение_чекпойнта_база_принимает_а_н
     )
     lowered = _checkpoint_of(admin_connection, uid)
     assert lowered == _MIDDLE, f"база не понизила чекпойнт ({lowered}): замер границы не состоялся"
+    before = _updated_at_of(admin_connection, uid)
 
-    # а носитель обязан увидеть новое значение и отказаться, а не «выиграть гонку»
-    with pytest.raises(HistoryJobError) as ловушка:
-        carrier.advance_history_job_checkpoint(session, key, _MIDDLE)
-    assert ловушка.value.reason == carrier.HISTORY_JOB_PROGRESS_NOT_ALLOWED, (
-        f"носитель отреагировал словом {ловушка.value.reason}, ожидалось "
-        f"{carrier.HISTORY_JOB_PROGRESS_NOT_ALLOWED}: перечитывание не увидело состояние, "
-        "и «нас опередили» стало бы неотличимо от «мы сами понизили»"
+    # повтор того же значения, которое теперь лежит в базе: «показано» с причиной «равно»
+    equal = carrier.advance_history_job_checkpoint(session, key, _MIDDLE)
+    assert (equal.verdict, equal.reason) == (
+        carrier.HISTORY_JOB_PROGRESS_KEPT,
+        carrier.HISTORY_JOB_PROGRESS_KEPT_EQUAL,
+    ), (
+        f"повтор пониженного значения дал {equal.verdict}/{equal.reason}: перечитывание не увидело"
+        " состояние, которое оставил прямой `UPDATE`, и «нас опередили» стало бы неотличимо от"
+        " «мы сами понизили»"
     )
-    assert _checkpoint_of(admin_connection, uid) == _MIDDLE
+    # шаг назад: «показано» с причиной «не впереди» — предикат не пропустил правку
+    behind = carrier.advance_history_job_checkpoint(session, key, _BEFORE_MIDDLE)
+    assert (behind.verdict, behind.reason) == (
+        carrier.HISTORY_JOB_PROGRESS_KEPT,
+        carrier.HISTORY_JOB_PROGRESS_KEPT_NOT_AHEAD,
+    ), (
+        f"шаг назад дал {behind.verdict}/{behind.reason}: предикат `UPDATE … WHERE` обязан"
+        " отказать в движении назад, не понижая хранимое значение"
+    )
+    session.commit()
+
+    assert (
+        _checkpoint_of(admin_connection, uid) == _MIDDLE
+    ), "носитель всё-таки сдвинул чекпойнт: предикат охраны монотонность не держит"
+    after = _updated_at_of(admin_connection, uid)
+    assert after == before, (
+        f"`updated_at` сдвинулась ({before} → {after}) при исходе «показано»: правки строки не"
+        " было, а свежесть ряда изменилась — второй счёт не совпал с первым"
+    )
     session.rollback()
 
 
@@ -702,7 +839,8 @@ def test_объявление_вставляет_а_повтор_не_плоди
     assert (
         _count(
             admin_connection,
-            "select count(*) from pg_class where relkind = 'S' and relname like 'history_jobs%'",
+            "select count(*) from pg_class where relkind = 'S' and relname like %s",
+            ("history_jobs%",),
         )
         == 0
     ), (
@@ -760,6 +898,12 @@ def test_полный_цикл_от_объявления_до_завершени
     )
     session.commit()
     assert carrier.advance_history_job_checkpoint(session, key, _LATER).verdict == (
+        carrier.HISTORY_JOB_PROGRESS_MOVED
+    )
+    session.commit()
+    # «готово» только с чекпойнтом ровно на конце диапазона: доведение — отдельный шаг
+    # носителя, а не следствие вызова `finish` (`ck_history_jobs_finished_has_progress`)
+    assert carrier.advance_history_job_checkpoint(session, key, _UNTIL).verdict == (
         carrier.HISTORY_JOB_PROGRESS_MOVED
     )
     session.commit()
@@ -867,6 +1011,7 @@ def test_выборка_недоведённых_исключает_заверш
         carrier.open_history_job(session, key)
         session.commit()
     carrier.begin_history_job(session, ближний)
+    carrier.advance_history_job_checkpoint(session, ближний, ближний.to_ts)
     carrier.finish_history_job(session, ближний)
     session.commit()
 
