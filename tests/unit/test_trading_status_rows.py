@@ -162,9 +162,14 @@ def test_ряд_статуса_отвергает_наивный_момент_ч
         assert CATALOG_ROW_TEXT_BLANK in str(caught_blank.value)
     bad_flags: tuple[object, ...] = (1, 0, None, "true")
     for bad in bad_flags:
-        with pytest.raises(CatalogDataError) as caught_flag:
+        # оба флага доступности `§3.4` проверяются рядом: снятая охрана одного из них
+        # (ряд `X027` матрицы подмен) не имеет права выглядеть законным рядом
+        with pytest.raises(CatalogDataError) as caught_limit:
             row_of(limit_available=bad)
-        assert CATALOG_ROW_FLAG_NOT_BOOL in str(caught_flag.value), f"{bad!r}"
+        assert CATALOG_ROW_FLAG_NOT_BOOL in str(caught_limit.value), f"limit {bad!r}"
+        with pytest.raises(CatalogDataError) as caught_market:
+            row_of(market_available=bad)
+        assert CATALOG_ROW_FLAG_NOT_BOOL in str(caught_market.value), f"market {bad!r}"
 
 
 def test_значение_вне_домена_не_выглядит_как_запрет_торгов() -> None:
@@ -275,10 +280,14 @@ def test_чужой_род_заявки_отказывается_до_всяко
         assert "род заявки:" in str(caught.value), kind
     # даже просроченный и даже запрещённый ряд не отвечает вердиктом на ошибку вызова
     for status in ("CLOSING_AUCTION", "SESSION_CLOSE"):
-        with pytest.raises(CatalogSetupError):
+        with pytest.raises(CatalogSetupError) as caught_stale:
             order_availability(
                 row_of(status, ts=NOW - timedelta(seconds=90)), order_kind="STOP", now=NOW
             )
+        assert CATALOG_ARG_ORDER_KIND_UNKNOWN in str(caught_stale.value), status
+        # источник — проверка вызова, а не ряд вердикта (ряд `R063` матрицы подмен:
+        # снятая проверка слоя оставляла то же слово от `AvailabilityVerdict`)
+        assert "род заявки:" in str(caught_stale.value), status
 
 
 def test_каркас_вердикта_не_позволяет_разрешить_запрещённый_класс_или_просроченное() -> None:
