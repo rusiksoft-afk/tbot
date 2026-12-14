@@ -269,6 +269,10 @@ def test_чужой_род_заявки_отказывается_до_всяко
         with pytest.raises(CatalogSetupError) as caught:
             order_availability(row_of(), order_kind=kind, now=NOW)
         assert CATALOG_ARG_ORDER_KIND_UNKNOWN in str(caught.value), kind
+        # отказ называет проверкой вызова, а рядом вердикта: снятая проверка слоя
+        # (ряд `R063` матрицы подмен) оставила бы то же слово от `AvailabilityVerdict`,
+        # поэтому проба читает источник отказа
+        assert "род заявки:" in str(caught.value), kind
     # даже просроченный и даже запрещённый ряд не отвечает вердиктом на ошибку вызова
     for status in ("CLOSING_AUCTION", "SESSION_CLOSE"):
         with pytest.raises(CatalogSetupError):

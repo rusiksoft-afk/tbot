@@ -547,6 +547,19 @@ def test_чужой_вердикт_полноты_чужой_сигнал_и_б�
         layer.refresh_decision(card_of(), signals=("ЧУЖОЙ РОД СОБЫТИЯ",), now=NOW)
     assert CATALOG_ARG_SIGNAL_UNKNOWN in str(caught_signal.value)
     assert "ЧУЖОЙ РОД СОБЫТИЯ" in str(caught_signal.value)
+    # источник отказа — проверка вызова, а не ряд `RefreshDecision`: снятая охрана сигнала
+    # в самой функции (ряд `R026` матрицы подмен) давала бы то же слово от ряда
+    assert "сигнал обновления:" in str(caught_signal.value)
+
+    with pytest.raises(CatalogSetupError) as caught_row_verdict:
+        RefreshDecision(
+            verdict="ЧУЖОЙ ВЕРДИКТ",
+            signals=(layer.CATALOG_EVENT_INSTRUMENT_NOT_FOUND,),
+            age=None,
+            refresh_after=timedelta(hours=layer.CATALOG_REFRESH_HOURS),
+        )
+    assert "RefreshDecision:" in str(caught_row_verdict.value)
+    assert CATALOG_ROW_VALUE_UNKNOWN in str(caught_row_verdict.value)
 
     with pytest.raises(CatalogDataError) as caught_future:
         layer.refresh_decision(card_of(confirmed_at=NOW + timedelta(microseconds=1)), now=NOW)
