@@ -1289,3 +1289,198 @@ class CandleRecord(Base):
             f"CandleRecord(uid={self.uid!r}, interval={self.interval!r}, ts={self.ts!r}, "
             f"close={self.close!r}, is_complete={self.is_complete!r})"
         )
+
+
+# --- чекпойнт range-загрузки истории (TZ §4.4) -------------------------------------------
+
+#: Закрытый домен состояния задания (`ADR-099` п. 4). Эскиз §4.4 состояний не называет —
+#: отступление записано этим ADR: `AC-market-data-02` требует, чтобы прерванная загрузка
+#: **продолжалась** с чекпойнта, а без состояния перечисление незавершённых диапазонов было бы
+#: догадкой по одному чекпойнту (чекпойнт внутри диапазона неотличим от чекпойнта завершённой
+#: загрузки, а до первой доставленной свечи чекпойнта нет вообще). Переходы между этими
+#: значениями замкнуты в носителе `packages/storage/history_jobs.py` (`HISTORY_JOB_TRANSITIONS`);
+#: база проверяет только принадлежность значению (`ck_history_jobs_state`). Порядок перечня —
+#: порядок жизненного цикла, а не алфавит: он же разворачивается в текст `CHECK`.
+HISTORY_JOB_STATES: Final[tuple[str, ...]] = ("pending", "in_progress", "finished", "failed")
+
+#: Состояния по одному имени — чтобы переходы, тексты `CHECK` и живые пробы читали одни и те же
+#: слова: второе написание состояний в ревизии `0011` разошлось бы с этим перечнем.
+HISTORY_JOB_PENDING_STATE: Final = "pending"
+HISTORY_JOB_IN_PROGRESS_STATE: Final = "in_progress"
+HISTORY_JOB_FINISHED_STATE: Final = "finished"
+HISTORY_JOB_FAILED_STATE: Final = "failed"
+
+#: Имя уникального ключа §4.4 («уникальный индекс» (`AC-market-data-02`), а четыре колонки — `uid`, `interval`, `from_ts`, `to_ts` — названы эскизом §4.4). Одна константа на
+#: модель, ревизию, носитель (`ON CONFLICT`) и живую пробу каталога — иначе имя, по которому
+#: носитель ожидает конфликта, читалось бы только из текста оператора.
+HISTORY_JOB_UNIQUE_KEY_NAME: Final = "uq_history_jobs_uid_interval_from_ts_to_ts"
+
+#: Имя индекса под единственный массовый выбор носителя — «какие диапазоны ещё не доведены»
+#: (`open_history_job_rows`). Ведущие колонки — натуральные предикаты выборки.
+HISTORY_JOB_STATE_INDEX_NAME: Final = "ix_history_jobs_uid_interval_state"
+
+
+class HistoryJobRecord(Base):
+    """Строка чекпойнта range-загрузки истории (`TZ` §4.4, задача `T-206`, срез `R1`, `ADR-099`).
+
+    Четыре вещи закреплены здесь специально.
+
+    - **дубля задания на тот же объявленный диапазон не может быть** —
+      `uq_history_jobs_uid_interval_from_ts_to_ts` собран из четырех колонок строки
+      эскиза §4.4 (`uid`, `interval`, `from_ts`, `to_ts`); «uникальный индекс» требует
+      `AC-market-data-02`. Натуральный ключ держится отдельным ограничением, а не
+      суррогатом `id`: загрузчик приходит со своим объявленным диапазоном, а не с чужим
+      идентификатором.
+    - **чекпойнт не может уйти за объявленный диапазон** —
+      `ck_history_jobs_checkpoint_inside_range`.
+      Иначе «продолжить с чекпойнта» продолжил бы за конец диапазона и загрузил свечи, которых
+      не просили.
+    - **«встало» обязано называть причину** — `ck_history_jobs_failed_names_error` и
+      `ck_history_jobs_error_not_blank`. «Загрузка встала» без причины неотлично от «причина
+      теряется».
+    - **«готово» обязано быть доказанным позицией, а не словом** —
+      `ck_history_jobs_finished_has_progress` (`state <> 'finished' or checkpoint_ts = to_ts`).
+      Это машинная половина `AC-market-data-02`.
+
+    Правил переходов состояния, запрета понижать чекпойнт и запрета писать правку в завершённое
+    задание здесь нет намеренно: их держит носитель `packages/storage/history_jobs.py` закрытыми
+    предикатами `UPDATE … WHERE` (`ADR-099` п. 5, приём `ADR-098` п. 13). В схеме живёт только то,
+    что обязано держаться независимо от того, кто пишет.
+    """
+
+    __tablename__ = "history_jobs"
+    __table_args__ = (
+        UniqueConstraint("uid", "interval", "from_ts", "to_ts", name=HISTORY_JOB_UNIQUE_KEY_NAME),
+        CheckConstraint("uid <> ''", name="uid_not_blank"),
+        CheckConstraint("interval <> ''", name="interval_not_blank"),
+        CheckConstraint("from_ts < to_ts", name="range_ordered"),
+        CheckConstraint(
+            "checkpoint_ts is null or (checkpoint_ts >= from_ts and checkpoint_ts <= to_ts)",
+            name="checkpoint_inside_range",
+        ),
+        CheckConstraint("error is null or error <> ''", name="error_not_blank"),
+        CheckConstraint(
+            f"state <> '{HISTORY_JOB_FAILED_STATE}' or error is not null",
+            name="failed_names_error",
+        ),
+        CheckConstraint(
+            f"state <> '{HISTORY_JOB_FINISHED_STATE}' or checkpoint_ts = to_ts",
+            name="finished_has_progress",
+        ),
+        CheckConstraint(
+            f"state <> '{HISTORY_JOB_PENDING_STATE}' or checkpoint_ts is null",
+            name="pending_has_no_progress",
+        ),
+        CheckConstraint(
+            "state IN (" + ", ".join(f"'{state}'" for state in HISTORY_JOB_STATES) + ")",
+            name="state",
+        ),
+        Index(HISTORY_JOB_STATE_INDEX_NAME, "uid", "interval", "state"),
+        {
+            "comment": (
+                "Чекпойнт range-загрузки истории (TZ §4.4): строка «этот объявленный диапазон "
+                "этого инструмента и этого интервала мы уже грузили вот сюда». Уникальный ключ "
+                "(uid, interval, from_ts, to_ts) — ключом из четырёх колонок §4.4; "
+                "из §4.4; повторный вызов за тот же период не создаёт дублей (REQ-market-data-02, "
+                "AC-market-data-02), а после прерывания загрузка продолжается с checkpoint_ts, а "
+                "не начинается с начала (REQ-market-data-02). Правила переходов состояния и "
+                "запрет понижать чекпойнт держит носитель packages/storage/history_jobs.py, а не "
+                "схема; отношение не является журналом и правится роли приложения разрешено "
+                "(deploy/postgres/roles.sql п. 3.3)."
+            ),
+        },
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        primary_key=True,
+        default=_new_uuid,
+        comment=(
+            "Идентификатор задания (`id` из эскиза §4.4). Значение выдаёт приложение "
+            "(`uuid7`, §2.7; прецедент `credentials.id` — `ADR-051` п. 4), счётчика нет. "
+            "На диапазон загрузки это значение не ссылается."
+        ),
+    )
+    uid: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        comment=(
+            "Идентификатор инструмента (`instrument_uid`) — первая колонка уникального ключа "
+            "§4.4. Внешнего ключа на каталог инструментов нет: отношения `instruments` в схеме "
+            "пока нет (`T-203`)."
+        ),
+    )
+    interval: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        comment=(
+            "Имя интервала, вторая колонка уникального ключа §4.4, значение из перечня §3.7. "
+            "Перечень держит слой источника данных, схема проверяет только непустоту."
+        ),
+    )
+    from_ts: Mapped[datetime] = mapped_column(
+        TIMESTAMPTZ,
+        nullable=False,
+        comment=(
+            "Начало объявленного диапазона загрузки, UTC (§4.4). Вход полуюинтервала "
+            "`[from_ts, to_ts)`."
+        ),
+    )
+    to_ts: Mapped[datetime] = mapped_column(
+        TIMESTAMPTZ,
+        nullable=False,
+        comment=(
+            "Конец объявленного диапазона загрузки, UTC (§4.4). Верхняя граница не включается — "
+            "тот же полуюинтервал, что у окон бэктеста (`ADR-088` п. 3) и у выборки свечей "
+            "(`ADR-098` п. 7)."
+        ),
+    )
+    checkpoint_ts: Mapped[datetime | None] = mapped_column(
+        TIMESTAMPTZ,
+        nullable=True,
+        comment=(
+            "Последняя подтверждённая позиция загрузки (§4.4, `REQ-market-data-02`). Пустое "
+            "значение — «прогресса ещё нет», и оно законно: до первой доставленной свечи "
+            "продолжать не с чего."
+        ),
+    )
+    state: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        comment=(
+            "Состояние задания из закрытого `HISTORY_JOB_STATES`. Переходы замкнуты носителем; "
+            "база проверяет принадлежность значению (`ck_history_jobs_state`)."
+        ),
+    )
+    error: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment=(
+            "Названная причина остановки — непустая ровно у `failed`. Значение — код или короткая "
+            "фраза нашего слоя, а не текст отказа брокера (`ADR-054` п. 6, канал утечки — "
+            "`ADR-043` п. 10)."
+        ),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMPTZ,
+        nullable=False,
+        server_default=text("now()"),
+        onupdate=text("now()"),
+        comment=(
+            "Момент последней правки строки (§4.4). Смысл колонки — измеримость свежести "
+            "чекпойнта (`AC-market-data-02`)."
+        ),
+    )
+
+    def __repr__(self) -> str:
+        """`repr()` называет объявленный диапазон, состояние и позицию чекпойнта.
+
+        Значения `error` здесь нет намеренно: причина остановки — текст нашего слоя, и в
+        публичный артефакт прогонов (`ADR-019`) она не переносится, как и отказ источника
+        (`ADR-054` п. 6). Ключевые числа диапазона — не секрет, и без них строка не опознаётся.
+        """
+        return (
+            f"HistoryJobRecord(uid={self.uid!r}, interval={self.interval!r}, "
+            f"from_ts={self.from_ts!r}, to_ts={self.to_ts!r}, "
+            f"checkpoint_ts={self.checkpoint_ts!r}, state={self.state!r})"
+        )

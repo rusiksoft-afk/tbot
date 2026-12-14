@@ -1,0 +1,1237 @@
+"""Носитель строк `history_jobs` — оффлайн-половина: форма оператора, решения слоя, слова отказа.
+
+Срез `R1` задачи `T-206` (`ADR-099` п. 5, п. 6, п. 7). База здесь подставная: проверяется **форма
+оператора** и **решение слоя**, а не поведение PostgreSQL — живая половина держит
+`tests/integration/test_history_jobs_db.py` в job'е `миграции`.
+
+Что держат эти проверки:
+
+- объявление диапазона — ровно один `INSERT … ON CONFLICT (uid, interval, from_ts, to_ts) DO
+  NOTHING RETURNING id`: ключом разрешения конфликта обязан быть натуральный ключ §4.4, а не
+  суррогат `id`, иначе повторный вызов за тот же период (`AC-market-data-02`) породил бы вторую
+  строку задания;
+- шаг чекпойнта — `UPDATE … SET checkpoint_ts … WHERE` с **текстом охраны, запертым целиком**:
+  состояние обязано быть «взято в работу», а новая позиция — строго впереди хранимой. Подмена `<`
+  на `<=` превращала бы повтор того же значения в запись и двигала бы `updated_at` без прогресса;
+  снятие сравнения состояния разрешала бы правку завершённого или остановленного диапазона;
+- `SET` перехода трогает только колонки тела `HISTORY_JOB_PAYLOAD_COLUMNS` (+ служебный
+  `updated_at` модели) и никогда — ключевые колонки: правка ключа переложила бы строку на другое
+  объявление диапазона, и «повторный запуск прерванной загрузки не создаёт дублей (уникальный индекс) и продолжает с последнего чекпойнта» перестал бы быть тем же периодом;
+- предикат натурального ключа **один** на три оператора и на чтение: два предикта разошлись бы
+  молча, и конфликт разрешался бы по одному ключу, а правился ряд по другому;
+- перечитывание идёт с `populate_existing`: второй счёт обязан быть независим от карты
+  идентичности того же процесса, иначе «прочитали то, что сами записали» выглядело бы второй
+  независимой проверкой;
+- вердикты различимы исходами оператора и перечитыванием, а «оператор сказал „изменено“, а в
+  строке другое значение» и «охрана не пропустила, но значение уже лежит» — отказ
+  (`HISTORY_JOB_WRITE_COUNT_DIVERGED`), а не вердикт;
+- переход состояния разбирается **замкнутой таблицей** `HISTORY_JOB_TRANSITIONS`: все шестнадцать
+  пар домена либо в таблице, либо названы словом `HISTORY_JOB_STATE_TRANSITION_REFUSED`; «готово»
+  без доведенного до конца диапазона и «встало» без причины — отдельные слова, а не одно;
+- отказ базы разбирается словом: известное ограничение называется именем из диагностики
+  (`HISTORY_JOB_CONSTRAINT_VIOLATED`), неизвестное — своим словом
+  (`HISTORY_JOB_CONSTRAINT_UNRECOGNIZED`), и ни то ни другое не печатает значение колонки `error`
+  (текст отказа источника в вывод не переносится — `ADR-054` п. 6, канал утечки `ADR-043` п. 10);
+- границы значений меряются **на самой границе**: `NAME_MAX_CHARS` и `REASON_MAX_CHARS` — ровно
+  предельное значение законно, на один знак больше — отказ;
+- слой не исполняет DDL, не управляет транзактом и не делает `commit`/`flush` (разбор дерева
+  исходника носителя): решение о границе транзакта — за вызывающим контуром.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+from dataclasses import fields, replace
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Final, cast
+
+import pytest
+from sqlalchemy import create_engine, select
+from sqlalchemy.exc import DatabaseError
+from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ClauseElement
+
+from packages.storage import history_jobs as carrier
+from packages.storage import models
+from packages.storage.history_jobs import HistoryJobError, HistoryJobKey, HistoryJobRow
+from packages.storage.models import HistoryJobRecord
+
+#: Границы диапазона этого файла: далёкое прошлое, чтобы ни одна живая загрузка с ним не
+#: пересеклась (те же месяцы, что у свечей `tests/integration/test_candles_db.py`).
+SINCE: Final = datetime(2017, 1, 1, tzinfo=UTC)
+UNTIL: Final = datetime(2017, 3, 31, tzinfo=UTC)
+MIDDLE: Final = datetime(2017, 2, 15, tzinfo=UTC)
+LATER: Final = datetime(2017, 3, 1, tzinfo=UTC)
+#: Момент правки прочитанной строки: у ряда он обязан быть, иначе `updated_at` нечем измерить.
+STAMP: Final = datetime(2017, 3, 20, 12, 0, tzinfo=UTC)
+
+#: Канареечное значение колонки `error`: отказ базы обязан назвать ограничение, но не напечатать
+#: причину — текст отказа источника в вывод не переносится (`ADR-054` п. 6).
+CANARY_REASON: Final = "КАНАРЕЙКА-отказ-источника-42"
+
+UID: Final = "ci-t206-probe"
+INTERVAL: Final = "1d"
+
+_DIALECT: Final = create_engine("postgresql+psycopg://tbot:tbot@127.0.0.1:5432/tbot").dialect
+
+CARRIER_SOURCE: Final = Path(carrier.__file__).read_text(encoding="utf-8")
+_TREE: Final = ast.parse(CARRIER_SOURCE)
+
+
+def as_session(подмена: object) -> Session:
+    """Подмена сеанса передаётся носителю как `Session`: тип держит границу, а не заглушку.
+
+    `cast`, а не подавление типов комментарием: подавление добавилось бы в реестр подавлений
+    проекта (`scripts/count_suppressions.py`, база 19), а `cast` остаётся видимым утверждением в
+    одном месте файла — тот же приём, что `as_session` в `tests/unit/test_candles_store.py`.
+    """
+    return cast("Session", подмена)
+
+
+# --- подставная база ---------------------------------------------------------------------------
+
+
+class _OrigError(Exception):
+    """Диагностика psycopg: код состояния, сообщение и имя ограничения — как у живого отказа."""
+
+    def __init__(self, sqlstate: str, message: str, constraint: str = "") -> None:
+        super().__init__(message)
+        self.sqlstate = sqlstate
+        self.diag = SimpleNamespace(message_default=message, constraint_name=constraint)
+
+
+def db_error(sqlstate: str, message: str, constraint: str = "") -> DatabaseError:
+    return DatabaseError("write history_jobs", {}, _OrigError(sqlstate, message, constraint))
+
+
+class _FakeRows:
+    """Ответ `scalars()`/`all()`: одна прочитанная запись или их набор."""
+
+    def __init__(self, rows: tuple[object, ...]) -> None:
+        self._rows = rows
+
+    def one_or_none(self) -> object | None:
+        if len(self._rows) > 1:
+            raise AssertionError(f"подмена вернула больше одной записи: {len(self._rows)}")
+        return self._rows[0] if self._rows else None
+
+    def all(self) -> tuple[object, ...]:
+        return self._rows
+
+
+class _FakeResult:
+    """Ответ вымышленного `execute`: строки оператора, скаляр счёта или набор записей чтения."""
+
+    def __init__(self, rows: tuple[object, ...] = (), scalar: object = None) -> None:
+        self._rows = rows
+        self._scalar = scalar
+
+    def fetchall(self) -> tuple[object, ...]:
+        return self._rows
+
+    def unique(self) -> _FakeResult:
+        """`Result.unique()` у чтения сущностей: подмена обязана держать ту же цепочку, что база."""
+        return self
+
+    def scalar_one_or_none(self) -> object:
+        return self._scalar
+
+    def scalars(self) -> _FakeRows:
+        return _FakeRows(self._rows)
+
+
+class _FakeSession:
+    """Сессия по скрипту ответов; записывает род каждого обращения, его SQL-текст и опции чтения."""
+
+    def __init__(self, responses: list[object]) -> None:
+        self._responses = list(responses)
+        self.kinds: list[str] = []
+        self.texts: list[str] = []
+        self.options: list[dict[str, object]] = []
+        self.statements: list[ClauseElement] = []
+
+    def execute(self, statement: ClauseElement, params: object = None) -> object:
+        text = " ".join(str(statement.compile(dialect=_DIALECT)).split())
+        lowered = text.lower()
+        if "insert into" in lowered:
+            kind = "вставка"
+        elif lowered.startswith("update"):
+            kind = "правка"
+        elif "count(" in lowered:
+            kind = "счёт"
+        elif "select" in lowered:
+            kind = "чтение"
+        else:
+            kind = "прочее"
+        self.kinds.append(kind)
+        self.texts.append(text)
+        self.statements.append(statement)
+        self.options.append(dict(getattr(statement, "_execution_options", {}) or {}))
+        if not self._responses:
+            raise AssertionError(f"лишнее обращение слоя к базе ({kind}): {text[:120]}")
+        response = self._responses.pop(0)
+        if isinstance(response, BaseException):
+            raise response
+        return response
+
+    def commit(self) -> None:
+        raise AssertionError("носитель строк сам делает commit: решение за вызывающим слоем")
+
+    def rollback(self) -> None:
+        raise AssertionError("носитель строк сам делает rollback: решение за вызывающим слоем")
+
+    def flush(self) -> None:
+        raise AssertionError("носитель строк сам делает flush: транзакт — не его уровень")
+
+
+# --- эталонные значения -------------------------------------------------------------------------
+
+
+def key_of(**changes: object) -> HistoryJobKey:
+    """Объявленный диапазон этого файла; правки — только через `replace`, второй копии нет."""
+    base = HistoryJobKey(uid=UID, interval=INTERVAL, from_ts=SINCE, to_ts=UNTIL)
+    return replace(base, **cast("Any", changes)) if changes else base
+
+
+def row_of(**changes: object) -> HistoryJobRow:
+    """Прочитанная строка задания: по умолчанию «взята в работу, чекпойнт в середине»."""
+    base = HistoryJobRow(
+        uid=UID,
+        interval=INTERVAL,
+        from_ts=SINCE,
+        to_ts=UNTIL,
+        checkpoint_ts=MIDDLE,
+        state=models.HISTORY_JOB_IN_PROGRESS_STATE,
+        error=None,
+        updated_at=STAMP,
+    )
+    return replace(base, **cast("Any", changes)) if changes else base
+
+
+def record_of(row: HistoryJobRow) -> SimpleNamespace:
+    """Строка отношения в том виде, как её отдаёт `select(HistoryJobRecord)`: набор атрибутов."""
+    return SimpleNamespace(**{name: getattr(row, name) for name in carrier.HISTORY_JOB_ROW_FIELDS})
+
+
+def read_response(row: HistoryJobRow | None) -> _FakeResult:
+    return _FakeResult(rows=() if row is None else (record_of(row),))
+
+
+def updated_response(count: int = 1) -> _FakeResult:
+    """Сколько строк оператор счёл изменёнными (охрана `WHERE` законно даёт ноль)."""
+    return _FakeResult(rows=tuple(SimpleNamespace(id=n) for n in range(count)))
+
+
+def insert_response(count: int = 1) -> _FakeResult:
+    return _FakeResult(rows=tuple(SimpleNamespace(id=n) for n in range(count)))
+
+
+def text_of(session: _FakeSession, kind: str) -> str:
+    index = session.kinds.index(kind)
+    return session.texts[index]
+
+
+#: Приведения типов, которые ставит диалект `psycopg` в текстах параметров. Список закрытый:
+#: обезличивать надо параметр вместе с его приведением, а не «всё, что похоже на заглавные буквы»,
+#: иначе `::VARCHAR AND` съедал бы союз предиката и сравнение двух текстов теряло смысл.
+_CASTS: Final = (
+    "VARCHAR",
+    "UUID",
+    "TIMESTAMP WITH TIME ZONE",
+    "TIMESTAMP",
+    "INTEGER",
+    "BIGINT",
+    "NUMERIC",
+    "BOOLEAN",
+)
+
+
+def normalize(text: str) -> str:
+    """Параметры обезличены (`%(uid_1)s::VARCHAR` → `?`): сравнивать надо предикат, а не имена слотов."""
+    pattern = r"%\(\w+\)s(?:::(?:" + "|".join(_CASTS) + r"))?"
+    return " ".join(re.sub(pattern, "?", text).split())
+
+
+def where_of(text: str) -> str:
+    """Кусок `WHERE …` с обезличенными параметрами — чтобы сравнить предикаты двух запросов."""
+    match = re.search(r"\bWHERE\b(.*?)(\bRETURNING\b|\bORDER BY\b|$)", text, re.DOTALL)
+    assert match is not None, f"в запросе нет WHERE: {text[:120]}"
+    return normalize(match.group(1).strip())
+
+
+def set_of(text: str) -> str:
+    match = re.search(r"\bSET\b(.*?)\bWHERE\b", text, re.DOTALL)
+    assert match is not None, f"в запросе нет SET: {text[:120]}"
+    return match.group(1).strip()
+
+
+def set_columns(text: str) -> frozenset[str]:
+    return frozenset(part.split("=")[0].strip().split(".")[-1] for part in set_of(text).split(","))
+
+
+# --- форма оператора ----------------------------------------------------------------------------
+
+
+def test_объявление_диапазона_конфликт_разрешает_натуральным_ключом_и_не_правит_ничего() -> None:
+    """`INSERT … ON CONFLICT (uid, interval, from_ts, to_ts) DO NOTHING RETURNING id`.
+
+    Ключом конфликта обязан быть натуральный ключ §4.4 («уникальный индекс» (`AC-market-data-02`), а четыре колонки — `uid`, `interval`, `from_ts`, `to_ts` — названы эскизом §4.4),
+    а не суррогат `id`: загрузчик приходит со своим объявленным диапазоном, а не с чужим
+    идентификатором (`AC-market-data-02`). `DO NOTHING`, а не `DO UPDATE`: повтор объявления не
+    имеет права сбрасывать уже пройденный чекпойнт — продолжение загрузки именно в том, что его
+    не трогает.
+    """
+    statement = carrier.build_open_statement(key_of()).returning(HistoryJobRecord.id)
+    text = " ".join(str(statement.compile(dialect=_DIALECT)).split())
+    assert "insert into history_jobs" in text.lower(), text
+    assert "returning history_jobs.id" in text.lower(), (
+        "`RETURNING` навешивает исполнитель (`open_history_job`): без него исход вставки — "
+        "«вставлено» против «конфликт» — пришлось бы угадывать по коду отказа"
+    )
+    assert (
+        "on conflict (uid, interval, from_ts, to_ts) do nothing" in text.lower()
+    ), f"конфликт разрешается не натуральным ключом: {text}"
+    assert "do update" not in text.lower(), (
+        "повтор объявления диапазона правит строку: чекпойнт уже пройденной загрузки был бы "
+        f"сброшен — {text}"
+    )
+    assert "returning" in text.lower(), "нет `RETURNING`: исход вставки придётся угадывать"
+    возвращаемое = text.lower().split("returning", 1)
+    assert len(возвращаемое) == 2, text
+    assert "state" not in возвращаемое[1], (
+        "`RETURNING` обязан называть только идентификатор: набор возвращаемых колонок "
+        "используется как счётчик, а не как значение"
+    )
+
+
+def test_шаг_чекпойнта_несёт_охрану_текстом_которая_заперта_целиком() -> None:
+    """Текст охраны `WHERE` сверяется целиком, а не по признакам.
+
+    Прежняя оффлайновая проба перечисляла признаки («есть `WHERE`», «упомянуто состояние») и
+    оставалась зелёной, когда правило замены разошлось с носителем, — это поймала только живая
+    проба (`ADR-098` п. 15, находка второго живого прогона). Здесь оператор собирает
+    `build_advance_statement`, поэтому оффлайн и исполнитель видят один текст.
+    """
+    guard_text = " ".join(
+        str(carrier.build_advance_guard(MIDDLE).compile(dialect=_DIALECT)).split()
+    )
+    assert guard_text == (
+        "history_jobs.state = %(state_1)s::VARCHAR AND (history_jobs.checkpoint_ts IS NULL "
+        "OR history_jobs.checkpoint_ts < %(checkpoint_ts_1)s::TIMESTAMP WITH TIME ZONE)"
+    ), guard_text
+    statement = carrier.build_advance_statement(key_of(), MIDDLE)
+    text = " ".join(str(statement.compile(dialect=_DIALECT)).split())
+    assert where_of(text).endswith(f"AND {normalize(guard_text)}"), (
+        f"охрана оператора не совпала с охраной носителя: {where_of(text)!r} против "
+        f"{normalize(guard_text)!r}"
+    )
+    for forbidden in (" <= ", "checkpoint_ts <> ", " or 1=1 ", " or true"):
+        assert (
+            forbidden not in text
+        ), f"в операторе появилась запрещённая форма {forbidden!r}: {text}"
+
+
+def test_охрана_шага_отказывается_на_подменах_сравнения_и_состояния() -> None:
+    """Точечные подмены охраны: `<` → `<=`, снятое сравнение состояния — текст меняется.
+
+    Проверка держит, что оффлайновый эталон текста не является эквивалентностью: любая из двух
+    подмен красит сравнение целиком, а не остаётся «похожей».
+    """
+    reference = " ".join(str(carrier.build_advance_guard(MIDDLE).compile(dialect=_DIALECT)).split())
+    weaker = reference.replace("checkpoint_ts < ", "checkpoint_ts <= ")
+    assert weaker != reference, "эталон текста охраны не различает `<` и `<=`"
+    no_state = reference.split(" AND ", 1)[1]
+    assert no_state != reference, "эталон текста охраны не различает снятое условие состояния"
+
+
+def test_переход_правит_только_колонки_тела_и_никогда_ключ() -> None:
+    """`SET` перехода — `state`, `error` (+ служебный `updated_at` модели) и никаких ключевых колонок.
+
+    Правка ключевой колонки переложила бы строку на другое объявление диапазона: «повторный запуск прерванной загрузки не создаёт дублей (уникальный индекс) и продолжает с последнего чекпойнта»
+    перестал бы быть тем же периодом, а `AC-market-data-02` («повторный вызов не создаёт дублей»)
+    стал бы про другую строку.
+    """
+    text = " ".join(
+        str(
+            carrier.build_state_statement(
+                key_of(),
+                models.HISTORY_JOB_PENDING_STATE,
+                models.HISTORY_JOB_IN_PROGRESS_STATE,
+                None,
+            ).compile(dialect=_DIALECT)
+        ).split()
+    )
+    columns = set_columns(text)
+    assert columns == {"state", "error", "updated_at"}, columns
+    leaked = [name for name in carrier.HISTORY_JOB_KEY_COLUMNS if name in columns]
+    assert not leaked, f"в `SET` перехода появились ключевые колонки {leaked}: {text}"
+
+
+def test_шаг_чекпойнта_правит_только_позицию() -> None:
+    """`SET` шага — ровно `checkpoint_ts` (+ `updated_at`): состояние переходом не двигается."""
+    text = " ".join(
+        str(carrier.build_advance_statement(key_of(), MIDDLE).compile(dialect=_DIALECT)).split()
+    )
+    columns = set_columns(text)
+    assert columns == {"checkpoint_ts", "updated_at"}, columns
+
+
+def test_предикат_ключа_один_на_операторы_и_чтение() -> None:
+    """Один предикат натурального ключа на вставку, два `UPDATE` и чтение.
+
+    Два предикта разошлись бы молча: конфликт разрешался бы по одному набору колонок, а правился
+    ряд по другому, и «строка найдена» перестало бы значить «та же строка».
+    """
+    key = key_of()
+    read_text = " ".join(
+        str(
+            select(HistoryJobRecord).where(*carrier.key_conditions(key)).compile(dialect=_DIALECT)
+        ).split()
+    )
+    expected = where_of(read_text)
+    for statement in (
+        carrier.build_advance_statement(key, MIDDLE),
+        carrier.build_state_statement(key, "pending", "failed", "текст"),
+    ):
+        text = " ".join(str(statement.compile(dialect=_DIALECT)).split())
+        predicate = where_of(text) if "where" in text.lower() else normalize(text)
+        assert (
+            expected in predicate
+        ), f"предикат ключа в операторе разошёлся с чтением: {expected!r} против {predicate!r}"
+
+
+# --- объявление диапазона -----------------------------------------------------------------------
+
+
+def test_первое_объявление_диапазона_открывает_строку_и_не_делает_второй_вставки() -> None:
+    session = _FakeSession([insert_response(1), read_response(row_of())])
+    result = carrier.open_history_job(as_session(session), key_of())
+    assert result.verdict == carrier.HISTORY_JOB_OPENED
+    assert result.reason == carrier.HISTORY_JOB_OPENED_NEW_ROW
+    assert result.row.state == models.HISTORY_JOB_IN_PROGRESS_STATE
+    assert session.kinds == ["вставка", "чтение"], session.kinds
+
+
+def test_повтор_объявления_того_же_диапазона_не_создаёт_дублей() -> None:
+    """`AC-market-data-02`: второй вызов за тот же период — исход «строка уже есть», один оператор.
+
+    Оператор возвращает ноль строк (`DO NOTHING`), а итог читается перечитыванием: «конфликт,
+    ничего не вставлено» и «вставили, но строку сняли» выглядят одинаково, если не перечитать.
+    """
+    stored = row_of(state=models.HISTORY_JOB_FINISHED_STATE, checkpoint_ts=UNTIL)
+    session = _FakeSession([insert_response(0), read_response(stored)])
+    result = carrier.open_history_job(as_session(session), key_of())
+    assert result.verdict == carrier.HISTORY_JOB_KEPT_EXISTING
+    assert result.reason == carrier.HISTORY_JOB_KEPT_EXISTING_ROW
+    assert result.row.state == models.HISTORY_JOB_FINISHED_STATE
+    assert session.kinds == ["вставка", "чтение"], session.kinds
+
+
+def test_объявление_закончилось_но_строка_не_читается_отказом_а_не_вердиктом() -> None:
+    session = _FakeSession([insert_response(1), read_response(None)])
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.open_history_job(as_session(session), key_of())
+    assert ловушка.value.reason == carrier.HISTORY_JOB_OPEN_ROW_VANISHED
+
+
+def test_объявление_вернувшее_две_строки_считается_расхождением_счётов() -> None:
+    session = _FakeSession([insert_response(2), read_response(row_of())])
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.open_history_job(as_session(session), key_of())
+    assert ловушка.value.reason == carrier.HISTORY_JOB_OPEN_COUNT_DIVERGED
+
+
+# --- шаг чекпойнта ------------------------------------------------------------------------------
+
+
+def test_шаг_чекпойнта_вперёд_двигает_позицию_и_называет_это_своим_словом() -> None:
+    session = _FakeSession(
+        [
+            read_response(row_of(checkpoint_ts=MIDDLE)),
+            updated_response(1),
+            read_response(row_of(checkpoint_ts=LATER)),
+        ]
+    )
+    result = carrier.advance_history_job_checkpoint(as_session(session), key_of(), LATER)
+    assert result.verdict == carrier.HISTORY_JOB_PROGRESS_MOVED
+    assert result.reason == carrier.HISTORY_JOB_PROGRESS_MOVED_FORWARD
+    assert result.row.checkpoint_ts == LATER
+    assert session.kinds == ["чтение", "правка", "чтение"], session.kinds
+
+
+def test_повтор_той_же_позиции_не_правит_строку_и_называется_повтором() -> None:
+    """Охрана не пропускает равное значение: это повтор доставки, а не проигранная гонка.
+
+    Если бы сравнение было `<=`, база изменила бы строку (и сдвинула бы `updated_at`) при нулевом
+    прогрессе, а следующий контекст прочитал бы «загрузка двигалась».
+    """
+    session = _FakeSession(
+        [
+            read_response(row_of(checkpoint_ts=MIDDLE)),
+            updated_response(0),
+            read_response(row_of(checkpoint_ts=MIDDLE)),
+        ]
+    )
+    result = carrier.advance_history_job_checkpoint(as_session(session), key_of(), MIDDLE)
+    assert result.verdict == carrier.HISTORY_JOB_PROGRESS_KEPT
+    assert result.reason == carrier.HISTORY_JOB_PROGRESS_KEPT_EQUAL
+    assert result.row.checkpoint_ts == MIDDLE
+
+
+def test_отставшая_позиция_не_понижает_чекпойнт() -> None:
+    """Главная половина `REQ-market-data-02`: перезапуск загрузчика с ранней границы не откатывает прогресс."""
+    session = _FakeSession(
+        [
+            read_response(row_of(checkpoint_ts=LATER)),
+            updated_response(0),
+            read_response(row_of(checkpoint_ts=LATER)),
+        ]
+    )
+    result = carrier.advance_history_job_checkpoint(as_session(session), key_of(), MIDDLE)
+    assert result.verdict == carrier.HISTORY_JOB_PROGRESS_KEPT
+    assert result.reason == carrier.HISTORY_JOB_PROGRESS_KEPT_NOT_AHEAD
+    assert result.row.checkpoint_ts == LATER
+
+
+def test_шаг_у_остановленного_диапазона_отказывается_до_оператора() -> None:
+    """`failed` — остановка: чекпойнт не двигается, и оператор до базы не уходит вовсе."""
+    session = _FakeSession(
+        [read_response(row_of(state=models.HISTORY_JOB_FAILED_STATE, error="503"))]
+    )
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.advance_history_job_checkpoint(as_session(session), key_of(), LATER)
+    assert ловушка.value.reason == carrier.HISTORY_JOB_PROGRESS_NOT_ALLOWED
+    assert models.HISTORY_JOB_FAILED_STATE in str(ловушка.value)
+    assert session.kinds == ["чтение"], session.kinds
+
+
+def test_охрана_не_пропустила_а_состояние_сменилось_причину_называет_второй_счёт() -> None:
+    """Между предпроверкой и оператором состояние успели изменить: слово берётся из перечитывания.
+
+    Без второго счёта «правку не приняли» неотлично от «нас опередили» и от «строки нет»: здесь
+    причина называется прочитанным состоянием, а не догадкой по коду оператора.
+    """
+    session = _FakeSession(
+        [
+            read_response(row_of(state=models.HISTORY_JOB_IN_PROGRESS_STATE)),
+            updated_response(0),
+            read_response(row_of(state=models.HISTORY_JOB_FINISHED_STATE, checkpoint_ts=UNTIL)),
+        ]
+    )
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.advance_history_job_checkpoint(as_session(session), key_of(), LATER)
+    assert ловушка.value.reason == carrier.HISTORY_JOB_PROGRESS_NOT_ALLOWED
+    assert models.HISTORY_JOB_FINISHED_STATE in str(ловушка.value)
+
+
+def test_шаг_без_строки_отказывается_до_обращения_с_правкой() -> None:
+    session = _FakeSession([read_response(None)])
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.advance_history_job_checkpoint(as_session(session), key_of(), LATER)
+    assert ловушка.value.reason == carrier.HISTORY_JOB_WRITE_ROW_VANISHED
+    assert session.kinds == ["чтение"], session.kinds
+
+
+def test_шаг_у_невзятого_в_работу_диапазона_отказывается_до_оператора() -> None:
+    """`pending` не имеет чекпойнта (`ck_history_jobs_pending_has_no_progress`) — до всякого `UPDATE`."""
+    session = _FakeSession(
+        [read_response(row_of(state=models.HISTORY_JOB_PENDING_STATE, checkpoint_ts=None))]
+    )
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.advance_history_job_checkpoint(as_session(session), key_of(), MIDDLE)
+    assert ловушка.value.reason == carrier.HISTORY_JOB_PROGRESS_NOT_ALLOWED
+    assert session.kinds == ["чтение"], session.kinds
+
+
+def test_оператор_сказал_изменено_а_значения_не_совпали_это_расхождение_счётов() -> None:
+    session = _FakeSession(
+        [
+            read_response(row_of(checkpoint_ts=MIDDLE)),
+            updated_response(1),
+            read_response(row_of(checkpoint_ts=MIDDLE)),
+        ]
+    )
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.advance_history_job_checkpoint(as_session(session), key_of(), LATER)
+    assert ловушка.value.reason == carrier.HISTORY_JOB_WRITE_COUNT_DIVERGED
+
+
+def test_охрана_не_пропустила_но_значение_уже_лежит_это_расхождение_счётов() -> None:
+    """Ноль изменённых строк при уже хранимом новом значении — не «повтор» и не «нас опередили».
+
+    Единственный законный исход нуля — «значение не продвинулось» или «повтор равного». Здесь же
+    позиция новая, а правки не было: счётчики разошлись, и объяснить это переходом нельзя.
+    """
+    session = _FakeSession(
+        [
+            read_response(row_of(checkpoint_ts=MIDDLE)),
+            updated_response(0),
+            read_response(row_of(checkpoint_ts=LATER)),
+        ]
+    )
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.advance_history_job_checkpoint(as_session(session), key_of(), LATER)
+    assert ловушка.value.reason == carrier.HISTORY_JOB_WRITE_COUNT_DIVERGED
+
+
+def test_после_оператора_строка_исчезла_отказ_а_не_вердикт() -> None:
+    session = _FakeSession(
+        [read_response(row_of(checkpoint_ts=MIDDLE)), updated_response(1), read_response(None)]
+    )
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.advance_history_job_checkpoint(as_session(session), key_of(), LATER)
+    assert ловушка.value.reason == carrier.HISTORY_JOB_WRITE_ROW_VANISHED
+
+
+def test_позиция_вне_объявленного_диапазона_отказывается_без_обращения_к_базе() -> None:
+    """Два разных слова на две разные причины, и база не трогается: `CHECK` не должен быть первым."""
+    for moment, word in (
+        (datetime(2016, 12, 31, tzinfo=UTC), carrier.HISTORY_JOB_PROGRESS_BEFORE_RANGE),
+        (datetime(2017, 4, 1, tzinfo=UTC), carrier.HISTORY_JOB_PROGRESS_AFTER_RANGE),
+    ):
+        session = _FakeSession([])
+        with pytest.raises(HistoryJobError) as ловушка:
+            carrier.advance_history_job_checkpoint(as_session(session), key_of(), moment)
+        assert ловушка.value.reason == word
+        assert session.kinds == [], session.kinds
+
+
+def test_перечитывание_идёт_независимо_от_карты_идентичности() -> None:
+    """Второй счёт обязан быть значением из базы, а не из сессии этого же процесса.
+
+    После `UPDATE` объект с тем же первичным ключом уже лежит в сессии, и обычное чтение вернуло
+    бы его атрибуты — «прочитали то, что сами записали». `populate_existing` заставляет чтение
+    взять строку заново; без него второй счёт перестал бы быть независимым.
+    """
+    session = _FakeSession(
+        [
+            read_response(row_of(checkpoint_ts=MIDDLE)),
+            updated_response(1),
+            read_response(row_of(checkpoint_ts=LATER)),
+        ]
+    )
+    carrier.advance_history_job_checkpoint(as_session(session), key_of(), LATER)
+    reads = [index for index, kind in enumerate(session.kinds) if kind == "чтение"]
+    assert len(reads) == 2, session.kinds
+    for index in reads:
+        assert session.options[index].get("populate_existing") is True, (
+            "чтение идёт без `populate_existing`: второй счёт читается из карты идентичности "
+            "того же процесса и перестает быть независимой проверкой"
+        )
+
+
+# --- переходы состояния -------------------------------------------------------------------------
+
+
+def _state_session(
+    before: HistoryJobRow | None, changed: int, after: HistoryJobRow | None
+) -> _FakeSession:
+    return _FakeSession([read_response(before), updated_response(changed), read_response(after)])
+
+
+def test_диапазон_берут_в_работу_из_ожидания() -> None:
+    """`pending → in_progress` — `AC-market-data-02`: загрузчик объявил период и начал его."""
+    session = _state_session(
+        row_of(state=models.HISTORY_JOB_PENDING_STATE, checkpoint_ts=None),
+        1,
+        row_of(state=models.HISTORY_JOB_IN_PROGRESS_STATE, checkpoint_ts=None),
+    )
+    result = carrier.begin_history_job(as_session(session), key_of())
+    assert result.verdict == carrier.HISTORY_JOB_STATE_CHANGED
+    assert result.reason == carrier.HISTORY_JOB_STATE_CHANGED_BY_TRANSITION
+    assert session.kinds == ["чтение", "правка", "чтение"], session.kinds
+
+
+def test_повторный_заход_после_отказа_снимает_причину_и_оставляет_чекпойнт() -> None:
+    """`failed → in_progress`: «снова в работе» отличается от «снова встали по той же причине».
+
+    Чекпойнт при этом не трогается: `AC-market-data-02` требует продолжения с чекпойнта, а не
+    начала с нуля, и `resume_moment` читает ровно это значение.
+    """
+    before = row_of(
+        state=models.HISTORY_JOB_FAILED_STATE, checkpoint_ts=MIDDLE, error=CANARY_REASON
+    )
+    after = row_of(state=models.HISTORY_JOB_IN_PROGRESS_STATE, checkpoint_ts=MIDDLE, error=None)
+    session = _state_session(before, 1, after)
+    result = carrier.begin_history_job(as_session(session), key_of())
+    assert result.row.state == models.HISTORY_JOB_IN_PROGRESS_STATE
+    assert result.row.error is None
+    assert result.row.checkpoint_ts == MIDDLE
+    text = text_of(session, "правка")
+    assert "checkpoint_ts" not in set_columns(
+        text
+    ), "повторный заход трогает чекпойнт: продолжение загрузки превращается в начало"
+
+
+def test_завершение_требует_доведённого_до_конца_диапазона() -> None:
+    """`AC-market-data-02`: «готово» — это позиция на конце диапазона, а не напечатанное слово.
+
+    То же утверждение держит `ck_history_jobs_finished_has_progress` в схеме; здесь отказ
+    называется до обращения к базе, чтобы читатель увидел причину нашего уровня, а не код `23514`.
+    """
+    session = _state_session(row_of(checkpoint_ts=MIDDLE), 0, None)
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.finish_history_job(as_session(session), key_of())
+    assert ловушка.value.reason == carrier.HISTORY_JOB_FINISH_WITHOUT_PROGRESS
+    assert session.kinds == ["чтение"], session.kinds
+
+
+def test_завершение_с_позицией_на_конце_диапазона_закрывает_строку() -> None:
+    session = _state_session(
+        row_of(checkpoint_ts=UNTIL),
+        1,
+        row_of(state=models.HISTORY_JOB_FINISHED_STATE, checkpoint_ts=UNTIL),
+    )
+    result = carrier.finish_history_job(as_session(session), key_of())
+    assert result.verdict == carrier.HISTORY_JOB_STATE_CHANGED
+    assert result.row.state == models.HISTORY_JOB_FINISHED_STATE
+
+
+def test_завершённый_диапазон_нельзя_снова_взять_в_работу() -> None:
+    session = _state_session(
+        row_of(state=models.HISTORY_JOB_FINISHED_STATE, checkpoint_ts=UNTIL), 0, None
+    )
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.begin_history_job(as_session(session), key_of())
+    assert ловушка.value.reason == carrier.HISTORY_JOB_STATE_FINISHED_IS_FINAL
+    assert session.kinds == ["чтение"], session.kinds
+
+
+def test_остановка_требует_названной_причины() -> None:
+    """`ck_history_jobs_failed_names_error` здесь называется до оператора, а не кодом базы."""
+    session = _state_session(row_of(), 0, None)
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.set_history_job_state(
+            as_session(session), key_of(), models.HISTORY_JOB_FAILED_STATE, None
+        )
+    assert ловушка.value.reason == carrier.HISTORY_JOB_FAILED_WITHOUT_REASON
+    assert session.kinds == ["чтение"], session.kinds
+
+
+def test_остановка_с_причиной_пишет_её_и_называет_исход() -> None:
+    after = row_of(state=models.HISTORY_JOB_FAILED_STATE, error="источник вернул 503")
+    session = _state_session(row_of(), 1, after)
+    result = carrier.fail_history_job(as_session(session), key_of(), "источник вернул 503")
+    assert result.row.state == models.HISTORY_JOB_FAILED_STATE
+    assert result.row.error == "источник вернул 503"
+    assert set_columns(text_of(session, "правка")) == {"state", "error", "updated_at"}, (
+        "переход состояния трогает чекпойнт: остановка или завершение диапазона не имеют права "
+        "двигать пройденную позицию (`AC-market-data-02`)"
+    )
+
+
+def test_то_же_состояние_это_исход_а_не_отказ_и_правка_не_уходит() -> None:
+    """Идемпотентность повторного захода: повтор не обязан быть ошибкой.
+
+    Отказ на «уже в этом состоянии» заставил бы контур лечения ошибок считать повтор поломкой и
+    крутить цикл загрузки (`REQ-market-data-02`: «устойчивость к перезапуску»).
+    """
+    session = _state_session(row_of(state=models.HISTORY_JOB_FAILED_STATE, error="503"), 0, None)
+    result = carrier.fail_history_job(as_session(session), key_of(), "503")
+    assert result.verdict == carrier.HISTORY_JOB_STATE_KEPT
+    assert result.reason == carrier.HISTORY_JOB_STATE_KEPT_ALREADY_IN_STATE
+    assert session.kinds == ["чтение"], session.kinds
+
+
+def test_нас_опередили_охрана_перехода_называет_это_словом_а_не_молчанием() -> None:
+    """Охрана `WHERE state = <исходное>` не пропустила правку: состояние менял кто-то ещё.
+
+    Молчаливая перезапись стёрла бы чужой переход; выбор единственного держателя строки — контур
+    `engine` (`T-402` `R7`), и здесь носитель обязан отказаться, а не выиграть гонку (`ADR-099` п. 6).
+    """
+    session = _state_session(
+        row_of(state=models.HISTORY_JOB_PENDING_STATE, checkpoint_ts=None),
+        0,
+        row_of(state=models.HISTORY_JOB_FAILED_STATE, checkpoint_ts=None, error="503"),
+    )
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.begin_history_job(as_session(session), key_of())
+    assert ловушка.value.reason == carrier.HISTORY_JOB_STATE_CONCURRENT_CHANGE
+
+
+def test_охрана_перехода_называет_исходное_состояние_параметром() -> None:
+    """Оптимистичная блокировка значением: `WHERE state = ?` с тем значением, из которого выходим.
+
+    Если бы в охрану попало целевое состояние, условие всегда выполнялось бы после собственной
+    правки, и «нас опередили» перестало бы различаться.
+    """
+    session = _state_session(
+        row_of(state=models.HISTORY_JOB_PENDING_STATE, checkpoint_ts=None),
+        1,
+        row_of(state=models.HISTORY_JOB_IN_PROGRESS_STATE, checkpoint_ts=None),
+    )
+    carrier.begin_history_job(as_session(session), key_of())
+    index = session.kinds.index("правка")
+    text = session.texts[index]
+    assert "history_jobs.state = %(" in text, text
+    params = session.statements[index].compile(dialect=_DIALECT).params
+    guard_values = [значение for имя, значение in params.items() if имя.endswith("state_1")]
+    assert guard_values == [
+        models.HISTORY_JOB_PENDING_STATE
+    ], f"в охрану перехода попало не исходное состояние: {params}"
+    assert params["state"] == models.HISTORY_JOB_IN_PROGRESS_STATE, params
+
+
+@pytest.mark.parametrize(
+    ("from_state", "to_state"),
+    [(а, б) for а in carrier.HISTORY_JOB_STATES for б in carrier.HISTORY_JOB_STATES],
+)
+def test_каждая_пара_состояний_либо_в_таблице_либо_названа_отказом(
+    from_state: str, to_state: str
+) -> None:
+    """Замкнутость таблицы переходов измеряется перебором, а не перечислением пяти пар.
+
+    Шестнадцать пар домена: пять разрешены, четыре — «уже там» (исход, а не отказ), три ведут из
+    терминального состояния в иное (своё слово), и оставшиеся — «перехода нет». Любая новая пара
+    обязана попасть в один из этих четырёх исходов, и молча разрешённой пары быть не может.
+    """
+    key = key_of()
+    if from_state == models.HISTORY_JOB_PENDING_STATE:
+        checkpoint: datetime | None = None
+    elif to_state == models.HISTORY_JOB_FINISHED_STATE:
+        checkpoint = UNTIL
+    else:
+        checkpoint = MIDDLE
+    before = row_of(state=from_state, checkpoint_ts=checkpoint)
+    after = row_of(
+        state=to_state,
+        checkpoint_ts=checkpoint,
+        error=None if to_state != models.HISTORY_JOB_FAILED_STATE else "503",
+    )
+    session = _state_session(before, 1, after)
+    разрешён = (from_state, to_state) in carrier.HISTORY_JOB_TRANSITIONS
+    if from_state == to_state:
+        result = carrier.set_history_job_state(as_session(session), key, to_state, "503")
+        assert result.verdict == carrier.HISTORY_JOB_STATE_KEPT
+    elif from_state == models.HISTORY_JOB_FINISHED_STATE:
+        with pytest.raises(HistoryJobError) as ловушка:
+            carrier.set_history_job_state(as_session(session), key, to_state, "503")
+        assert ловушка.value.reason == carrier.HISTORY_JOB_STATE_FINISHED_IS_FINAL
+    elif not разрешён:
+        with pytest.raises(HistoryJobError) as ловушка:
+            carrier.set_history_job_state(as_session(session), key, to_state, "503")
+        assert ловушка.value.reason == carrier.HISTORY_JOB_STATE_TRANSITION_REFUSED
+    else:
+        result = carrier.set_history_job_state(as_session(session), key, to_state, "503")
+        assert result.verdict == carrier.HISTORY_JOB_STATE_CHANGED
+
+
+def test_переход_которого_нет_называет_разрешённые_варианты() -> None:
+    """Отказ обязан назвать, куда из этого состояния идти можно, иначе он бесполезен для читателя."""
+    session = _state_session(
+        row_of(state=models.HISTORY_JOB_FAILED_STATE, checkpoint_ts=MIDDLE, error="503"), 0, None
+    )
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.set_history_job_state(
+            as_session(session), key_of(), models.HISTORY_JOB_FINISHED_STATE, None
+        )
+    assert ловушка.value.reason == carrier.HISTORY_JOB_STATE_TRANSITION_REFUSED
+    assert models.HISTORY_JOB_IN_PROGRESS_STATE in str(ловушка.value)
+
+
+def test_чужое_имя_состояния_отказывается_без_обращения_к_базе() -> None:
+    session = _FakeSession([])
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.set_history_job_state(as_session(session), key_of(), "done")
+    assert ловушка.value.reason == carrier.HISTORY_JOB_STATE_UNKNOWN
+    assert session.kinds == [], session.kinds
+
+
+def test_строка_для_перехода_должна_быть_объявлена_сначала() -> None:
+    session = _FakeSession([read_response(None)])
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.begin_history_job(as_session(session), key_of())
+    assert ловушка.value.reason == carrier.HISTORY_JOB_WRITE_ROW_VANISHED
+    assert session.kinds == ["чтение"], session.kinds
+
+
+# --- разбор отказов базы ------------------------------------------------------------------------
+
+
+def test_известное_ограничение_называется_своим_словом_и_именем_из_диагностики() -> None:
+    session = _FakeSession(
+        [
+            read_response(row_of(checkpoint_ts=MIDDLE)),
+            db_error(
+                "23514", "нарушение ограничения проверки", "ck_history_jobs_finished_has_progress"
+            ),
+        ]
+    )
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.advance_history_job_checkpoint(as_session(session), key_of(), LATER)
+    assert ловушка.value.reason == carrier.HISTORY_JOB_CONSTRAINT_VIOLATED
+    assert "ck_history_jobs_finished_has_progress" in str(ловушка.value)
+
+
+def test_неизвестное_нарушение_не_получает_слово_известного_ограничения() -> None:
+    """Порядок ветвей разбора заперт: чужое нарушение — своё слово (`ADR-085` п. 12, `ADR-098` п. 7).
+
+    Подставить под незнакомое нарушение слово «ограничение формы строки» — значит заставить
+    читателя искать причину, которой не было.
+    """
+    session = _FakeSession(
+        [
+            read_response(row_of(checkpoint_ts=MIDDLE)),
+            db_error("23514", "нарушение ограничения проверки", "ck_history_jobs_иного_рода"),
+        ]
+    )
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.advance_history_job_checkpoint(as_session(session), key_of(), LATER)
+    assert ловушка.value.reason == carrier.HISTORY_JOB_CONSTRAINT_UNRECOGNIZED
+    assert "ck_history_jobs_иного_рода" in str(ловушка.value)
+    assert carrier.HISTORY_JOB_KNOWN_CONSTRAINTS[-1] in str(
+        ловушка.value
+    ) or "pk_history_jobs" in str(ловушка.value)
+
+
+def test_нарушение_уникального_ключа_называется_известным_ограничением() -> None:
+    session = _FakeSession(
+        [
+            db_error(
+                "23505",
+                "дубликат ключа нарушает уникальное ограничение",
+                models.HISTORY_JOB_UNIQUE_KEY_NAME,
+            )
+        ]
+    )
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.open_history_job(as_session(session), key_of())
+    assert ловушка.value.reason == carrier.HISTORY_JOB_CONSTRAINT_VIOLATED
+    assert models.HISTORY_JOB_UNIQUE_KEY_NAME in str(ловушка.value)
+
+
+def test_отказ_без_кода_состояния_называется_что_замер_не_состоялся() -> None:
+    session = _FakeSession([read_response(row_of()), db_error("", "соединение оборвано", "")])
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.advance_history_job_checkpoint(as_session(session), key_of(), LATER)
+    assert ловушка.value.reason == carrier.HISTORY_JOB_CONSTRAINT_UNRECOGNIZED
+    assert "неизвестен" in str(ловушка.value)
+
+
+def test_отказ_базы_не_печатает_значение_причины_остановки() -> None:
+    """Текст отказа источника не переносится в вывод: значение колонки `error` остаётся в базе.
+
+    Канареечное значение проверяет, что разбор отказа называет ограничение, а не пересказывает
+    строку (`ADR-054` п. 6, канал утечки `ADR-043` п. 10).
+    """
+    session = _FakeSession(
+        [
+            read_response(row_of()),
+            db_error("23514", "нарушение ограничения проверки", "ck_history_jobs_state"),
+        ]
+    )
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.fail_history_job(as_session(session), key_of(), CANARY_REASON)
+    assert ловушка.value.reason == carrier.HISTORY_JOB_CONSTRAINT_VIOLATED
+    assert "ck_history_jobs_state" in str(ловушка.value)
+    assert CANARY_REASON not in str(ловушка.value), (
+        "разбор отказа пересказал значение колонки `error`: текст отказа источника в вывод "
+        "не переносится (`ADR-054` п. 6, `ADR-043` п. 10)"
+    )
+
+
+# --- значения, граница которых измеряется ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("uid", "интервал", "слово"),
+    [
+        ("  ", INTERVAL, carrier.HISTORY_JOB_UID_BLANK),
+        (UID, "", carrier.HISTORY_JOB_INTERVAL_BLANK),
+    ],
+)
+def test_пустой_опознаватель_отказывается_на_ключе_и_на_выборке(
+    uid: str, интервал: str, слово: str
+) -> None:
+    """Отказ наступает и на сборке ключа, и на выборке по значению — до обращения к базе.
+
+    Если бы пустое значение доходило до `WHERE`, выборка вернула бы пустой перечень и «диапазона
+    нет» было бы неотлично от «строк нет» (`ADR-073` п. 1, `ADR-098` п. 11).
+    """
+    with pytest.raises(HistoryJobError) as ловушка:
+        key_of(uid=uid, interval=интервал)
+    assert ловушка.value.reason == слово
+
+    session = _FakeSession([])
+    with pytest.raises(HistoryJobError) as ловушка2:
+        carrier.open_history_job_rows(as_session(session), uid=uid, interval=интервал)
+    assert ловушка2.value.reason == слово
+    with pytest.raises(HistoryJobError) as ловушка3:
+        carrier.count_history_job_rows(as_session(session), uid=uid, interval=интервал)
+    assert ловушка3.value.reason == слово
+    assert session.kinds == [], session.kinds
+
+
+def test_граница_длины_опознавателя_измеряется_на_самой_границе() -> None:
+    """Ровно `NAME_MAX_CHARS` знаков — законно, на один больше — отказ тем же словом."""
+    ровно = "и" * carrier.NAME_MAX_CHARS
+    key_of(uid=ровно)
+    with pytest.raises(HistoryJobError) as ловушка:
+        key_of(uid="и" * (carrier.NAME_MAX_CHARS + 1))
+    assert ловушка.value.reason == carrier.HISTORY_JOB_NAME_TOO_LONG
+
+
+def test_граница_длины_причины_измеряется_на_самой_границе() -> None:
+    """Ровно `REASON_MAX_CHARS` знаков — законно, на один больше — отказ, и база тут ни при чём.
+
+    Потолок назван, потому что в колонку должны помещаться код и короткая фраза нашего слоя, а не
+    дамп отказа источника (`ADR-054` п. 6).
+    """
+    session = _state_session(row_of(), 1, row_of(state=models.HISTORY_JOB_FAILED_STATE))
+    carrier.fail_history_job(as_session(session), key_of(), "x" * carrier.REASON_MAX_CHARS)
+    session2 = _state_session(row_of(), 0, None)
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.fail_history_job(
+            as_session(session2), key_of(), "x" * (carrier.REASON_MAX_CHARS + 1)
+        )
+    assert ловушка.value.reason == carrier.HISTORY_JOB_REASON_TOO_LONG
+    assert session2.kinds == ["чтение"], session2.kinds
+
+
+def test_причина_отказывает_на_пробеле_а_не_на_пустой_строке_одной() -> None:
+    session = _state_session(row_of(), 0, None)
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.fail_history_job(as_session(session), key_of(), "   ")
+    assert ловушка.value.reason == carrier.HISTORY_JOB_REASON_BLANK
+
+
+def test_момент_без_пояса_и_момент_до_пола_отказывают_разными_словами() -> None:
+    for moment, word in (
+        (SINCE.replace(tzinfo=None), carrier.HISTORY_JOB_MOMENT_NOT_AWARE),
+        (datetime(1960, 1, 1, tzinfo=UTC), carrier.HISTORY_JOB_MOMENT_BEFORE_FLOOR),
+    ):
+        with pytest.raises(HistoryJobError) as ловушка:
+            key_of(from_ts=moment, to_ts=UNTIL)
+        assert ловушка.value.reason == word
+
+
+def test_перевёрнутый_и_пустой_диапазон_отказывают_одним_словом_развёрнутого_диапазона() -> None:
+    """`ck_history_jobs_range_ordered`: пустой диапазон дал бы «завершено» из пропуска."""
+    for changes in (
+        {"from_ts": UNTIL, "to_ts": SINCE},
+        {"from_ts": SINCE, "to_ts": SINCE},
+    ):
+        with pytest.raises(HistoryJobError) as ловушка:
+            key_of(**changes)
+        assert ловушка.value.reason == carrier.HISTORY_JOB_RANGE_REVERSED
+
+
+def test_прочитанная_строка_за_пределами_домена_или_диапазона_не_проходит_конструктор() -> None:
+    """Чтение обязано проверять то же, что и запись: иначе «значение из базы» неотлично от «мусор».
+
+    Три находки одного класса: состояние вне домена, пустая строка причины (база её не допускает)
+    и чекпойнт вне диапазона — все три означают, что значение потерялось между базой и читателем.
+    """
+    with pytest.raises(ValueError, match="вне закрытого домена"):
+        row_of(state="done")
+    with pytest.raises(ValueError, match="ck_history_jobs_error_not_blank"):
+        row_of(error="   ")
+    with pytest.raises(ValueError, match="ck_history_jobs_checkpoint_inside_range"):
+        row_of(checkpoint_ts=UNTIL.replace(year=2019))
+
+
+def test_пара_вердикт_причина_замкнута_конструктором_исхода() -> None:
+    """Вердикт одной операции с причиной другой — отказ, а не напечатанная пара.
+
+    Перебор всех пар перечней: законны ровно те, что названы `HISTORY_JOB_VERDICT_REASONS`.
+    """
+    законно = {
+        (вердикт, причина)
+        for вердикт, причины in carrier.HISTORY_JOB_VERDICT_REASONS.items()
+        for причина in причины
+    }
+    pairs = [
+        (вердикт, причина)
+        for вердикт in carrier.HISTORY_JOB_ALL_VERDICTS
+        for причина in carrier.HISTORY_JOB_ALL_REASONS
+    ]
+    row = row_of()
+    for verdict, reason in pairs:
+        if (verdict, reason) in законно:
+            carrier.HistoryJobResult(verdict=verdict, reason=reason, row=row)
+            continue
+        with pytest.raises(ValueError, match="не пара вердикту"):
+            carrier.HistoryJobResult(verdict=verdict, reason=reason, row=row)
+    assert len(pairs) == len(carrier.HISTORY_JOB_ALL_VERDICTS) * len(
+        carrier.HISTORY_JOB_ALL_REASONS
+    )
+
+
+def test_причина_отказа_вне_закрытого_перечня_не_может_быть_подставлена() -> None:
+    with pytest.raises(ValueError, match="вне закрытого перечня"):
+        HistoryJobError("HISTORY_JOB_ВСЁ_ХОРОШО", "текст")
+
+
+# --- продолжение и выборка ----------------------------------------------------------------------
+
+
+def test_точка_продолжения_читается_из_чекпойнта_а_его_отсутствие_с_начала_диапазона() -> None:
+    """Машинная половина `AC-market-data-02`: «продолжается с чекпойнта, а не начинается с начала».
+
+    Отсутствие чекпойнта — не ноль и не `updated_at`: это «прогресса ещё нет» (тот же приём, что
+    «пустоту не подменять нулём» у `ADR-060` п. 4).
+    """
+    assert carrier.resume_moment(row_of(checkpoint_ts=MIDDLE)) == MIDDLE
+    assert carrier.resume_moment(row_of(checkpoint_ts=None)) == SINCE
+
+
+def test_выборка_недоведённых_диапазонов_исключает_завершённые_и_упорядочена_по_концу() -> None:
+    session = _FakeSession([_FakeResult(rows=(record_of(row_of()),))])
+    rows = carrier.open_history_job_rows(as_session(session), uid=UID, interval=INTERVAL)
+    assert len(rows) == 1
+    text = session.texts[0]
+    assert "order by history_jobs.to_ts" in text.lower(), text
+    assert "history_jobs.state in (" in text.lower(), text
+    # `IN` компилируется постскриптом: значения уходят в параметры, и читать надо их, а не текст
+    params = session.statements[0].compile(dialect=_DIALECT).params
+    состояния = tuple(params["state_1"])
+    assert состояния == tuple(carrier.HISTORY_JOB_UNFINISHED_STATES), состояния
+    assert (
+        models.HISTORY_JOB_FINISHED_STATE not in состояния
+    ), "завершённое состояние попало в предикат «не доведено»: набор обязан отличаться от домена"
+
+
+def test_выборка_и_счёт_используют_один_предикат() -> None:
+    session = _FakeSession([_FakeResult(rows=()), _FakeResult(scalar=0)])
+    carrier.open_history_job_rows(as_session(session), uid=UID, interval=INTERVAL)
+    carrier.count_history_job_rows(as_session(session), uid=UID, interval=INTERVAL)
+    read_where = where_of(session.texts[0])
+    count_where = where_of(session.texts[1])
+    assert (
+        read_where == count_where
+    ), f"предикаты выборки и счёта разошлись: {read_where!r} против {count_where!r}"
+
+
+def test_пустой_ответ_счёта_это_отказ_а_не_ноль() -> None:
+    session = _FakeSession([_FakeResult(scalar=None)])
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.count_history_job_rows(as_session(session), uid=UID, interval=INTERVAL)
+    assert ловушка.value.reason == carrier.HISTORY_JOB_READ_COUNT_UNMEASURED
+
+
+def test_счёт_завершённых_отличается_от_счёта_недоведённых() -> None:
+    """`only_unfinished=False` обязан снять предикат состояния, а не второй запрос завести."""
+    session = _FakeSession([_FakeResult(scalar=3), _FakeResult(scalar=5)])
+    assert carrier.count_history_job_rows(as_session(session), uid=UID, interval=INTERVAL) == 3
+    assert (
+        carrier.count_history_job_rows(
+            as_session(session), uid=UID, interval=INTERVAL, only_unfinished=False
+        )
+        == 5
+    )
+    assert models.HISTORY_JOB_FINISHED_STATE not in where_of(session.texts[1]), session.texts[1]
+    assert "count(" in session.texts[0].lower(), session.texts[0]
+    assert "count(" in session.texts[1].lower(), session.texts[1]
+
+
+# --- чистота слоя -------------------------------------------------------------------------------
+
+
+def _assignments(name: str) -> ast.expr:
+    for node in _TREE.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == name:
+                    return node.value
+        if (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == name
+            and node.value is not None
+        ):
+            return node.value
+    raise AssertionError(f"в носителе нет присваивания {name}")
+
+
+def test_носитель_не_исполняет_ddl_и_не_управляет_транзактом() -> None:
+    """Ни `CREATE`/`ALTER`/`DROP`, ни `commit`/`rollback`/`begin`, ни `text()`, ни `sessionmaker`.
+
+    Граница того же класса, что у `ADR-098` п. 7: переносчик партиций (`packages/storage/
+    partitions.py`) — единственная точка DDL, а граница транзакта принадлежит вызывающему контуру.
+    Молчаливый `commit` внутри носителя разорвал бы атомарность «оператор + перечитывание».
+    """
+    запрещённые_вызовы = {"commit", "rollback", "begin", "execute_ddl", "sessionmaker", "text"}
+    found_calls = sorted(
+        {
+            node.func.attr
+            for node in ast.walk(_TREE)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in запрещённые_вызовы
+        }
+        | {
+            node.func.id
+            for node in ast.walk(_TREE)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in запрещённые_вызовы
+        }
+    )
+    assert not found_calls, f"носитель лезет в транзакт или в DDL: {found_calls}"
+    for запрещённое in ("CREATE TABLE", "ALTER TABLE", "DROP TABLE", "op.create_table"):
+        assert запрещённое not in CARRIER_SOURCE, (
+            f"в исходнике носителя появился текст DDL {запрещённое!r}: переносчик партиций — "
+            "единственная точка DDL (`packages/storage/partitions.py`)"
+        )
+
+
+def test_носитель_не_заводит_второго_написания_состояний() -> None:
+    """Домен состояния держит одна константа модели: в носителе нет строковых литералов домена.
+
+    Второе написание состояний разошлось бы с `HISTORY_JOB_STATES` (`ADR-099` п. 4) и с текстом
+    `CHECK` ревизии `0011` — и расхождение было бы видно только живой пробе.
+    """
+    литералы = {
+        node.value
+        for node in ast.walk(_TREE)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    leaked = sorted(литералы & set(carrier.HISTORY_JOB_STATES))
+    assert not leaked, (
+        f"в носителе появились строковые литералы состояний {leaked}: домен обязан приходить "
+        "импортом из `packages/storage/models.py`"
+    )
+
+
+def test_список_полей_прочитанной_строки_выведен_из_самого_ряда() -> None:
+    """`HISTORY_JOB_ROW_FIELDS` = поля датакласса: второй копии перечня колонок чтения нет."""
+    expected = tuple(item.name for item in dataclass_fields_of(HistoryJobRow))
+    assert expected == carrier.HISTORY_JOB_ROW_FIELDS
+    node = _assignments("HISTORY_JOB_ROW_FIELDS")
+    assert isinstance(
+        node, ast.Call
+    ), "перечень полей выводился бы вручную: второй копии перечня колонок чтения нет"
+
+
+def dataclass_fields_of(cls: type[HistoryJobRow]) -> tuple[Any, ...]:
+    return tuple(fields(cls))
+
+
+def test_ключ_ряда_и_значения_для_вставки_читаются_одним_перечнем() -> None:
+    """`as_values()` даёт ровно `HISTORY_JOB_KEY_COLUMNS`: ключ вставки и ключ конфликта — один набор."""
+    key = key_of()
+    assert tuple(key.as_values()) == carrier.HISTORY_JOB_KEY_COLUMNS
+    statement = carrier.build_open_statement(key)
+    text = " ".join(str(statement.compile(dialect=_DIALECT)).split())
+    conflict = re.search(r"ON CONFLICT \(([^)]*)\)", text, re.IGNORECASE)
+    assert conflict is not None, text
+    assert tuple(item.strip() for item in conflict.group(1).split(",")) == (
+        carrier.HISTORY_JOB_KEY_COLUMNS
+    )
+
+
+def test_слой_не_делает_построчных_обращений_при_операции() -> None:
+    """Одна операция на запись и одно перечитывание: счётчик обращений держит границу.
+
+    Лишнее обращение к базе внутри операции записи — это будущий N+1 в контуре загрузки: их
+    число растёт с числом свечей, а не с числом заданий.
+    """
+    session = _FakeSession(
+        [read_response(row_of()), updated_response(1), read_response(row_of(checkpoint_ts=LATER))]
+    )
+    carrier.advance_history_job_checkpoint(as_session(session), key_of(), LATER)
+    assert session.kinds.count("правка") == 1, session.kinds
+    assert session.kinds.count("чтение") == 2, session.kinds

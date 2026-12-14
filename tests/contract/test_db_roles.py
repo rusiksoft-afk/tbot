@@ -42,6 +42,16 @@ AGENTS: Final = ROOT / "AGENTS.md"
 
 _APP_ROLE: Final = "tbot_app"
 
+
+def _section(sql: str, heading: str) -> str:
+    """Кусок файла от заголовка раздела до следующего заголовка раздела — прозу раздачи читают целиком."""
+    start = sql.find(heading)
+    assert start >= 0, f"в deploy/postgres/roles.sql нет раздела {heading}"
+    rest = sql[start:]
+    stop = rest.find("\n-- 4)", start)
+    return rest if stop < 0 else rest[:stop]
+
+
 # Оператор REVOKE по одной таблице: имена перечислений и целевая таблица.
 _REVOKE_ON_TABLE: Final = re.compile(
     r"REVOKE\s+(?P<privileges>[A-Z, ]+?)\s+ON\s+TABLE\s+(?P<table>[a-z_]+)\s+FROM\s+tbot_app",
@@ -183,6 +193,81 @@ def test_отношение_credentials_не_журнальное_и_прав_н
         "у `credentials` отзывается REFERENCES: следующая ревизия `credential_accounts` (слот `0009`, "
         "§4.2) ведёт на это отношение внешний ключ и упадёт с 42501"
     )
+
+
+def test_отношение_history_jobs_получает_полный_dml_явным_перечнем() -> None:
+    """`history_jobs` (`0011`, `ADR-099`, `T-206` `R1`): раздача названа отношением и набором прав.
+
+    Явный перечень нужен по той же причине, что и раздача на `credentials` и на `candles`:
+    «приложение ведёт чекпойнт загрузки» обязано быть названо именем таблицы и четырьмя
+    глаголами, а не следовать из оптовой выдачи п. 3 и прав по умолчанию п. 5.
+    """
+    sql = _sql()
+    assert re.search(
+        r"GRANT\s+SELECT,\s*INSERT,\s*UPDATE,\s*DELETE\s+ON\s+TABLE\s+history_jobs\s+TO\s+tbot_app",
+        sql,
+        re.IGNORECASE,
+    ), (
+        "в deploy/postgres/roles.sql нет явной выдачи SELECT/INSERT/UPDATE/DELETE на "
+        "`history_jobs`: оптовая выдача п. 3 и права по умолчанию п. 5 не называют отношение "
+        "именем, и «приложение правит строку задания» перестаёт быть чем-то, что можно проверить"
+    )
+    block = _section(sql, "3.3)")
+    for marker in (
+        "REQ-market-data-02",
+        "AC-market-data-02",
+        "42501",
+        "packages/storage/history_jobs.py",
+        "checkpoint_ts",
+    ):
+        assert marker in block, (
+            f"в комментарии к раздаче на `history_jobs` пропал {marker}: отношение выглядит "
+            "рядовой таблицей, а смысл раздачи (`UPDATE` нужен для шага чекпойнта) перестаёт "
+            "быть зафиксированным"
+        )
+
+
+def test_отношение_history_jobs_не_журнальное_и_прав_не_лишается() -> None:
+    """`history_jobs` вне реестра append-only: строка задания — рабочее состояние, не доказательство.
+
+    * в `APPEND_ONLY_TABLES` отношения нет: чекпойнт обязан двигаться, а переход состояния —
+      исполняться (`AC-market-data-02`: «загрузка продолжается с чекпойнта»), и отзыв `UPDATE`
+      сломал бы продолжение загрузки на первом же шаге;
+    * отзыва прав в файле нет (`REVOKE` по этой таблице отсутствует);
+    * `REFERENCES` не отзывается: снимок выполненных диапазонов (`T-206` `R2`)
+      поведёт на это отношение ссылку по общему правилу §4, и права на ссылку
+    * правил переходов и запрета понижать чекпойнт в правах базы нет: их держит носитель
+      закрытыми предикатами `UPDATE … WHERE`, и второй носитель того же правила разошёлся бы
+      с первым (`ADR-099` п. 5).
+    """
+    sql = _sql()
+    assert "history_jobs" not in APPEND_ONLY_TABLES, (
+        "`history_jobs` попало в реестр append-only: чекпойнт загрузки перестал бы двигаться, "
+        "и «продолжение с чекпойнта» (`AC-market-data-02`) стало бы невозможным"
+    )
+    revoked = [
+        line.strip()
+        for line in sql.splitlines()
+        if re.match(r"REVOKE[^;]*\bON\s+TABLE\s+history_jobs\b", line.strip(), re.IGNORECASE)
+    ]
+    assert not revoked, (
+        f"в deploy/postgres/roles.sql появился отзыв прав на `history_jobs` ({revoked}): "
+        "шаг чекпойнта и переход состояния отказали бы с 42501"
+    )
+    assert not re.search(
+        r"REVOKE[^;]*REFERENCES[^;]*\bON\s+TABLE\s+history_jobs", sql, re.IGNORECASE
+    ), (
+        "у `history_jobs` отзывается REFERENCES: снимок истории (`T-206` `R2`) ведёт на это "
+        "отношение внешний ключ и упадёт с 42501"
+    )
+    carrier = ROOT / "packages" / "storage" / "history_jobs.py"
+    assert carrier.is_file(), f"нет носителя строк: {carrier}"
+    source = carrier.read_text(encoding="utf-8")
+    for guard in ("build_advance_guard", "build_state_guard"):
+        assert f"def {guard}" in source, (
+            f"в носителе нет предиката {guard}: охрана перестала быть текстом оператора и "
+            "«правила нет» неотлично от «правило есть, но оно не применяется»"
+        )
 
 
 def test_в_файле_прав_нет_секретов() -> None:
