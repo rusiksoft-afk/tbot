@@ -1266,9 +1266,11 @@ def db_error_without_diag(message: str) -> DatabaseError:
     return DatabaseError("write history_jobs", {}, _OrigWithoutDiag(message))
 
 
-def _advance_ответ(ответы: list[object], момент: datetime = LATER) -> Callable[[], None]:
+def _advance_ответ(ответы: list[object], момент: object = LATER) -> Callable[[], None]:
     def вызов() -> None:
-        carrier.advance_history_job_checkpoint(as_session(_FakeSession(ответы)), key_of(), момент)
+        carrier.advance_history_job_checkpoint(
+            as_session(_FakeSession(ответы)), key_of(), cast("datetime", момент)
+        )
 
     return вызов
 
@@ -1349,13 +1351,13 @@ REFUSAL_TEXT_CLAIMS: Final = (
         "ключ: from_ts без пояса",
         lambda: key_of(from_ts=SINCE.replace(tzinfo=None)),
         carrier.HISTORY_JOB_MOMENT_NOT_AWARE,
-        ("from_ts", "момент без пояса", "timestamptz"),
+        ("from_ts = ", "момент без пояса", "timestamptz"),
     ),
     (
         "ключ: to_ts без пояса",
         lambda: key_of(to_ts=UNTIL.replace(tzinfo=None)),
         carrier.HISTORY_JOB_MOMENT_NOT_AWARE,
-        ("to_ts", "момент без пояса", "timestamptz"),
+        ("to_ts = ", "момент без пояса", "timestamptz"),
     ),
     (
         "ключ: момент не `datetime` вовсе",
@@ -1367,7 +1369,7 @@ REFUSAL_TEXT_CLAIMS: Final = (
         "ключ: from_ts раньше пола",
         lambda: key_of(from_ts=datetime(1960, 1, 1, tzinfo=UTC)),
         carrier.HISTORY_JOB_MOMENT_BEFORE_FLOOR,
-        ("from_ts", "раньше пола", "моменты до него", "1990-01-01T00:00:00+00:00"),
+        ("from_ts = ", "раньше пола", "моменты до него", "1990-01-01T00:00:00+00:00"),
     ),
     (
         "ключ: диапазон перевёрнут",
@@ -1379,13 +1381,13 @@ REFUSAL_TEXT_CLAIMS: Final = (
         "шаг: позиция раньше начала",
         _advance_ответ([], datetime(2016, 12, 31, tzinfo=UTC)),
         carrier.HISTORY_JOB_PROGRESS_BEFORE_RANGE,
-        ("чекпойнт ", "раньше начала диапазона"),
+        ("чекпойнт ", "раньше начала диапазона", "продолжать за его границей"),
     ),
     (
         "шаг: позиция позже конца",
         _advance_ответ([], datetime(2017, 4, 1, tzinfo=UTC)),
         carrier.HISTORY_JOB_PROGRESS_AFTER_RANGE,
-        ("чекпойнт ", "позже конца диапазона"),
+        ("чекпойнт ", "позже конца диапазона", "полуюинтервал"),
     ),
     (
         "шаг: у остановленного диапазона",
@@ -1434,6 +1436,18 @@ REFUSAL_TEXT_CLAIMS: Final = (
         ),
         carrier.HISTORY_JOB_WRITE_COUNT_DIVERGED,
         ("оператор сказал", "второй счёт не совпал с первым", MIDDLE.isoformat()),
+    ),
+    (
+        "шаг: позиция без пояса называет свою колонку",
+        _advance_ответ([], MIDDLE.replace(tzinfo=None)),
+        carrier.HISTORY_JOB_MOMENT_NOT_AWARE,
+        ("checkpoint_ts = ", "момент без пояса"),
+    ),
+    (
+        "шаг: позиция не datetime",
+        _advance_ответ([], MIDDLE.isoformat()),
+        carrier.HISTORY_JOB_MOMENT_NOT_AWARE,
+        ("checkpoint_ts = ", "момент обязан быть `datetime`"),
     ),
     (
         "объявление: оператор вернул две строки",
@@ -1514,6 +1528,22 @@ REFUSAL_TEXT_CLAIMS: Final = (
         ),
         carrier.HISTORY_JOB_STATE_CONCURRENT_CHANGE,
         ("охрана перехода не пропустила правку",),
+    ),
+    (
+        "выборка: пустой uid называет свою колонку",
+        lambda: carrier.open_history_job_rows(
+            as_session(_FakeSession([_FakeResult(rows=())])), uid=" ", interval=INTERVAL
+        ),
+        carrier.HISTORY_JOB_UID_BLANK,
+        ("uid = ", "опознаватель строки обязан быть непустой строкой"),
+    ),
+    (
+        "выборка: пустой интервал называет свою колонку",
+        lambda: carrier.count_history_job_rows(
+            as_session(_FakeSession([_FakeResult(scalar=0)])), uid=UID, interval=" "
+        ),
+        carrier.HISTORY_JOB_INTERVAL_BLANK,
+        ("interval = ", "опознаватель строки обязан быть непустой строкой"),
     ),
     (
         "переход: чужое имя состояния",
@@ -1624,7 +1654,7 @@ REFUSAL_TEXT_CLAIMS: Final = (
 )
 
 #: Пол числа строк таблицы: снятая строка притязаний красна даже тогда, когда поведение не меняется.
-MIN_REFUSAL_TEXT_CLAIMS: Final = 38
+MIN_REFUSAL_TEXT_CLAIMS: Final = 40
 #: Сколько слов отказа обязаны быть названы текстом (из 24 закрытого перечня).
 MIN_REFUSAL_WORDS_WITH_TEXT: Final = 24
 
@@ -1770,3 +1800,99 @@ def test_выборка_недоведённых_называет_домен_с�
     )
     значения = _значения_параметров(полный.statements[0].compile(dialect=_DIALECT).params)
     assert set(carrier.HISTORY_JOB_STATES) & значения == set(), значения
+
+
+def _фрагменты_сообщения(ошибка: BaseException, слово: str | None) -> tuple[str, ...]:
+    """Буквальные фрагменты того сообщения, которое **исполнитель** подставил в этот отказ.
+
+    Источником текста служит дерево самого носителя: проверка не переписывает прозу вторым
+    литералом, а требует, чтобы в отказе остались все фрагменты разбираемого сообщения.
+    """
+    кадр = ошибка.__traceback__
+    while кадр is not None and кадр.tb_next is not None:
+        кадр = кадр.tb_next
+    строка = кадр.tb_lineno if кадр else -1
+    кандидат: ast.Call | None = None
+    запасной: ast.Call | None = None
+    for узел in ast.walk(_TREE):
+        if not isinstance(узел, ast.Call):
+            continue
+        функция = узел.func
+        имя = getattr(функция, "id", getattr(функция, "attr", ""))
+        if имя not in {"HistoryJobError", "ValueError"}:
+            continue
+        if узел.lineno == строка:
+            кандидат = узел
+        аргумент = узел.args[0] if узел.args else None
+        if слово and isinstance(аргумент, ast.Name) and аргумент.id == слово:
+            запасной = узел
+    вызов = кандидат or запасной
+    if вызов is None:
+        raise AssertionError(f"не найден отказ носителя на строке {строка}")
+    if not вызов.args:
+        return ()
+    сообщение = вызов.args[-1]
+    if isinstance(сообщение, ast.Name | ast.Attribute):
+        return ()
+    #: запасные значения из `X or «слова»` не требуются в выводе: они выставляются только
+    #: когда собственного значения нет
+    запасные: set[int] = set()
+    for узел in ast.walk(сообщение):
+        if isinstance(узел, ast.BoolOp):
+            for значение in узел.values[1:]:
+                for вложенный in ast.walk(значение):
+                    if isinstance(вложенный, ast.Constant) and isinstance(вложенный.value, str):
+                        запасные.add(id(вложенный))
+    фрагменты: list[str] = []
+    for узел in ast.walk(сообщение):
+        if isinstance(узел, ast.Constant) and isinstance(узел.value, str):
+            текст = узел.value
+            if id(узел) in запасные:
+                continue
+            if len(текст) >= 8 and any(буква.isalpha() for буква in текст):
+                фрагменты.append(текст)
+    return tuple(фрагменты)
+
+
+@pytest.mark.parametrize(
+    "строка",
+    REFUSAL_TEXT_CLAIMS,
+    ids=[f"фрагменты: {строка[0]}" for строка in REFUSAL_TEXT_CLAIMS],
+)
+def test_текст_отказа_сохраняет_каждый_фрагмент_своего_сообщения(строка: tuple[Any, ...]) -> None:
+    """Ни один литерал сообщения не подменяется молча: фрагменты читаются деревом носителя.
+
+    Находка матрицы (53 ряда семейства `S` и ряд `B381`): объяснение отказа правилось другим
+    литералом той же области, а проверки читали только слово отказа и две выписанные фразы.
+    Теперь подставленный отказ обязан содержать **все** буквальне фрагменты своего сообщения,
+    разобранные из дерева носителя: замена любого фрагмента, снятие `or`-ветви сообщения и
+    перенос чужой фразы внутрь `f`-строки красят CI.
+    """
+    имя, вызов, слово, _ = строка
+    with pytest.raises(HistoryJobError if слово else ValueError) as ловушка:
+        cast("Callable[[], None]", вызов)()
+    фрагменты = _фрагменты_сообщения(ловушка.value, cast("str | None", слово))
+    assert фрагменты, f"{имя}: у сообщения этого отказа нет буквальных фрагментов"
+    сообщение = str(ловушка.value)
+    for фрагмент in фрагменты:
+        assert (
+            фрагмент in сообщение
+        ), f"{имя}: отказ больше не содержит фрагмент {фрагмент!r} — текст сообщения подменён"
+
+
+def test_отчёт_об_ограничении_кончается_сообщением_базы() -> None:
+    """Сообщение базы читается **первым** из двух источников, а не сводкой `args`.
+
+    Находка матрицы (`B381`): в строке `getattr(diag, "message_default", "") or
+    getattr(error.orig, "args", "")` связка `or` менялась на `and` — кортеж `args` попадал в
+    вывод, и проверка фразы это не замечала, потому что подстрока оставалась внутри кортежа.
+    """
+    session = _FakeSession(
+        [
+            read_response(row_of(checkpoint_ts=MIDDLE)),
+            db_error("23514", "нарушение ограничения проверки", "ck_history_jobs_state"),
+        ]
+    )
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.advance_history_job_checkpoint(as_session(session), key_of(), LATER)
+    assert str(ловушка.value).endswith("нарушение ограничения проверки"), str(ловушка.value)
