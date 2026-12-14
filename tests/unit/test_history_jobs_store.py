@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Callable
 from dataclasses import fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1235,3 +1236,537 @@ def test_слой_не_делает_построчных_обращений_пр
     carrier.advance_history_job_checkpoint(as_session(session), key_of(), LATER)
     assert session.kinds.count("правка") == 1, session.kinds
     assert session.kinds.count("чтение") == 2, session.kinds
+
+
+# --- тексты отказов: находки матрицы подмен (`ADR-099` п. 14) -----------------------------------
+
+
+class _OrigWithoutSqlstate(Exception):
+    """Диагностика без `sqlstate`: значение по умолчанию обязано назвать отсутствие, а не подставить текст.
+
+    Матрица подмен показала зелёные ряды на подмене значений по умолчанию у `getattr` в
+    `_write_refusal` (`'diag'` вместо `''`): пока атрибут есть, подмена невидима. Поэтому здесь
+    аттрибут отсутствует **вовсе**, и отказ обязан назвать отсутствие слова.
+    """
+
+    def __init__(self, message: str, constraint: str) -> None:
+        super().__init__(message)
+        self.diag = SimpleNamespace(message_default=message, constraint_name=constraint)
+
+
+class _OrigWithoutDiag(Exception):
+    """Диагностика без `diag`: ни имени ограничения, ни сообщения — только `args` отказа."""
+
+
+def db_error_without_sqlstate(message: str, constraint: str) -> DatabaseError:
+    return DatabaseError("write history_jobs", {}, _OrigWithoutSqlstate(message, constraint))
+
+
+def db_error_without_diag(message: str) -> DatabaseError:
+    return DatabaseError("write history_jobs", {}, _OrigWithoutDiag(message))
+
+
+def _advance_ответ(ответы: list[object], момент: datetime = LATER) -> Callable[[], None]:
+    def вызов() -> None:
+        carrier.advance_history_job_checkpoint(as_session(_FakeSession(ответы)), key_of(), момент)
+
+    return вызов
+
+
+def _open_ответ(ответы: list[object]) -> Callable[[], None]:
+    def вызов() -> None:
+        carrier.open_history_job(as_session(_FakeSession(ответы)), key_of())
+
+    return вызов
+
+
+def _state_ответ(
+    before: HistoryJobRow | None,
+    changed: int,
+    after: HistoryJobRow | None,
+    в_что: str,
+    причина: str | None = None,
+) -> Callable[[], None]:
+    def вызов() -> None:
+        carrier.set_history_job_state(
+            as_session(_state_session(before, changed, after)), key_of(), в_что, причина
+        )
+
+    return вызов
+
+
+def _значения_параметров(параметры: object) -> set[object]:
+    """Значения параметров запроса; `IN` распаковывается списком — его тоже надо видеть."""
+    значения: set[object] = set()
+    for значение in cast("dict[str, object]", параметры).values():
+        if isinstance(значение, list | tuple | set | frozenset):
+            значения.update(значение)
+        else:
+            значения.add(значение)
+    return значения
+
+
+def _счёт_без_значения() -> None:
+    carrier.count_history_job_rows(
+        as_session(_FakeSession([_FakeResult(scalar=None)])), uid=UID, interval=INTERVAL
+    )
+
+
+def _исход2(вердикт: str, причина: str) -> None:
+    carrier.HistoryJobResult(verdict=вердикт, reason=причина, row=row_of())
+
+
+#: Разрешённые цели перехода из хранимого состояния — тем же носителем, каким пользуется сам
+#: отказ: второй перечень состояний в проверке запретил бы `ADR-099` п. 4.
+def _разрешено_из(состояние: str) -> str:
+    return f"разрешено {tuple(p[1] for p in carrier.HISTORY_JOB_TRANSITIONS if p[0] == состояние)}"
+
+
+#: Каждый отказ обязан назвать слово из закрытого перечня **и** своё утверждение текстом.
+#: Таблица закрытая: снятая фраза красит CI, а подмена прозы другим литералом той же области
+#: (ряды `S`/`SREF`/`B` матрицы подмен) перестаёт быть зелёной. `слово` = `None` — охрана
+#: конструктора, у неё слова отказа нет, есть `ValueError`.
+REFUSAL_TEXT_CLAIMS: Final = (
+    (
+        "ключ: uid пустой",
+        lambda: key_of(uid=" "),
+        carrier.HISTORY_JOB_UID_BLANK,
+        ("uid", " = ", "опознаватель строки обязан быть непустой строкой"),
+    ),
+    (
+        "ключ: интервал пустой",
+        lambda: key_of(interval=" "),
+        carrier.HISTORY_JOB_INTERVAL_BLANK,
+        ("interval", " = ", "опознаватель строки обязан быть непустой строкой"),
+    ),
+    (
+        "ключ: uid длиннее потолка",
+        lambda: key_of(uid="и" * (carrier.NAME_MAX_CHARS + 1)),
+        carrier.HISTORY_JOB_NAME_TOO_LONG,
+        ("uid", "длиной", "знаков превышает границу", str(carrier.NAME_MAX_CHARS)),
+    ),
+    (
+        "ключ: from_ts без пояса",
+        lambda: key_of(from_ts=SINCE.replace(tzinfo=None)),
+        carrier.HISTORY_JOB_MOMENT_NOT_AWARE,
+        ("from_ts", "момент без пояса", "timestamptz"),
+    ),
+    (
+        "ключ: to_ts без пояса",
+        lambda: key_of(to_ts=UNTIL.replace(tzinfo=None)),
+        carrier.HISTORY_JOB_MOMENT_NOT_AWARE,
+        ("to_ts", "момент без пояса", "timestamptz"),
+    ),
+    (
+        "ключ: момент не `datetime` вовсе",
+        lambda: key_of(from_ts="2017-01-01T00:00:00+00:00"),
+        carrier.HISTORY_JOB_MOMENT_NOT_AWARE,
+        ("from_ts", "момент обязан быть `datetime`"),
+    ),
+    (
+        "ключ: from_ts раньше пола",
+        lambda: key_of(from_ts=datetime(1960, 1, 1, tzinfo=UTC)),
+        carrier.HISTORY_JOB_MOMENT_BEFORE_FLOOR,
+        ("from_ts", "раньше пола", "моменты до него", "1990-01-01T00:00:00+00:00"),
+    ),
+    (
+        "ключ: диапазон перевёрнут",
+        lambda: key_of(from_ts=UNTIL, to_ts=SINCE),
+        carrier.HISTORY_JOB_RANGE_REVERSED,
+        ("диапазон [", "пуст или перевёрнут"),
+    ),
+    (
+        "шаг: позиция раньше начала",
+        _advance_ответ([], datetime(2016, 12, 31, tzinfo=UTC)),
+        carrier.HISTORY_JOB_PROGRESS_BEFORE_RANGE,
+        ("чекпойнт ", "раньше начала диапазона"),
+    ),
+    (
+        "шаг: позиция позже конца",
+        _advance_ответ([], datetime(2017, 4, 1, tzinfo=UTC)),
+        carrier.HISTORY_JOB_PROGRESS_AFTER_RANGE,
+        ("чекпойнт ", "позже конца диапазона"),
+    ),
+    (
+        "шаг: у остановленного диапазона",
+        _advance_ответ([read_response(row_of(state=models.HISTORY_JOB_FAILED_STATE, error="503"))]),
+        carrier.HISTORY_JOB_PROGRESS_NOT_ALLOWED,
+        ("нельзя двигать в состоянии", models.HISTORY_JOB_IN_PROGRESS_STATE),
+    ),
+    (
+        "шаг: строки нет",
+        _advance_ответ([read_response(None)]),
+        carrier.HISTORY_JOB_WRITE_ROW_VANISHED,
+        ("шаг чекпойнта ", "не начат: строки нет"),
+    ),
+    (
+        "шаг: оператор вернул две строки",
+        _advance_ответ([read_response(row_of()), updated_response(2)]),
+        carrier.HISTORY_JOB_WRITE_COUNT_DIVERGED,
+        ("оператор шага чекпойнта вернул", "строк вместо одной или нуля"),
+    ),
+    (
+        "шаг: перечитывание дало пусто",
+        _advance_ответ([read_response(row_of()), updated_response(1), read_response(None)]),
+        carrier.HISTORY_JOB_WRITE_ROW_VANISHED,
+        ("после шага чекпойнта ", "строка не читается"),
+    ),
+    (
+        "шаг: охрана не пропустила, состояние сменилось",
+        _advance_ответ(
+            [
+                read_response(row_of()),
+                updated_response(0),
+                read_response(row_of(state=models.HISTORY_JOB_FAILED_STATE, error="503")),
+            ]
+        ),
+        carrier.HISTORY_JOB_PROGRESS_NOT_ALLOWED,
+        ("чекпойнт не сдвинулся", "шаг чекпойнта разрешён у", models.HISTORY_JOB_IN_PROGRESS_STATE),
+    ),
+    (
+        "шаг: «изменено», а значение прежнее",
+        _advance_ответ(
+            [
+                read_response(row_of(checkpoint_ts=MIDDLE)),
+                updated_response(1),
+                read_response(row_of(checkpoint_ts=MIDDLE)),
+            ]
+        ),
+        carrier.HISTORY_JOB_WRITE_COUNT_DIVERGED,
+        ("оператор сказал", "второй счёт не совпал с первым", MIDDLE.isoformat()),
+    ),
+    (
+        "объявление: оператор вернул две строки",
+        _open_ответ([insert_response(2)]),
+        carrier.HISTORY_JOB_OPEN_COUNT_DIVERGED,
+        ("оператор объявления диапазона вернул", "строк вместо одной или нуля"),
+    ),
+    (
+        "объявление: перечитывание дало пусто",
+        _open_ответ([insert_response(1), read_response(None)]),
+        carrier.HISTORY_JOB_OPEN_ROW_VANISHED,
+        ("после объявления диапазона ", "строка не читается"),
+    ),
+    (
+        "переход: строки нет",
+        _state_ответ(None, 0, None, models.HISTORY_JOB_FINISHED_STATE),
+        carrier.HISTORY_JOB_WRITE_ROW_VANISHED,
+        ("переход состояния ", "не начат: строки нет"),
+    ),
+    (
+        "переход: из терминального состояния",
+        _state_ответ(
+            row_of(state=models.HISTORY_JOB_FINISHED_STATE, checkpoint_ts=UNTIL),
+            0,
+            None,
+            models.HISTORY_JOB_IN_PROGRESS_STATE,
+        ),
+        carrier.HISTORY_JOB_STATE_FINISHED_IS_FINAL,
+        ("уже в терминальном состоянии",),
+    ),
+    (
+        "переход: пары нет в таблице",
+        _state_ответ(
+            row_of(state=models.HISTORY_JOB_FAILED_STATE, checkpoint_ts=MIDDLE, error="503"),
+            0,
+            None,
+            models.HISTORY_JOB_FINISHED_STATE,
+        ),
+        carrier.HISTORY_JOB_STATE_TRANSITION_REFUSED,
+        ("отсутствует в замкнутой таблице", _разрешено_из(models.HISTORY_JOB_FAILED_STATE)),
+    ),
+    (
+        "переход: встало без причины",
+        _state_ответ(row_of(), 0, None, models.HISTORY_JOB_FAILED_STATE, None),
+        carrier.HISTORY_JOB_FAILED_WITHOUT_REASON,
+        (repr(models.HISTORY_JOB_FAILED_STATE), "требует названной причины"),
+    ),
+    (
+        "переход: готово с недоведённым чекпойнтом",
+        _state_ответ(row_of(checkpoint_ts=MIDDLE), 0, None, models.HISTORY_JOB_FINISHED_STATE),
+        carrier.HISTORY_JOB_FINISH_WITHOUT_PROGRESS,
+        ("нельзя объявить диапазон", "завершённым", MIDDLE.isoformat(), UNTIL.isoformat()),
+    ),
+    (
+        "переход: оператор вернул две строки",
+        _state_ответ(
+            row_of(checkpoint_ts=UNTIL),
+            2,
+            row_of(state=models.HISTORY_JOB_FINISHED_STATE, checkpoint_ts=UNTIL),
+            models.HISTORY_JOB_FINISHED_STATE,
+        ),
+        carrier.HISTORY_JOB_WRITE_COUNT_DIVERGED,
+        ("оператор перехода вернул", "строк вместо одной или нуля"),
+    ),
+    (
+        "переход: перечитывание дало пусто",
+        _state_ответ(row_of(checkpoint_ts=UNTIL), 1, None, models.HISTORY_JOB_FINISHED_STATE),
+        carrier.HISTORY_JOB_WRITE_ROW_VANISHED,
+        ("после перехода состояния ", "строка не читается"),
+    ),
+    (
+        "переход: нас опередили",
+        _state_ответ(
+            row_of(state=models.HISTORY_JOB_PENDING_STATE, checkpoint_ts=None),
+            0,
+            row_of(state=models.HISTORY_JOB_FAILED_STATE, checkpoint_ts=None, error="503"),
+            models.HISTORY_JOB_IN_PROGRESS_STATE,
+        ),
+        carrier.HISTORY_JOB_STATE_CONCURRENT_CHANGE,
+        ("охрана перехода не пропустила правку",),
+    ),
+    (
+        "переход: чужое имя состояния",
+        _state_ответ(row_of(), 0, None, "done"),
+        carrier.HISTORY_JOB_STATE_UNKNOWN,
+        ("состояние ", "вне домена", *carrier.HISTORY_JOB_STATES),
+    ),
+    (
+        "причина: пробелом",
+        _state_ответ(row_of(), 0, None, models.HISTORY_JOB_FAILED_STATE, "   "),
+        carrier.HISTORY_JOB_REASON_BLANK,
+        ("причина остановки обязана быть непустой строкой",),
+    ),
+    (
+        "причина: длиннее потолка",
+        _state_ответ(
+            row_of(), 0, None, models.HISTORY_JOB_FAILED_STATE, "x" * (carrier.REASON_MAX_CHARS + 1)
+        ),
+        carrier.HISTORY_JOB_REASON_TOO_LONG,
+        ("причина длиной", "знаков превышает границу", str(carrier.REASON_MAX_CHARS)),
+    ),
+    (
+        "счёт: пустой ответ",
+        _счёт_без_значения,
+        carrier.HISTORY_JOB_READ_COUNT_UNMEASURED,
+        ("не вернул значения",),
+    ),
+    (
+        "база: известное ограничение",
+        _advance_ответ(
+            [
+                read_response(row_of(checkpoint_ts=MIDDLE)),
+                db_error(
+                    "23514",
+                    "нарушение ограничения проверки",
+                    "ck_history_jobs_finished_has_progress",
+                ),
+            ]
+        ),
+        carrier.HISTORY_JOB_CONSTRAINT_VIOLATED,
+        (
+            "отклонена ограничением",
+            "ck_history_jobs_finished_has_progress",
+            "(код 23514)",
+            "нарушение ограничения проверки",
+        ),
+    ),
+    (
+        "база: нарушение без имени ограничения",
+        _advance_ответ([read_response(row_of()), db_error("23505", "дубликат ключа", "")]),
+        carrier.HISTORY_JOB_CONSTRAINT_UNRECOGNIZED,
+        (
+            "по нарушению",
+            "без имени",
+            "ожидались только",
+            "подставлять под чужое нарушение слово перехода состояния нельзя",
+        ),
+    ),
+    (
+        "база: диагностика без sqlstate",
+        _advance_ответ(
+            [
+                read_response(row_of()),
+                db_error_without_sqlstate(
+                    "нарушение ограничения проверки", "ck_history_jobs_state"
+                ),
+            ]
+        ),
+        carrier.HISTORY_JOB_CONSTRAINT_VIOLATED,
+        ("отклонена ограничением", "ck_history_jobs_state", "(код неизвестен)"),
+    ),
+    (
+        "база: диагностика без diag целиком",
+        _advance_ответ([read_response(row_of()), db_error_without_diag("соединение оборвано")]),
+        carrier.HISTORY_JOB_CONSTRAINT_UNRECOGNIZED,
+        ("без имени", "неизвестен"),
+    ),
+    (
+        "ряд: состояние вне домена",
+        lambda: row_of(state="done"),
+        None,
+        ("состояние вне закрытого домена:", "done"),
+    ),
+    (
+        "ряд: пустая причина у прочитанной строки",
+        lambda: row_of(error="   "),
+        None,
+        ("причина остановки прочитана пустой строкой", "ck_history_jobs_error_not_blank"),
+    ),
+    (
+        "ряд: чекпойнт вне объявленного диапазона",
+        lambda: row_of(checkpoint_ts=datetime(2019, 1, 1, tzinfo=UTC)),
+        None,
+        ("вне объявленного диапазона", "ck_history_jobs_checkpoint_inside_range"),
+    ),
+    (
+        "исход: вердикт вне закрытого перечня",
+        lambda: _исход2("нет-такого", carrier.HISTORY_JOB_OPENED_NEW_ROW),
+        None,
+        ("вердикт вне закрытого перечня:",),
+    ),
+    (
+        "исход: причина не пара вердикту",
+        lambda: _исход2(carrier.HISTORY_JOB_OPENED, carrier.HISTORY_JOB_KEPT_EXISTING_ROW),
+        None,
+        ("не пара вердикту", "законны"),
+    ),
+)
+
+#: Пол числа строк таблицы: снятая строка притязаний красна даже тогда, когда поведение не меняется.
+MIN_REFUSAL_TEXT_CLAIMS: Final = 38
+#: Сколько слов отказа обязаны быть названы текстом (из 24 закрытого перечня).
+MIN_REFUSAL_WORDS_WITH_TEXT: Final = 24
+
+
+@pytest.mark.parametrize(
+    "строка",
+    REFUSAL_TEXT_CLAIMS,
+    ids=[строка[0] for строка in REFUSAL_TEXT_CLAIMS],
+)
+def test_каждый_отказ_называет_своё_утверждение_текстом(строка: tuple[Any, ...]) -> None:
+    """Слово из закрытого перечня плюс различимая фраза текста — на самой точке отказа.
+
+    Находка матрицы подмен `ADR-099` п. 14: ряды, меняющие прозу объяснения, имя поля в тексте,
+    имя константы в f-строке и связку `or` в отчёте об ограничении, оставались зелёными, потому
+    что проверки читали **слово** отказа, а не то, что оно утверждает. Теперь у каждого отказа
+    названа фраза: снять её или заменить другим литералом той же области — красный CI.
+    """
+    имя, вызов, слово, фразы = строка
+    with pytest.raises(HistoryJobError if слово else ValueError) as ловушка:
+        cast("Callable[[], None]", вызов)()
+    сообщение = str(ловушка.value)
+    if слово:
+        ошибка = cast("HistoryJobError", ловушка.value)
+        assert слово == ошибка.reason, f"{имя}: {ошибка.reason}"
+    for фраза in фразы:
+        assert фраза in сообщение, f"{имя}: отказ больше не называет {фраза!r}: {сообщение}"
+
+
+def test_таблица_текстовых_притязаний_закрыта_и_покрывает_слова_отказа() -> None:
+    """Таблица не укорочена, её слова лежат в закрытом перечне, а охранных `ValueError` не меньше пяти."""
+    assert len(REFUSAL_TEXT_CLAIMS) >= MIN_REFUSAL_TEXT_CLAIMS, (
+        f"строк притязаний {len(REFUSAL_TEXT_CLAIMS)}, пол {MIN_REFUSAL_TEXT_CLAIMS}: снятая"
+        " строка красна даже тогда, когда поведение не меняется"
+    )
+    имена = [строка[0] for строка in REFUSAL_TEXT_CLAIMS]
+    assert len(set(имена)) == len(имена), "в таблице дублируются имена строк"
+    слова = {строка[2] for строка in REFUSAL_TEXT_CLAIMS if строка[2]}
+    assert слова <= set(
+        carrier.HISTORY_JOB_ALL_REFUSALS
+    ), f"вне закрытого перечня отказа: {sorted(слова - set(carrier.HISTORY_JOB_ALL_REFUSALS))}"
+    assert len(слова) >= MIN_REFUSAL_WORDS_WITH_TEXT, (
+        f"слов отказа названо текстом {len(слова)}, пол {MIN_REFUSAL_WORDS_WITH_TEXT} из"
+        f" {len(carrier.HISTORY_JOB_ALL_REFUSALS)}: отказ без утверждения остаётся зелёным"
+    )
+    assert (
+        sum(1 for строка in REFUSAL_TEXT_CLAIMS if строка[2] is None) >= 5
+    ), "охран конструктора с текстом меньше пяти: снятый `raise ValueError` некому назвать"
+    for строка in REFUSAL_TEXT_CLAIMS:
+        assert строка[3], f"{строка[0]}: пустой перечень фраз"
+
+
+def test_метка_ключа_обязана_быть_одной_строкой_эталонной_формы() -> None:
+    """Метка входит почти в каждый текст отказа: её форма обязана быть заперта.
+
+    Находка матрицы (`S460`…`S463`): подмены разделителей в `label()` оставляли зелёными все
+    пробы, потому что перечни проверяли **набор** подстрок, а не форму строки целиком.
+    """
+    эталон = f"{UID}/{INTERVAL}/[{SINCE.isoformat()}, {UNTIL.isoformat()})"
+    assert key_of().label() == эталон, key_of().label()
+    assert key_of(uid="и" * 8).label().startswith("и" * 8 + "/"), key_of(uid="и" * 8).label()
+
+
+def test_ключ_прочитанной_строки_собирается_из_её_четырёх_колонок() -> None:
+    """`HistoryJobRow.key()` — мост от прочитанной строки к повторному обращению загрузчика.
+
+    Находка матрицы (`X340`): снятый вызов конструктора ключа оставлял ряд зелёным, потому что
+    ни одна проба не читала `key()`; продолжение загрузки по этой строке стало бы невозможным.
+    """
+    assert row_of().key() == key_of(), row_of().key()
+    другой = row_of(uid="другой-инструмент", checkpoint_ts=None)
+    assert другой.key() == key_of(uid="другой-инструмент"), другой.key()
+    assert другой.key().label().startswith("другой-инструмент/")
+
+
+def test_чтение_одной_строки_возвращает_прочитанный_ряд_или_пустоту() -> None:
+    """`find_history_job` — то же перечитывание, а не второй носитель чтения.
+
+    Находка матрицы (`X221`): снятый вызов `_read_row` в `find_history_job` не красил ни одну
+    пробу, и «строки нет» стало бы неотличимо от «строку не читали».
+    """
+    session = _FakeSession([read_response(row_of())])
+    assert carrier.find_history_job(as_session(session), key_of()) == row_of()
+    assert session.kinds == ["чтение"], session.kinds
+    session2 = _FakeSession([read_response(None)])
+    assert carrier.find_history_job(as_session(session2), key_of()) is None
+    assert session2.kinds == ["чтение"], session2.kinds
+
+
+def test_значения_операторов_заперты_параметрами_а_не_только_текстом() -> None:
+    """`state=`, `checkpoint_ts=` и `error=` у оператора — значения; их сверяет второй счёт.
+
+    Находка матрицы (`SREF689`): текст оператора не меняется, если в `values()` вместо
+    `HISTORY_JOB_PENDING_STATE` подставить другой символ (например кортеж) — компилируется тот
+    же `state=%(state)s`. Поэтому сверяются **параметры** скомпилированного оператора.
+    """
+    параметры = carrier.build_open_statement(key_of()).compile(dialect=_DIALECT).params
+    assert параметры["state"] == models.HISTORY_JOB_PENDING_STATE, параметры
+    assert параметры["checkpoint_ts"] is None, параметры
+    assert параметры["error"] is None, параметры
+    assert параметры["uid"] == UID, параметры
+    assert параметры["interval"] == INTERVAL, параметры
+
+    шаг = carrier.build_advance_statement(key_of(), LATER).compile(dialect=_DIALECT).params
+    assert шаг["checkpoint_ts"] == LATER, шаг
+
+    переход = (
+        carrier.build_state_statement(
+            key_of(), models.HISTORY_JOB_PENDING_STATE, models.HISTORY_JOB_FAILED_STATE, "503"
+        )
+        .compile(dialect=_DIALECT)
+        .params
+    )
+    assert переход["state"] == models.HISTORY_JOB_FAILED_STATE, переход
+    assert переход["error"] == "503", переход
+
+
+def test_выборка_недоведённых_называет_домен_состояний_параметрами() -> None:
+    """`state IN (…)` — параметрами, а не текстом: подмена перечня красит второй счёт.
+
+    Находка матрицы (`SREF659`): вместо `HISTORY_JOB_UNFINISHED_STATES` в предикат подставлялся
+    другой перечень того же носителя, и ни одна оффлайн-проба этого не заметила (живая половина
+    называет счёт отдельно — `ADR-099` п. 7).
+    """
+    for функция in (carrier.open_history_job_rows, carrier.count_history_job_rows):
+        ответ = (
+            _FakeResult(rows=())
+            if функция is carrier.open_history_job_rows
+            else _FakeResult(scalar=0)
+        )
+        session = _FakeSession([ответ])
+        функция(as_session(session), uid=UID, interval=INTERVAL)
+        параметры = session.statements[0].compile(dialect=_DIALECT).params
+        значения = _значения_параметров(параметры)
+        assert (
+            set(carrier.HISTORY_JOB_UNFINISHED_STATES) <= значения
+        ), f"{функция.__name__}: в предикате состояния нет домена недоведённых: {параметры}"
+        assert (
+            models.HISTORY_JOB_FINISHED_STATE not in значения
+        ), f"{функция.__name__}: завершённые входят в выборку недоведённых"
+    полный = _FakeSession([_FakeResult(scalar=0)])
+    carrier.count_history_job_rows(
+        as_session(полный), uid=UID, interval=INTERVAL, only_unfinished=False
+    )
+    значения = _значения_параметров(полный.statements[0].compile(dialect=_DIALECT).params)
+    assert set(carrier.HISTORY_JOB_STATES) & значения == set(), значения
