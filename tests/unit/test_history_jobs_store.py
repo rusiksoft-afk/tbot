@@ -1262,6 +1262,32 @@ def db_error_without_sqlstate(message: str, constraint: str) -> DatabaseError:
     return DatabaseError("write history_jobs", {}, _OrigWithoutSqlstate(message, constraint))
 
 
+class _OrigWithoutMessageDefault(Exception):
+    """Диагностика с `diag`, но без `message_default`: текст читается из `args` отказа."""
+
+    def __init__(self, message: str, constraint: str, sqlstate: str = "23514") -> None:
+        super().__init__(message)
+        self.sqlstate = sqlstate
+        self.diag = SimpleNamespace(constraint_name=constraint)
+
+
+class _OrigWithoutAnyText(Exception):
+    """Диагностика без текста: `diag` есть, но `message_default` нет, и `args` пустые."""
+
+    def __init__(self, constraint: str, sqlstate: str = "23514") -> None:
+        super().__init__()
+        self.sqlstate = sqlstate
+        self.diag = SimpleNamespace(constraint_name=constraint)
+
+
+def db_error_without_message_default(message: str, constraint: str) -> DatabaseError:
+    return DatabaseError("write history_jobs", {}, _OrigWithoutMessageDefault(message, constraint))
+
+
+def db_error_without_any_text(constraint: str) -> DatabaseError:
+    return DatabaseError("write history_jobs", {}, _OrigWithoutAnyText(constraint))
+
+
 def db_error_without_diag(message: str) -> DatabaseError:
     return DatabaseError("write history_jobs", {}, _OrigWithoutDiag(message))
 
@@ -1546,6 +1572,39 @@ REFUSAL_TEXT_CLAIMS: Final = (
         ("interval = ", "опознаватель строки обязан быть непустой строкой"),
     ),
     (
+        "выборка списком: пустой интервал называет свою колонку",
+        lambda: carrier.open_history_job_rows(
+            as_session(_FakeSession([_FakeResult(rows=())])), uid=UID, interval=" "
+        ),
+        carrier.HISTORY_JOB_INTERVAL_BLANK,
+        ("interval = ", "опознаватель строки обязан быть непустой строкой"),
+    ),
+    (
+        "выборка счётчиком: пустой uid называет свою колонку",
+        lambda: carrier.count_history_job_rows(
+            as_session(_FakeSession([_FakeResult(scalar=0)])), uid=" ", interval=INTERVAL
+        ),
+        carrier.HISTORY_JOB_UID_BLANK,
+        ("uid = ", "опознаватель строки обязан быть непустой строкой"),
+    ),
+    (
+        "нарушение: текста нет у `diag` — он читается из `args` отказа",
+        lambda: carrier.open_history_job(
+            as_session(
+                _FakeSession(
+                    [
+                        db_error_without_message_default(
+                            "CHECK (ck_history_jobs_state)", "ck_history_jobs_state"
+                        )
+                    ]
+                )
+            ),
+            key_of(),
+        ),
+        carrier.HISTORY_JOB_CONSTRAINT_VIOLATED,
+        ("отклонена ограничением ck_history_jobs_state", "CHECK (ck_history_jobs_state)"),
+    ),
+    (
         "переход: чужое имя состояния",
         _state_ответ(row_of(), 0, None, "done"),
         carrier.HISTORY_JOB_STATE_UNKNOWN,
@@ -1654,7 +1713,7 @@ REFUSAL_TEXT_CLAIMS: Final = (
 )
 
 #: Пол числа строк таблицы: снятая строка притязаний красна даже тогда, когда поведение не меняется.
-MIN_REFUSAL_TEXT_CLAIMS: Final = 40
+MIN_REFUSAL_TEXT_CLAIMS: Final = 46
 #: Сколько слов отказа обязаны быть названы текстом (из 24 закрытого перечня).
 MIN_REFUSAL_WORDS_WITH_TEXT: Final = 24
 
@@ -2228,3 +2287,23 @@ def test_документация_слоя_сверяется_закрытым_�
     assert all(
         len(строка) >= 50 for строка in DOCSTRING_FIRST_LINE_CLAIMS.values()
     ), "короткая первая строка не объясняет, для чего объект"
+
+
+def test_отказ_без_текста_базы_не_подставляет_служебное_слово() -> None:
+    """Нет текста ни у `diag`, ни в `args` — и в тексте отказа не появляется мусорное значение.
+
+    Находка матрицы (`S595`, `S597`): запасное значение `getattr(..., "")` менялось на
+    чужой литерал, и второй счёт текста отказывался называть пустоту пустотой. Проверка
+    обязана отличать «значения нет» от «подставлено слово»: в отказе нет ни `diag`, ни
+    `args`, ни `message_default`, но есть имя ограничения и код состояния.
+    """
+    with pytest.raises(HistoryJobError) as ловушка:
+        carrier.open_history_job(
+            as_session(_FakeSession([db_error_without_any_text("ck_history_jobs_state")])),
+            key_of(),
+        )
+    сообщение = str(ловушка.value)
+    assert ловушка.value.reason == carrier.HISTORY_JOB_CONSTRAINT_VIOLATED, сообщение
+    assert "ck_history_jobs_state" in сообщение, сообщение
+    for мусор in ("diag", "message_default", "args"):
+        assert мусор not in сообщение, f"текст отказа подставил служебное {мусор!r}: {сообщение}"

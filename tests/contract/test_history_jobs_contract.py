@@ -371,7 +371,19 @@ SLICE_TEST_NAMES_099: tuple[str, ...] = (
     "test_граница_длины_причины_измеряется_на_самой_границе",
     "test_перечитывание_идёт_независимо_от_карты_идентичности",
     "test_носитель_не_исполняет_ddl_и_не_управляет_транзактом",
+    "test_тексты_отказов_сверены_закрытым_реестром_фрагментов",
+    "test_документация_слоя_сверяется_закрытым_реестром_первых_строк",
+    "test_отказ_без_текста_базы_не_подставляет_служебное_слово",
 )
+
+#: Реестры текста носителя: проза отказа и первая строка документации не имеют права
+#: меняться молча (находки матрицы семейства `S`), поэтому имена реестров запинены здесь же:
+#: снятый реестр красит гейт, а не смягчает половину доказательства.
+SLICE_TEXT_REGISTRIES_099: tuple[str, ...] = (
+    "MESSAGE_FRAGMENT_CLAIMS",
+    "DOCSTRING_FIRST_LINE_CLAIMS",
+)
+MIN_SLICE_TEXT_REGISTRIES_099: int = 2
 SLICE_TEST_FILES_099: tuple[str, ...] = (
     "tests/unit/test_history_jobs_store.py",
     "tests/contract/test_history_jobs_contract.py",
@@ -437,6 +449,7 @@ FLOOR_FORMS_099: dict[str, int] = {
     "MIN_ADR_099_MARKERS": 17,
     "MIN_LIVE_ROLE_MARKS": 3,
     "MIN_LIVE_SECOND_COUNT_MARKS": 4,
+    "MIN_SLICE_TEXT_REGISTRIES_099": 2,
 }
 MIN_ADR_099_MARKERS: int = 17
 
@@ -994,6 +1007,14 @@ def test_файлы_проверок_среза_названы_а_имена_п�
         assert (
             f"def {имя}" in оффлайн
         ), f"оффлайн-проверка {имя} исчезла: половина доказательства снимается переименованием"
+    assert len(SLICE_TEXT_REGISTRIES_099) >= MIN_SLICE_TEXT_REGISTRIES_099, (
+        f"реестров текста {len(SLICE_TEXT_REGISTRIES_099)}, пол"
+        f" {MIN_SLICE_TEXT_REGISTRIES_099}: перечень не имеет права осесть"
+    )
+    for реестр in SLICE_TEXT_REGISTRIES_099:
+        assert (
+            f"{реестр}: Final" in оффлайн
+        ), f"реестр текста {реестр} исчез из оффлайн-половины: проза отказа правится молча"
     живая = LIVE_FILE.read_text(encoding="utf-8")
     assert "SET ROLE" in живая, (
         "живая половина перестала исполнять запросы под ролью приложения: привилегии `tbot_app`"
