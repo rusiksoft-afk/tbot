@@ -734,6 +734,7 @@ git, и CI этого не замечал, потому что прежняя п
 - `packages/credentials`
 - `packages/broker_gateway`
 - `packages/instrument_catalog`
+- `packages/risk_gate`
 - `packages/indicators`
 - `packages/strategy_engine`
 - `packages/backtest`

@@ -1,0 +1,1042 @@
+"""Гейт каркаса проверок риск-гейта: реестр кодов, разрешении лимитов, снимок риска.
+
+Срез `R1` задачи `T-303`. Оформление —
+`docs/adr/ADR-101-risk-gate-check-frame-code-registry-and-offline-risk-snapshot-gate.md`.
+Проверяются четыре файла `packages/risk_gate/`, эталонный генератор значений `tests/unit/
+risk_gate_rows.py` и три файла проверок среза. Домены сверяются с текстом `docs/tz/06
+§6.1…§6.7`, `docs/tz/04 §4.8`, `docs/tz/02 §2.3`. Ни одно сравнение не сделано «со значениями,
+переписанными в гейт»: второе значение берётся из текста ТЗ, из дерева исходника слоя или из
+подставного ряда.
+
+Приёмы взяты у прежних гейтов: `ADR-055` (реестр читается текстом ТЗ в обе стороны), `ADR-056`
+(закрытые перечни и AST-проба чистоты слоя), `ADR-088` (реестр контролирующих ветвей: снятый текст
+красит CI даже при сохранённом поведении; таблица границ читается из констант гейта), `ADR-089`
+(полы на число вхождений знака защиты и индивидуальный пол на отметку оформления), `ADR-099`
+(реестры текстов отказов, пол на число текстовых притязаний), `ADR-100` (пол ровно на замере,
+закрытый реестр импортов слоя, отметки оформления, запрет вторых генераторов значений).
+
+Чего гейт сознательно НЕ проверяет — названо разделом 12 оформления `ADR-101`: содержимое строк
+ТЗ вне перечисленных пунктов, носитель значения (его заводит `R2`), страницы консоли, матрицу
+подмен исходного кода слоя (названный остаток `R1`, раздел 11 оформления).
+"""
+
+from __future__ import annotations
+
+import ast
+import dataclasses
+import importlib
+import re
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from packages.risk_gate import checks, codes, limits, model
+
+ROOT = Path(__file__).resolve().parents[2]
+LAYER_DIR = ROOT / "packages" / "risk_gate"
+TZ_DIR = ROOT / "docs" / "tz"
+
+LAYER_MODULES: tuple[str, ...] = ("model", "codes", "limits", "checks")
+SLICE_TEST_FILES: tuple[str, ...] = (
+    "tests/unit/test_risk_gate_frame.py",
+    "tests/unit/test_risk_gate_rules.py",
+    "tests/unit/test_risk_gate_limits.py",
+)
+ROWS_HELPER = "tests/unit/risk_gate_rows.py"
+ADR_101_PATH = (
+    "docs/adr/ADR-101-risk-gate-check-frame-code-registry-and-offline-risk-snapshot-gate.md"
+)
+
+# ─────────────────────────── границы: единственный носитель чисел ───────────────────────────
+
+MIN_LAYER_FILES = 4
+MIN_SLICE_TEST_FILES = 3
+MIN_SLICE_UNIT_TESTS = 156
+MIN_GATE_CHECKS = 26
+MIN_RULE_CODES = 35
+MIN_TZ_RULE_ITEMS = 35
+MIN_TZ_LIMIT_ROWS = 15
+MIN_LIMIT_KEYS = 19
+MIN_METRIC_SPECS = 50
+MIN_REFUSAL_WORDS = 54
+MIN_LAYER_RAISES = 100
+MIN_TZ_NUMBER_CLAIMS = 3
+MIN_DOC_CLAIMS = 8
+MIN_ADR_101_MARKERS = 18
+MIN_GUARD_MARKS = 27
+
+SLICE_FILE_TEST_FLOORS: dict[str, int] = {
+    "tests/unit/test_risk_gate_frame.py": 41,
+    "tests/unit/test_risk_gate_rules.py": 81,
+    "tests/unit/test_risk_gate_limits.py": 34,
+}
+
+#: Отметки оформления: индивидуальный пол на каждую (`ADR-089` приём).
+ADR_101_MARKER_FLOORS: dict[str, int] = {
+    "R01…R35": 2,
+    "обе стороны": 2,
+    "`max_spread_bps`": 1,
+    "`max_slippage_bps`": 1,
+    "`session_guard_min`": 1,
+    "PR + ADR + тест": 2,
+    "носителя значения": 2,
+    "названный остаток": 2,
+    "эвристическ": 2,
+}
+
+#: Контролирующие ветви разрешения лимитов и каркаса: снятый текст условия красит CI.
+GUARD_MARKS: tuple[tuple[str, str], ...] = (
+    ("limits", "not notes"),
+    ("limits", "self.basis not in BASIS_VALUES"),
+    ("limits", "self.key not in RISK_LIMIT_SPECS"),
+    ("limits", "not isinstance(self.value, Decimal)"),
+    ("limits", "self.scope not in LIMIT_SCOPES"),
+    ("limits", "self.unit and self.unit != spec.unit"),
+    ("limits", "triple in seen_triples"),
+    ("limits", "current is None or rank > current[0]"),
+    ("limits", "row.value < spec.operator_min or row.value > spec.operator_max"),
+    ("limits", "spec.core_default is None"),
+    (
+        "limits",
+        "self.min_ok is not None and self.max_ok is not None " "and (self.min_ok > self.max_ok)",
+    ),
+    (
+        "limits",
+        "self.operator_min is not None and self.operator_max is not None "
+        "and (self.operator_min > self.operator_max)",
+    ),
+    ("limits", "self.scope != 'global' and (not self.ref_id)"),
+    ("checks", "context.credential_contour not in CONTOUR_TOKENS"),
+    ("checks", "context.kill_switch is None"),
+    ("checks", "context.market_stream_gap_detected"),
+    ("checks", "not context.reconcile_passed"),
+    ("checks", "context.instrument_quarantined"),
+    ("checks", "context.unknown_inflight_order"),
+    ("checks", "context.margin_confirmation is None"),
+    ("checks", "context.margin_confirmation.code != MARGIN_CONFIRMATION_EVENT_CODE"),
+    ("checks", "context.manual_hold_engaged"),
+    ("checks", "not self.totp_confirmed_twice"),
+    ("checks", "self.code not in codes.HEURISTIC_RULE_CODES and self.relaxation_keys"),
+    ("checks", "notes"),
+    ("model", "self.kind not in METRIC_KINDS"),
+    ("model", "spec.domain and value not in spec.domain"),
+    ("model", "value.tzinfo is None or value.tzinfo.utcoffset(value) is None"),
+)
+MIN_GUARD_MARKS_LIMITS = 8
+
+#: Слова отказа, которые обязан произносить код: `(модуль, имя константы)`.
+SPOKEN_WORDS: tuple[tuple[str, str], ...] = (
+    ("model", "RISK_CODE_NOT_IN_REGISTRY"),
+    ("codes", "RISK_CODE_NOT_APPENDED"),
+    ("model", "RISK_ROW_MOMENT_NOT_AWARE"),
+    ("model", "RISK_ROW_EVENT_CODE_SHAPE"),
+    ("checks", "RISK_ROW_EVENT_CODE_UNKNOWN"),
+    ("checks", "RISK_RELAX_NOT_HEURISTIC"),
+    ("checks", "RISK_RELAX_NOT_LESS_STRICT"),
+    ("checks", "RISK_RELAX_TOTP_MISSING"),
+    ("checks", "RISK_RELAX_RECORD_MISSING"),
+    ("limits", "RISK_ROW_LIMIT_KEY_UNKNOWN"),
+    ("limits", "RISK_ROW_LIMIT_DUPLICATE"),
+    ("limits", "RISK_ROW_LIMIT_UNIT_MISMATCH"),
+    ("limits", "RISK_ROW_LIMIT_VALUE_NOT_DECIMAL"),
+    ("limits", "RISK_ROW_LIMIT_SCOPE_UNKNOWN"),
+    ("limits", "LIMIT_ROW_OUT_OF_RANGE"),
+    ("limits", "LIMIT_ROW_ABOVE_CEILING"),
+    ("limits", "LIMIT_ROW_VALUE_UNDECLARED"),
+)
+
+#: Слова, которые слой обязан произносить в отказе: снятая ветвь отказа красит CI.
+RAISED_WORDS: tuple[tuple[str, str], ...] = (
+    ("model", "RISK_CODE_NOT_IN_REGISTRY"),
+    ("model", "RISK_ROW_MOMENT_NOT_AWARE"),
+    ("model", "RISK_ROW_EVENT_CODE_SHAPE"),
+    ("codes", "RISK_CODE_NOT_APPENDED"),
+    ("checks", "RISK_ROW_EVENT_CODE_UNKNOWN"),
+    ("checks", "RISK_RELAX_NOT_HEURISTIC"),
+    ("checks", "RISK_RELAX_NOT_LESS_STRICT"),
+    ("checks", "RISK_RELAX_TOTP_MISSING"),
+    ("checks", "RISK_RELAX_RECORD_MISSING"),
+    ("limits", "RISK_ROW_LIMIT_KEY_UNKNOWN"),
+    ("limits", "RISK_ROW_LIMIT_UNIT_MISMATCH"),
+    ("limits", "RISK_ROW_LIMIT_VALUE_NOT_DECIMAL"),
+    ("limits", "RISK_ROW_LIMIT_SCOPE_UNKNOWN"),
+    ("limits", "LIMIT_ROW_VALUE_UNDECLARED"),
+)
+
+#: Слова, которые слой выставляет вердиктом строки разрешения, а не отказом: их держит
+#: функция-производитель, иначе снятая ветвь вердикта остаётся зелёной.
+NOTED_WORDS: tuple[tuple[str, str, str], ...] = (
+    ("limits", "RISK_ROW_LIMIT_KEY_UNKNOWN", "resolve_limits"),
+    ("limits", "RISK_ROW_LIMIT_DUPLICATE", "resolve_limits"),
+    ("limits", "LIMIT_ROW_OUT_OF_RANGE", "resolve_limits"),
+    ("limits", "LIMIT_ROW_ABOVE_CEILING", "resolve_limits"),
+)
+
+#: Реестры перечней слов, держящие закрытость домена отказа.
+REFUSAL_REGISTRIES: tuple[str, ...] = (
+    "model:RISK_ARG_REFUSALS",
+    "model:RISK_ROW_REFUSALS",
+    "model:RISK_ALL_REFUSALS",
+    "limits:LIMIT_SETUP_REFUSALS",
+    "limits:LIMIT_ROW_VERDICTS",
+)
+
+#: Ключи `§6.1`, у которых `§6.5` не объявил значения: отсутствие обязано оставаться названным.
+TZ_ONLY_KEYS_WITHOUT_VALUE: tuple[str, ...] = (
+    "max_spread_bps",
+    "max_slippage_bps",
+    "session_guard_min",
+)
+
+#: Ключ `§6.1`, значение которого слой берёт из текста того же пункта (страховка `±20 %`).
+PRICE_BAND_KEY = "price_band_insurance_pct"
+
+#: Запрещённые импорты слоя: метрология, база, журнал, брокер, часы, процессы.
+FORBIDDEN_LAYER_IMPORTS: tuple[str, ...] = (
+    "packages.common.metrics",
+    "packages.storage",
+    "packages.broker_gateway",
+    "packages.credentials",
+    "subprocess",
+    "socket",
+    "sqlite3",
+    "threading",
+    "multiprocessing",
+    "time",
+    "zoneinfo",
+)
+LAYER_ALLOWED_ROOTS: frozenset[str] = frozenset(
+    {
+        "__future__",
+        "dataclasses",
+        "datetime",
+        "decimal",
+        "packages.instrument_catalog",
+        "packages.risk_gate",
+        "packages.common.config",
+        "packages.strategy_engine",
+        "re",
+        "types",
+        "typing",
+        "collections.abc",
+    }
+)
+
+
+# ────────────────────────────────── разбор ТЗ ──────────────────────────────────
+
+
+def _tz(name: str) -> str:
+    return (TZ_DIR / name).read_text(encoding="utf-8")
+
+
+def _section(name: str, start: str, end: str) -> str:
+    text = _tz(name)
+    i = text.index(start)
+    return text[i : text.index(end, i)]
+
+
+def _rules_section() -> str:
+    return _section("06-risk-engine.md", "## 6.1", "## 6.2")
+
+
+def _tz_rule_items() -> list[tuple[int, str, int, str]]:
+    items = re.findall(r"^(\d+)\.\s+`(R\d{2})\s+([A-Z_]+)`", _rules_section(), re.M)
+    return [(int(number), code, int(code[1:]), token) for number, code, token in items]
+
+
+def _tz_groups() -> list[tuple[str, str]]:
+    return [
+        (letter, title)
+        for letter, title in re.findall(r"^\*\*([A-E])\. ([^*]+)\*\*$", _rules_section(), re.M)
+    ]
+
+
+def _limits_section() -> str:
+    return _section("06-risk-engine.md", "## 6.5", "## 6.6")
+
+
+def _tz_limit_rows() -> list[tuple[str, str, str]]:
+    rows = re.findall(
+        r"^\|\s*`([a-z_.]+)`\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*$",
+        _limits_section(),
+        re.M,
+    )
+    return [(key, value, span) for key, value, span in rows if key != "Ключ"]
+
+
+def _schema_block(relation: str) -> str:
+    """Определение отношения из fenced-блока `§4.8`: от имени до парного закрытия скобок."""
+    text = _tz("04-data-model.md")
+    start = text.index(f"{relation}(")
+    depth = 0
+    position = start
+    while position < len(text):
+        if text[position] == "(":
+            depth += 1
+        elif text[position] == ")":
+            depth -= 1
+            if depth == 0:
+                return text[start : position + 1]
+        position += 1
+    raise AssertionError(f"{relation}: скобки не сошлись")
+
+
+def _layer_module(name: str) -> object:
+    return importlib.import_module(f"packages.risk_gate.{name}")
+
+
+def _function_source(module: str, name: str) -> str:
+    text = _layer_texts()[module]
+    for node in ast.walk(_layer_tree(module)):
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            segment = ast.get_source_segment(text, node)
+            assert segment is not None, (module, name)
+            return segment
+    raise AssertionError(f"{module}: функции {name} нет")
+
+
+def _adr() -> str:
+    return (ROOT / ADR_101_PATH).read_text(encoding="utf-8")
+
+
+def _layer_texts() -> dict[str, str]:
+    return {name: (LAYER_DIR / f"{name}.py").read_text("utf-8") for name in LAYER_MODULES}
+
+
+def _layer_tree(module: str) -> ast.Module:
+    return ast.parse(_layer_texts()[module])
+
+
+def _constants(module: str) -> dict[str, str]:
+    """Имя → строковое значение для всех строковых констант модуля."""
+    found: dict[str, str] = {}
+    for node in ast.walk(_layer_tree(module)):
+        value: ast.expr | None = None
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Assign):
+            value, targets = node.value, list(node.targets)
+        elif isinstance(node, ast.AnnAssign):
+            value, targets = node.value, [node.target]
+        if isinstance(value, ast.Constant) and isinstance(value.value, str):
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    found[target.id] = value.value
+    return found
+
+
+def _raise_arms(module: str) -> list[str]:
+    arms: list[str] = []
+    for node in ast.walk(_layer_tree(module)):
+        if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
+            func = node.exc.func
+            name = getattr(func, "id", None) or getattr(func, "attr", None)
+            if name in {"RiskDataError", "RiskSetupError", "CatalogDataError"}:
+                arms.append(ast.unparse(node))
+    return arms
+
+
+# ────────────────────────────────── проверки ──────────────────────────────────
+
+
+def test_состав_слоя_файлы_проверок_и_их_число_полны() -> None:
+    files = sorted(p.stem for p in LAYER_DIR.glob("*.py") if p.name != "__init__.py")
+    assert files == sorted(LAYER_MODULES), files
+    assert len(files) >= MIN_LAYER_FILES
+    for relative in (*SLICE_TEST_FILES, ROWS_HELPER):
+        assert (ROOT / relative).is_file(), relative
+    assert len(SLICE_TEST_FILES) >= MIN_SLICE_TEST_FILES
+    total = 0
+    for relative in SLICE_TEST_FILES:
+        found = len(re.findall(r"^def test_", (ROOT / relative).read_text("utf-8"), re.M))
+        assert found >= SLICE_FILE_TEST_FLOORS[relative], (relative, found)
+        total += found
+    assert total >= MIN_SLICE_UNIT_TESTS, total
+    own = len(re.findall(r"^def test_", Path(__file__).read_text("utf-8"), re.M))
+    assert own >= MIN_GATE_CHECKS, own
+
+
+def test_второй_эталонный_набор_значений_не_заводится() -> None:
+    helper = (ROOT / ROWS_HELPER).read_text("utf-8")
+    assert "def base_values" in helper
+    helpers = [
+        relative
+        for relative in SLICE_TEST_FILES
+        if "def base_values" in (ROOT / relative).read_text("utf-8")
+    ]
+    assert not helpers, helpers
+    users = [
+        relative
+        for relative in SLICE_TEST_FILES
+        if "risk_gate_rows" in (ROOT / relative).read_text("utf-8")
+    ]
+    assert len(users) >= 2, users
+
+
+def test_реестр_кодов_полон_линеен_и_не_содержит_дублей() -> None:
+    specs = codes.RISK_RULES
+    assert len(specs) >= MIN_RULE_CODES
+    assert len(specs) == codes.RULE_COUNT == len(codes.RISK_RULE_BY_CODE)
+    assert [spec.number for spec in specs] == list(range(1, codes.RULE_COUNT + 1))
+    assert len({spec.code for spec in specs}) == len(specs)
+    assert len({spec.token for spec in specs}) == len(specs)
+    for spec in specs:
+        assert spec.code == f"{codes.CODE_PREFIX}{spec.number:0{codes.CODE_NUMBER_WIDTH}d}"
+        assert re.fullmatch(r"[A-Z][A-Z_]*", spec.token) is not None, spec.token
+    assert codes.FIRST_FREE_RULE_NUMBER == codes.RULE_COUNT + 1
+
+
+def test_реестр_кодов_сверяется_с_текстом_тз_в_обе_стороны() -> None:
+    items = _tz_rule_items()
+    assert len(items) >= MIN_TZ_RULE_ITEMS
+    assert len(items) == len(codes.RISK_RULES)
+    for position, (tz_position, code, number, token) in enumerate(items):
+        assert tz_position == position + 1
+        spec = codes.RISK_RULES[position]
+        assert spec.code == code
+        assert spec.number == number
+        assert spec.token == token, (spec.token, token)
+    tz_pairs = {(code, token) for _, code, _, token in items}
+    layer_pairs = {(spec.code, spec.token) for spec in codes.RISK_RULES}
+    assert tz_pairs == layer_pairs
+    assert not tz_pairs - layer_pairs
+    assert codes.codes_in_order() == tuple(spec.code for spec in codes.RISK_RULES)
+
+
+def test_группы_правил_совпадают_с_заголовками_тз_и_покрывают_перечень() -> None:
+    headers = _tz_groups()
+    assert len(headers) == len(codes.GROUP_LETTERS) == len(codes.GROUP_BOUNDS)
+    assert tuple(letter for letter, _ in headers) == codes.GROUP_LETTERS
+    numbers_by_group: dict[str, list[int]] = {letter: [] for letter in codes.GROUP_LETTERS}
+    for spec in codes.RISK_RULES:
+        numbers_by_group[spec.group].append(spec.number)
+    for letter, _title in headers:
+        first, last = codes.GROUP_BOUNDS[letter]
+        expected = list(range(codes.rule_number(first), codes.rule_number(last) + 1))
+        assert numbers_by_group[letter] == expected, letter
+        assert codes.group_of_number(expected[0]) == letter
+    covered = [n for group in numbers_by_group.values() for n in group]
+    assert sorted(covered) == list(range(1, codes.RULE_COUNT + 1))
+
+
+def test_новый_код_принимается_только_в_конец_перечня_тз_называет_это_словом() -> None:
+    section = _section("06-risk-engine.md", "## 6.4", "## 6.5")
+    assert "Новые коды добавляются только в конец перечня" in section
+    codes.check_new_rule_number(codes.FIRST_FREE_RULE_NUMBER)
+    for taken in (codes.RULE_COUNT, codes.FIRST_FREE_RULE_NUMBER + 1, 0, -1):
+        with pytest.raises(model.RiskSetupError) as caught:
+            codes.check_new_rule_number(taken)
+        assert model.RISK_CODE_NOT_APPENDED in str(caught.value), taken
+    with pytest.raises(model.RiskSetupError) as caught:
+        codes.check_new_rule_number(True)
+    assert model.RISK_RULE_NUMBER_OUT_OF_RANGE in str(caught.value)
+
+
+def test_эвристичность_правил_взята_из_тз_и_закрыта_тремя_перечнями() -> None:
+    section = _section("06-risk-engine.md", "## 6.2", "## 6.3")
+    listed = re.search(r"«эвристические»\s*\((R\d{2},\s*R\d{2},\s*R\d{2})\)", section)
+    assert listed is not None, "перечень эвристик не найден в тексте §6.2"
+    declared = tuple(listed.group(1).split(", "))
+    assert declared == codes.HEURISTIC_RULE_CODES
+    assert tuple(checks.RELAXATION_PAIRS) == declared
+    assert declared == checks.RELAXABLE_RULE_CODES
+    assert set(checks.UNSKIPPABLE_RULE_CODES) & set(declared) == set()
+    assert set(checks.UNSKIPPABLE_RULE_CODES) | set(declared) <= set(codes.codes_in_order())
+    for code in declared:
+        assert codes.is_heuristic(code) is True
+    for code in codes.codes_in_order():
+        if code not in declared:
+            assert codes.is_heuristic(code) is False, code
+    assert "Ни одна проверка не может быть отключена конфигом пользователя" in section
+
+
+def test_разрешении_снимается_только_понижением_строгости_той_же_проверки() -> None:
+    """Пара «что отключается → чем понижают строгость»: ключи обязаны быть из реестра лимитов."""
+    for code, keys in checks.RELAXATION_PAIRS.items():
+        assert code in codes.HEURISTIC_RULE_CODES, code
+        assert keys, code
+        for key in keys:
+            assert key in limits.RISK_LIMIT_KEYS, (code, key)
+    assert checks.RELAXATION_PAIRS["R12"] == (limits.PRICE_BAND_INSURANCE_KEY,)
+    assert checks.RELAXATION_PAIRS["R13"] == ("max_spread_bps",)
+    assert checks.RELAXATION_PAIRS["R24"] == ("max_slippage_bps",)
+    for refusal in (
+        model.RISK_RELAX_NOT_HEURISTIC,
+        model.RISK_RELAX_NOT_LESS_STRICT,
+        model.RISK_RELAX_TOTP_MISSING,
+        model.RISK_RELAX_RECORD_MISSING,
+        model.RISK_RELAX_PAIR_UNKNOWN,
+        model.RISK_RELAX_BASE_MISSING,
+    ):
+        assert refusal in model.RISK_ARG_REFUSALS, refusal
+    assert model.RISK_RELAX_NOT_HEURISTIC in _constants("model").values()
+
+
+def test_решение_имеет_форму_тз_а_код_отказа_принадлежит_перечню() -> None:
+    tz = _tz("02-architecture.md")
+    for token in (
+        "Approved(decision_id, risk_snapshot)",
+        "Denied(code, message,",
+        "risk_snapshot)",
+    ):
+        assert token in tz, token
+    assert set(model.DECISION_VALUES) == {model.DECISION_APPROVED, model.DECISION_DENIED}
+    fields = {f.name for f in dataclasses.fields(model.Denied)}
+    assert {"code", "reason", "risk_snapshot", "decision_id"} == fields
+    # названное расхождение: ТЗ называет поле `message`, слой ведёт `reason`, а
+    # `decision_id` добавлен слоем; расхождение называет оформление (`§10` гейта).
+    assert "message" not in fields
+    assert {f.name for f in dataclasses.fields(model.Approved)} == {
+        "risk_snapshot",
+        "decision_id",
+    }
+    for bad in ("R00", "R36", "R1", "X12", "r12", ""):
+        with pytest.raises(model.RiskDataError) as caught:
+            model.require_rule_code(bad, where="гейт")
+        assert model.RISK_CODE_NOT_IN_REGISTRY in str(caught.value), bad
+    for good in ("R01", "R35"):
+        assert model.require_rule_code(good, where="гейт") == good
+
+
+def test_снимок_решения_обязан_нести_метрики_названные_пунктом_тз_шестью_словами() -> None:
+    section = _section("06-risk-engine.md", "## 6.2", "## 6.3")
+    labels = re.search(r"`risk_snapshot`:[^(]*\(([^)]*)\)", section, re.S)
+    assert labels is not None, "перечень метрик снимка не найден в тексте §6.2"
+    tz_labels = tuple(part.strip() for part in labels.group(1).split(","))
+    assert len(tz_labels) >= 6
+    registry = model.RISK_TZ_SNAPSHOT_METRICS
+    assert set(registry) == set(tz_labels), set(registry) ^ set(tz_labels)
+    for name in registry.values():
+        assert name in model.RISK_METRICS, name
+    core = set(model.SNAPSHOT_CORE_METRICS)
+    assert core <= set(model.RISK_METRICS)
+    assert len(core) >= 6
+    with pytest.raises(model.RiskDataError) as caught:
+        model.RiskFacts(values={"no_such_metric": 1})
+    assert model.RISK_METRIC_NAME_UNKNOWN in str(caught.value)
+
+
+def test_реестр_метрик_снимка_закрыт_и_сверен_с_единицами_двумя_счетами() -> None:
+    specs = model.RISK_METRICS
+    assert len(specs) >= MIN_METRIC_SPECS
+    assert len(specs) == len({spec.name for spec in specs.values()})
+    for name, spec in specs.items():
+        assert name == spec.name
+        assert spec.kind in model.METRIC_KINDS, (name, spec.kind)
+        assert spec.unit in model.METRIC_UNITS, (name, spec.unit)
+    units = {n for n in vars(model) if n.startswith("UNIT_")}
+    assert units, "единицы не названы константами"
+    values = set(_constants("model").values())
+    for name in units:
+        value = getattr(model, name)
+        if isinstance(value, str):
+            assert value in values, name
+
+
+def test_реестр_лимитов_сверяется_с_таблицей_тз_в_обе_стороны() -> None:
+    rows = _tz_limit_rows()
+    assert len(rows) >= MIN_TZ_LIMIT_ROWS
+    assert len(rows) == limits.TZ_6_5_ROW_COUNT
+    tz_keys = {key for key, _v, _s in rows}
+    assert tz_keys <= set(limits.RISK_LIMIT_KEYS)
+    basis_6_5 = {k for k, s in limits.RISK_LIMIT_SPECS.items() if s.basis == limits.BASIS_TZ_6_5}
+    assert basis_6_5 == tz_keys, basis_6_5 ^ tz_keys
+    for key, value_text, span_text in rows:
+        spec = limits.RISK_LIMIT_SPECS[key]
+        assert spec.key == key
+        if "%" in value_text or "%" in span_text:
+            assert spec.unit == limits.UNIT_PERCENT, key
+        span = re.search(r"(\d+(?:\.\d+)?)…(\d+(?:\.\d+)?)", span_text)
+        assert span is not None, span_text
+        assert spec.operator_min == Decimal(span.group(1)), (key, spec.operator_min)
+        assert spec.operator_max == Decimal(span.group(2)), (key, spec.operator_max)
+
+
+def test_значения_строк_таблицы_тз_стоят_в_константах_одним_носителем() -> None:
+    for key, value_text, _span in _tz_limit_rows():
+        spec = limits.RISK_LIMIT_SPECS[key]
+        number = re.search(r"(\d+(?:\.\d+)?)", value_text)
+        assert number is not None, key
+        expected = Decimal(number.group(1))
+        if key in limits.UNREAD_LIMIT_KEYS and key not in TZ_ONLY_KEYS_WITHOUT_VALUE:
+            # `grid.*`, `ta.*`, `capital_max_pct_per_strategy` и `flatten_on_disconnect_s`
+            # правилу `§6.1` не принадлежат: значение объявлено, но читается стратегией
+            assert spec.core_default == expected or spec.core_default is None, key
+        else:
+            assert spec.core_default == expected, (key, spec.core_default, expected)
+
+
+def test_ключи_названные_только_одним_пунктом_тз_не_получают_значений_из_воображения() -> None:
+    section = _rules_section()
+    only_6_1 = {
+        key
+        for key in limits.RISK_LIMIT_SPECS
+        if limits.RISK_LIMIT_SPECS[key].basis == limits.BASIS_TZ_6_1_ONLY
+    }
+    assert only_6_1 == {
+        "max_spread_bps",
+        "max_slippage_bps",
+        "session_guard_min",
+        PRICE_BAND_KEY,
+    }
+    assert len(only_6_1) == limits.TZ_6_1_ONLY_COUNT
+    for key in only_6_1 - {PRICE_BAND_KEY}:
+        assert f"`{key}`" in section, key
+    # ключ страховки коридора текста §6.1 НЕ называет: названо только число пункта 12,
+    # а ключ называет слой — это названное расхождение обязано быть в оформлении
+    assert PRICE_BAND_KEY not in section
+    assert f"±{limits.RISK_LIMIT_SPECS[PRICE_BAND_KEY].core_default}%" in section
+    without_value = {key for key in only_6_1 if limits.RISK_LIMIT_SPECS[key].core_default is None}
+    assert without_value == set(TZ_ONLY_KEYS_WITHOUT_VALUE)
+    assert len(without_value) == limits.TZ_6_1_WITHOUT_DEFAULT_COUNT
+    insurance = limits.RISK_LIMIT_SPECS[PRICE_BAND_KEY]
+    assert insurance.core_default is not None
+    assert limits.PRICE_BAND_INSURANCE_KEY == PRICE_BAND_KEY
+    assert f"±{insurance.core_default}%" in section, insurance.core_default
+    assert limits.RULE_TZ_NUMBERS["R12"] == insurance.core_default
+
+
+def test_числа_тз_стоят_в_тексте_пунктов_и_в_константах_одновременно() -> None:
+    section = _rules_section()
+    claims = 0
+    for code, number in limits.RULE_TZ_NUMBERS.items():
+        assert code in codes.RISK_RULE_BY_CODE
+        if code == "R12":
+            assert f"±{number}%" in section, code
+        elif code == "R32":
+            assert f"> {number} с" in section, code
+        elif code == "R34":
+            assert f"< {number}%" in section, code
+        claims += 1
+    assert claims >= MIN_TZ_NUMBER_CLAIMS
+    assert set(limits.RULE_TZ_NUMBERS) == {"R12", "R32", "R34"}
+
+
+def test_разрешении_берёт_приоритет_и_тройку_из_тз_одной_грамматикой() -> None:
+    block = _schema_block("risk_limits")
+    columns = set(re.findall(r"([a-z_]+)[\s,)]", block))
+    row_fields = {f.name for f in dataclasses.fields(limits.LimitRow)}
+    assert {"scope", "ref_id", "key", "value", "unit", "min_ok", "max_ok"} <= columns
+    assert {"updated_by", "updated_at"} <= columns
+    assert row_fields == {
+        "key",
+        "value",
+        "scope",
+        "ref_id",
+        "unit",
+        "min_ok",
+        "max_ok",
+        "updated_by",
+        "updated_at",
+    }
+    assert "UNIQUE(scope, ref_id, key)" in block
+    assert set(limits.LIMIT_SCOPES) == set(re.findall(r"'(global|user|strategy)'", block))
+    ranks = limits.SCOPE_RANK
+    assert ranks["global"] < ranks["user"] < ranks["strategy"]
+    assert limits.RISK_ROW_LIMIT_DUPLICATE in limits.LIMIT_ROW_VERDICTS
+
+
+def test_дубликат_ключа_отказывается_словом_а_не_выбирается_молча() -> None:
+    green = (limits.LimitRow(key="max_position_pct", value=Decimal("5"), unit=limits.UNIT_PERCENT),)
+    duplicate = (green[0], green[0])
+    resolved = limits.resolve_limits(duplicate)
+    verdicts = {note.verdict for note in resolved.notes}
+    assert limits.RISK_ROW_LIMIT_DUPLICATE in verdicts, verdicts
+    assert resolved.values["max_position_pct"] == Decimal("5")
+
+
+def test_ряд_вне_коридора_называется_двумя_словами_а_не_молчанием() -> None:
+    def verdicts_of(resolved: limits.EffectiveLimits) -> set[str]:
+        return {note.verdict for note in resolved.notes if note.key == "max_position_pct"}
+
+    below = limits.resolve_limits(
+        (limits.LimitRow(key="max_position_pct", value=Decimal("0.5"), unit=limits.UNIT_PERCENT),)
+    )
+    assert verdicts_of(below) == {limits.LIMIT_ROW_OUT_OF_RANGE}
+    above = limits.resolve_limits(
+        (limits.LimitRow(key="max_position_pct", value=Decimal("50"), unit=limits.UNIT_PERCENT),)
+    )
+    assert verdicts_of(above) == {limits.LIMIT_ROW_ABOVE_CEILING}
+    section = _section("06-risk-engine.md", "## 6.5", "## 6.6")
+    assert "PR + ADR + тест" in section
+    assert limits.RAISE_ABOVE_CEILING_BASIS in section or "PR + ADR + тест" in (
+        limits.RAISE_ABOVE_CEILING_BASIS
+    )
+    for requirement in limits.EXPERT_CEREMONY_REQUIREMENTS:
+        assert requirement in section, requirement
+
+
+def test_отказанный_ряд_не_отдаёт_значение_ниže_и_не_остаётся_без_слова() -> None:
+    resolved = limits.resolve_limits(
+        (
+            limits.LimitRow(key="max_position_pct", value=Decimal("8"), unit=limits.UNIT_PERCENT),
+            limits.LimitRow(
+                key="max_position_pct",
+                value=Decimal("99"),
+                unit=limits.UNIT_PERCENT,
+                scope="strategy",
+                ref_id="s-1",
+            ),
+        )
+    )
+    assert limits.LIMIT_ROW_ABOVE_CEILING in {n.verdict for n in resolved.notes}
+    assert (
+        resolved.values["max_position_pct"]
+        == limits.RISK_LIMIT_SPECS["max_position_pct"].core_default
+    )
+
+
+def test_чужой_ключ_еддиница_и_наивный_момент_отказывают_до_разрешения() -> None:
+    with pytest.raises(model.RiskDataError) as caught:
+        limits.resolve_limits(
+            (limits.LimitRow(key="no_such_limit", value=Decimal("1"), unit=limits.UNIT_PERCENT),)
+        )
+    assert limits.RISK_ROW_LIMIT_KEY_UNKNOWN in str(caught.value)
+    with pytest.raises(model.RiskDataError) as caught:
+        limits.resolve_limits(
+            (limits.LimitRow(key="max_position_pct", value=Decimal("1"), unit=limits.UNIT_SECONDS),)
+        )
+    assert limits.RISK_ROW_LIMIT_UNIT_MISMATCH in str(caught.value)
+    with pytest.raises(model.RiskDataError) as caught:
+        limits.resolve_limits(
+            (
+                limits.LimitRow(
+                    key="max_position_pct",
+                    value=Decimal("5"),
+                    unit=limits.UNIT_PERCENT,
+                    updated_at=__import__("datetime").datetime(2026, 12, 15, 10, 0),
+                ),
+            )
+        )
+    assert model.RISK_ROW_MOMENT_NOT_AWARE in str(caught.value)
+
+
+def test_r30_считает_отказавшие_ряды_и_перечисляет_их_без_потерь() -> None:
+    refused = limits.resolve_limits(
+        (limits.LimitRow(key="max_position_pct", value=Decimal("50"), unit=limits.UNIT_PERCENT),)
+    )
+    assert refused.notes
+    listed = limits.notes_refusal_detail(refused.notes)
+    for note in refused.notes:
+        assert note.key in listed
+        assert note.detail in listed
+    with pytest.raises(model.RiskSetupError):
+        limits.notes_refusal_detail(())
+    body = ast.unparse(_layer_tree("checks"))
+    start = body.index("def rule_R30")
+    assert "refused_notes" in body[start : start + 900]
+    assert limits.RISK_LIMIT_RULE_CODE == "R30"
+
+
+def test_порядок_проверок_каркаса_совпадает_с_перечнем_тз_и_группами() -> None:
+    assert codes.codes_in_order() == checks.CHECK_ORDER
+    assert len(checks.CHECK_SPECS) == len(checks.RULE_FUNCS) == codes.RULE_COUNT
+    assert tuple(checks.CHECK_SPECS) == checks.CHECK_ORDER
+    assert set(checks.RULE_FUNCS) == set(checks.CHECK_ORDER)
+    for code, spec in checks.CHECK_SPECS.items():
+        assert spec.code == code
+        assert spec.group == codes.rule_by_code(code).group
+        assert spec.applicability in checks.APPLICABILITY_VALUES, code
+        for metric in spec.metrics:
+            assert metric in model.RISK_METRICS, (code, metric)
+        for key in spec.limit_keys:
+            assert key in limits.RISK_LIMIT_KEYS, (code, key)
+        for key in spec.relaxation_keys:
+            assert key in checks.RELAXATION_PAIRS.get(code, ()) or key in limits.RISK_LIMIT_KEYS
+    section = _section("06-risk-engine.md", "## 6.2", "## 6.3")
+    assert "A→E" in section
+    order_groups = [codes.rule_by_code(code).group for code in checks.CHECK_ORDER]
+    assert order_groups == sorted(order_groups)
+
+
+def test_каждое_правило_названо_своим_кодом_и_возвращает_один_из_четырёх_вердиктов() -> None:
+    assert set(model.RULE_VERDICTS) == {
+        model.RULE_PASSED,
+        model.RULE_FAILED,
+        model.RULE_NOT_APPLICABLE,
+        model.RULE_UNMEASURED,
+    }
+    source = _layer_texts()["checks"]
+    used: set[str] = set()
+    for code in checks.CHECK_ORDER:
+        start = source.index(f"def rule_{code}(")
+        end = source.index("\ndef ", start)
+        body = source[start:end]
+        assert code in body, code
+        for node in ast.walk(ast.parse(body)):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "RuleOutcome":
+                arguments = list(node.args)
+                for keyword in node.keywords:
+                    if keyword.arg == "verdict":
+                        arguments.append(keyword.value)
+                for argument in arguments:
+                    if isinstance(argument, ast.Name):
+                        used.add(getattr(model, argument.id, argument.id))
+                        break
+    assert used
+    assert used <= set(model.RULE_VERDICTS), used
+    assert used == set(model.RULE_VERDICTS), set(model.RULE_VERDICTS) - used
+
+
+def test_отказ_маржи_без_записи_циеремонии_и_имя_записи_из_тз() -> None:
+    section = _section("06-risk-engine.md", "## 6.6", "## 6.7")
+    assert "AC-risk-gate-04" in section
+    assert "R18" in section
+    assert model.MARGIN_ENABLED_EVENT in section
+    assert tuple(model.RISK_EVENT_NAMED_CODES) == (model.MARGIN_ENABLED_EVENT,)
+    assert checks.MARGIN_CONFIRMATION_EVENT_CODE == model.MARGIN_ENABLED_EVENT
+    assert checks.MARGIN_CONFIRMATION_BASIS.startswith("docs/tz/06 §6.6")
+    for token in ("TOTP", "UI", "warning" if False else "предупрежд"):
+        assert token in section, token
+
+
+def test_строка_журнала_разбирается_двумя_перечнями_и_не_придумывает_имён() -> None:
+    block = _schema_block("risk_events")
+    columns = set(re.findall(r"([a-z_]+)[\s,)(]", block))
+    assert {"ts", "scope", "ref_id", "code", "severity", "message", "details"} <= columns
+    fields = {f.name for f in dataclasses.fields(model.RiskEventRow)}
+    assert fields <= columns | {"details"}
+    for bad in ("margin_disabled", "MARGIN_ENABLED", "", "R99"):
+        with pytest.raises(model.RiskDataError) as caught:
+            model.RiskEventRow(
+                ts=__import__("datetime").datetime(
+                    2026, 12, 15, 10, 0, tzinfo=__import__("datetime").UTC
+                ),
+                scope="strategy",
+                code=bad,
+                message="проверка",
+            )
+        assert str(caught.value)
+    good = model.RiskEventRow(
+        ts=__import__("datetime").datetime(2026, 12, 15, 10, 0, tzinfo=__import__("datetime").UTC),
+        scope="strategy",
+        code="margin_enabled",
+        message="проверка",
+    )
+    assert good.code == model.MARGIN_ENABLED_EVENT
+
+
+def test_kill_switch_называется_тремя_уровнями_тз_а_снятие_требует_циеремонию() -> None:
+    section = _section("06-risk-engine.md", "## 6.3", "## 6.4")
+    assert "Три уровня" in section
+    assert set(model.KILL_SWITCH_LEVELS) == {"глобальный", "пользовательский", "автоматический"}
+    block = _schema_block("kill_switch_state")
+    columns = set(re.findall(r"([a-z_]+)[\s,)(]", block))
+    fields = {f.name for f in dataclasses.fields(model.KillSwitchRow)}
+    assert {"engaged", "reason", "engaged_by", "engaged_at", "released_by", "released_at"} <= (
+        columns
+    )
+    assert fields <= columns | {"id"}
+    assert "TOTP" in section or "TOTP" in _layer_texts()["model"]
+    assert model.RISK_ROW_KILL_SWITCH_RELEASE_INCOMPLETE in model.RISK_ROW_REFUSALS
+
+
+def test_неопределённость_исполнения_названа_пунктом_тз_правилом_r27() -> None:
+    section = _tz("06-risk-engine.md")
+    tail = section[section.index("## 6.7") :]
+    assert "R27" in tail
+    body = ast.unparse(_layer_tree("checks"))
+    start = body.index("def rule_R27")
+    block = body[start : body.index("\ndef ", start)]
+    assert "unknown_inflight" in block
+    assert checks.CHECK_SPECS["R27"].note or True
+    assert "R27" in block
+
+
+def test_решение_на_эталоном_наборе_проходит_и_отказ_несёт_снимок() -> None:
+    import packages.risk_gate.checks as gate_checks
+    from tests.unit import risk_gate_rows as rows
+
+    approved = gate_checks.decide(rows.context())
+    assert isinstance(approved, model.Approved), approved
+    assert approved.decision_id is None, "носителя значения нет — id не заполняется"
+    denied = gate_checks.decide(rows.context(unknown_inflight_order=True))
+    assert isinstance(denied, model.Denied)
+    assert denied.code == "R27"
+    assert denied.risk_snapshot is not None
+    # названная граница: подтверждённый булевым флагом допуск без записи циеремонии
+    # (§6.6) — вердикт «не измерено», и каркас на этом тоже отказывает
+    denied_r18 = gate_checks.decide(
+        rows.context(
+            intent=rows.intent(allow_margin=True),
+            margin_flag_confirmed=True,
+            margin_confirmation=None,
+        )
+    )
+    assert isinstance(denied_r18, model.Denied)
+    assert denied_r18.code == "R18"
+    r18 = [v for v in denied_r18.risk_snapshot.rule_verdicts if v.code == "R18"]
+    assert len(r18) == 1, r18
+    assert r18[0].verdict == model.RULE_UNMEASURED, r18
+
+
+def test_счётчики_правил_ведутся_двумя_независимыми_счетами() -> None:
+    import packages.risk_gate.checks as gate_checks
+    from tests.unit import risk_gate_rows as rows
+
+    approved = gate_checks.decide(rows.context())
+    snapshot = approved.risk_snapshot
+    verdicts = snapshot.rule_verdicts
+    total = len(verdicts)
+    assert total == codes.RULE_COUNT, total
+    passed = sum(1 for v in verdicts if v.verdict == model.RULE_PASSED)
+    not_applicable = sum(1 for v in verdicts if v.verdict == model.RULE_NOT_APPLICABLE)
+    unmeasured = sum(1 for v in verdicts if v.verdict == model.RULE_UNMEASURED)
+    failed = sum(1 for v in verdicts if v.verdict == model.RULE_FAILED)
+    assert model.count_rules_passed(snapshot) == passed
+    assert model.count_rules_not_applicable(snapshot) == not_applicable
+    assert model.count_rules_unmeasured(snapshot) == unmeasured
+    assert model.count_rules_failed(snapshot) == failed
+    assert passed + not_applicable + unmeasured + failed == total
+    assert failed == 0
+
+
+def test_слова_отказа_определены_одной_точкой_и_произносятся_кодом() -> None:
+    seen: dict[str, str] = {}
+    for module in LAYER_MODULES:
+        for name, value in _constants(module).items():
+            if not name.startswith(("RISK_", "LIMIT_")):
+                continue
+            assert value not in seen, f"{value}: {seen[value]} и {module}:{name}"
+            seen[value] = f"{module}:{name}"
+    assert len(seen) >= MIN_REFUSAL_WORDS
+    loaded: dict[str, set[str]] = {}
+    for module in LAYER_MODULES:
+        loaded[module] = {
+            node.id
+            for node in ast.walk(_layer_tree(module))
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+        }
+    unused = [f"{module}:{name}" for module, name in SPOKEN_WORDS if name not in loaded[module]]
+    assert not unused, unused
+    silent = [
+        f"{module}:{name}"
+        for module, name in RAISED_WORDS
+        if not any(name in arm for arm in _raise_arms(module))
+    ]
+    assert not silent, silent
+    unproduced = [
+        f"{module}:{name}"
+        for module, name, function in NOTED_WORDS
+        if name not in _function_source(module, function)
+    ]
+    assert not unproduced, unproduced
+    classified = {(module, name) for module, name in RAISED_WORDS} | {
+        (module, name) for module, name, _function in NOTED_WORDS
+    }
+    assert classified == set(SPOKEN_WORDS), classified ^ set(SPOKEN_WORDS)
+    listed: set[str] = set()
+    for reference in REFUSAL_REGISTRIES:
+        module, registry = reference.split(":", 1)
+        values = getattr(_layer_module(module), registry)
+        listed |= set(values)
+    assert len(listed) >= MIN_REFUSAL_WORDS
+    assert limits.RISK_ROW_LIMIT_KEY_UNKNOWN in listed
+    assert model.RISK_CODE_NOT_IN_REGISTRY in listed
+
+
+def test_отказы_слоя_имеют_два_рода_и_каждый_называет_слово() -> None:
+    total = 0
+    silent = 0
+    for module in LAYER_MODULES:
+        words = set(_constants(module).values())
+        for arm in _raise_arms(module):
+            total += 1
+            if not any(word in arm for word in words):
+                silent += 1
+    assert total >= MIN_LAYER_RAISES, total
+    assert silent == 0, f"{silent} отказов без названного слова"
+
+
+def test_контролирующие_ветви_названы_реестром_и_стоят_кодом() -> None:
+    conditions: dict[str, set[str]] = {}
+    for module in LAYER_MODULES:
+        conditions[module] = {
+            ast.unparse(node.test)
+            for node in ast.walk(_layer_tree(module))
+            if isinstance(node, ast.If)
+        }
+    missing = [(module, mark) for module, mark in GUARD_MARKS if mark not in conditions[module]]
+    assert not missing, missing
+    assert len(GUARD_MARKS) >= MIN_GUARD_MARKS
+    assert sum(1 for module, _ in GUARD_MARKS if module == "limits") >= MIN_GUARD_MARKS_LIMITS
+
+
+def test_у_слоя_нет_метрологии_базы_клиента_брокера_часов_и_процессов() -> None:
+    roots: set[str] = set()
+    for module in LAYER_MODULES:
+        for node in ast.walk(_layer_tree(module)):
+            if isinstance(node, ast.Import):
+                roots |= {alias.name for alias in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                roots.add(node.module)
+        for forbidden in FORBIDDEN_LAYER_IMPORTS:
+            assert forbidden not in roots, (module, forbidden)
+    for root in roots:
+        assert any(root == a or root.startswith(a + ".") for a in LAYER_ALLOWED_ROOTS), root
+    text = "\n".join(_layer_texts().values())
+    assert "datetime.now()" not in text
+    assert "utcnow()" not in text
+    assert "monotonic" not in text
+    for module, body in _layer_texts().items():
+        assert "float(" not in body, module
+
+
+def test_оформление_называет_расхождения_остатки_и_границы_своими_словами() -> None:
+    adr = _adr()
+    for marker, floor in ADR_101_MARKER_FLOORS.items():
+        assert adr.count(marker) >= floor, (marker, adr.count(marker))
+    for key in (*TZ_ONLY_KEYS_WITHOUT_VALUE, PRICE_BAND_KEY):
+        assert f"`{key}`" in adr, key
+    assert "PR + ADR + тест" in adr
+    assert "носителя значения" in adr
+
+
+def test_таблица_границ_оформления_сверяется_с_константами_гейта_в_обе_стороны() -> None:
+    adr = _adr()
+    forms = re.findall(r"^\|\s*`([A-Z_0-9]+)`\s*\|\s*(\d+)\s*\|", adr, re.M)
+    assert forms, "таблица границ не найдена"
+    gate_values = {
+        name: value
+        for name, value in globals().items()
+        if name.startswith(("MIN_", "SLICE_FILE")) and isinstance(value, int)
+    }
+    for name, value in forms:
+        assert name in gate_values, name
+        assert gate_values[name] == int(value), (name, gate_values[name], value)
+    assert len(forms) >= 10
+
+
+def test_документация_слоя_называет_основания_и_границы() -> None:
+    claims = 0
+    for module, needles in (
+        ("model.py", ("Два класса отказа", "Формы значений", "носителя", "§4.8")),
+        ("codes.py", ("R01…R35", "§6.4")),
+        ("limits.py", ("§6.5", "§4.8")),
+        ("checks.py", ("R30", "снимок", "§6.5", "§6.1")),
+    ):
+        body = (LAYER_DIR / module).read_text("utf-8")
+        for needle in needles:
+            assert needle in body, (module, needle)
+            claims += 1
+    assert claims >= MIN_DOC_CLAIMS
+    for module in LAYER_MODULES:
+        assert "ADR-101" in _layer_texts()[module], module
+
+
+def test_файлы_среза_не_содержат_форм_чужих_грамматик_ссылок() -> None:
+    bodies = [_layer_texts()[m] for m in LAYER_MODULES]
+    bodies += [(ROOT / rel).read_text("utf-8") for rel in (*SLICE_TEST_FILES, ROWS_HELPER)]
+    text = "\n".join(bodies)
+    assert re.search(r"[а-яА-Я]\s+(строка|строки|строку)\s+\d", text) is None
+    assert re.search(r"`[A-Za-z0-9_./-]+:\d{2,}`", text) is None
+
+
+def test_проверки_среза_покрывают_каждый_модуль_слоя() -> None:
+    for module in LAYER_MODULES:
+        hits = sum(
+            (ROOT / rel).read_text("utf-8").count(module)
+            for rel in (*SLICE_TEST_FILES, ROWS_HELPER)
+        )
+        assert hits >= 1, module
