@@ -228,6 +228,11 @@ PARTITION_EXPRESSION_MARKS: Final[dict[str, int]] = {
     "list(periods_between(since, until))": 1,
     "month_bounds(periods[-1])": 1,
     "month_bounds(f'{cursor.year:04d}{cursor.month:02d}')": 1,
+    # Шаг месяца: курсор обязан прыгать на **правую** границу месяца и останавливаться на её
+    # границе. Снятая половина или незакрытый знак превращают вывод месяцев в бесконечный
+    # цикл или в лишний месяц — ряд `ADR-098` п. 15 (`X`/`N` у строк 276…279).
+    "month_bounds(period)[1]": 1,
+    "cursor < last": 1,
 }
 
 PARTITION_GRAMMARS: Final[dict[str, str]] = {
