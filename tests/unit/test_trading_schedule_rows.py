@@ -49,6 +49,7 @@ from packages.instrument_catalog.guards import (
     CATALOG_ARG_SIGNAL_UNKNOWN,
     CATALOG_ARG_TEXT_BLANK,
     CATALOG_ROW_DAY_NOT_DATE,
+    CATALOG_ROW_FLAG_NOT_BOOL,
     CATALOG_ROW_KEY_MISMATCH,
     CATALOG_ROW_MOMENT_NOT_AWARE,
     CATALOG_ROW_MOMENT_REVERSED,
@@ -479,3 +480,48 @@ def test_каркас_решения_об_обновлении_связывае�
         )
     with pytest.raises(CatalogSetupError):
         ScheduleRefreshDecision(verdict="пора", signals=(), age=limit, refresh_after=limit)
+
+
+# --- границы на самом совпадении и снятые ветви отказа (матрица подмен `ADR-100` п. 13) -----
+
+
+def test_сессия_ровно_на_границах_полного_окна_и_вечерняя_ровно_после_основной_законны() -> None:
+    """Подмены `K112`/`K113` (`<` -> `<=`, `>` -> `>=`) и `K116` (`<` -> `<=`) двигают охрану
+    «сессия вне полного окна» и «сессии пересеклись» на самое совпадение границ. Окна
+    полуоткрыты (`ADR-100` п. 7), поэтому касание — законный ряд: основная сессия начинается
+    ровно с началом полного окна, вечерняя — ровно там, где закрылась основная."""
+    row = schedule_row(
+        start_main=day_moment(9), end_main=day_moment(17), start_evening=day_moment(17)
+    )
+    assert row.window_at(day_moment(9)) == "основная сессия"
+    assert row.window_at(day_moment(16, 59)) == "основная сессия"
+    assert row.window_at(day_moment(17)) == "вечерняя сессия"
+    assert row.window_at(day_moment(22, 59)) == "вечерняя сессия"
+    assert row.window_at(day_moment(23)) == layer.SCHEDULE_WINDOW_NONE
+
+
+def test_диапазон_дней_из_одного_дня_законен() -> None:
+    """Граница «диапазон перевёрнут» — строгая (подмена `K135`: `>` -> `>=`): набор из одного
+    дня — законный ответ порта, а перевёрнутый — отдельное слово отказа."""
+    answer = trading_day_verdict(ALL_ROWS, exchange="MOEX", day=DAY, first_day=DAY, last_day=DAY)
+    assert answer.verdict == layer.CATALOG_TRADING_DAY
+    with pytest.raises(CatalogSetupError) as caught:
+        trading_day_verdict(ALL_ROWS, exchange="MOEX", day=DAY, first_day=NEXT, last_day=DAY)
+    assert CATALOG_ARG_DAY_RANGE_REVERSED in str(caught.value)
+
+
+def test_начало_окна_другого_дня_отказывается_тем_же_словом_что_и_конец() -> None:
+    """Второй счёт дня ряда: подмена `N017` (`0` -> `1`) снимала проверку начала окна, и ряд
+    с началом чужого дня проходил. Оба момента окна обязаны лежать в названном дне (`§4.3`)."""
+    with pytest.raises(CatalogDataError) as caught:
+        schedule_row(start_ts=datetime(PREV.year, PREV.month, PREV.day, 9, tzinfo=UTC))
+    assert CATALOG_ROW_KEY_MISMATCH in str(caught.value)
+    assert str(DAY) in str(caught.value)  # назван день ряда, а не момент окна
+
+
+def test_небулев_признак_торговости_отказывается_и_не_нормализуется_молча() -> None:
+    """Снятая подменой `X031` запись результата охраны обратно в поле оставляет ряду
+    строку вместо флага: `is_trading_day` — булев столбец `§4.3`."""
+    with pytest.raises(CatalogDataError) as caught:
+        schedule_row(is_trading_day="истина")
+    assert CATALOG_ROW_FLAG_NOT_BOOL in str(caught.value)

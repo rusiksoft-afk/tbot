@@ -54,24 +54,24 @@ SLICE_TEST_FILES: tuple[str, ...] = (
 SLICE_FILE_TEST_FLOORS: MappingProxyType[str, int] = MappingProxyType(
     {
         "tests/unit/test_instrument_catalog_guards.py": 16,
-        "tests/unit/test_instrument_card.py": 26,
-        "tests/unit/test_instrument_admission.py": 17,
-        "tests/unit/test_trading_status_rows.py": 12,
-        "tests/unit/test_trading_schedule_rows.py": 17,
+        "tests/unit/test_instrument_card.py": 30,
+        "tests/unit/test_instrument_admission.py": 18,
+        "tests/unit/test_trading_status_rows.py": 13,
+        "tests/unit/test_trading_schedule_rows.py": 20,
     }
 )
 
 MIN_LAYER_FILES = 6
 MIN_SLICE_TEST_FILES = 5
-MIN_SLICE_UNIT_TESTS = 90
-MIN_GATE_CHECKS = 18
+MIN_SLICE_UNIT_TESTS = 100
+MIN_GATE_CHECKS = 30
 MIN_WORD_CONSTANTS = 66
 MIN_LAYER_RAISES = 80
 MIN_WORD_LIST_REGISTRIES = 24
 MIN_STATUS_TOKENS = 12
 MIN_ADR_100_MARKERS = 20
 MIN_LAYER_DOC_CLAIMS = 12
-MIN_PUBLIC_EXPORTS = 130
+MIN_PUBLIC_EXPORTS = 260
 
 MAX_UNPROVED_WORD_CONSTANTS = 0
 MAX_RAISES_WITHOUT_WORD = 0
@@ -89,6 +89,16 @@ MAX_FLOAT_NODES = 0
 MAX_LINK_FORMS = 0
 MAX_STEP_ORDER_DIFFERENCES = 0
 MAX_MIRROR_MAPPING_DIFFERENCES = 0
+MAX_ALL_VS_MODULE_NAMES_DIFFERENCES = 0
+MAX_PUBLIC_EXPORT_DUPLICATES = 0
+MAX_BARREL_NAMES_WITHOUT_OWNER = 0
+MAX_STEP_ORDER_COMPOSITION_DIFFERENCES = 0
+MAX_GUARD_CALLS_NOT_WRITTEN_BACK = 0
+
+MIN_BARREL_EXPORTS = 130
+MIN_BARREL_GUARD_NAMES = 8
+MIN_MODULES_WITH_PUBLIC_ALL = 4
+MIN_WRITTEN_BACK_GUARD_CALLS = 14
 
 ADR_100_NAME = "ADR-100-instrument-catalog-carrier-less-tools-schedules-and-admission-gate.md"
 
@@ -368,6 +378,46 @@ STEP_ORDER_FUNCTIONS: MappingProxyType[str, tuple[str, str]] = MappingProxyType(
     }
 )
 
+#: Эталонный состав перечней порядка решений — **именами констант**, а не значениями: второй
+#: список написаний гейт не заводит (`ADR-088` «эталонные составы запретительных перечней»).
+#: Снятый шаг порядка красит CI числом, а подменённый — составом.
+STEP_ORDER_COMPOSITION: MappingProxyType[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "ADMISSION_STEP_ORDER": (
+            "CATALOG_CARD_DELETED",
+            "CATALOG_CARD_FIELDS_MISSING",
+            "CATALOG_METADATA_STALE_24H",
+            "CATALOG_METADATA_CONFIRMATION_UNMEASURED",
+            "CATALOG_WHITELIST_EMPTY",
+            "CATALOG_WHITELIST_DIMENSION_MISSING",
+        ),
+        "AVAILABILITY_STEP_ORDER": (
+            "CATALOG_STATUS_STALE_30S",
+            "TRADING_STATUS_FORBIDDEN",
+            "CATALOG_ORDER_FLAG_NOT_NAMED",
+            "CATALOG_ORDER_TYPE_UNAVAILABLE",
+        ),
+    }
+)
+
+#: Имена `guards.py`, которые бочка пакета переэкспортирует открыто. У `guards.py` своего
+#: `__all__` нет (функции-охраны — внутренний слой пакета), поэтому его вклад в публичную
+#: поверхность перечислен здесь, а не выводится из модуля вторым списком.
+BARREL_GUARD_NAMES: tuple[str, ...] = (
+    "CATALOG_ALL_REFUSALS",
+    "CATALOG_ARG_DAY_NOT_DATE",
+    "CATALOG_ARG_REFUSALS",
+    "CATALOG_ROW_REFUSALS",
+    "CatalogDataError",
+    "CatalogError",
+    "CatalogSetupError",
+    "TEXT_MAX_CHARS",
+    "utc_day",
+)
+
+#: Модули слоя без собственного `__all__` — названо, а не промолчано.
+MODULES_WITHOUT_PUBLIC_ALL: tuple[str, ...] = ("guards",)
+
 #: Что документация самого слоя обязана называть словом (расхождения с ТЗ и основания).
 #: Индивидуальный пол на каждую отметку (`ADR-089`): отметка не имеет права исчезнуть молча.
 LAYER_DOC_CLAIMS: MappingProxyType[str, MappingProxyType[str, int]] = MappingProxyType(
@@ -636,6 +686,67 @@ def _function_source(module: str, function: str) -> str:
     raise AssertionError(f"функция слоя не найдена: {module}.{function}")
 
 
+def _module_public_names(module: str) -> set[str]:
+    """Первый счёт публичной поверхности модуля: имена верхнего уровня, которые модуль сам
+    определяет или импортирует из соседнего модуля пакета. Второй счёт — `__all__` модуля;
+    сравниваются оба направления, поэтому подмена имени в `__all__` красит CI, а не остаётся
+    «просто другим именем в том же перечне»."""
+    names: set[str] = set()
+    for node in _tree(module).body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and not target.id.startswith("_"):
+                    names.add(target.id)
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and not node.target.id.startswith("_"):
+                names.add(node.target.id)
+        elif isinstance(node, ast.ClassDef | ast.FunctionDef):
+            if not node.name.startswith("_"):
+                names.add(node.name)
+        elif isinstance(node, ast.ImportFrom) and node.level:
+            for alias in node.names:
+                if not alias.name.startswith("_"):
+                    names.add(alias.asname or alias.name)
+    return names
+
+
+def _public_all_names(module: str) -> tuple[str, ...] | None:
+    value = vars(MODULE_OBJECTS[module]).get("__all__")
+    if value is None:
+        return None
+    return tuple(value)
+
+
+def _guard_calls_not_written_back(module: str) -> list[str]:
+    """Охрана ряда обязана вернуть значение в поле: голый вызов `require_*` в `__post_init__`
+    проверяет значение, но не нормализует поле (`ADR-100` п. 4)."""
+    problems: list[str] = []
+    for node in ast.walk(_tree(module)):
+        if not isinstance(node, ast.FunctionDef) or node.name != "__post_init__":
+            continue
+        for statement in node.body:
+            if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
+                continue
+            function = statement.value.func
+            name = function.id if isinstance(function, ast.Name) else ""
+            if name.startswith("require") or name.startswith("_require"):
+                problems.append(f"{module}.{node.lineno}:{name}")
+    return problems
+
+
+def _written_back_guard_calls(module: str) -> int:
+    total = 0
+    for node in ast.walk(_tree(module)):
+        if not isinstance(node, ast.Call):
+            continue
+        function = node.func
+        if (isinstance(function, ast.Attribute) and function.attr == "__setattr__") or (
+            isinstance(function, ast.Name) and function.id == "__setattr__"
+        ):
+            total += 1
+    return total
+
+
 def _dataclass_fields(module: str, class_name: str) -> list[str]:
     for node in _tree(module).body:
         if isinstance(node, ast.ClassDef) and node.name == class_name:
@@ -743,6 +854,77 @@ def test_публичный_экспорт_существует_и_не_пуст
         assert not missing, (group, missing)
         total += len(names)
     assert total >= MIN_PUBLIC_EXPORTS
+
+
+def test_публичный_экспорт_сверяется_по_именам_двумя_счетами_и_владельцем() -> None:
+    """`__all__` каждого модуля сверяется с именами, которые модуль определяет (первый счёт),
+    а состав бочки пакета — с объединением модульных `__all__` плюс закрытым вкладом `guards`.
+    Имя в `__all__` обязано принадлежать тому модулю, где оно названо, и бочка обязана нести
+    **тот же** объект, а не однофамильца: иначе перечень экспорта становится вторым словарём,
+    который расходится со слоем молча (`ADR-100` п. 3)."""
+    package = __import__("packages.instrument_catalog", fromlist=["x"])
+    differences = 0
+    duplicates = 0
+    seen: set[str] = set()
+    with_all: list[str] = []
+    module_names: dict[str, tuple[str, ...]] = {}
+    for module in LAYER_MODULES:
+        declared = _public_all_names(module)
+        if declared is None:
+            assert module in MODULES_WITHOUT_PUBLIC_ALL, f"у модуля нет `__all__`: {module}"
+            continue
+        assert module not in MODULES_WITHOUT_PUBLIC_ALL, "`__all__` появился, а граница не снята"
+        with_all.append(module)
+        module_names[module] = declared
+        if len(declared) != len(set(declared)):
+            differences += 1
+        defined = _module_public_names(module)
+        if set(declared) - defined:
+            differences += 1
+        if defined - set(declared):
+            differences += 1
+        missing = [name for name in declared if not hasattr(MODULE_OBJECTS[module], name)]
+        assert not missing, (module, missing)
+        fresh = set(declared) & seen
+        duplicates += len(fresh)
+        seen |= set(declared)
+    assert len(with_all) >= MIN_MODULES_WITH_PUBLIC_ALL
+    assert differences <= MAX_ALL_VS_MODULE_NAMES_DIFFERENCES
+    assert duplicates <= MAX_PUBLIC_EXPORT_DUPLICATES
+
+    union = set().union(*(set(names) for names in module_names.values()))
+    barrel = tuple(package.__all__)
+    assert len(barrel) == len(set(barrel))
+    assert set(barrel) == union | set(BARREL_GUARD_NAMES)
+    assert len(barrel) >= MIN_BARREL_EXPORTS
+    guard_names = set(barrel) - union
+    assert guard_names == set(BARREL_GUARD_NAMES)
+    assert len(BARREL_GUARD_NAMES) >= MIN_BARREL_GUARD_NAMES
+    without_owner = [name for name in barrel if not hasattr(package, name)]
+    assert len(without_owner) <= MAX_BARREL_NAMES_WITHOUT_OWNER, without_owner
+    owners: dict[str, list[str]] = {}
+    for module, names in module_names.items():
+        for name in names:
+            owners.setdefault(name, []).append(module)
+    for module in MODULES_WITHOUT_PUBLIC_ALL:
+        for name in BARREL_GUARD_NAMES:
+            owners.setdefault(name, []).append(module)
+    for name in barrel:
+        holder = owners.get(name, [])
+        assert len(holder) == 1, (name, holder)
+        assert getattr(package, name) is getattr(MODULE_OBJECTS[holder[0]], name), name
+
+
+def test_охрана_ряда_возвращает_значение_в_поле_а_не_только_проверяет_его() -> None:
+    """Каждый вызов `require_*` в `__post_init__` обязан быть записан обратно в поле: снятая
+    запись обратно оставляет ряду непроверенное значение (`ADR-100` п. 4)."""
+    problems: list[str] = []
+    written = 0
+    for module in LAYER_MODULES:
+        problems.extend(_guard_calls_not_written_back(module))
+        written += _written_back_guard_calls(module)
+    assert written >= MIN_WRITTEN_BACK_GUARD_CALLS
+    assert not problems, problems
 
 
 # --- 2. слова отказа: носитель, реестр, достижимость --------------------------------------
@@ -859,7 +1041,15 @@ def test_порядок_решений_заперт_словами_и_совпа
             positions.append(position)
         if positions != sorted(positions):
             differences += 1
-    assert differences <= MAX_STEP_ORDER_DIFFERENCES
+        # второй счёт: состав перечня задан именами констант гейта, а не написаниями
+        expected_names = STEP_ORDER_COMPOSITION[registry]
+        expected = tuple(getattr(MODULE_OBJECTS[module], name) for name in expected_names)
+        if order != expected:
+            differences += 1
+        if len(set(order)) != len(order):
+            differences += 1
+    assert set(STEP_ORDER_COMPOSITION) == set(STEP_ORDER_FUNCTIONS)
+    assert differences <= MAX_STEP_ORDER_DIFFERENCES + MAX_STEP_ORDER_COMPOSITION_DIFFERENCES
 
 
 # --- 3. отображения «ключ → значение» -----------------------------------------------------

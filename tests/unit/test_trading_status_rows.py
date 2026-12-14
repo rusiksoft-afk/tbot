@@ -316,3 +316,23 @@ def test_каркас_вердикта_не_позволяет_разрешит�
             age=timedelta(0),
             order_kind="STOP",
         )
+
+
+# --- границы на самом совпадении и снятые ветви отказа (матрица подмен `ADR-100` п. 13) -----
+
+
+def test_граница_просрочки_строгая_а_наблюдение_ровно_сейчас_законно() -> None:
+    """Подмены `K094` (`>` -> `>=`) и `K098` (`>` -> `>=`) передвигают границу «просрочено» на
+    самое совпадение: возраст ровно 30 с остаётся свежим значением, а наблюдение с меткой
+    `now` — законным рядом с возрастом ноль (`§3.4`)."""
+    fresh = status_freshness(row_of(ts=NOW), now=NOW)
+    assert fresh.age == timedelta(0)
+    assert fresh.verdict == layer.CATALOG_STATUS_FRESH
+    boundary = AvailabilityVerdict(
+        verdict=layer.TRADING_STATUS_ALLOWED,
+        status_class=layer.STATUS_CLASS_OTHER,
+        age=timedelta(seconds=layer.CATALOG_STATUS_MAX_AGE_SECONDS),
+        order_kind=layer.ORDER_KIND_TOKENS[0],
+    )
+    assert boundary.age == timedelta(seconds=layer.CATALOG_STATUS_MAX_AGE_SECONDS)
+    assert boundary.verdict == layer.TRADING_STATUS_ALLOWED

@@ -39,6 +39,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from itertools import combinations
 from typing import Any, Final, cast
 
 import pytest
@@ -488,3 +489,54 @@ def test_результат_не_несёт_чужих_признаков_пол
     with pytest.raises(CatalogDataError) as caught_count:
         AdmissionResult(verdict=layer.CATALOG_ADMITTED, criteria_count=-1, matched_dimensions=())
     assert CATALOG_ROW_VALUE_UNKNOWN in str(caught_count.value)
+
+
+def test_признаки_допуска_считаются_одинаково_на_всём_домене_наборов_и_карточек() -> None:
+    """Два счёта совпавших признаков (`ADR-100` п. 5) сверяются перебором: 16 наборов списка
+    администратора (включая пустой) x семь карточек, каждый вызов — прямым порядком и
+    обратным. На всём этом домене расхождений двух счётов ноль, и именно поэтому ветвь
+    «счёта разошлись» остаётся страховкой, а не рабочей ветвью (ряды `B015` и `R052` матрицы
+    подмен названы оформлением, а не спрятаны)."""
+    straight_all = criteria_of()
+    subsets: list[tuple[AdmissionCriterion, ...]] = [
+        tuple(chosen)
+        for size in range(len(straight_all) + 1)
+        for chosen in combinations(straight_all, size)
+    ]
+    cards: tuple[InstrumentCard, ...] = (
+        card_of(),
+        card_of(tradable=False),
+        card_of(instrument_type="паевой фонд"),
+        card_of(real_exchange="CFETS"),
+        card_of(ticker="VAZ"),
+        card_of(deleted_at=NOW),
+        card_of(confirmed_at=NOW - STALE_AFTER),
+    )
+    whitelist_verdicts = {
+        layer.CATALOG_ADMITTED,
+        layer.INSTRUMENT_NOT_ALLOWED,
+        layer.CATALOG_WRONG_INSTRUMENT_TYPE,
+        layer.CATALOG_WRONG_TRADING_SECTION,
+        layer.CATALOG_UNTRADABLE,
+        layer.CATALOG_WHITELIST_EMPTY,
+        layer.CATALOG_WHITELIST_DIMENSION_MISSING,
+    }
+    checked = 0
+    verdicts: set[str] = set()
+    for subset in subsets:
+        for card in cards:
+            straight = admit_instrument(card, criteria=subset, now=NOW)
+            flipped = admit_instrument(card, criteria=tuple(reversed(subset)), now=NOW)
+            assert straight.verdict == flipped.verdict, (subset, card.ticker)
+            assert (
+                straight.matched_dimensions == flipped.matched_dimensions
+            ), f"{subset}: два счёта разошлись по порядку"
+            assert straight.criteria_count == flipped.criteria_count == len(subset)
+            verdicts.add(straight.verdict)
+            if straight.verdict in whitelist_verdicts:
+                joined = set(straight.matched_dimensions) | set(straight.unmatched_dimensions)
+                assert joined <= set(layer.WHITELIST_DIMENSIONS)
+                assert not (set(straight.matched_dimensions) & set(straight.unmatched_dimensions))
+            checked += 1
+    assert checked >= 100
+    assert len(verdicts) >= 7

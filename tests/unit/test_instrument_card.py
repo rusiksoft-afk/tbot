@@ -495,3 +495,77 @@ def test_два_числа_возраста_разные_и_отвечают_н�
     assert layer.refresh_decision(eight_hours, now=NOW).verdict == layer.CATALOG_REFRESH_DUE
     assert layer.metadata_freshness(eight_hours, now=NOW).max_age == timedelta(hours=24)
     assert layer.refresh_decision(eight_hours, now=NOW).refresh_after == timedelta(hours=6)
+
+
+# --- границы на самом совпадении и снятые ветви отказа (матрица подмен `ADR-100` п. 13) -----
+
+
+def test_подтверждение_ровно_сейчас_законно_и_возраст_ровно_ноль_не_обратен() -> None:
+    """Граница «не из будущего» измеряется на самой границе: `confirmed_at == now` — законный
+    ряд с возрастом ноль. Подмены `K032`, `K037` (`>` -> `>=`) и `K052` (`<` -> `<=`) делали
+    этот ряд отказом, и проверки среза этого не замечали."""
+    fresh = layer.metadata_freshness(card_of(confirmed_at=NOW), now=NOW)
+    assert fresh.verdict == layer.CATALOG_METADATA_FRESH
+    assert fresh.age == timedelta(0)
+    decision = layer.refresh_decision(card_of(confirmed_at=NOW), now=NOW)
+    assert decision.verdict == layer.CATALOG_REFRESH_NOT_DUE
+    assert decision.age == timedelta(0)
+    row_limit = timedelta(hours=layer.CATALOG_METADATA_MAX_AGE_HOURS)
+    zero = MetadataFreshness(
+        verdict=layer.CATALOG_METADATA_FRESH, age=timedelta(0), max_age=row_limit
+    )
+    assert zero.age == timedelta(0)
+
+
+def test_пустая_клетка_необязательного_поля_называет_ряд_а_устаревшее_поле_сворачивается() -> None:
+    """Ветвь «пустая строка в необязательном поле» снималась подменой `R023` молча: пустая
+    клетка не устаревшего поля обязана называться испорченным рядом, а `figi` (`§3.5`
+    называет его устаревшим) — законным «идентификатора нет»."""
+    for name in ("name", "sector", "country", "liquidation"):
+        with pytest.raises(CatalogDataError) as caught:
+            card_of(**{name: "   "})
+        assert CATALOG_ROW_TEXT_BLANK in str(caught.value), name
+    assert card_of(figi="   ").figi is None
+
+
+def test_пропуск_всей_названной_группы_полей_законен() -> None:
+    """Недостающие поля **всей** группы — законный вердикт, а не «поле вне группы»: подмена
+    `K045` (`<=` -> `<`) превращала полный пропуск группы в отказ ряда."""
+    for group in (layer.CATALOG_FIELD_GROUP_COMPUTATION, layer.CATALOG_FIELD_GROUP_ADMISSION):
+        fields = layer.CARD_FIELD_GROUPS[group]
+        gap = layer.CardGap(
+            verdict=layer.CATALOG_CARD_FIELDS_MISSING, group=group, missing_fields=fields
+        )
+        assert gap.missing_fields == fields
+        assert len(gap.missing_fields) == len(fields)
+
+
+def test_чужой_вердикт_полноты_чужой_сигнал_и_будущее_подтверждение_отказываются() -> None:
+    """Три снятые ветви отказа (`R026`, `R027`, `R028`, `R039`): опечатка в имени события,
+    подтверждение из будущего и чужое имя вердикта обязаны называться, а не проходить молча."""
+    with pytest.raises(CatalogSetupError) as caught_signal:
+        layer.refresh_decision(card_of(), signals=("ЧУЖОЙ РОД СОБЫТИЯ",), now=NOW)
+    assert CATALOG_ARG_SIGNAL_UNKNOWN in str(caught_signal.value)
+    assert "ЧУЖОЙ РОД СОБЫТИЯ" in str(caught_signal.value)
+
+    with pytest.raises(CatalogDataError) as caught_future:
+        layer.refresh_decision(card_of(confirmed_at=NOW + timedelta(microseconds=1)), now=NOW)
+    assert CATALOG_ROW_VALUE_UNKNOWN in str(caught_future.value)
+
+    with pytest.raises(CatalogSetupError) as caught_verdict:
+        layer.CardGap(
+            verdict="ЧУЖОЙ ВЕРДИКТ",
+            group=layer.CATALOG_FIELD_GROUP_COMPUTATION,
+            missing_fields=(),
+        )
+    assert CATALOG_ROW_VALUE_UNKNOWN in str(caught_verdict.value)
+
+    refresh_limit = timedelta(hours=layer.CATALOG_REFRESH_HOURS)
+    with pytest.raises(CatalogSetupError) as caught_row:
+        RefreshDecision(
+            verdict=layer.CATALOG_REFRESH_BY_EVENT,
+            signals=("ЧУЖОЙ РОД СОБЫТИЯ",),
+            age=None,
+            refresh_after=refresh_limit,
+        )
+    assert CATALOG_ARG_SIGNAL_UNKNOWN in str(caught_row.value)
