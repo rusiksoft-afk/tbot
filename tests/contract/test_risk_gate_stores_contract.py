@@ -427,6 +427,61 @@ RELAXABLE_RULE_CODES_105: tuple[str, ...] = (
     "R24",
 )
 
+# знаки логики разбора отказа базы: запас чтения сообщения, ограничения и кода
+LIMIT_DB_ERROR_MARKS: tuple[str, ...] = (
+    "And: constraint in RISK_LIMIT_GUARD_NAMES | sqlstate in CONSTRAINT_SQLSTATES",
+    "Eq: RISK_LIMIT_UNIQUE_KEY_NAME | constraint",
+    "In: CONSTRAINT_SQLSTATES | sqlstate",
+    "In: CONSTRAINT_SQLSTATES | sqlstate",
+    "In: RISK_LIMIT_GUARD_NAMES | constraint",
+    "Or: '' | getattr(diag, 'constraint_name', '')",
+    "Or: '' | getattr(error.orig, 'sqlstate', '')",
+    "Or: 'без имени' | constraint",
+    "Or: 'без имени' | constraint",
+    "Or: 'неизвестен' | sqlstate",
+    "Or: getattr(diag, 'message_default', '') | getattr(error.orig, 'args', '')",
+)
+
+EVENT_DB_ERROR_MARKS: tuple[str, ...] = (
+    "And: constraint in RISK_EVENT_GUARD_NAMES | sqlstate in CONSTRAINT_SQLSTATES",
+    "In: CONSTRAINT_SQLSTATES | sqlstate",
+    "In: CONSTRAINT_SQLSTATES | sqlstate",
+    "In: RISK_EVENT_GUARD_NAMES | constraint",
+    "Or: '' | getattr(diag, 'constraint_name', '')",
+    "Or: '' | getattr(error.orig, 'sqlstate', '')",
+    "Or: 'без имени' | constraint",
+    "Or: 'без имени' | constraint",
+    "Or: 'неизвестен' | sqlstate",
+    "Or: getattr(diag, 'message_default', '') | getattr(error.orig, 'args', '')",
+)
+
+# знаки сравнений по колонкам ряда: предикат тройки, предикат наличия и чтения
+LIMIT_RECORD_MARKS: tuple[str, ...] = (
+    "Eq: RiskLimitRecord.key | key",
+    "Eq: RiskLimitRecord.ref_id | ref_id",
+    "Eq: RiskLimitRecord.scope | scope",
+)
+
+EVENT_RECORD_MARKS: tuple[str, ...] = (
+    "Eq: RiskEventRecord.code | name",
+    "Eq: RiskEventRecord.id | event_id",
+    "Eq: RiskEventRecord.ref_id | ref_id",
+    "Eq: RiskEventRecord.scope | scope",
+)
+
+# коды состояний, которые носитель называет охраной базы (состав у носителей разный)
+LIMIT_SQLSTATE_CODES_105: tuple[str, ...] = ("23502", "23503", "23505", "23514")
+
+EVENT_SQLSTATE_CODES_105: tuple[str, ...] = ("23502", "23505", "23514")
+
+# слова, которыми предпроверка ряда называет свои проблемы (три, не меньше)
+LIMIT_GUARD_APPEND_WORDS: tuple[str, ...] = (
+    "RISK_LIMIT_PAIRING_CHECK_NAME",
+    "RISK_LIMIT_REF_ID_FORBIDDEN_ON_GLOBAL",
+    "RISK_LIMIT_ROW_MISSING_ACTOR",
+    "RISK_LIMIT_ROW_MISSING_MOMENT",
+)
+
 CONTROL_VALUES: tuple[tuple[str, str], ...] = (
     ("risk_limits_unique_key", "hard"),
     ("risk_limits_checks", "hard"),
@@ -674,8 +729,15 @@ MIN_LIMIT_CALL_SITES: Final = 22
 MIN_EVENT_CALL_SITES: Final = 30
 MIN_LIMIT_CALL_ARG_TEXTS: Final = 11
 MIN_EVENT_CALL_ARG_TEXTS: Final = 14
-MIN_LIMIT_UNIT_PROBES: Final = 39
-MIN_EVENT_UNIT_PROBES: Final = 34
+MIN_LIMIT_DB_ERROR_MARKS: Final = 11
+MIN_EVENT_DB_ERROR_MARKS: Final = 10
+MIN_LIMIT_RECORD_MARKS: Final = 3
+MIN_EVENT_RECORD_MARKS: Final = 4
+MIN_LIMIT_SQLSTATE_CODES: Final = 4
+MIN_EVENT_SQLSTATE_CODES: Final = 3
+MIN_LIMIT_GUARD_APPEND_WORDS: Final = 4
+MIN_LIMIT_UNIT_PROBES: Final = 41
+MIN_EVENT_UNIT_PROBES: Final = 35
 MIN_LIVE_PROBES: Final = 28
 MIN_SLICE_TEST_FILES_105: Final = 4
 MIN_LIVE_STEP_RUNS: Final = 1
@@ -690,6 +752,10 @@ SLICE_TEST_FILES_105: tuple[str, ...] = (
 
 # имена проб, заведённых этим срезом: переименование в не-тест снимает доказательство
 SLICE_PROBE_NAMES_105: dict[str, tuple[str, ...]] = {
+    "tests/unit/test_risk_limit_store.py": (
+        "test_отказ_базы_при_счёте_до_называется_чтением_а_не_вердиктом",
+        "test_отказ_базы_при_снятии_ряда_называется_снятием_а_не_отсутствием",
+    ),
     "tests/unit/test_risk_event_store.py": (
         "test_relaxation_кода_который_нельзя_понизить_отказывается_словом_носителя",
         "test_relaxation_кода_R05_при_разборе_строки_базы_называется_тем_же_словом",
@@ -697,6 +763,7 @@ SLICE_PROBE_NAMES_105: dict[str, tuple[str, ...]] = {
         "test_ряд_метрики_с_моментом_текстом_отсекает_слой_до_писателя_носителя",
         "test_отсутствие_метрики_обязано_быть_парой_с_причиной_тремя_половинами",
         "test_отказ_базы_при_чтении_строки_и_при_проверке_наличия_названы_одним_словом",
+        "test_имя_метрики_вне_реестра_называется_словом_слоя_а_не_формой_значения",
     ),
 }
 
@@ -728,6 +795,13 @@ FLOOR_FORMS_105: dict[str, int] = {
     "MIN_LIVE_PROBES": MIN_LIVE_PROBES,
     "MIN_SLICE_TEST_FILES_105": MIN_SLICE_TEST_FILES_105,
     "MIN_LIVE_STEP_RUNS": MIN_LIVE_STEP_RUNS,
+    "MIN_LIMIT_DB_ERROR_MARKS": MIN_LIMIT_DB_ERROR_MARKS,
+    "MIN_EVENT_DB_ERROR_MARKS": MIN_EVENT_DB_ERROR_MARKS,
+    "MIN_LIMIT_RECORD_MARKS": MIN_LIMIT_RECORD_MARKS,
+    "MIN_EVENT_RECORD_MARKS": MIN_EVENT_RECORD_MARKS,
+    "MIN_LIMIT_SQLSTATE_CODES": MIN_LIMIT_SQLSTATE_CODES,
+    "MIN_EVENT_SQLSTATE_CODES": MIN_EVENT_SQLSTATE_CODES,
+    "MIN_LIMIT_GUARD_APPEND_WORDS": MIN_LIMIT_GUARD_APPEND_WORDS,
 }
 
 
@@ -838,6 +912,65 @@ def _sqlstate_names(модуль: object) -> list[str]:
         for имя in dir(модуль)
         if имя.startswith("SQLSTATE_") and isinstance(getattr(модуль, имя), str)
     ]
+
+
+def _logic_marks(дерево: ast.Module, имя_функции: str) -> list[str]:
+    """Знаки логики внутри функции: сравнения и связки `and`/`or`.
+
+    Порядок операндов в знак не входит, а оператор и связка — входят: перестановка операндов
+    (контрольные ряды матрицы `Z`) обязана оставаться зелёной, а подмена `==` на `!=` или `or`
+    на `and` — красить гейт.
+    """
+    for узел in ast.walk(дерево):
+        if isinstance(узел, ast.FunctionDef) and узел.name == имя_функции:
+            знаки: list[str] = []
+            for вложенный in ast.walk(узел):
+                if isinstance(вложенный, ast.Compare) and len(вложенный.ops) == 1:
+                    части = sorted(
+                        [ast.unparse(вложенный.left), ast.unparse(вложенный.comparators[0])]
+                    )
+                    знаки.append(f"{type(вложенный.ops[0]).__name__}: {' | '.join(части)}")
+                elif isinstance(вложенный, ast.BoolOp):
+                    связка = "Or" if isinstance(вложенный.op, ast.Or) else "And"
+                    части = sorted(ast.unparse(значение) for значение in вложенный.values)
+                    знаки.append(f"{связка}: {' | '.join(части)}")
+            return sorted(знаки)
+    raise AssertionError(f"функция {имя_функции} не найдена в носителе")
+
+
+def _record_marks(дерево: ast.Module, имя_класса: str) -> list[str]:
+    """Знаки сравнений, которые смотрят на колонки ряда: предикат тройки, чтения и наличия."""
+    знаки: list[str] = []
+    for узел in ast.walk(дерево):
+        if (
+            isinstance(узел, ast.Compare)
+            and len(узел.ops) == 1
+            and any(
+                isinstance(вложенный, ast.Name) and вложенный.id == имя_класса
+                for вложенный in ast.walk(узел)
+            )
+        ):
+            части = sorted([ast.unparse(узел.left), ast.unparse(узел.comparators[0])])
+            знаки.append(f"{type(узел.ops[0]).__name__}: {' | '.join(части)}")
+    return sorted(знаки)
+
+
+def _append_words(дерево: ast.Module) -> list[str]:
+    """Слова, которыми предпроверка ряда называет проблему: `problems.append(f"{СЛОВО}: …")`."""
+    слова: list[str] = []
+    for узел in ast.walk(дерево):
+        if (
+            isinstance(узел, ast.Call)
+            and isinstance(узел.func, ast.Attribute)
+            and узел.func.attr == "append"
+            and узел.args
+        ):
+            for вложенный in ast.walk(узел.args[0]):
+                if isinstance(вложенный, ast.Name) and вложенный.id.startswith(
+                    ("RISK_LIMIT_", "RISK_ROW_", "LIMIT_ROW_")
+                ):
+                    слова.append(вложенный.id)
+    return sorted(слова)
 
 
 # --- проверки -------------------------------------------------------------------------------
@@ -1140,6 +1273,102 @@ def test_оформление_называет_свои_отметки_и_гра
             f"таблица границ оформления не содержит строки `{имя}` | {значение} | — число гейта"
             " и документ разошлись"
         )
+
+
+def test_разбор_отказа_базы_держит_запас_чтения_закрытым_составом_знаков() -> None:
+    """`_db_error_words` у обоих носителей: запас чтения сообщения, ограничения и кода.
+
+    Находки матрицы подмен `B003`/`B005`/`B006`/`B007` (ряд разрешения) и `B020`/`B022`/
+    `B023`/`B024` (журнал): подмена `or` на `and` в запасе чтения меняла текст отказа, но
+    оффлайн-пробы её не видели — подставной отказ всегда приносит и сообщение, и имя охраны,
+    поэтому запас включался лишь на испорченной диагностике (`ADR-105` п. 15.8).
+    """
+    for знаки, эталон, пол, имя in (
+        (
+            _logic_marks(_LIMIT_TREE, "_db_error_words"),
+            LIMIT_DB_ERROR_MARKS,
+            MIN_LIMIT_DB_ERROR_MARKS,
+            "носитель ряда разрешения",
+        ),
+        (
+            _logic_marks(_EVENT_TREE, "_db_error_words"),
+            EVENT_DB_ERROR_MARKS,
+            MIN_EVENT_DB_ERROR_MARKS,
+            "носитель журнала",
+        ),
+    ):
+        assert len(знаки) >= пол, f"{имя}: знаков логики {len(знаки)}, пол {пол}"
+        assert (
+            tuple(знаки) == эталон
+        ), f"{имя}: разбор отказа разошёлся с закрытым составом: {set(знаки) ^ set(эталон)}"
+
+
+def test_предикат_тройки_и_предикат_чтения_заперты_знаками_сравнений() -> None:
+    """Сравнения по колонкам ряда — закрытый состав знаков: `!=` красит гейт.
+
+    Находки матрицы `K020`…`K022` и `K095`…`K097`: инверсия `==` в предикате тройки (и в
+    предикате наличия/чтения журнала) оффлайн не видна — подставной сеанс отвечает по скрипту,
+    не исполняя `WHERE`, а живая половина мерит только вердикты (срез `R4`), поэтому знак
+    заперт здесь, а перестановка операндов остаётся законной (ряды `Z`).
+    """
+    for знаки, эталон, пол, имя in (
+        (
+            _record_marks(_LIMIT_TREE, "RiskLimitRecord"),
+            LIMIT_RECORD_MARKS,
+            MIN_LIMIT_RECORD_MARKS,
+            "носитель ряда разрешения",
+        ),
+        (
+            _record_marks(_EVENT_TREE, "RiskEventRecord"),
+            EVENT_RECORD_MARKS,
+            MIN_EVENT_RECORD_MARKS,
+            "носитель журнала",
+        ),
+    ):
+        assert len(знаки) >= пол, f"{имя}: знаков сравнения {len(знаки)}, пол {пол}"
+        assert (
+            tuple(знаки) == эталон
+        ), f"{имя}: предикат разошёлся с закрытым составом: {set(знаки) ^ set(эталон)}"
+
+
+def test_коды_состояний_которые_носитель_называет_охраной_замкнуты_и_различие_названо() -> None:
+    """Состав `CONSTRAINT_SQLSTATES` закрыт у обоих носителей и различен ровно на `23503`.
+
+    Находка матрицы `T004`/`T019`: снятый элемент множества открывал чужое слово для знакомого
+    отказа базы. Различие носителей названо как есть: у обоих отношений нет внешнего ключа
+    (ревизия `0014` его не заводит), поэтому `SQLSTATE_REFERRAL_VIOLATION` стоит только у ряда
+    разрешения как запас, и снятие этого элемента — отдельное решение, а не молчание гейта.
+    """
+    assert (
+        tuple(sorted(limit_carrier.CONSTRAINT_SQLSTATES)) == LIMIT_SQLSTATE_CODES_105
+    ), "носитель ряда разрешения: коды состояний охран разошлись с закрытым составом"
+    assert (
+        tuple(sorted(event_carrier.CONSTRAINT_SQLSTATES)) == EVENT_SQLSTATE_CODES_105
+    ), "носитель журнала: коды состояний охран разошлись с закрытым составом"
+    assert len(LIMIT_SQLSTATE_CODES_105) >= MIN_LIMIT_SQLSTATE_CODES
+    assert len(EVENT_SQLSTATE_CODES_105) >= MIN_EVENT_SQLSTATE_CODES
+    различие = set(LIMIT_SQLSTATE_CODES_105) ^ set(EVENT_SQLSTATE_CODES_105)
+    assert различие == {"23503"}, (
+        f"различие составов обязано быть ровно `23503`, а не {sorted(различие)} — иначе одна"
+        " половина пары названий разошлась молча"
+    )
+
+
+def test_предпроверка_ряда_называет_три_проблемы_тремя_словами() -> None:
+    """`_row_guard_problems`: автор, момент и pairing — три проблемы, каждая своим словом.
+
+    Находка матрицы `X004`: снятие третьей ветви оффлайн не краснело, потому что pairing
+    раньше называет `normalize_triple` (тот же слой, то же слово и имя охраны базы), так что
+    ветвь носителя достижима только как защита второй половины. Она названа оформлением
+    (`ADR-105` п. 15.8) и держится закрытым составом слов, а не поведенческой пробой.
+    """
+    слова = _append_words(_LIMIT_TREE)
+    assert (
+        len(слова) >= MIN_LIMIT_GUARD_APPEND_WORDS
+    ), f"проблем предпроверки названо {len(слова)}, пол {MIN_LIMIT_GUARD_APPEND_WORDS}"
+    assert (
+        tuple(слова) == LIMIT_GUARD_APPEND_WORDS
+    ), f"слова предпроверки разошлись с закрытым составом: {set(слова) ^ set(LIMIT_GUARD_APPEND_WORDS)}"
 
 
 def _probe_names(файл: Path) -> list[str]:

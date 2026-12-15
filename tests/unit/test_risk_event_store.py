@@ -59,6 +59,7 @@ from packages.risk_gate.model import (
     METRIC_NOT_REACHED,
     METRIC_UNMEASURED,
     RISK_METRICS,
+    RISK_METRIC_NAME_UNKNOWN,
     RISK_ROW_EVENT_CODE_SHAPE,
     RISK_ROW_EVENT_SCOPE_UNKNOWN,
     RISK_ROW_EVENT_SEVERITY_UNKNOWN,
@@ -294,6 +295,27 @@ def test_наивный_момент_отказывает_при_записи_и
     with pytest.raises(RiskEventDataError) as чтение:
         carrier.parse_snapshot_document(doc)
     assert carrier.RISK_EVENT_MOMENT_FORM in str(чтение.value)
+
+
+def test_имя_метрики_вне_реестра_называется_словом_слоя_а_не_формой_значения() -> None:
+    """Имя ряда метрики вне реестра `§6.2` — дефект снимка, и он назван словом слоя.
+
+    Находка матрицы подмен `R030` (`ADR-105` п. 15.8): без этой ветви незнакомое имя доезжало
+    бы до разбора рода и сваливалось бы в чужое слово формы значения — «нет такой метрики» и
+    «значение не по роду» стали бы неразличимы, а разбор строки, которую база приняла
+    законной, потерял бы половину чтения.
+    """
+    doc = _doc_with_reading("spread_bps", Decimal("1.5"))
+    строки = doc["readings"]
+    assert isinstance(строки, list) and len(строки) == 1
+    ряд = строки[0]
+    assert isinstance(ряд, dict)
+    ряд["name"] = "spread_bpsx"
+    with pytest.raises(RiskEventDataError) as поймано:
+        carrier.parse_snapshot_document(doc)
+    текст = str(поймано.value)
+    assert RISK_METRIC_NAME_UNKNOWN in текст, "имя вне реестра названо своим словом"
+    assert carrier.RISK_EVENT_VALUE_FORM not in текст, "чужое слово формы не подставляется"
 
 
 def test_отсутствие_метрики_различимо_от_нуля_в_обе_стороны() -> None:
