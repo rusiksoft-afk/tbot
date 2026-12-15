@@ -58,8 +58,8 @@ from packages.risk_gate.model import (
     METRIC_KIND_TEXT,
     METRIC_NOT_REACHED,
     METRIC_UNMEASURED,
-    RISK_METRICS,
     RISK_METRIC_NAME_UNKNOWN,
+    RISK_METRICS,
     RISK_ROW_EVENT_CODE_SHAPE,
     RISK_ROW_EVENT_SCOPE_UNKNOWN,
     RISK_ROW_EVENT_SEVERITY_UNKNOWN,
@@ -307,7 +307,8 @@ def test_имя_метрики_вне_реестра_называется_сло
     """
     doc = _doc_with_reading("spread_bps", Decimal("1.5"))
     строки = doc["readings"]
-    assert isinstance(строки, list) and len(строки) == 1
+    assert isinstance(строки, list)
+    assert len(строки) == 1
     ряд = строки[0]
     assert isinstance(ряд, dict)
     ряд["name"] = "spread_bpsx"
