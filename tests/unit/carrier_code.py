@@ -202,10 +202,10 @@ def тексты_аргументов(дерево: ast.Module, имена_по�
 
 
 def знаки_ветвей(дерево: ast.Module) -> list[str]:
-    """Охраняющее условие (`if`) и род отказа с текстом: `знак xN`."""
+    """Охраняющее условие (`if` и тернарник) и род отказа с текстом: `знак xN`."""
     знаки: list[str] = []
     for узел in ast.walk(дерево):
-        if isinstance(узел, ast.If):
+        if isinstance(узел, ast.If | ast.IfExp):
             знаки.append(ast.unparse(узел.test))
         elif isinstance(узел, ast.Raise) and узел.exc is not None:
             вызов = узел.exc
@@ -284,6 +284,53 @@ def публичные_имена(дерево: ast.Module) -> list[str]:
                     if isinstance(элемент, ast.Constant) and isinstance(элемент.value, str)
                 )
     return []
+
+
+def сборка_запросов(
+    дерево: ast.Module, имена_моделей: tuple[str, ...], имена_методов: tuple[str, ...]
+) -> list[str]:
+    """Тексты предикатов запроса и числа окна: `колонка модели ...` и `метод = аргументы`.
+
+    Снимает и тексты сравнений, где левая половина — колонка отношения (`uid == wanted`,
+    `updated_at <= excluded.updated_at`), и аргументы `where`/`order_by`/`limit`/`desc`:
+    иначе подмена оператора в SQL-предикате или числа `limit(1)` не меняла бы ничего
+    измеримого оффлайн (живая половина этих рядов не переснимается).
+    """
+    набор_моделей = set(имена_моделей)
+    набор_методов = set(имена_методов)
+    знаки: list[str] = []
+    for узел in ast.walk(дерево):
+        if (
+            isinstance(узел, ast.Compare)
+            and isinstance(узел.left, ast.Attribute)
+            and isinstance(узел.left.value, ast.Name)
+            and узел.left.value.id in набор_моделей
+        ):
+            знаки.append(ast.unparse(узел))
+        elif (
+            isinstance(узел, ast.Call)
+            and isinstance(узел.func, ast.Attribute)
+            and узел.func.attr in набор_методов
+        ):
+            аргументы = " | ".join(ast.unparse(арг) for арг in узел.args)
+            знаки.append(f"{узел.func.attr} = {аргументы}")
+    return свёртка_знаков(знаки)
+
+
+def числовые_константы(дерево: ast.Module) -> list[str]:
+    """Числа границ модуля: `ИМЯ=значение` (целые константы верхнего уровня)."""
+    пары: list[str] = []
+    for узел in дерево.body:
+        имя = _имя_присваивания(узел)
+        значение = getattr(узел, "value", None)
+        if (
+            имя is not None
+            and isinstance(значение, ast.Constant)
+            and isinstance(значение.value, int)
+            and not isinstance(значение.value, bool)
+        ):
+            пары.append(f"{имя}={значение.value}")
+    return sorted(пары)
 
 
 def _имя_присваивания(узел: ast.stmt) -> str | None:

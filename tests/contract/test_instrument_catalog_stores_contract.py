@@ -104,11 +104,13 @@ ADR_107_MARKERS: Final = (
     "REGISTRY_MIN_107",
     "предпроверки строк",
     "тексты аргументов",
+    "сборка запросов",
+    "числа границ",
 )
-MIN_ADR_107_MARKERS: Final = 18
+MIN_ADR_107_MARKERS: Final = 20
 
 # число проверок самого гейта — сверяется с таблицей границ оформления
-MIN_GATE_CHECKS: Final = 25
+MIN_GATE_CHECKS: Final = 27
 
 
 def _text(path: Path) -> str:
@@ -473,6 +475,7 @@ CARD_HELPERS_107: Final = (
     "_require_status_known",
     "_require_length",
     "_require_moment",
+    "check_card",
 )
 SNAPSHOT_HELPERS_107: Final = (
     "_require_uid",
@@ -481,10 +484,22 @@ SNAPSHOT_HELPERS_107: Final = (
     "_require_integer_fields",
     "_require_flag_fields",
     "_require_document",
+    "check_document",
     "_moment_from_text",
     "_moment_text",
     "snapshot_document",
     "_as_mapping",
+)
+
+CARD_MODEL_NAMES_107: Final[tuple[str, ...]] = ("InstrumentRecord",)
+SNAPSHOT_MODEL_NAMES_107: Final[tuple[str, ...]] = ("InstrumentSnapshotRecord",)
+QUERY_METHODS_107: Final[tuple[str, ...]] = (
+    "where",
+    "order_by",
+    "limit",
+    "desc",
+    "on_conflict_do_update",
+    "values",
 )
 
 # --- CARD: закрытые составы носителя ряда
@@ -594,6 +609,7 @@ CARD_IF_107: Final[tuple[str, ...]] = (
     "not isinstance(uid, str) or not uid.strip() x1",
     "not isinstance(value, datetime) x1",
     "not wanted x1",
+    "orig is not None x1",
     "raise:InstrumentDataError x14",
     "raise:InstrumentSetupError x4",
     "raise:error x2",
@@ -604,6 +620,7 @@ CARD_IF_107: Final[tuple[str, ...]] = (
     "sqlstate in (SQLSTATE_CHECK_VIOLATION, SQLSTATE_UNIQUE_VIOLATION) x1",
     "status is None x1",
     "status not in STATUS_TOKENS x1",
+    "stored is not None x2",
     "stored_confirmation is not None and delivered is not None and (stored_confirmation > delivered) x1",
     "token in text x1",
     "touched != 1 x2",
@@ -649,6 +666,7 @@ CARD_CALLS_107: Final[tuple[str, ...]] = (
     "read_instrument_cards=_require_uid x1",
     "row_to_card=_require_status_known x1",
     "write_instrument_card=_require_uid x1",
+    "write_instrument_card=check_card x1",
 )
 
 CARD_ARGS_107: Final[tuple[str, ...]] = (
@@ -657,12 +675,25 @@ CARD_ARGS_107: Final[tuple[str, ...]] = (
     "_require_status_known =  x2",
     "_require_uid = word=INSTRUMENT_ARG_UID_BLANK | error=InstrumentSetupError x2",
     "_require_uid = word=INSTRUMENT_UID_BLANK x2",
+    "check_card =  x1",
 )
 
 CARD_SQLSTATE_107: Final[tuple[str, ...]] = (
     "SQLSTATE_CHECK_VIOLATION=23514",
     "SQLSTATE_UNIQUE_VIOLATION=23505",
 )
+
+CARD_QUERY_107: Final[tuple[str, ...]] = (
+    "InstrumentRecord.uid == uid x1",
+    "InstrumentRecord.updated_at <= excluded.updated_at x1",
+    "on_conflict_do_update =  x1",
+    "order_by = InstrumentRecord.uid x1",
+    "values =  x1",
+    "where = InstrumentRecord.uid == uid x1",
+    "where = InstrumentRecord.uid.in_(wanted) x2",
+)
+
+CARD_NUMBERS_107: Final[tuple[str, ...]] = ("NAME_MAX_CHARS=200",)
 
 CARD_PUBLIC_107: Final[tuple[str, ...]] = (
     "INSTRUMENT_ALL_REFUSALS",
@@ -848,10 +879,12 @@ SNAPSHOT_IF_107: Final[tuple[str, ...]] = (
     "not isinstance(value, str) x1",
     "not isinstance(value, str) or not value x1",
     "not since < until x1",
+    "orig is not None x1",
     "parsed.tzinfo is None or parsed.utcoffset() is None x1",
     "raise:InstrumentSnapshotDataError x30",
     "raise:InstrumentSnapshotSetupError x7",
     "raise:error x2",
+    "record is None x1",
     "returned[0][1] != uid or returned[0][2] != captured_at or returned[0][3] != payload x1",
     "self.verdict not in SNAPSHOT_WRITE_VERDICTS x1",
     "sqlstate in (SQLSTATE_CHECK_VIOLATION, SQLSTATE_UNIQUE_VIOLATION) x1",
@@ -859,7 +892,7 @@ SNAPSHOT_IF_107: Final[tuple[str, ...]] = (
     "stored.uid != uid or stored.captured_at != captured_at or dict(_as_mapping(stored.payload)) != payload x1",
     "token in text x1",
     "touched != 1 x1",
-    "value is None x1",
+    "value is None x5",
     "value is not None x1",
     "value is not None and (isinstance(value, bool) or not isinstance(value, int)) x1",
     "value.tzinfo is None or value.utcoffset() is None x1",
@@ -905,9 +938,11 @@ SNAPSHOT_CALLS_107: Final[tuple[str, ...]] = (
     "check_document=_moment_from_text x2",
     "count_instrument_snapshots_at=_require_uid x1",
     "parse_snapshot_document=_moment_from_text x1",
+    "parse_snapshot_document=check_document x1",
     "read_instrument_snapshot_rows=_require_uid x1",
     "read_newest_instrument_snapshot=_require_uid x1",
     "snapshot_document=_moment_text x2",
+    "snapshot_document=check_document x1",
 )
 
 SNAPSHOT_ARGS_107: Final[tuple[str, ...]] = (
@@ -918,12 +953,34 @@ SNAPSHOT_ARGS_107: Final[tuple[str, ...]] = (
     "_moment_text = field=field x1",
     "_require_uid = word=SNAPSHOT_ARG_UID_BLANK | error=InstrumentSnapshotSetupError x3",
     "_require_uid = word=SNAPSHOT_UID_BLANK x1",
+    "check_document =  x2",
     "snapshot_document = captured_at=captured_at x1",
 )
 
 SNAPSHOT_SQLSTATE_107: Final[tuple[str, ...]] = (
     "SQLSTATE_CHECK_VIOLATION=23514",
     "SQLSTATE_UNIQUE_VIOLATION=23505",
+)
+
+SNAPSHOT_QUERY_107: Final[tuple[str, ...]] = (
+    "InstrumentSnapshotRecord.captured_at < until x1",
+    "InstrumentSnapshotRecord.captured_at == captured_at x1",
+    "InstrumentSnapshotRecord.captured_at >= since x1",
+    "InstrumentSnapshotRecord.uid == wanted x3",
+    "desc =  x2",
+    "limit = 1 x1",
+    "limit = limit x1",
+    "order_by = InstrumentSnapshotRecord.captured_at | InstrumentSnapshotRecord.id x1",
+    "order_by = InstrumentSnapshotRecord.captured_at.desc() | InstrumentSnapshotRecord.id.desc() x1",
+    "values =  x1",
+    "where = *condition x2",
+    "where = InstrumentSnapshotRecord.uid == wanted x1",
+    "where = InstrumentSnapshotRecord.uid == wanted | InstrumentSnapshotRecord.captured_at == captured_at x1",
+)
+
+SNAPSHOT_NUMBERS_107: Final[tuple[str, ...]] = (
+    "NAME_MAX_CHARS=200",
+    "SNAPSHOT_WINDOW_ROWS_MAX=500",
 )
 
 SNAPSHOT_PUBLIC_107: Final[tuple[str, ...]] = (
@@ -978,6 +1035,14 @@ def _реестры(модуль: ModuleType) -> dict[str, tuple[str, ...]]:
         "ARGS": tuple(carrier_code.тексты_аргументов(дерево, помощники)),
         "SQLSTATE": tuple(carrier_code.имена_состояний_базы(дерево)),
         "PUBLIC": tuple(carrier_code.публичные_имена(дерево)),
+        "QUERY": tuple(
+            carrier_code.сборка_запросов(
+                дерево,
+                CARD_MODEL_NAMES_107 if модуль is card_carrier else SNAPSHOT_MODEL_NAMES_107,
+                QUERY_METHODS_107,
+            )
+        ),
+        "NUMBERS": tuple(carrier_code.числовые_константы(дерево)),
     }
 
 
@@ -995,6 +1060,8 @@ def _реестры(модуль: ModuleType) -> dict[str, tuple[str, ...]]:
         "ARGS": CARD_ARGS_107,
         "SQLSTATE": CARD_SQLSTATE_107,
         "PUBLIC": CARD_PUBLIC_107,
+        "QUERY": CARD_QUERY_107,
+        "NUMBERS": CARD_NUMBERS_107,
     },
     "SNAPSHOT": {
         "WORDS": SNAPSHOT_WORDS_107,
@@ -1009,6 +1076,8 @@ def _реестры(модуль: ModuleType) -> dict[str, tuple[str, ...]]:
         "ARGS": SNAPSHOT_ARGS_107,
         "SQLSTATE": SNAPSHOT_SQLSTATE_107,
         "PUBLIC": SNAPSHOT_PUBLIC_107,
+        "QUERY": SNAPSHOT_QUERY_107,
+        "NUMBERS": SNAPSHOT_NUMBERS_107,
     },
 }
 
@@ -1019,26 +1088,30 @@ REGISTRY_MIN_107: Final[dict[str, int]] = {
     "CARD_SEQUENCES": 30,
     "CARD_DICTS": 7,
     "CARD_RAISES": 19,
-    "CARD_IF": 31,
+    "CARD_IF": 33,
     "CARD_BOOL": 13,
     "CARD_COMPREHENSIONS": 2,
     "CARD_RECORDS": 4,
-    "CARD_CALLS": 8,
-    "CARD_ARGS": 5,
+    "CARD_CALLS": 9,
+    "CARD_ARGS": 6,
     "CARD_SQLSTATE": 2,
     "CARD_PUBLIC": 28,
+    "CARD_QUERY": 7,
+    "CARD_NUMBERS": 1,
     "SNAPSHOT_WORDS": 25,
     "SNAPSHOT_SEQUENCES": 44,
     "SNAPSHOT_DICTS": 2,
     "SNAPSHOT_RAISES": 38,
-    "SNAPSHOT_IF": 45,
+    "SNAPSHOT_IF": 47,
     "SNAPSHOT_BOOL": 18,
     "SNAPSHOT_COMPREHENSIONS": 1,
     "SNAPSHOT_RECORDS": 3,
-    "SNAPSHOT_CALLS": 11,
-    "SNAPSHOT_ARGS": 8,
+    "SNAPSHOT_CALLS": 13,
+    "SNAPSHOT_ARGS": 9,
     "SNAPSHOT_SQLSTATE": 2,
     "SNAPSHOT_PUBLIC": 31,
+    "SNAPSHOT_QUERY": 13,
+    "SNAPSHOT_NUMBERS": 2,
 }
 
 
@@ -1145,10 +1218,35 @@ def test_коды_состояний_базы_и_состав_публичных
     _сверить("SNAPSHOT", snapshot_carrier, ("SQLSTATE", "PUBLIC"))
 
 
-def test_границы_реестров_стоят_на_замере_а_реестров_не_меньше_двадцати_четырёх() -> None:
+def test_сборка_запросов_перечислена_текстами_предикатов_и_числами_окна() -> None:
+    """Предикаты SQL (`uid == wanted`, `updated_at <= excluded.updated_at`) и `limit`/`order_by`
+    — закрытым составом текстов и чисел.
+
+    Подмена оператора в SQL-предикате и числа `limit(1)` — ряды `K`/`N`/`Z` матрицы подмен,
+    которые оффлайн ничем не измерялись: носитель строит запрос текстами колонок отношения, и
+    только текст предиката различает «окно по своему `uid`» и «окно по чужому `uid`». Живая
+    половина этих рядов не переснимается (файл `*_db.py` исполняется только в job'е
+    `миграции`), поэтому гейт держит их знаком реестра, а не молчанием (`ADR-107` п. 13.4).
+    """
+    _сверить("CARD", card_carrier, ("QUERY",))
+    _сверить("SNAPSHOT", snapshot_carrier, ("QUERY",))
+
+
+def test_числа_границ_носителя_перечислены_значениями() -> None:
+    """`NAME_MAX_CHARS=200`, `SNAPSHOT_WINDOW_ROWS_MAX=500`: число границы — знак реестра.
+
+    Сдвиг числа на единицу (`N`-ряд матрицы) меняет знак `ИМЯ=значение`: без реестра границы
+    длины имени и потолка окна живут только в теле функций и в прозе оффлайна, и подмена
+    проходила молча (ряды `N012`/`N013`).
+    """
+    _сверить("CARD", card_carrier, ("NUMBERS",))
+    _сверить("SNAPSHOT", snapshot_carrier, ("NUMBERS",))
+
+
+def test_границы_реестров_стоят_на_замере_а_реестров_не_меньше_двадцати_восьми() -> None:
     """Пол каждого реестра равен числу эталона: «литерал усох вместе с носителем» красен.
 
-    Проверка держит и закрытость перечня реестров: у каждого носителя 12 реестров, всего 24 —
+    Проверка держит и закрытость перечня реестров: у каждого носителя 14 реестров, всего 28 —
     пропажа реестра из гейта не оставляется зелёной (приём `ADR-102`: набор ног и перечни
     закрываются проверкой, а не молчанием).
     """
@@ -1157,14 +1255,14 @@ def test_границы_реестров_стоят_на_замере_а_рее�
     assert (
         границы == эталонные
     ), f"перечень реестров разошёлся: {sorted(set(границы) ^ set(эталонные))}"
-    assert len(границы) == 24, f"реестров границ должно быть 24, получено {len(границы)}"
+    assert len(границы) == 28, f"реестров границ должно быть 28, получено {len(границы)}"
     for ключ, пол in sorted(REGISTRY_MIN_107.items()):
         группа, поле = ключ.split("_", 1)
         длина = len(ЭТАЛОНЫ_107[группа][поле])
         assert пол == длина, f"{ключ}: пол {пол} не равен замеру {длина}"
     for группа, модуль in (("CARD", card_carrier), ("SNAPSHOT", snapshot_carrier)):
         реестры = _реестры(модуль)
-        assert len(реестры) == 12, f"{группа}: у носителя обязано быть 12 реестров"
+        assert len(реестры) == 14, f"{группа}: у носителя обязано быть 14 реестров"
         for поле, значения in реестры.items():
             assert значения, f"{группа}_{поле}: пустой реестр"
 
