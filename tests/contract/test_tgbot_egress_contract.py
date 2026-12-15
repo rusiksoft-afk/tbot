@@ -54,15 +54,15 @@ def test_носитель_строит_только_sock5_и_не_строит_s
     built_prefixes: list[str] = []
     for node in ast.walk(fn):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            assert "socks5h://" not in node.value, (
-                "носитель сборки URL вновь строит socks5h — закрепленный httpx это отвергает"
-            )
+            assert (
+                "socks5h://" not in node.value
+            ), "носитель сборки URL вновь строит socks5h — закрепленный httpx это отвергает"
             if node.value.startswith("socks5://"):
                 built_prefixes.append(node.value)
     assert len(returns) == 3, "у tg_proxy_url три возврата: direct и две формы SOCKS"
-    assert len(built_prefixes) == 2, (
-        "обе ветви SOCKS обязаны собирать f-string с префиксом socks5:// одной константой"
-    )
+    assert (
+        len(built_prefixes) == 2
+    ), "обе ветви SOCKS обязаны собирать f-string с префиксом socks5:// одной константой"
 
 
 def test_документация_точки_сборки_называет_основание() -> None:
@@ -92,13 +92,14 @@ def test_поведенческие_пробы_названы_и_не_исчез
     отказ httpx на чужой схеме и адресная адресация CONNECT."""
     source = TRANSPORT_TEST_PATH.read_text(encoding="utf-8")
     tree = ast.parse(source)
-    defined = {
-        node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
-    }
+    defined = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
     for name in PROBE_TEST_NAMES:
         assert name in defined, f"проверка {name} выпала из набора — половина среза исчезла"
-    count = sum(1 for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
-                and node.name.startswith("test_"))
-    assert count >= MIN_TRANSPORT_TESTS, (
-        f"в файле транспорт probes стало меньше {MIN_TRANSPORT_TESTS} — срез нельзя тихонько урезать"
+    count = sum(
+        1
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
     )
+    assert (
+        count >= MIN_TRANSPORT_TESTS
+    ), f"в файле транспорт probes стало меньше {MIN_TRANSPORT_TESTS} — срез нельзя тихонько урезать"
