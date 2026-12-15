@@ -76,11 +76,13 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
 from packages.instrument_catalog.card import (
-    CARD_FIELDS,
+    CARD_FIELDS as CARD_FIELDS,
+)
+from packages.instrument_catalog.card import (
     CARD_TZ43_TO_FIELD,
     InstrumentCard,
 )
-from packages.instrument_catalog.trading_status import STATUS_TOKENS
+from packages.instrument_catalog.trading_status import STATUS_TOKENS as STATUS_TOKENS
 from packages.storage.models import (
     INSTRUMENT_NOT_BLANK_COLUMNS,
     InstrumentRecord,

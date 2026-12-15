@@ -69,7 +69,8 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from packages.identity.audit import AuditRecordError, validate_details
-from packages.instrument_catalog.card import CARD_FIELDS, InstrumentCard
+from packages.instrument_catalog.card import CARD_FIELDS as CARD_FIELDS
+from packages.instrument_catalog.card import InstrumentCard
 from packages.instrument_catalog.guards import CatalogDataError, CatalogSetupError
 from packages.storage.models import (
     INSTRUMENT_SNAPSHOTS_RELATION_NAME,
@@ -605,9 +606,7 @@ def read_instrument_snapshot_rows(
     Стоимость — два обращения (строки и `count(*)` по тому же предикату). Окно обязано быть
     непустым по длительности и не перевёрнутым, иначе «история есть» стало бы пустым ответом.
     """
-    wanted = _require_uid(
-        uid, word=SNAPSHOT_ARG_UID_BLANK, error=InstrumentSnapshotSetupError
-    )
+    wanted = _require_uid(uid, word=SNAPSHOT_ARG_UID_BLANK, error=InstrumentSnapshotSetupError)
     for name, moment in (("since", since), ("until", until)):
         if not isinstance(moment, datetime):
             raise InstrumentSnapshotSetupError(
@@ -696,9 +695,7 @@ def count_instrument_snapshots_at(session: Session, uid: object, captured_at: da
     снимок того же часа обязан дать **вторую строку**, а не отказ и не замену (правило
     «история — поток снимков», `ADR-107` п. 6).
     """
-    wanted = _require_uid(
-        uid, word=SNAPSHOT_ARG_UID_BLANK, error=InstrumentSnapshotSetupError
-    )
+    wanted = _require_uid(uid, word=SNAPSHOT_ARG_UID_BLANK, error=InstrumentSnapshotSetupError)
     if captured_at is None:
         raise InstrumentSnapshotSetupError(
             f"{SNAPSHOT_CAPTURED_AT_MISSING}: час снимка обязан быть задан"
@@ -731,9 +728,7 @@ def read_newest_instrument_snapshot(session: Session, uid: object) -> Instrument
     «Свежайший» определён тем же порядком, что и окно: `captured_at` не уникален, и без
     разрешающей колонки ответ зависел бы от плана (прецедент `ADR-049` п. 3).
     """
-    wanted = _require_uid(
-        uid, word=SNAPSHOT_ARG_UID_BLANK, error=InstrumentSnapshotSetupError
-    )
+    wanted = _require_uid(uid, word=SNAPSHOT_ARG_UID_BLANK, error=InstrumentSnapshotSetupError)
     record = session.scalars(
         select(InstrumentSnapshotRecord)
         .where(InstrumentSnapshotRecord.uid == wanted)

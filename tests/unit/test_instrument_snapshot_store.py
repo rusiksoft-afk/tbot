@@ -44,11 +44,11 @@ from sqlalchemy.sql.elements import ClauseElement
 
 from packages.instrument_catalog.card import CARD_FIELDS, InstrumentCard
 from packages.storage import instrument_snapshot_store as history
-from tests.unit import carrier_code
 from packages.storage.instrument_snapshot_store import (
     InstrumentSnapshotDataError,
     InstrumentSnapshotSetupError,
 )
+from tests.unit import carrier_code
 
 MOMENT: Final = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
 EARLIER: Final = MOMENT - timedelta(hours=2)
@@ -92,17 +92,22 @@ def as_session(подмена: object) -> Session:
     return cast("Session", подмена)
 
 
-def bad(значение: object) -> Any:
-    """Значение **не по типу параметра**: проба обязана дойти до ветви отказа носителя.
+def bad_как_момент(значение: object) -> datetime:
+    """Момент **не по типу параметра**: проба обязана дойти до ветви отказа носителя.
 
     Подавлений `type: ignore` в проекте нет (база 19, job `quality / suppress-growth`), поэтому
-    неправдивое значение подаётся через `cast`: типизатору — тишина, носителю — то же значение,
-    которое он обязан отвергнуть словом.
+    неправдивое значение подаётся через `cast`: типизатору — утверждение, носителю — то же
+    значение, которое он обязан отвергнуть словом (приём `ADR-099` — `cast`, не подавление).
     """
-    return cast("Any", значение)
+    return cast("datetime", значение)
 
 
-def card_of(**changes: Any) -> InstrumentCard:
+def bad_как_документ(значение: object) -> dict[str, Any]:
+    """Документ строки **не по типу параметра** — та же мера, что `bad_как_момент`."""
+    return cast("dict[str, Any]", значение)
+
+
+def card_of(**changes: object) -> InstrumentCard:
     values = dict(FULL_CARD)
     values.update(changes)
     return InstrumentCard(**values)
@@ -115,7 +120,7 @@ def document_of(
     return history.snapshot_document(card or card_of(), captured_at=captured_at)
 
 
-def doc_with(**changes: Any) -> dict[str, Any]:
+def doc_with(**changes: object) -> dict[str, Any]:
     """Документ с изменённым значением поля карточки (для отказов половины чтения)."""
     документ = document_of()
     документ[history.SNAPSHOT_ENVELOPE_CARD_KEY].update(changes)
@@ -230,7 +235,7 @@ def row_of(
     )
 
 
-def appended(**card_changes: Any) -> tuple[history.InstrumentSnapshotReport, _FakeSession]:
+def appended(**card_changes: object) -> tuple[history.InstrumentSnapshotReport, _FakeSession]:
     """Законный снимок: оператор возвращает строку, перечитка отвечает тем же рядом."""
     card = card_of(**card_changes)
     документ = document_of(card)
@@ -287,7 +292,8 @@ def test_денежные_значения_строкой_а_целые_целы
         assert isinstance(тело[поле], str), поле
         assert тело[поле] == str(getattr(card_of(), поле)), поле
     for поле in history.SNAPSHOT_INTEGER_FIELDS:
-        assert isinstance(тело[поле], int) and not isinstance(тело[поле], bool), поле
+        assert isinstance(тело[поле], int), поле
+    assert not isinstance(тело[поле], bool), поле
     for поле in history.SNAPSHOT_FLAG_FIELDS:
         assert isinstance(тело[поле], bool), поле
 
@@ -300,7 +306,8 @@ def test_документ_и_карточка_ходят_круг_без_пот�
 def test_документ_строится_заново_и_не_делится_словарём_с_вызывающим() -> None:
     первый = document_of()
     второй = document_of()
-    assert первый == второй and первый is not второй
+    assert первый == второй
+    assert первый is not второй
     первый[history.SNAPSHOT_ENVELOPE_CARD_KEY]["lot"] = 999
     assert второй[history.SNAPSHOT_ENVELOPE_CARD_KEY]["lot"] == 1
 
@@ -357,7 +364,7 @@ def test_карточка_конверта_обязана_быть_словар�
 
 def test_документ_обязан_быть_словарём() -> None:
     with pytest.raises(InstrumentSnapshotDataError) as отклик:
-        history.check_document(bad(["kind", "card"]))
+        history.check_document(bad_как_документ(["kind", "card"]))
     assert str(отклик.value).startswith(history.SNAPSHOT_ENVELOPE_SHAPE)
 
 
@@ -376,7 +383,7 @@ def test_момент_конверта_называет_форму_и_пояс(�
 
 @pytest.mark.parametrize("поле", list(history.SNAPSHOT_DECIMAL_FIELDS))
 @pytest.mark.parametrize("значение", [7000.5, "abc", 7])
-def test_денежное_значение_вне_строки_decimal_отказывается(поле: str, значение: Any) -> None:
+def test_денежное_значение_вне_строки_decimal_отказывается(поле: str, значение: object) -> None:
     with pytest.raises(InstrumentSnapshotDataError) as отклик:
         history.check_document(doc_with(**{поле: значение}))
     text = str(отклик.value)
@@ -385,7 +392,7 @@ def test_денежное_значение_вне_строки_decimal_отка�
 
 
 @pytest.mark.parametrize("значение", [1.5, True, "1"])
-def test_лотность_конверта_обязана_быть_целым(значение: Any) -> None:
+def test_лотность_конверта_обязана_быть_целым(значение: object) -> None:
     with pytest.raises(InstrumentSnapshotDataError) as отклик:
         history.check_document(doc_with(lot=значение))
     text = str(отклик.value)
@@ -395,7 +402,7 @@ def test_лотность_конверта_обязана_быть_целым(з
 
 @pytest.mark.parametrize("поле", list(history.SNAPSHOT_FLAG_FIELDS))
 @pytest.mark.parametrize("значение", [1, "true", None])
-def test_флаг_конверта_обязан_быть_флагом(поле: str, значение: Any) -> None:
+def test_флаг_конверта_обязан_быть_флагом(поле: str, значение: object) -> None:
     with pytest.raises(InstrumentSnapshotDataError) as отклик:
         history.check_document(doc_with(**{поле: значение}))
     text = str(отклик.value)
@@ -404,7 +411,7 @@ def test_флаг_конверта_обязан_быть_флагом(поле: 
 
 
 @pytest.mark.parametrize("значение", [Decimal("1"), {"вложенное": Decimal("1")}, 3.5])
-def test_политика_значений_общая_и_своего_перечня_здесь_нет(значение: Any) -> None:
+def test_политика_значений_общая_и_своего_перечня_здесь_нет(значение: object) -> None:
     """`validate_details` того же предиката, что у журнала: нецелое число отказывает."""
     with pytest.raises(InstrumentSnapshotDataError) as отклик:
         history.check_document(doc_with(sector=значение))
@@ -439,11 +446,15 @@ def test_число_прошедшее_политику_значений_но_н
 
 def test_момент_снимка_обязан_быть_знаком() -> None:
     with pytest.raises(InstrumentSnapshotDataError) as наивный:
-        history.snapshot_document(card_of(), captured_at=datetime(2026, 12, 16, 12, 0))
+        history.snapshot_document(
+            card_of(), captured_at=datetime.fromisoformat("2026-12-16T12:00:00")
+        )
     assert str(наивный.value).startswith(history.SNAPSHOT_MOMENT_NOT_AWARE)
 
     with pytest.raises(InstrumentSnapshotDataError) as не_момент:
-        history.snapshot_document(card_of(), captured_at=bad("2026-12-16T12:00:00+00:00"))
+        history.snapshot_document(
+            card_of(), captured_at=bad_как_момент("2026-12-16T12:00:00+00:00")
+        )
     assert str(не_момент.value).startswith(history.SNAPSHOT_VALUE_TYPE_UNKNOWN)
 
 
@@ -697,10 +708,12 @@ def test_окно_полуоткрыто_и_порядок_имеет_разре
     доклад = history.read_instrument_snapshot_rows(
         as_session(session), card_of().uid, since=MOMENT, until=LATER
     )
-    assert доклад.counted == 1 and len(доклад.rows) == 1
+    assert доклад.counted == 1
+    assert len(доклад.rows) == 1
     assert session.kinds == ["select", "count"]
     текст = session.texts[0]
-    assert "captured_at >= " in текст and "captured_at < " in текст
+    assert "captured_at >= " in текст
+    assert "captured_at < " in текст
     assert "ORDER BY instrument_snapshots.captured_at, instrument_snapshots.id" in текст
     assert "LIMIT" in текст
 
@@ -727,14 +740,14 @@ def test_границы_окна_одна_и_та_же_дата_отказыва
 @pytest.mark.parametrize("поле", ["since", "until"])
 def test_границы_окна_требуют_знающий_пояс(поле: str) -> None:
     границы: dict[str, Any] = {"since": MOMENT, "until": LATER}
-    границы[поле] = datetime(2026, 12, 16, 12, 0)
+    границы[поле] = datetime.fromisoformat("2026-12-16T12:00:00")
     with pytest.raises(InstrumentSnapshotSetupError) as наивный:
         history.read_instrument_snapshot_rows(
             as_session(_FakeSession([])), card_of().uid, **границы
         )
     assert str(наивный.value).startswith(history.SNAPSHOT_MOMENT_NOT_AWARE)
 
-    границы[поле] = bad("вчера")
+    границы[поле] = bad_как_момент("вчера")
     with pytest.raises(InstrumentSnapshotSetupError) as не_момент:
         history.read_instrument_snapshot_rows(
             as_session(_FakeSession([])), card_of().uid, **границы
@@ -797,8 +810,11 @@ def test_разбор_строки_истории_называет_слова_ч
             row_of(document={"kind": "чужое", "card": {}, "captured_at": MOMENT.isoformat()}),
             history.SNAPSHOT_ENVELOPE_KIND_UNKNOWN,
         ),
-        (row_of(document=bad("не словарь")), history.SNAPSHOT_ROW_UNREADABLE),
-        (row_of(captured_at=datetime(2026, 12, 16, 12, 0)), history.SNAPSHOT_MOMENT_NOT_AWARE),
+        (row_of(document=bad_как_документ("не словарь")), history.SNAPSHOT_ROW_UNREADABLE),
+        (
+            row_of(captured_at=datetime.fromisoformat("2026-12-16T12:00:00")),
+            history.SNAPSHOT_MOMENT_NOT_AWARE,
+        ),
         (
             row_of(document={**document_of(), "captured_at": LATER.isoformat()}),
             history.SNAPSHOT_ROW_DIVERGED,
@@ -839,7 +855,8 @@ def test_ряд_окна_несёт_и_документ_и_карточку() ->
 def test_свежайший_снимок_определён_тем_же_порядком() -> None:
     session = _FakeSession([row_of()])
     ряд = history.read_newest_instrument_snapshot(as_session(session), card_of().uid)
-    assert ряд is not None and ряд.snapshot_id == SNAPSHOT_ID
+    assert ряд is not None
+    assert ряд.snapshot_id == SNAPSHOT_ID
     текст = session.texts[0]
     assert "captured_at DESC, instrument_snapshots.id DESC" in текст
     assert "LIMIT %(" in текст
@@ -867,12 +884,14 @@ def test_два_снимка_одного_часа_считаются_отдел
 def test_счётчик_часа_требует_знающий_пояс_и_момент() -> None:
     with pytest.raises(InstrumentSnapshotSetupError) as наивный:
         history.count_instrument_snapshots_at(
-            as_session(_FakeSession([])), card_of().uid, datetime(2026, 12, 16, 12, 0)
+            as_session(_FakeSession([])),
+            card_of().uid,
+            datetime.fromisoformat("2026-12-16T12:00:00"),
         )
     assert str(наивный.value).startswith(history.SNAPSHOT_MOMENT_NOT_AWARE)
     with pytest.raises(InstrumentSnapshotSetupError) as не_момент:
         history.count_instrument_snapshots_at(
-            as_session(_FakeSession([])), card_of().uid, bad("сейчас")
+            as_session(_FakeSession([])), card_of().uid, bad_как_момент("сейчас")
         )
     assert str(не_момент.value).startswith(history.SNAPSHOT_VALUE_TYPE_UNKNOWN)
     with pytest.raises(InstrumentSnapshotSetupError) as пустой:
@@ -880,7 +899,7 @@ def test_счётчик_часа_требует_знающий_пояс_и_мо�
     assert str(пустой.value).startswith(history.SNAPSHOT_ARG_UID_BLANK)
     with pytest.raises(InstrumentSnapshotSetupError) as без_часа:
         history.count_instrument_snapshots_at(
-            as_session(_FakeSession([])), card_of().uid, bad(None)
+            as_session(_FakeSession([])), card_of().uid, bad_как_момент(None)
         )
     assert str(без_часа.value).startswith(history.SNAPSHOT_CAPTURED_AT_MISSING)
 

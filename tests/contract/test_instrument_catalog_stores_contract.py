@@ -20,10 +20,11 @@ import ast
 import inspect
 import tomllib
 from pathlib import Path
-from typing import Final
+from types import ModuleType
+from typing import Final, cast
 
 import pytest
-from sqlalchemy import Float
+from sqlalchemy import Float, Table
 
 from packages.instrument_catalog import card as card_layer
 from packages.instrument_catalog import trading_status as status_layer
@@ -31,8 +32,8 @@ from packages.storage import instrument_snapshot_store as snapshot_carrier
 from packages.storage import instrument_store as card_carrier
 from packages.storage.base import APPEND_ONLY_TABLES, Base
 from packages.storage.models import (
-    INSTRUMENTS_RELATION_NAME,
     INSTRUMENT_SNAPSHOTS_RELATION_NAME,
+    INSTRUMENTS_RELATION_NAME,
     InstrumentRecord,
     InstrumentSnapshotRecord,
 )
@@ -43,8 +44,11 @@ MIGRATIONS: Final = ROOT / "migrations" / "versions"
 WORKFLOW: Final = ROOT / ".github" / "workflows" / "ci.yml"
 ROLES: Final = ROOT / "deploy" / "postgres" / "roles.sql"
 CONTROL_REGISTRY: Final = ROOT / "deploy" / "backup" / "control_queries.toml"
-ADR_107: Final = ROOT / "docs" / "adr" / (
-    "ADR-107-instrument-catalog-row-carrier-and-append-only-card-history-gate.md"
+ADR_107: Final = (
+    ROOT
+    / "docs"
+    / "adr"
+    / ("ADR-107-instrument-catalog-row-carrier-and-append-only-card-history-gate.md")
 )
 
 LIVE_FILE: Final = "tests/integration/test_instrument_catalog_db.py"
@@ -104,7 +108,7 @@ def _text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def _module_code(модуль: object) -> tuple[str, ast.Module, str]:
+def _module_code(модуль: ModuleType) -> tuple[str, ast.Module, str]:
     """(источник, дерево, код без документации) — запрет читается исполнителем (`ADR-099`).
 
     Путь модуля берётся `inspect.getsourcefile`: у загруженного модуля `__file__` объявлен как
@@ -167,14 +171,17 @@ def test_носитель_истории_не_правит_и_не_стирае�
     for запрет in ("update(", "delete(", "truncate", "delete from", "update instrument"):
         assert запрет not in история.lower(), f"носитель истории содержит глагол `{запрет}`"
     _, _, каталог = _module_code(card_carrier)
-    assert "delete from" not in каталог.lower() and "delete(" not in каталог.lower(), (
+    assert "delete from" not in каталог.lower(), (
         "носитель ряда каталога содержит стирание: снятие инструмента — `deleted_at` из `§4.3`, "
         "а не удаление строки (`ADR-107` п. 6)"
     )
-    assert "on_conflict" in каталог.lower() and "do_update" in каталог.lower(), (
-        "у носителя ряда пропал единственный оператор повторной доставки — правило «не трогали» "
-        "перестало держаться предикатом (`ADR-098` п. 5)"
-    )
+    assert "delete(" not in каталог.lower(), "в носителе ряда появилось стирание строки"
+    assert (
+        "on_conflict" in каталог.lower()
+    ), "у носителя ряда пропал единственный оператор повторной доставки (`ADR-107` п. 5)"
+    assert (
+        "do_update" in каталог.lower()
+    ), "правило «не трогали» перестало держаться предикатом (`ADR-098` п. 5)"
 
 
 def test_слова_носителей_не_пересекаются_со_слоем_каталога_и_друг_с_другом() -> None:
@@ -203,6 +210,17 @@ def test_слова_носителей_не_пересекаются_со_сло
     assert not совпавшие, f"слово слоя и носителя неразличимы: {совпавшие}"
 
 
+def _table(
+    запись: type[InstrumentRecord] | type[InstrumentSnapshotRecord],
+) -> Table:
+    """`__table__` на классе mypy видит как `FromClause`: cast фиксирует, что это `Table`.
+
+    Тот же приём, что `ADR-095` (`tests/contract/test_strategy_events_tape_contract.py`):
+    подавлений проверок в проекте нет (база 19).
+    """
+    return cast("Table", запись.__table__)
+
+
 def test_ключ_карточки_один_у_слоя_и_у_носителя() -> None:
     """`CARD_FIELDS` слоя — единственный перечень полей карточки: второго списка нет.
 
@@ -213,9 +231,9 @@ def test_ключ_карточки_один_у_слоя_и_у_носителя()
     assert card_carrier.CARD_FIELDS == card_layer.CARD_FIELDS
     assert snapshot_carrier.CARD_FIELDS == card_layer.CARD_FIELDS
     assert len(card_layer.CARD_FIELDS) == 21
-    assert card_carrier.STATUS_TOKENS == status_layer.STATUS_TOKENS, (
-        "домен статусов рядом с носителем имеет второй перечень (`ADR-100`)"
-    )
+    assert (
+        card_carrier.STATUS_TOKENS == status_layer.STATUS_TOKENS
+    ), "домен статусов рядом с носителем имеет второй перечень (`ADR-100`)"
 
 
 # ─── схема, права и append-only ───────────────────────────────────────────────────────
@@ -266,9 +284,9 @@ def test_в_схеме_нет_расписаний_и_торговых_стат�
     for отсутствие in ("trading_schedules", "instrument_trading_status"):
         assert отсутствие not in Base.metadata.tables, f"{отсутствие} заведено раньше своего срез"
         ддл = _text(MIGRATIONS / "0015_instrument_rows_and_snapshot_history.py")
-        assert f'op.create_table(\n        "{отсутствие}"' not in ддл, (
-            f"ревизия `0015` создаёт отношение `{отсутствие}` раньше его срез"
-        )
+        assert (
+            f'op.create_table(\n        "{отсутствие}"' not in ддл
+        ), f"ревизия `0015` создаёт отношение `{отсутствие}` раньше его срез"
 
 
 def test_денежные_колонки_не_вещественные_а_каждая_колонка_подписана() -> None:
@@ -279,15 +297,15 @@ def test_денежные_колонки_не_вещественные_а_каж
     комментария пустое значение выглядело бы забытой колонкой (`ADR-098` п. 3, `ADR-105` п. 3).
     """
     for запись in (InstrumentRecord, InstrumentSnapshotRecord):
-        таблица = запись.__table__
+        таблица = _table(запись)
         for колонка in таблица.columns:
-            assert not isinstance(колонка.type, Float), (
-                f"{таблица.name}.{колонка.name}: вещественный тип для денежного значения"
-            )
+            assert not isinstance(
+                колонка.type, Float
+            ), f"{таблица.name}.{колонка.name}: вещественный тип для денежного значения"
             assert колонка.comment, f"{таблица.name}.{колонка.name}: колонка без комментария"
         assert таблица.comment, f"{таблица.name}: отношение без комментария"
-    assert {i.name for i in InstrumentRecord.__table__.indexes} == {"ix_instruments_updated_at"}
-    assert {i.name for i in InstrumentSnapshotRecord.__table__.indexes} == {
+    assert {i.name for i in _table(InstrumentRecord).indexes} == {"ix_instruments_updated_at"}
+    assert {i.name for i in _table(InstrumentSnapshotRecord).indexes} == {
         "ix_instrument_snapshots_uid_captured_at"
     }
 
@@ -304,7 +322,8 @@ def test_ревизия_только_добавляющая_с_родителе�
     """
     файл = MIGRATIONS / "0015_instrument_rows_and_snapshot_history.py"
     текст = _text(файл)
-    assert 'revision = "0015"' in текст and 'down_revision = "0014"' in текст
+    assert 'revision = "0015"' in текст
+    assert 'down_revision = "0014"' in текст
     дерево = ast.parse(текст)
     функция = next(
         узел for узел in дерево.body if isinstance(узел, ast.FunctionDef) and узел.name == "upgrade"
@@ -317,13 +336,17 @@ def test_ревизия_только_добавляющая_с_родителе�
         and isinstance(узел.func.value, ast.Name)
         and узел.func.value.id == "op"
     }
-    assert глаголы <= {"create_table", "create_index", "f"}, (
-        f"в `upgrade()` появились операции вне добавляющих: {sorted(глаголы)}"
-    )
-    assert {"create_table", "create_index"} <= глаголы, (
-        f"`upgrade()` перестал создавать отношения среза: {sorted(глаголы)}"
-    )
-    assert '"instruments"' in текст and '"instrument_snapshots"' in текст
+    assert глаголы <= {
+        "create_table",
+        "create_index",
+        "f",
+    }, f"в `upgrade()` появились операции вне добавляющих: {sorted(глаголы)}"
+    assert {
+        "create_table",
+        "create_index",
+    } <= глаголы, f"`upgrade()` перестал создавать отношения среза: {sorted(глаголы)}"
+    assert '"instruments"' in текст
+    assert '"instrument_snapshots"' in текст
     assert текст.count("comment=") >= 20, "ревизия перестала подписывать колонки"
 
 
@@ -338,15 +361,15 @@ def test_копия_доказывает_форму_обоих_отношени�
     прочитанные = {строка["name"]: строка["tier"] for строка in реестр["query"]}
     for имя, уровень in CONTROL_VALUES.items():
         assert имя in прочитанные, f"контрольное значение `{имя}` исчезло из реестра копии"
-        assert прочитанные[имя] == уровень, (
-            f"`{имя}` сменил ярус: {прочитанные[имя]} вместо {уровень}"
-        )
+        assert (
+            прочитанные[имя] == уровень
+        ), f"`{имя}` сменил ярус: {прочитанные[имя]} вместо {уровень}"
     for строка in реестр["query"]:
         if строка["name"] in CONTROL_VALUES:
             for секрет in ("password_hash", "token_hash", "code_hash", "secret_enc", "dedup_key"):
-                assert секрет not in строка["sql"], (
-                    f"`{строка['name']}` читает материал секретов ({секрет})"
-                )
+                assert (
+                    секрет not in строка["sql"]
+                ), f"`{строка['name']}` читает материал секретов ({секрет})"
             assert (
                 "instruments" in строка["sql"] or "instrument_snapshots" in строка["sql"]
             ), f"`{строка['name']}` не называет ни одно из двух отношений среза"
@@ -364,9 +387,9 @@ def test_живой_файл_исполняется_шагом_ci_и_назыв�
     """
     улей = _text(WORKFLOW)
     assert LIVE_STEP_NAME in улей, f"шаг CI не назван точно: {LIVE_STEP_NAME}"
-    assert f"pytest {LIVE_FILE} -q -rs" in улей, (
-        f"шаг не исполняет {LIVE_FILE} с `-rs`: отказ живой пробы не был бы виден в отчёте"
-    )
+    assert (
+        f"pytest {LIVE_FILE} -q -rs" in улей
+    ), f"шаг не исполняет {LIVE_FILE} с `-rs`: отказ живой пробы не был бы виден в отчёте"
     assert улей.index(LIVE_STEP_NAME) < улей.index(PREDECESSOR_STEP), (
         "шаг каталога переехал после риск-гейта: порядок «карточки не влияют на разрешения» "
         "перестал соблюдаться"
@@ -386,9 +409,9 @@ def test_живой_файл_исполняется_шагом_ci_и_назыв�
     # сам попал бы в счётчик `scripts/count_suppressions.py` и поднял бы базу с 19 до 20.
     знаки = ("#" + " type:" + " ignore", "#" + " noqa", "#" + " pragma:" + " no cover")
     for знак in знаки:
-        assert знак not in живой, (
-            f"живой файл добавляет подавление `{знак.strip()}` (база 19, job `quality / suppress-growth`)"
-        )
+        assert (
+            знак not in живой
+        ), f"живой файл добавляет подавление `{знак.strip()}` (база 19, job `quality / suppress-growth`)"
 
 
 def test_в_репозитории_нет_фантомных_имён_файлов_проверок_среза() -> None:
@@ -413,12 +436,12 @@ def test_в_репозитории_нет_фантомных_имён_файло
 
 def test_оффлайн_и_живая_половины_не_усыхают() -> None:
     """Числа проб замера: снятая проба красит гейт, а не остаётся незамеченной."""
-    assert len(_test_names(ROOT / UNIT_FILES[0])) >= MIN_CARD_TESTS, (
-        f"оффлайн-набор носителя ряда усых ниже замера {MIN_CARD_TESTS}"
-    )
-    assert len(_test_names(ROOT / UNIT_FILES[1])) >= MIN_SNAPSHOT_TESTS, (
-        f"оффлайн-набор носителя истории усых ниже замера {MIN_SNAPSHOT_TESTS}"
-    )
+    assert (
+        len(_test_names(ROOT / UNIT_FILES[0])) >= MIN_CARD_TESTS
+    ), f"оффлайн-набор носителя ряда усых ниже замера {MIN_CARD_TESTS}"
+    assert (
+        len(_test_names(ROOT / UNIT_FILES[1])) >= MIN_SNAPSHOT_TESTS
+    ), f"оффлайн-набор носителя истории усых ниже замера {MIN_SNAPSHOT_TESTS}"
     live = len(_test_names(ROOT / LIVE_FILE))
     assert live >= MIN_LIVE_TESTS, f"живая половина усыха ниже замера {MIN_LIVE_TESTS}: {live}"
 
@@ -456,7 +479,12 @@ def test_носители_не_подменяют_живую_половину_з
             (узл.module or "").split(".")[0]
             for узл in ast.walk(дерево)
             if isinstance(узл, ast.ImportFrom)
-        } | {имя.name.split(".")[0] for узл in ast.walk(дерево) if isinstance(узл, ast.Import) for имя in узл.names}
+        } | {
+            имя.name.split(".")[0]
+            for узл in ast.walk(дерево)
+            if isinstance(узл, ast.Import)
+            for имя in узл.names
+        }
         for запрет in ("broker_gateway", "httpx", "requests", "socket", "grpc"):
             assert запрет not in импорты, f"{модуль.__name__} обращается к сети: {запрет}"
         for запрет in ("def stub", "fake_source", "заглушк"):

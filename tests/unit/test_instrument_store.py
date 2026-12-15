@@ -124,14 +124,14 @@ def as_session(подмена: object) -> Session:
     return cast("Session", подмена)
 
 
-def card_of(**changes: Any) -> InstrumentCard:
+def card_of(**changes: object) -> InstrumentCard:
     """Карточка слоя: эталонный набор плюс именованные отклонения, прошедшие конструктор."""
     values = dict(FULL_CARD)
     values.update(changes)
     return InstrumentCard(**values)
 
 
-def card_bypass(**changes: Any) -> InstrumentCard:
+def card_bypass(**changes: object) -> InstrumentCard:
     """Карточка с полем, которого конструктор слоя не допустил бы.
 
     Проверки носителя обязаны быть достижимыми: он отвечает и за строки, вписанные ролью-владельцем
@@ -144,7 +144,7 @@ def card_bypass(**changes: Any) -> InstrumentCard:
     return card
 
 
-def record_of(card: InstrumentCard, **changes: Any) -> SimpleNamespace:
+def record_of(card: InstrumentCard, **changes: object) -> SimpleNamespace:
     """Строка отношения в том виде, как её отдаёт `select(InstrumentRecord)`: набор атрибутов.
 
     Имена колонок берутся из `INSTRUMENT_CARD_TO_COLUMN`, поэтому подмена не может разойтись с
@@ -286,9 +286,8 @@ def test_тело_ряда_выведено_из_колонок_модели_а_
     from packages.storage.models import InstrumentRecord
 
     declared = tuple(column.name for column in InstrumentRecord.__table__.columns)
-    assert carrier.INSTRUMENT_BODY_COLUMNS == tuple(
-        name for name in declared if name not in carrier.INSTRUMENT_KEY_COLUMNS
-    )
+    эталон = tuple(name for name in declared if name not in carrier.INSTRUMENT_KEY_COLUMNS)
+    assert эталон == carrier.INSTRUMENT_BODY_COLUMNS
     # `updated_at` — имя колонки, а поле слоя называется `confirmed_at`: соответствие держит один
     # перевод `INSTRUMENT_CARD_TO_COLUMN`.
     assert carrier.INSTRUMENT_CARD_TO_COLUMN["confirmed_at"] == "updated_at"
@@ -498,10 +497,11 @@ def test_статусы_из_домена_проходят_проверку() ->
 @pytest.mark.parametrize("field", ["confirmed_at", "deleted_at", "first_one_min_trading"])
 def test_наивный_момент_называется_словом_и_полем(field: str) -> None:
     """Конструктор слоя такой момент отвергает сам, поэтому карточка собрана в обход него."""
+    наивный = datetime.fromisoformat("2026-12-16T12:00:00")  # пояса нет намеренно
     with pytest.raises(CatalogDataError):
-        card_of(**{field: datetime(2026, 12, 16, 12, 0)})
+        card_of(**{field: наивный})
     with pytest.raises(InstrumentDataError) as поймано:
-        carrier.check_card(card_bypass(**{field: datetime(2026, 12, 16, 12, 0)}))
+        carrier.check_card(card_bypass(**{field: наивный}))
     text = str(поймано.value)
     assert text.startswith(carrier.INSTRUMENT_MOMENT_NOT_AWARE)
     assert field in text
@@ -778,7 +778,9 @@ def test_ряд_неприменимый_как_карточка_называе�
 
 def test_ряд_с_наивным_моментом_тоже_называется_словом_карточки() -> None:
     """Карточку строит конструктор слоя, и его отказ не выходит наружу голым."""
-    session = _FakeSession([record_of(card_of(), updated_at=datetime(2026, 12, 16, 12, 0))])
+    session = _FakeSession(
+        [record_of(card_of(), updated_at=datetime.fromisoformat("2026-12-16T12:00:00"))]
+    )
     with pytest.raises(InstrumentDataError) as поймано:
         carrier.read_instrument_card(as_session(session), card_of().uid)
     assert str(поймано.value).startswith(carrier.INSTRUMENT_CARD_REFUSAL)
@@ -825,7 +827,8 @@ def test_пустой_элемент_перечня_отказывается_д�
 def test_счёт_идёт_по_тому_же_предикату_что_и_строки() -> None:
     session = _FakeSession([_FakeResult(()), _FakeResult((), 0)])
     доклад = carrier.read_instrument_cards(as_session(session), ["A", "B"])
-    assert доклад.cards == () and доклад.counted == 0
+    assert доклад.cards == ()
+    assert доклад.counted == 0
     где_select = session.texts[0].split("WHERE ", 1)[1].split(" ORDER BY", 1)[0]
     где_count = session.texts[1].split("WHERE ", 1)[1]
     assert где_select == где_count

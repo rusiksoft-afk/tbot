@@ -736,13 +736,22 @@ def test_окно_истории_полуоткрыто_и_свежайший_с
 
     newest = snapshots.read_newest_instrument_snapshot(session, uid)
     assert newest is not None, "у ряда истории нет свежайшего снимка"
-    assert newest.captured_at == _CONFIRMED, newest
+    assert newest.captured_at == _WINDOW_UNTIL, (
+        "«свежайший снимок» читается по всем строкам инструмента, а полуоткрытое окно к нему не "
+        f"относится: ожидание — самая поздняя метка ({_WINDOW_UNTIL}), а не середина окна"
+    )
+    # ничья по captured_at: вторая строка того же часа обязана читаться тем же порядком
+    snapshots.append_instrument_snapshot(session, _card(uid, lot=3), captured_at=_WINDOW_UNTIL)
+    session.commit()
     again = snapshots.read_newest_instrument_snapshot(session, uid)
+    third = snapshots.read_newest_instrument_snapshot(session, uid)
     assert again is not None, newest
-    assert newest.snapshot_id == again.snapshot_id, (
+    assert third is not None, again
+    assert (again.captured_at, again.snapshot_id) == (third.captured_at, third.snapshot_id), (
         "«свежайший снимок» зависит от плана: у равных captured_at нет разрешающей колонки "
         "порядка (ADR-049 п. 3)"
     )
+    assert again.captured_at == _WINDOW_UNTIL, again
 
     outside = snapshots.read_instrument_snapshot_rows(
         session, uid, since=_WINDOW_UNTIL, until=_WINDOW_UNTIL + timedelta(hours=1)
@@ -845,7 +854,7 @@ def test_ряд_где_час_колонки_и_час_документа_раз
             session,
             uid,
             since=_WINDOW_SINCE - timedelta(days=9),
-            until=_WINDOW_UNTIL,
+            until=_CONFIRMED + timedelta(days=9),
         )
     assert snapshots.SNAPSHOT_ROW_DIVERGED in str(refusal.value), refusal.value
 
@@ -931,8 +940,13 @@ def test_роль_приложения_не_может_править_или_с�
     before = snapshots.count_instrument_snapshots_at(app_session, uid, _CONFIRMED)
     assert before == 1, before
 
-    for verb in ("update", "delete"):
-        statement = f"{verb} instrument_snapshots set captured_at = captured_at where uid = :uid"
+    # у каждого глагола свой оператор: у DELETE нет SET, и база на «delete … set» отвечает
+    # 42601 (ошибка синтаксиса), что маскировало бы отсутствие отзыва права
+    запрет: tuple[tuple[str, str], ...] = (
+        ("update", "update instrument_snapshots set captured_at = captured_at where uid = :uid"),
+        ("delete", "delete from instrument_snapshots where uid = :uid"),
+    )
+    for verb, statement in запрет:
         with pytest.raises(DBAPIError) as caught:
             app_session.execute(text(statement), {"uid": uid})
         app_session.rollback()
