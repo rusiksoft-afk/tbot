@@ -59,5 +59,5 @@ class Base(DeclarativeBase):
 # потому что состояние нигде не хранится и перечитывается свёрткой ленты. Повторную публикацию
 # той же записи отзыв прав не ловит — её удерживает уникальный индекс `(strategy_id, seq)`.
 APPEND_ONLY_TABLES: Final[frozenset[str]] = frozenset(
-    {"audit_log", "web_audit_outbox", "strategy_events"}
+    {"audit_log", "web_audit_outbox", "strategy_events", "risk_events"}
 )

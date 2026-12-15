@@ -85,6 +85,7 @@ from sqlalchemy.orm import Mapped, mapped_column, validates
 
 from packages.common.crypto import describe_envelope, ensure_envelope
 from packages.common.ids import uuid7
+from packages.risk_gate.model import EVENT_SEVERITIES, LIMIT_SCOPES
 from packages.storage.base import Base
 
 # Везде timestamptz (TZ §4 «общие правила»); время в базе — UTC (TZ §2.7, `time_basis` из 0001).
@@ -1484,3 +1485,256 @@ class HistoryJobRecord(Base):
             f"from_ts={self.from_ts!r}, to_ts={self.to_ts!r}, "
             f"checkpoint_ts={self.checkpoint_ts!r}, state={self.state!r})"
         )
+
+
+# ---------------------------------------------------------------------------
+# Строки риск-гейта (`§4.8`, задача `T-303` срез `R3`, `ADR-105`). Домены
+# `scope`/`severity` здесь не заводятся вторым перечнем: их держит слой
+# `packages/risk_gate` (`LIMIT_SCOPES`, `EVENT_SEVERITIES`), а тексты охр в схеме собираются
+# из тех же кортежей — иначе «разрешение» и «событие» разошлись бы доменами.
+# ---------------------------------------------------------------------------
+
+RISK_LIMITS_RELATION_NAME: Final = "risk_limits"
+RISK_EVENTS_RELATION_NAME: Final = "risk_events"
+
+# Имена держателей ряда разрешения: UNIQUE-тройка `§4.8` и охранные `CHECK`.
+RISK_LIMIT_UNIQUE_KEY_NAME: Final = "uq_risk_limits_scope_ref_id_key"
+RISK_LIMIT_SCOPE_CHECK_NAME: Final = "ck_risk_limits_scope"
+RISK_LIMIT_PAIRING_CHECK_NAME: Final = "ck_risk_limits_ref_id_pairing"
+RISK_LIMIT_KEY_CHECK_NAME: Final = "ck_risk_limits_key_not_blank"
+
+# Имена охр и индексов строки журнала риска (`§4.8`).
+RISK_EVENT_SEVERITY_CHECK_NAME: Final = "ck_risk_events_severity"
+RISK_EVENT_CODE_CHECK_NAME: Final = "ck_risk_events_code_not_blank"
+RISK_EVENT_MOMENT_INDEX_NAME: Final = "ix_risk_events_ts"
+RISK_EVENT_SCOPE_INDEX_NAME: Final = "ix_risk_events_scope_ref_id"
+RISK_EVENT_SEVERITY_INDEX_NAME: Final = "ix_risk_events_severity_ts"
+
+
+class RiskLimitRecord(Base):
+    """Строка разрешения риск-гейта (`§4.8`, `T-303` срез `R3`, `ADR-105`).
+
+    - **`id` — `uuid`, выдаёт приложение (`uuid7`, `§2.7`)**: эскиз `§4.8` колонку не
+      указывает, но `id` новых отношений предписан, а SQLAlchemy не отображает таблицу без
+      первичного ключа; прецедент — `history_jobs.id` (`ADR-099` п. 3). Натуральный ключ
+      держится **отдельным** `UNIQUE`, а не первичным ключом;
+    - **двойного ряда на одну тройку `scope`/`ref_id`/`key` не может быть** —
+      `uq_risk_limits_scope_ref_id_key` держит ровно `UNIQUE (scope, ref_id, key)` из `§4.8`;
+      `ADR-101` назвал это отношение словом `RISK_ROW_LIMIT_DUPLICATE` — у слова появился
+      носитель в схеме;
+    - **pairing**: у `global` — пустой `ref_id`, у остальных уровней — непустой; половину
+      «непустой при непустом уровне» отказывает слой (`RISK_ROW_TEXT_BLANK`), половину «пустой
+      при `global`» — только `ck_risk_limits_ref_id_pairing` (находка среза, `ADR-105` п. 5);
+    - **`scope` живёт доменом слоя**: текст охраны собран из `LIMIT_SCOPES`;
+    - **`value` — `numeric(24, 8)`**: восемь знаков после запятой — те же, что у цены свечи
+      (`§4.4`); `float` отвергает слой до записи.
+
+    Коридор системного значения (`§6.5`) схемой не держится: границы живут в реестре
+    `RISK_LIMIT_SPECS` слоя, второй перечень чисел в DDL разошёлся бы с ним (`ADR-105` п. 5).
+    """
+
+    __tablename__ = RISK_LIMITS_RELATION_NAME
+    __table_args__ = (
+        UniqueConstraint("scope", "ref_id", "key", name=RISK_LIMIT_UNIQUE_KEY_NAME),
+        CheckConstraint(f"scope IN {LIMIT_SCOPES!r}", name="scope"),
+        CheckConstraint(
+            "(scope = 'global' AND ref_id IS NULL) OR "
+            "(scope <> 'global' AND ref_id IS NOT NULL AND ref_id <> '')",
+            name="ref_id_pairing",
+        ),
+        CheckConstraint("key <> ''", name="key_not_blank"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        primary_key=True,
+        default=_new_uuid,
+        comment=(
+            "Идентификатор ряда (`id` новых отношений выдаёт приложение — `uuid7`, `§2.7`; "
+            "прецеденты `history_jobs.id` — `ADR-099` п. 3, `credentials.id` — `ADR-051` "
+            "п. 4), счётчика нет. Эскиз `§4.8` колонку не указывает — названное отступление "
+            "(`ADR-105` п. 5), а натуральный ключ держит отдельный `UNIQUE`."
+        ),
+    )
+    scope: Mapped[str] = mapped_column(
+        Text(),
+        nullable=False,
+        server_default=text("'global'"),
+        comment=(
+            "Уровень разрешения (`scope text NOT NULL DEFAULT 'global'` из `§4.8`). Домен — "
+            "`LIMIT_SCOPES` слоя `packages/risk_gate`; порядок приоритета "
+            "(`strategy` → `user` → `global`) решает `SCOPE_RANK` того же слоя."
+        ),
+    )
+    ref_id: Mapped[str | None] = mapped_column(
+        Text(),
+        nullable=True,
+        comment=(
+            "Идентификатор уровня (`user_id` или `strategy_id`), `ref_id text` из `§4.8`. "
+            "Внешнего ключа нет намеренно: `§4.8` его не объявляет, а ссылка на `strategies` "
+            "упёрлась бы в отношение, которого в схеме нет. Пару «`global` — пусто, иначе — "
+            "непусто» держит `ck_risk_limits_ref_id_pairing`."
+        ),
+    )
+    key: Mapped[str] = mapped_column(
+        Text(),
+        nullable=False,
+        comment=(
+            "Ключ разрешения (`key text NOT NULL` из `§4.8`). Перечень ключей и коридоры "
+            "держит реестр `RISK_LIMIT_SPECS` слоя `limits.py`; база проверяет только "
+            "непустоту — второй перечень ключей в схеме разошёлся бы с реестром (приём "
+            "`ADR-095` п. 3)."
+        ),
+    )
+    value: Mapped[Decimal] = mapped_column(
+        NUMERIC(24, 8),
+        nullable=False,
+        comment=(
+            "Значение разрешения (`value numeric NOT NULL` из `§4.8`). Восемь знаков после "
+            "запятой — те же, что у цены свечи (`§4.4`) и `int_amount` (`§4.6`); `float` "
+            "отвергает слой до записи (`ADR-101`)."
+        ),
+    )
+    unit: Mapped[str] = mapped_column(
+        Text(),
+        nullable=False,
+        server_default=text("''"),
+        comment=(
+            "Единица значения (`unit text NOT NULL DEFAULT ''` из `§4.8`). Пару «ключ ↔ "
+            "единица» держит слой (`RISK_ROW_LIMIT_UNIT_MISMATCH`)."
+        ),
+    )
+    min_ok: Mapped[Decimal | None] = mapped_column(
+        NUMERIC(24, 8),
+        nullable=True,
+        comment=(
+            "Нижняя граница ряда (`min_ok numeric` из `§4.8`). Перевёрнутую пару отказывает "
+            "слой (`RISK_ROW_LIMIT_RANGE_REVERSED`)."
+        ),
+    )
+    max_ok: Mapped[Decimal | None] = mapped_column(
+        NUMERIC(24, 8),
+        nullable=True,
+        comment=(
+            "Верхняя граница ряда (`max_ok numeric` из `§4.8`). Коридор системного значения "
+            "(`§6.5`) тут не держится: границы живут в реестре слоя (`ADR-105` п. 5)."
+        ),
+    )
+    updated_by: Mapped[str | None] = mapped_column(
+        Text(),
+        nullable=True,
+        comment=(
+            "Кто изменил (`updated_by text` из `§4.8`). Носитель требует автора явно "
+            "(`RISK_LIMIT_ROW_MISSING_ACTOR`); схема остаётся мягче эскиза, как "
+            "`min_ok`/`max_ok` (названное отступление, `ADR-105` п. 5)."
+        ),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMPTZ,
+        nullable=False,
+        server_default=text("now()"),
+        comment=(
+            "Когда изменил (`updated_at timestamptz` из `§4.8`). Носитель обязывает вызов "
+            "назвать момент явно (отказ `RISK_LIMIT_ROW_MISSING_MOMENT`): свежесть "
+            "разрешения измеряется часом решения гейта, а не часом сервера в момент записи."
+        ),
+    )
+
+
+class RiskEventRecord(Base):
+    """Строка журнала решений риск-гейта (`§4.8`, `T-303` срез `R3`, `ADR-105`).
+
+    Отношение **append-only**: имя входит в `packages/storage/base.py:APPEND_ONLY_TABLES`,
+    а `deploy/postgres/roles.sql` п. 2.1/4.3 держит владельца и режим «только чтение и "
+    "добавление» — тот же, что у `audit_log`, `web_audit_outbox` и `strategy_events` "
+    "(`ADR-025` п. 6, `ADR-095` п. 5). "
+
+    - **`code` — публичный протокол `§6.4`**: перенумерации нет; схемой держится непустота, "
+      форму `R` + две цифры, принадлежность перечню `R01…R35` и именованные события `§6.6` "
+      держит слой и при чтении (`ADR-101`, `ADR-105` п. 6);
+    - **`severity` живёт доменом слоя** (`EVENT_SEVERITIES`): `ADR-101` назвал отсутствием "
+      "проверки в `§4.8` названным расхождением — охрана по тому же кортежу заведена этим "
+      "срезом, чтобы кривой уровень не оседал в базе;
+    - **`details` — `jsonb`** колонка `§4.8`; форма содержимого (конверт `risk-event/1`, "
+      "вложенный `risk-snapshot/1`) замкнуто разбирается слоем ленты при записи и при чтении, "
+      "потому что `intents.risk_snapshot` (`§4.6`) уже хранит снимок в `jsonb`.
+    """
+
+    __tablename__ = RISK_EVENTS_RELATION_NAME
+    __table_args__ = (
+        Index(RISK_EVENT_MOMENT_INDEX_NAME, "ts"),
+        Index(RISK_EVENT_SCOPE_INDEX_NAME, "scope", "ref_id"),
+        Index(RISK_EVENT_SEVERITY_INDEX_NAME, "severity", "ts"),
+        CheckConstraint(f"severity IN {EVENT_SEVERITIES!r}", name="severity"),
+        CheckConstraint("code <> ''", name="code_not_blank"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        primary_key=True,
+        default=_new_uuid,
+        comment=(
+            "Идентификатор строки (`id uuid pk` из `§4.8`). Значение выдаёт приложение "
+            "(`uuid7`, `§2.7`, прецедент `credentials.id` — `ADR-051` п. 4), счётчика нет."
+        ),
+    )
+    ts: Mapped[datetime] = mapped_column(
+        TIMESTAMPTZ,
+        nullable=False,
+        comment=(
+            "Момент решения (`ts timestamptz NOT NULL` из `§4.8`). Индекс по моменту держит "
+            "окно перечня записей за период."
+        ),
+    )
+    scope: Mapped[str] = mapped_column(
+        Text(),
+        nullable=False,
+        comment=(
+            "Уровень, на котором принято решение (`scope text NOT NULL` из `§4.8`) — тот же "
+            "домен `LIMIT_SCOPES`, что у ряда разрешения."
+        ),
+    )
+    code: Mapped[str] = mapped_column(
+        Text(),
+        nullable=False,
+        comment=(
+            "Код правила `R01…R35` (`§6.4`) или именованное событие `§6.6` (перечень "
+            "`RISK_EVENT_NAMED_CODES` слоя). Перенумерации нет; строка `margin_enabled` "
+            "называется текстом ТЗ, а не кодом — слой ленты сверяет код с обоими перечнями "
+            "при записи и при чтении (`ADR-105` п. 6)."
+        ),
+    )
+    message: Mapped[str] = mapped_column(
+        Text(),
+        nullable=False,
+        comment=(
+            "Причина решения (`message text NOT NULL` из `§4.8`). Пустую строку отказывает "
+            "слой при записи и при чтении; схема держит только непустоту."
+        ),
+    )
+    severity: Mapped[str] = mapped_column(
+        Text(),
+        nullable=False,
+        server_default=text("'warn'"),
+        comment=(
+            "Строгость строки (`severity text NOT NULL DEFAULT 'warn'` из `§4.8`). Домен — "
+            "`EVENT_SEVERITIES` слоя; `ck_risk_events_severity` заведена срезом `ADR-105`."
+        ),
+    )
+    ref_id: Mapped[str | None] = mapped_column(
+        Text(),
+        nullable=True,
+        comment=(
+            "Идентификатор уровня решения (`ref_id text` из `§4.8`). Пары с рядом разрешения "
+            "не держится: строка журнала отвечает на «где решили», а не на «чей это ряд»."
+        ),
+    )
+    details: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(),
+        nullable=True,
+        comment=(
+            "Снимок решения и поля строки (`details jsonb` из `§4.8`). Форма содержимого "
+            "замкнута: конверт `risk-event/1` и вложенный `risk-snapshot/1` разбирает и "
+            "перепроверяет слой ленты (`ADR-105` п. 6)."
+        ),
+    )

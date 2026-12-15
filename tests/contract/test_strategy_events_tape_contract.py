@@ -649,7 +649,7 @@ def test_цепочка_ревизий_остаётся_одной_линией_
     """
     script = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
     heads = script.get_heads()
-    assert heads == ["0011"], f"голова истории должна быть одна: {heads}"
+    assert heads == ["0014"], f"голова истории должна быть одна: {heads}"
     names = sorted(path.name for path in REVISIONS.glob("*.py"))
     assert not any(name.startswith(("0009", "0010")) for name in names), (
         f"забронированный слот занят ({names}): `0009`/`0010` закреплены `ADR-051` за "

@@ -250,3 +250,59 @@ tier = "advisory"
 # пуста; любое написание состояния вне цикла жизненного попадает в строку значения и видно
 # при разборе копии.
 sql = "select coalesce(string_agg(distinct state, ',' order by state), '-') from history_jobs"
+
+# Разрешения и журнал риск-гейта (`T-303` срез `R3`, ревизия `0014`, `ADR-105`).
+# Жёсткий ярус — форма обоих отношений: рядов разрешений мало, а строки журнала —
+# доказательства решений, потеря охранной пары или домена уровня читается отказом копии,
+# а не расхождением счётчика.
+[[query]]
+name = "risk_limits_unique_key"
+tier = "hard"
+# Натуральный ключ тройки `§4.8` — UNIQUE-ограничение (не отдельный индекс): без него
+# восстановленная копия допустила бы два ряда на один `scope`/`ref_id`/`key`, и приоритет
+# `strategy` → `user` → `global` начал бы зависеть от порядка строк (`ADR-101`,
+# слово `RISK_ROW_LIMIT_DUPLICATE` получило носителя именно здесь).
+sql = "select count(*) from pg_constraint where contype = 'u' and conname = 'uq_risk_limits_scope_ref_id_key'"
+
+[[query]]
+name = "risk_limits_checks"
+tier = "hard"
+# Три охранные пары строки: уровень вне домена, pairing `global` ↔ пустой `ref_id`
+# и пустой ключ. Порядок имён — порядок объявления в модели (`packages/storage/models.py`).
+sql = "select count(*) from pg_constraint where conname in ('ck_risk_limits_scope', 'ck_risk_limits_ref_id_pairing', 'ck_risk_limits_key_not_blank')"
+
+[[query]]
+name = "risk_events_checks"
+tier = "hard"
+# Домен строгости строки журнала и её непустой код: кривой уровень в доказательстве решения
+# означает, что копия вернулась без охраны `ADR-105`, и страница `§9.3` п. 7 печатала бы
+# строки, которым нельзя верить.
+sql = "select count(*) from pg_constraint where conname in ('ck_risk_events_severity', 'ck_risk_events_code_not_blank')"
+
+# Счётчики — `advisory`: между снятием значений и дампом контур заявок мог законно принять
+# новое решение гейта (та же причина, что у `audit_log_count`, `strategy_events_count`,
+# `candles_count` и `history_jobs_count`).
+[[query]]
+name = "risk_limits_count"
+tier = "advisory"
+sql = "select count(*) from risk_limits"
+
+[[query]]
+name = "risk_limits_scopes"
+tier = "advisory"
+# Набор уровней, прочитанный **из строк**, а не из перечня в этом файле: второго списка
+# домена заводить нельзя (`ADR-105` п. 5 — домен держит одна константа `LIMIT_SCOPES`
+# слоя `packages/risk_gate`). Значение `-` — таблицы нет или она пуста.
+sql = "select coalesce(string_agg(distinct scope, ',' order by scope), '-') from risk_limits"
+
+[[query]]
+name = "risk_events_count"
+tier = "advisory"
+sql = "select count(*) from risk_events"
+
+[[query]]
+name = "risk_events_last_moment"
+tier = "advisory"
+# Момент самой свежей строки журнала (`-` когда строк нет): хвост журнала — не цепочка хэшей,
+# поэтому сверяется только позиция, а содержание строк остаётся в самом дампе.
+sql = "select coalesce(max(ts)::text, '-') from risk_events"

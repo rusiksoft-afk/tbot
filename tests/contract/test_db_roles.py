@@ -270,6 +270,91 @@ def test_отношение_history_jobs_не_журнальное_и_прав_�
         )
 
 
+def test_отношение_risk_limits_получает_полный_dml_явным_перечнем() -> None:
+    """`risk_limits` (`0014`, `ADR-105`, `T-303` `R3`): раздача названа отношением и правами.
+
+    Явный перечень нужен по той же причине, что и раздачи на `credentials`, `candles` и
+    `history_jobs`: «приложение ведёт ряды разрешений» обязано быть названо именем таблицы и
+    четырьмя глаголами, а не следовать из оптовой выдачи п. 3 и прав по умолчанию п. 5.
+    Снятие `UPDATE` сломало бы `upsert` повторной доставки (`ADR-101`: повтор обязан
+    обновить, а не проигнорировать), а снятие `DELETE` — законное снятие разрешения.
+    """
+    sql = _sql()
+    assert re.search(
+        r"GRANT\s+SELECT,\s*INSERT,\s*UPDATE,\s*DELETE\s+ON\s+TABLE\s+risk_limits\s+TO\s+tbot_app",
+        sql,
+        re.IGNORECASE,
+    ), (
+        "в deploy/postgres/roles.sql нет явной выдачи SELECT/INSERT/UPDATE/DELETE на "
+        "`risk_limits`: оптовая выдача п. 3 и права по умолчанию п. 5 не называют отношение "
+        "именем, и «приложение правит ряд разрешения» перестаёт быть проверяемым"
+    )
+    block = _section(sql, "3.4)")
+    for marker in (
+        "ADR-101",
+        "packages/storage/risk_limit_store.py",
+        "§6.4",
+        "risk_events",
+    ):
+        assert marker in block, (
+            f"в комментарии к раздаче на `risk_limits` пропал {marker}: отношение выглядит "
+            "рядовой таблицей, а смысл раздачи (повтор доставки обязан обновлять ряд) "
+            "перестаёт быть зафиксированным"
+        )
+
+
+def test_отношение_risk_events_журнальное_и_отзыв_полный() -> None:
+    """`risk_events` (`0014`, `ADR-105`, `T-303` `R3`): четвёртая таблица реестра append-only.
+
+    Строка отказа или именованного события `§6.6` — доказательство решения, а не рабочее
+    состояние: отзыв `UPDATE`/`DELETE` обязана держать база, явная выдача `SELECT`/`INSERT`
+    обязана быть названа (после возврата владения п. 3 на журнал не распространяется),
+    а возврата владения требует тот же шаг, что у трёх прежних журналов.
+    """
+    sql = _sql()
+    assert "risk_events" in APPEND_ONLY_TABLES, (
+        "`risk_events` выпала из реестра append-only: носитель строк журнала потерял бы "
+        "машинное напоминание о праве базы, и правка доказательств решений стала бы "
+        "законной операцией приложения"
+    )
+    assert re.search(
+        r"GRANT\s+SELECT,\s*INSERT\s+ON\s+TABLE\s+risk_events\s+TO\s+tbot_app",
+        sql,
+        re.IGNORECASE,
+    ), (
+        "нет явной выдачи SELECT/INSERT на `risk_events`: после возврата владения "
+        "приложение не смогло бы дописывать журнал решений"
+    )
+    assert re.search(
+        r"REVOKE\s+UPDATE,\s*DELETE,\s*TRUNCATE,\s*REFERENCES,\s*TRIGGER\s+ON\s+TABLE\s+risk_events",
+        sql,
+        re.IGNORECASE,
+    ), (
+        "у `risk_events` нет полного отзыва прав: строка журнала перестала бы быть "
+        "доказательством, и переписать историю решений можно было бы ролью приложения"
+    )
+    assert re.search(
+        r"ALTER\s+TABLE\s+risk_events\s+OWNER\s+TO\s+CURRENT_USER", sql, re.IGNORECASE
+    ), (
+        "`risk_events` не возвращается владельцу схемы: журнальный шаг (владение + выдача + "
+        "отзыв) оказался бы неполным по прецеденту `audit_log`/`web_audit_outbox`/`strategy_events`"
+    )
+    block = _section(sql, "4.3)")
+    for marker in ("§6.6", "§9.3", "packages/storage/risk_limit_store.py"):
+        assert marker in block or marker in sql, (
+            f"в комментарии к отзыву на `risk_events` пропал {marker}: основание отзыва "
+            "перестаёт называть, какое именно доказательство защищает база"
+        )
+    carrier = ROOT / "packages" / "storage" / "risk_event_store.py"
+    assert carrier.is_file(), f"нет носителя строк журнала: {carrier}"
+    source = carrier.read_text(encoding="utf-8")
+    for guard in ("publish_risk_event", "parse_event_document"):
+        assert f"def {guard}" in source, (
+            f"в носителе нет функции {guard}: «публикация перечитывает строку» и «разбор "
+            "держится и на половине чтения» перестали быть текстом оператора"
+        )
+
+
 def test_в_файле_прав_нет_секретов() -> None:
     sql = _sql()
     forbidden = [token for token in ("PASSWORD", "IDENTIFIED BY") if token in sql.upper()]
