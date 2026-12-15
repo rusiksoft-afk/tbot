@@ -381,6 +381,24 @@ def test_момент_конверта_называет_форму_и_пояс(�
     assert поле in text
 
 
+def test_не_текст_в_поле_момента_называется_формой_и_полем() -> None:
+    """`_moment_from_text` отсекает не-текст и пустой текст **до** разбора `fromisoformat`.
+
+    Прежняя проба подавала текст «вчера», то есть ветвь «это не строка» была недостижима
+    (ряд `R023` матрицы подмен), а подмена связки `or` на `and` в этой охране (ряд `B018`)
+    молча пропускала число внутрь `datetime.fromisoformat`, где отказ становился
+    `TypeError` — не словом носителя.
+    """
+    for значение in (5, ["2026-12-16T12:00:00"], ""):
+        with pytest.raises(history.InstrumentSnapshotDataError) as отклик:
+            history.check_document(doc_with(confirmed_at=значение))
+        текст = str(отклик.value)
+        assert текст.startswith(history.SNAPSHOT_MOMENT_FORM)
+        assert "confirmed_at" in текст
+        if значение != "":
+            assert f"получено {type(значение).__name__}" in текст
+
+
 @pytest.mark.parametrize("поле", list(history.SNAPSHOT_DECIMAL_FIELDS))
 @pytest.mark.parametrize("значение", [7000.5, "abc", 7])
 def test_денежное_значение_вне_строки_decimal_отказывается(поле: str, значение: object) -> None:
@@ -499,6 +517,43 @@ def test_вердикт_один_и_он_же_закрытый_перечень(
     _, session = appended()
     assert "ON CONFLICT" not in inserted_texts(session)[0]
     assert "DO UPDATE" not in inserted_texts(session)[0]
+
+
+def test_отчёт_о_снимке_не_принимает_чужой_вердикт() -> None:
+    """`InstrumentSnapshotReport.__post_init__`: вердикт вне перечня — отказ строки.
+
+    Единственный вердикт (`SNAPSHOT_APPENDED`) заперт и перечнем, и этой ветвью: «заменено»
+    и «оставлено» у append-only отношения нет, и отчёт не вправе их изобразить (`ADR-107`
+    п. 6, ряд `R038` матрицы подмен).
+    """
+    for вердикт in ("SNAPSHOT_REPLACED", "SNAPSHOT_KEPT", ""):
+        with pytest.raises(history.InstrumentSnapshotDataError) as отклик:
+            history.InstrumentSnapshotReport(
+                uid=card_of().uid, snapshot_id=SNAPSHOT_ID, verdict=вердикт, touched=1
+            )
+        текст = str(отклик.value)
+        assert текст.startswith(history.SNAPSHOT_ROW_DIVERGED)
+        assert repr(вердикт) in текст
+
+
+def test_отчёт_о_снимке_требует_идентификатор_типа_uuid() -> None:
+    """Та же охрана со стороны идентификатора: текст или число вместо `uuid` — отказ.
+
+    Ветвь отчёта заведена отдельно от ветви `append_instrument_snapshot`: обе называют одно
+    слово, но отвечают на разные находки — «база выдала не uuid» и «отчёт собрали руками»
+    (ряд `R039` и снятая ветвь `X014` матрицы подмен).
+    """
+    for значение in ("11111111-2222-4333-8444-555555555555", 7, None):
+        with pytest.raises(history.InstrumentSnapshotDataError) as отклик:
+            history.InstrumentSnapshotReport(
+                uid=card_of().uid,
+                snapshot_id=cast("UUID", значение),
+                verdict=history.SNAPSHOT_APPENDED,
+                touched=1,
+            )
+        текст = str(отклик.value)
+        assert текст.startswith(history.SNAPSHOT_ID_EXPECTED)
+        assert f"получено {type(значение).__name__}" in текст
 
 
 def test_оператор_не_вернул_строку_отказ_а_не_вердикт() -> None:
@@ -775,6 +830,30 @@ def test_окно_не_усекается_молча_число_строк_св�
     assert "сужено" in text
 
 
+def test_окно_на_границе_коридора_и_пол_потолка_принимаются() -> None:
+    """Границы коридора окна меряются на границе: `limit=1`, `limit=потолок`, `counted==limit`.
+
+    Прежняя проба называла только значения вне коридора (`0` и `потолок+1`), поэтому сдвиг
+    нижней границы (`N023`) и подмена `counted > limit` на `>=` (`K078`) проходили молча.
+    Здесь предельные значения законны, и «строк ровно столько, сколько потолок» — не усечение.
+    """
+    потолок = history.SNAPSHOT_WINDOW_ROWS_MAX
+    session_один = _window_session((row_of(),), 1)
+    доклад = history.read_instrument_snapshot_rows(
+        as_session(session_один), card_of().uid, since=MOMENT, until=LATER, limit=1
+    )
+    assert доклад.counted == 1
+    assert len(доклад.rows) == 1
+
+    rows = tuple(row_of(snapshot_id=uuid4()) for _ in range(потолок))
+    session_полный = _window_session(rows, потолок)
+    полный = history.read_instrument_snapshot_rows(
+        as_session(session_полный), card_of().uid, since=MOMENT, until=LATER, limit=потолок
+    )
+    assert полный.counted == потолок
+    assert len(полный.rows) == потолок
+
+
 def test_список_и_счётчик_окна_обязаны_сойтись() -> None:
     session = _window_session((row_of(), row_of(snapshot_id=uuid4())), 3)
     with pytest.raises(InstrumentSnapshotDataError) as отклик:
@@ -791,6 +870,25 @@ def test_строка_чужого_инструмента_в_окне_назыв
             as_session(session), card_of().uid, since=MOMENT, until=LATER
         )
     assert str(отклик.value).startswith(history.SNAPSHOT_ROW_DIVERGED)
+
+
+def test_строка_чужого_инструмента_называется_и_когда_документ_совпадает_с_рядом() -> None:
+    """Внешняя охрана окна: `row.uid != wanted` различима, когда ряд внутренне согласован.
+
+    Прежняя проба подавала ряд, у которого `uid` строки расходился с `uid` внутри документа,
+    и отказ давала **внутренняя** охрана `_snapshot_row`. Внешняя охрана окна (ряд `R055`
+    матрицы подмен) при этом не исполнялась ни разу: «прочитана строка истории чужого
+    инструмента» — отдельная находка, и она обязана называться своим текстом.
+    """
+    чужая = card_of(uid="0f0f8ac1-0000-4000-8000-000000000009")
+    session = _window_session((row_of(uid=чужая.uid, document=document_of(чужая)),), 1)
+    with pytest.raises(history.InstrumentSnapshotDataError) as отклик:
+        history.read_instrument_snapshot_rows(
+            as_session(session), card_of().uid, since=MOMENT, until=LATER
+        )
+    текст = str(отклик.value)
+    assert текст.startswith(history.SNAPSHOT_ROW_DIVERGED)
+    assert "чужого инструмента" in текст
 
 
 def test_пустой_аргумент_uid_окна_отказывается() -> None:
@@ -911,6 +1009,29 @@ def test_число_снимков_всего_одним_обращением_и
     assert (
         history.count_instrument_snapshots(as_session(_FakeSession([_FakeResult((), None)]))) == 0
     )
+
+
+def test_пара_границ_и_пустой_ответ_счётчика_пары() -> None:
+    """Потолок длины `uid` у носителя истории и пустой ответ `count(*)` по паре.
+
+    Две границы одного носителя: `uid` длиной ровно с потолок законен, а на один знак длиннее
+    — отказ (`N012`/`N013` матрицы подмен: прежнее число не различалось ни одной пробой), и
+    пустой ответ счётчика пары — это ноль, а не единица и не «значения нет» (`N026`).
+    """
+    потолок = history.NAME_MAX_CHARS
+    session = _FakeSession([_FakeResult((), 0)])
+    assert history.count_instrument_snapshots_at(as_session(session), "y" * потолок, MOMENT) == 0
+    with pytest.raises(history.InstrumentSnapshotSetupError) as отклик:
+        history.count_instrument_snapshots_at(
+            as_session(_FakeSession([])), "y" * (потолок + 1), MOMENT
+        )
+    текст = str(отклик.value)
+    assert текст.startswith(history.SNAPSHOT_UID_TOO_LONG)
+    assert f"{потолок + 1} знаков" in текст
+
+    пусто = _FakeSession([_FakeResult((), None)])
+    assert history.count_instrument_snapshots_at(as_session(пусто), card_of().uid, MOMENT) == 0
+    assert пусто.kinds == ["count"]
 
 
 # --- границы слоя -----------------------------------------------------------------------------

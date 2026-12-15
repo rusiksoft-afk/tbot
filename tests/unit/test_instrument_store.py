@@ -465,6 +465,27 @@ def test_текст_длиннее_потолка_называется_слов�
     assert field in text
 
 
+def test_границы_потолков_длин_мерятся_на_самой_границе() -> None:
+    """Потолок `uid` и потолок текста различают ровно перелёт: `>=` красит пробу.
+
+    Прежние пробы подавали значение сильно длиннее потолка, поэтому подмена `>` на `>=`
+    (ряды `K007` и `K013` матрицы подмен) проходила молча: и при `>`, и при `>=` отказ
+    случался. Теперь эталон — само предельное значение, и оно обязано быть законным.
+    """
+    потолок = carrier.NAME_MAX_CHARS
+    carrier.check_card(card_bypass(uid="y" * потолок))
+    with pytest.raises(carrier.InstrumentDataError) as уид:
+        carrier.check_card(card_bypass(uid="y" * (потолок + 1)))
+    assert str(уид.value).startswith(carrier.INSTRUMENT_UID_TOO_LONG)
+    assert f"{потолок + 1} знаков" in str(уид.value)
+
+    carrier.check_card(card_of(name="z" * потолок))
+    with pytest.raises(carrier.InstrumentDataError) as текст:
+        carrier.check_card(card_of(name="z" * (потолок + 1)))
+    assert str(текст.value).startswith(carrier.INSTRUMENT_TEXT_TOO_LONG)
+    assert f"{потолок + 1} знаков при потолке {потолок}" in str(текст.value)
+
+
 def test_пустая_строка_поля_формы_text_отказывается_конструктором_а_не_носителем() -> None:
     """Второго детектора пустой строки слой не заводит (`ADR-100` п. 3)."""
     with pytest.raises(CatalogDataError):
@@ -608,6 +629,30 @@ def test_две_строки_от_оператора_называются_сло
     with pytest.raises(InstrumentDataError) as поймано:
         carrier.write_instrument_card(as_session(session), delivered)
     assert str(поймано.value).startswith(carrier.INSTRUMENT_WRITE_COUNT_DIVERGED)
+
+
+def test_вставка_не_вернула_строку_и_вставка_двумя_строками_называются_разно() -> None:
+    """Две ветви «ряд не вставлен» различимы текстом, а не только общим словом.
+
+    Прежняя проба на пустом ответе оператора проходила и при снятом отказе «вставка не
+    вернула строку»: следующим условием стояло `touched != 1` с тем же словом
+    `INSTRUMENT_WRITE_COUNT_DIVERGED` (ряды `R014`/`R015` матрицы подмен). Поэтому проба
+    читает причину, а ветвь «rowcount=N» заведена отдельной пробой на вставке двумя строками.
+    """
+    session = _FakeSession([None, _FakeResult(())])
+    with pytest.raises(carrier.InstrumentDataError) as пусто:
+        carrier.write_instrument_card(as_session(session), card_of())
+    assert str(пусто.value).startswith(carrier.INSTRUMENT_WRITE_COUNT_DIVERGED)
+    assert "не вернула строку" in str(пусто.value)
+
+    delivered = card_of(price=Decimal("7001.0"))
+    дубль_ряда = (record_of(delivered), record_of(delivered))
+    второй = _FakeSession([None, _FakeResult(дубль_ряда)])
+    with pytest.raises(carrier.InstrumentDataError) as две_строки:
+        carrier.write_instrument_card(as_session(второй), delivered)
+    текст = str(две_строки.value)
+    assert текст.startswith(carrier.INSTRUMENT_WRITE_COUNT_DIVERGED)
+    assert "rowcount=2" in текст
 
 
 def test_причины_не_трогали_достижимы_отдельно() -> None:

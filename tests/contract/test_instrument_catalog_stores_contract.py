@@ -79,8 +79,8 @@ CONTROL_VALUES: Final[dict[str, str]] = {
 
 # Числа замера оффлайн-половины: снятая проба красит гейт, а не остаётся незамеченной
 # (приём `MIN_SLICE_UNIT_TESTS` из `ADR-102`).
-MIN_CARD_TESTS: Final = 65
-MIN_SNAPSHOT_TESTS: Final = 67
+MIN_CARD_TESTS: Final = 67
+MIN_SNAPSHOT_TESTS: Final = 73
 MIN_LIVE_TESTS: Final = 19
 
 # Отметки оформления: оформление обязано называть закрытые слова и числа, иначе читатель
@@ -100,11 +100,15 @@ ADR_107_MARKERS: Final = (
     "SNAPSHOT_WRITE_NO_PROVENANCE",
     "instrument-snapshot/1",
     "INSTRUMENT_ROW_VANISHED",
+    "матрица подмен исходного кода",
+    "REGISTRY_MIN_107",
+    "предпроверки строк",
+    "тексты аргументов",
 )
-MIN_ADR_107_MARKERS: Final = 14
+MIN_ADR_107_MARKERS: Final = 18
 
 # число проверок самого гейта — сверяется с таблицей границ оформления
-MIN_GATE_CHECKS: Final = 16
+MIN_GATE_CHECKS: Final = 25
 
 
 def _text(path: Path) -> str:
@@ -447,6 +451,722 @@ def test_оффлайн_и_живая_половины_не_усыхают() -> 
     ), f"оффлайн-набор носителя истории усых ниже замера {MIN_SNAPSHOT_TESTS}"
     live = len(_test_names(ROOT / LIVE_FILE))
     assert live >= MIN_LIVE_TESTS, f"живая половина усыха ниже замера {MIN_LIVE_TESTS}: {live}"
+
+
+# ─── закрытые реестры двух носителей: слова, перечни, места отказа, знаки ветвей ─────────
+#
+# Основание — матрица подмен исходного кода носителей (`ADR-107` п. 13, приём `ADR-105`
+# раздел 15). Поведенческая проба краснеет не на каждой снятой ветви: снятый отказ может не
+# менять вердикт (следующее условие называет то же слово), снятый элемент перечня — не менять
+# исход, ослабленная связка — пропускать ряд, подменённое слово — оставаться в тексте
+# причины. Поэтому гейт держит **закрытые составы**: имена слов, элементы перечней и
+# отображений, пары «функция → имя слова», знаки охраняющих ветвей и связок, условия
+# `__post_init__`, вызовы вспомогательных охран с текстами озвученных условий, коды состояний
+# базы и публичные имена. Состав читается с дерева носителя помощниками `carrier_code` (одна
+# реализация на гейт и оффлайн-набор), литерал гейта обязан ему совпадать: снятый отказ,
+# снятый элемент перечня, подменённое слово и ослабленная связка красят CI, а не молчат.
+# Границы `REGISTRY_MIN_107` стоят ровно на замере и держат ход «состав и литерал поправили
+# вместе».
+
+CARD_HELPERS_107: Final = (
+    "_require_uid",
+    "_require_status_known",
+    "_require_length",
+    "_require_moment",
+)
+SNAPSHOT_HELPERS_107: Final = (
+    "_require_uid",
+    "_require_moment",
+    "_require_decimal_fields",
+    "_require_integer_fields",
+    "_require_flag_fields",
+    "_require_document",
+    "_moment_from_text",
+    "_moment_text",
+    "snapshot_document",
+    "_as_mapping",
+)
+
+# --- CARD: закрытые составы носителя ряда
+CARD_WORDS_107: Final[tuple[str, ...]] = (
+    "INSTRUMENT_UID_BLANK",
+    "INSTRUMENT_UID_TOO_LONG",
+    "INSTRUMENT_TEXT_BLANK",
+    "INSTRUMENT_TEXT_TOO_LONG",
+    "INSTRUMENT_STATUS_UNKNOWN",
+    "INSTRUMENT_MOMENT_NOT_AWARE",
+    "INSTRUMENT_VALUE_TYPE_UNKNOWN",
+    "INSTRUMENT_KEY_MISMATCH",
+    "INSTRUMENT_CARD_REFUSAL",
+    "INSTRUMENT_REPORT_SHAPE",
+    "INSTRUMENT_WRITE_COUNT_DIVERGED",
+    "INSTRUMENT_READ_COUNT_DIVERGED",
+    "INSTRUMENT_CONSTRAINT_UNRECOGNIZED",
+    "INSTRUMENT_WRITE_FAILED",
+    "INSTRUMENT_ARG_UID_BLANK",
+    "INSTRUMENT_ARG_UIDS_EMPTY",
+    "INSTRUMENT_INSERTED",
+    "INSTRUMENT_REPLACED",
+    "INSTRUMENT_KEPT",
+    "INSTRUMENT_KEPT_EQUAL_BODY",
+    "INSTRUMENT_KEPT_STALE_CONFIRMATION",
+    "INSTRUMENT_KEPT_CONFIRMATION_ERASE",
+)
+
+CARD_SEQUENCES_107: Final[tuple[str, ...]] = (
+    "INSTRUMENT_KEY_COLUMNS::uid",
+    "INSTRUMENT_WRITE_REFUSALS::INSTRUMENT_UID_BLANK",
+    "INSTRUMENT_WRITE_REFUSALS::INSTRUMENT_UID_TOO_LONG",
+    "INSTRUMENT_WRITE_REFUSALS::INSTRUMENT_TEXT_BLANK",
+    "INSTRUMENT_WRITE_REFUSALS::INSTRUMENT_TEXT_TOO_LONG",
+    "INSTRUMENT_WRITE_REFUSALS::INSTRUMENT_STATUS_UNKNOWN",
+    "INSTRUMENT_WRITE_REFUSALS::INSTRUMENT_MOMENT_NOT_AWARE",
+    "INSTRUMENT_WRITE_REFUSALS::INSTRUMENT_VALUE_TYPE_UNKNOWN",
+    "INSTRUMENT_WRITE_REFUSALS::INSTRUMENT_KEY_MISMATCH",
+    "INSTRUMENT_WRITE_REFUSALS::INSTRUMENT_CARD_REFUSAL",
+    "INSTRUMENT_WRITE_REFUSALS::INSTRUMENT_WRITE_COUNT_DIVERGED",
+    "INSTRUMENT_WRITE_REFUSALS::INSTRUMENT_CONSTRAINT_UNRECOGNIZED",
+    "INSTRUMENT_WRITE_REFUSALS::INSTRUMENT_WRITE_FAILED",
+    "INSTRUMENT_READ_REFUSALS::INSTRUMENT_ARG_UID_BLANK",
+    "INSTRUMENT_READ_REFUSALS::INSTRUMENT_STATUS_UNKNOWN",
+    "INSTRUMENT_READ_REFUSALS::INSTRUMENT_MOMENT_NOT_AWARE",
+    "INSTRUMENT_READ_REFUSALS::INSTRUMENT_VALUE_TYPE_UNKNOWN",
+    "INSTRUMENT_READ_REFUSALS::INSTRUMENT_KEY_MISMATCH",
+    "INSTRUMENT_READ_REFUSALS::INSTRUMENT_CARD_REFUSAL",
+    "INSTRUMENT_READ_REFUSALS::INSTRUMENT_READ_COUNT_DIVERGED",
+    "INSTRUMENT_SETUP_REFUSALS::INSTRUMENT_ARG_UIDS_EMPTY",
+    "INSTRUMENT_SETUP_REFUSALS::INSTRUMENT_REPORT_SHAPE",
+    "INSTRUMENT_WRITE_VERDICTS::INSTRUMENT_INSERTED",
+    "INSTRUMENT_WRITE_VERDICTS::INSTRUMENT_REPLACED",
+    "INSTRUMENT_WRITE_VERDICTS::INSTRUMENT_KEPT",
+    "INSTRUMENT_KEPT_REASONS::INSTRUMENT_KEPT_EQUAL_BODY",
+    "INSTRUMENT_KEPT_REASONS::INSTRUMENT_KEPT_STALE_CONFIRMATION",
+    "INSTRUMENT_KEPT_REASONS::INSTRUMENT_KEPT_CONFIRMATION_ERASE",
+    "INSTRUMENT_DB_REFUSALS::INSTRUMENT_CONSTRAINT_UNRECOGNIZED",
+    "INSTRUMENT_DB_REFUSALS::INSTRUMENT_WRITE_FAILED",
+)
+
+CARD_DICTS_107: Final[tuple[str, ...]] = (
+    "INSTRUMENT_CARD_TO_COLUMN::<вычисляемо>={field: column for column, field in CARD_TZ43_TO_FIELD.items()}",
+    "INSTRUMENT_CARD_TO_COLUMN::'liquidation'='liquidation'",
+    "INSTRUMENT_CONSTRAINT_WORDS::'pk_instruments'=INSTRUMENT_KEY_MISMATCH",
+    "INSTRUMENT_CONSTRAINT_WORDS::'ck_instruments_uid_not_blank'=INSTRUMENT_UID_BLANK",
+    "INSTRUMENT_CONSTRAINT_WORDS::'ck_instruments_lot_positive'=INSTRUMENT_VALUE_TYPE_UNKNOWN",
+    "INSTRUMENT_CONSTRAINT_WORDS::'ck_instruments_min_price_increment_positive'=INSTRUMENT_VALUE_TYPE_UNKNOWN",
+    "INSTRUMENT_CONSTRAINT_WORDS::<вычисляемо>={f'ck_instruments_{column}_not_blank': INSTRUMENT_TEXT_BLANK for column in INSTRUMENT_NOT_BLANK_COLUMNS if column not in INSTRUMENT_KEY_COLUMNS}",
+)
+
+CARD_RAISES_107: Final[tuple[str, ...]] = (
+    "_require_uid=INSTRUMENT_UID_TOO_LONG",
+    "_require_status_known=INSTRUMENT_STATUS_UNKNOWN",
+    "_require_moment=INSTRUMENT_VALUE_TYPE_UNKNOWN",
+    "_require_moment=INSTRUMENT_MOMENT_NOT_AWARE",
+    "_require_length=INSTRUMENT_TEXT_TOO_LONG",
+    "check_card=INSTRUMENT_VALUE_TYPE_UNKNOWN",
+    "check_card=INSTRUMENT_VALUE_TYPE_UNKNOWN",
+    "row_to_card=INSTRUMENT_CARD_REFUSAL",
+    "write_instrument_card=INSTRUMENT_WRITE_COUNT_DIVERGED",
+    "write_instrument_card=INSTRUMENT_WRITE_COUNT_DIVERGED",
+    "write_instrument_card=INSTRUMENT_WRITE_COUNT_DIVERGED",
+    "write_instrument_card=INSTRUMENT_WRITE_COUNT_DIVERGED",
+    "read_instrument_card=INSTRUMENT_KEY_MISMATCH",
+    "read_instrument_cards=INSTRUMENT_ARG_UIDS_EMPTY",
+    "read_instrument_cards=INSTRUMENT_KEY_MISMATCH",
+    "__post_init__=INSTRUMENT_REPORT_SHAPE",
+    "__post_init__=INSTRUMENT_REPORT_SHAPE",
+    "__post_init__=INSTRUMENT_REPORT_SHAPE",
+    "__post_init__=INSTRUMENT_READ_COUNT_DIVERGED",
+)
+
+CARD_IF_107: Final[tuple[str, ...]] = (
+    "_returned_body(returned[0]) == body_before x1",
+    "any((card.uid not in wanted for card in report.cards)) x1",
+    "card.uid != wanted x1",
+    "constraint in INSTRUMENT_CONSTRAINT_WORDS x1",
+    "delivered is None and stored_confirmation is not None x1",
+    "isinstance(value, Decimal) and (not value.is_finite()) x1",
+    "isinstance(value, float | bool) x1",
+    "isinstance(value, str) and len(value) > NAME_MAX_CHARS x1",
+    "len(self.cards) != self.counted x1",
+    "len(uid) > NAME_MAX_CHARS x1",
+    "not constraint x1",
+    "not existed x1",
+    "not isinstance(uid, str) or not uid.strip() x1",
+    "not isinstance(value, datetime) x1",
+    "not wanted x1",
+    "raise:InstrumentDataError x14",
+    "raise:InstrumentSetupError x4",
+    "raise:error x2",
+    "record is None x1",
+    "self.verdict != INSTRUMENT_KEPT and self.reason x1",
+    "self.verdict == INSTRUMENT_KEPT and self.reason not in INSTRUMENT_KEPT_REASONS x1",
+    "self.verdict not in INSTRUMENT_WRITE_VERDICTS x1",
+    "sqlstate in (SQLSTATE_CHECK_VIOLATION, SQLSTATE_UNIQUE_VIOLATION) x1",
+    "status is None x1",
+    "status not in STATUS_TOKENS x1",
+    "stored_confirmation is not None and delivered is not None and (stored_confirmation > delivered) x1",
+    "token in text x1",
+    "touched != 1 x2",
+    "touched == 0 x2",
+    "value is None x1",
+    "value.tzinfo is None or value.utcoffset() is None x1",
+)
+
+CARD_BOOL_107: Final[tuple[str, ...]] = (
+    "and (delivered is None | stored_confirmation is not None) x1",
+    "and (isinstance(value, Decimal) | not value.is_finite()) x1",
+    "and (isinstance(value, str) | len(value) > NAME_MAX_CHARS) x1",
+    "and (self.verdict != INSTRUMENT_KEPT | self.reason) x1",
+    "and (self.verdict == INSTRUMENT_KEPT | self.reason not in INSTRUMENT_KEPT_REASONS) x1",
+    "and (stored_confirmation is not None | delivered is not None | stored_confirmation > delivered) x1",
+    "or (constraint | 'не названа') x1",
+    "or (getattr(diag, 'constraint_name', '') | '') x1",
+    "or (getattr(orig, 'sqlstate', '') | getattr(diag, 'sqlstate', '') | '') x1",
+    "or (not isinstance(uid, str) | not uid.strip()) x1",
+    "or (session.scalar(select(func.count()).select_from(InstrumentRecord)) | 0) x1",
+    "or (session.scalar(select(func.count()).select_from(InstrumentRecord).where(InstrumentRecord.uid.in_(wanted))) | 0) x1",
+    "or (value.tzinfo is None | value.utcoffset() is None) x1",
+)
+
+CARD_COMPREHENSIONS_107: Final[tuple[str, ...]] = (
+    "for column if column not in INSTRUMENT_KEY_COLUMNS x1",
+    "for column if column.name not in INSTRUMENT_KEY_COLUMNS x1",
+)
+
+CARD_RECORDS_107: Final[tuple[str, ...]] = (
+    "InstrumentReadReport: len(self.cards) != self.counted x1",
+    "InstrumentWriteReport: self.verdict != INSTRUMENT_KEPT and self.reason x1",
+    "InstrumentWriteReport: self.verdict == INSTRUMENT_KEPT and self.reason not in INSTRUMENT_KEPT_REASONS x1",
+    "InstrumentWriteReport: self.verdict not in INSTRUMENT_WRITE_VERDICTS x1",
+)
+
+CARD_CALLS_107: Final[tuple[str, ...]] = (
+    "check_card=_require_length x1",
+    "check_card=_require_moment x1",
+    "check_card=_require_status_known x1",
+    "check_card=_require_uid x1",
+    "read_instrument_card=_require_uid x1",
+    "read_instrument_cards=_require_uid x1",
+    "row_to_card=_require_status_known x1",
+    "write_instrument_card=_require_uid x1",
+)
+
+CARD_ARGS_107: Final[tuple[str, ...]] = (
+    "_require_length =  x1",
+    "_require_moment = field=field x1",
+    "_require_status_known =  x2",
+    "_require_uid = word=INSTRUMENT_ARG_UID_BLANK | error=InstrumentSetupError x2",
+    "_require_uid = word=INSTRUMENT_UID_BLANK x2",
+)
+
+CARD_SQLSTATE_107: Final[tuple[str, ...]] = (
+    "SQLSTATE_CHECK_VIOLATION=23514",
+    "SQLSTATE_UNIQUE_VIOLATION=23505",
+)
+
+CARD_PUBLIC_107: Final[tuple[str, ...]] = (
+    "INSTRUMENT_ALL_REFUSALS",
+    "INSTRUMENT_BODY_COLUMNS",
+    "INSTRUMENT_CARD_TO_COLUMN",
+    "INSTRUMENT_CONSTRAINT_WORDS",
+    "INSTRUMENT_DB_REFUSALS",
+    "INSTRUMENT_INSERTED",
+    "INSTRUMENT_KEPT",
+    "INSTRUMENT_KEPT_REASONS",
+    "INSTRUMENT_KEY_COLUMNS",
+    "INSTRUMENT_READ_REFUSALS",
+    "INSTRUMENT_REPLACED",
+    "INSTRUMENT_WRITE_REFUSALS",
+    "INSTRUMENT_WRITE_VERDICTS",
+    "InstrumentCard",
+    "InstrumentCarrierError",
+    "InstrumentDataError",
+    "InstrumentReadReport",
+    "InstrumentSetupError",
+    "InstrumentWriteReport",
+    "NAME_MAX_CHARS",
+    "build_upsert_statement",
+    "card_to_values",
+    "check_card",
+    "count_instrument_cards",
+    "read_instrument_card",
+    "read_instrument_cards",
+    "row_to_card",
+    "write_instrument_card",
+)
+
+# --- SNAPSHOT: закрытые составы носителя истории
+SNAPSHOT_WORDS_107: Final[tuple[str, ...]] = (
+    "SNAPSHOT_UID_BLANK",
+    "SNAPSHOT_UID_TOO_LONG",
+    "SNAPSHOT_CAPTURED_AT_MISSING",
+    "SNAPSHOT_MOMENT_NOT_AWARE",
+    "SNAPSHOT_MOMENT_FORM",
+    "SNAPSHOT_VALUE_TYPE_UNKNOWN",
+    "SNAPSHOT_VALUE_NOT_DECIMAL",
+    "SNAPSHOT_FLAG_EXPECTED",
+    "SNAPSHOT_CARD_KEYS_DIVERGED",
+    "SNAPSHOT_ENVELOPE_SHAPE",
+    "SNAPSHOT_ENVELOPE_KIND_UNKNOWN",
+    "SNAPSHOT_DOCUMENT_POLICY",
+    "SNAPSHOT_CARD_REFUSAL",
+    "SNAPSHOT_ID_EXPECTED",
+    "SNAPSHOT_ROW_VANISHED",
+    "SNAPSHOT_ROW_DIVERGED",
+    "SNAPSHOT_WRITE_COUNT_DIVERGED",
+    "SNAPSHOT_READ_COUNT_DIVERGED",
+    "SNAPSHOT_CONSTRAINT_UNRECOGNIZED",
+    "SNAPSHOT_WRITE_FAILED",
+    "SNAPSHOT_ARG_UID_BLANK",
+    "SNAPSHOT_WINDOW_REVERSED",
+    "SNAPSHOT_LIMIT_OUT_OF_RANGE",
+    "SNAPSHOT_ROW_UNREADABLE",
+    "SNAPSHOT_APPENDED",
+)
+
+SNAPSHOT_SEQUENCES_107: Final[tuple[str, ...]] = (
+    "SNAPSHOT_ENVELOPE_KEYS::SNAPSHOT_ENVELOPE_KIND_KEY",
+    "SNAPSHOT_ENVELOPE_KEYS::SNAPSHOT_ENVELOPE_CARD_KEY",
+    "SNAPSHOT_MOMENT_FIELDS::first_one_min_trading",
+    "SNAPSHOT_MOMENT_FIELDS::deleted_at",
+    "SNAPSHOT_MOMENT_FIELDS::confirmed_at",
+    "SNAPSHOT_DECIMAL_FIELDS::min_price_increment",
+    "SNAPSHOT_DECIMAL_FIELDS::price",
+    "SNAPSHOT_INTEGER_FIELDS::lot",
+    "SNAPSHOT_FLAG_FIELDS::tradable",
+    "SNAPSHOT_FLAG_FIELDS::is_in_default_portfolio",
+    "SNAPSHOT_WRITE_REFUSALS::SNAPSHOT_UID_BLANK",
+    "SNAPSHOT_WRITE_REFUSALS::SNAPSHOT_UID_TOO_LONG",
+    "SNAPSHOT_WRITE_REFUSALS::SNAPSHOT_CAPTURED_AT_MISSING",
+    "SNAPSHOT_WRITE_REFUSALS::SNAPSHOT_MOMENT_NOT_AWARE",
+    "SNAPSHOT_WRITE_REFUSALS::SNAPSHOT_MOMENT_FORM",
+    "SNAPSHOT_WRITE_REFUSALS::SNAPSHOT_VALUE_TYPE_UNKNOWN",
+    "SNAPSHOT_WRITE_REFUSALS::SNAPSHOT_VALUE_NOT_DECIMAL",
+    "SNAPSHOT_WRITE_REFUSALS::SNAPSHOT_FLAG_EXPECTED",
+    "SNAPSHOT_WRITE_REFUSALS::SNAPSHOT_CARD_KEYS_DIVERGED",
+    "SNAPSHOT_WRITE_REFUSALS::SNAPSHOT_ENVELOPE_SHAPE",
+    "SNAPSHOT_WRITE_REFUSALS::SNAPSHOT_ENVELOPE_KIND_UNKNOWN",
+    "SNAPSHOT_WRITE_REFUSALS::SNAPSHOT_DOCUMENT_POLICY",
+    "SNAPSHOT_WRITE_REFUSALS::SNAPSHOT_ID_EXPECTED",
+    "SNAPSHOT_WRITE_REFUSALS::SNAPSHOT_ROW_VANISHED",
+    "SNAPSHOT_WRITE_REFUSALS::SNAPSHOT_ROW_DIVERGED",
+    "SNAPSHOT_WRITE_REFUSALS::SNAPSHOT_WRITE_COUNT_DIVERGED",
+    "SNAPSHOT_WRITE_REFUSALS::SNAPSHOT_CONSTRAINT_UNRECOGNIZED",
+    "SNAPSHOT_WRITE_REFUSALS::SNAPSHOT_WRITE_FAILED",
+    "SNAPSHOT_READ_REFUSALS::SNAPSHOT_ARG_UID_BLANK",
+    "SNAPSHOT_READ_REFUSALS::SNAPSHOT_WINDOW_REVERSED",
+    "SNAPSHOT_READ_REFUSALS::SNAPSHOT_LIMIT_OUT_OF_RANGE",
+    "SNAPSHOT_READ_REFUSALS::SNAPSHOT_MOMENT_NOT_AWARE",
+    "SNAPSHOT_READ_REFUSALS::SNAPSHOT_MOMENT_FORM",
+    "SNAPSHOT_READ_REFUSALS::SNAPSHOT_VALUE_TYPE_UNKNOWN",
+    "SNAPSHOT_READ_REFUSALS::SNAPSHOT_VALUE_NOT_DECIMAL",
+    "SNAPSHOT_READ_REFUSALS::SNAPSHOT_FLAG_EXPECTED",
+    "SNAPSHOT_READ_REFUSALS::SNAPSHOT_CARD_KEYS_DIVERGED",
+    "SNAPSHOT_READ_REFUSALS::SNAPSHOT_ENVELOPE_SHAPE",
+    "SNAPSHOT_READ_REFUSALS::SNAPSHOT_ENVELOPE_KIND_UNKNOWN",
+    "SNAPSHOT_READ_REFUSALS::SNAPSHOT_DOCUMENT_POLICY",
+    "SNAPSHOT_READ_REFUSALS::SNAPSHOT_CARD_REFUSAL",
+    "SNAPSHOT_READ_REFUSALS::SNAPSHOT_ROW_UNREADABLE",
+    "SNAPSHOT_READ_REFUSALS::SNAPSHOT_READ_COUNT_DIVERGED",
+    "SNAPSHOT_WRITE_VERDICTS::SNAPSHOT_APPENDED",
+)
+
+SNAPSHOT_DICTS_107: Final[tuple[str, ...]] = (
+    "SNAPSHOT_CONSTRAINT_WORDS::'pk_instrument_snapshots'=SNAPSHOT_ID_EXPECTED",
+    "SNAPSHOT_CONSTRAINT_WORDS::'ck_instrument_snapshots_uid_not_blank'=SNAPSHOT_UID_BLANK",
+)
+
+SNAPSHOT_RAISES_107: Final[tuple[str, ...]] = (
+    "_moment_text=SNAPSHOT_MOMENT_NOT_AWARE",
+    "_moment_from_text=SNAPSHOT_MOMENT_FORM",
+    "_moment_from_text=SNAPSHOT_MOMENT_NOT_AWARE",
+    "_moment_from_text=SNAPSHOT_MOMENT_FORM",
+    "snapshot_document=SNAPSHOT_VALUE_TYPE_UNKNOWN",
+    "check_document=SNAPSHOT_ENVELOPE_SHAPE",
+    "check_document=SNAPSHOT_ENVELOPE_SHAPE",
+    "check_document=SNAPSHOT_ENVELOPE_KIND_UNKNOWN",
+    "check_document=SNAPSHOT_CAPTURED_AT_MISSING",
+    "check_document=SNAPSHOT_CARD_KEYS_DIVERGED",
+    "check_document=SNAPSHOT_VALUE_NOT_DECIMAL",
+    "check_document=SNAPSHOT_VALUE_TYPE_UNKNOWN",
+    "check_document=SNAPSHOT_FLAG_EXPECTED",
+    "check_document=SNAPSHOT_DOCUMENT_POLICY",
+    "check_document=SNAPSHOT_VALUE_NOT_DECIMAL",
+    "parse_snapshot_document=SNAPSHOT_CARD_REFUSAL",
+    "_require_uid=SNAPSHOT_UID_TOO_LONG",
+    "append_instrument_snapshot=SNAPSHOT_WRITE_COUNT_DIVERGED",
+    "append_instrument_snapshot=SNAPSHOT_ID_EXPECTED",
+    "append_instrument_snapshot=SNAPSHOT_ROW_DIVERGED",
+    "append_instrument_snapshot=SNAPSHOT_ROW_VANISHED",
+    "append_instrument_snapshot=SNAPSHOT_ROW_DIVERGED",
+    "_as_mapping=SNAPSHOT_ROW_UNREADABLE",
+    "read_instrument_snapshot_rows=SNAPSHOT_WINDOW_REVERSED",
+    "read_instrument_snapshot_rows=SNAPSHOT_LIMIT_OUT_OF_RANGE",
+    "read_instrument_snapshot_rows=SNAPSHOT_LIMIT_OUT_OF_RANGE",
+    "read_instrument_snapshot_rows=SNAPSHOT_ROW_DIVERGED",
+    "read_instrument_snapshot_rows=SNAPSHOT_VALUE_TYPE_UNKNOWN",
+    "read_instrument_snapshot_rows=SNAPSHOT_MOMENT_NOT_AWARE",
+    "_snapshot_row=SNAPSHOT_ROW_DIVERGED",
+    "_snapshot_row=SNAPSHOT_MOMENT_NOT_AWARE",
+    "_snapshot_row=SNAPSHOT_ROW_DIVERGED",
+    "count_instrument_snapshots_at=SNAPSHOT_CAPTURED_AT_MISSING",
+    "count_instrument_snapshots_at=SNAPSHOT_VALUE_TYPE_UNKNOWN",
+    "count_instrument_snapshots_at=SNAPSHOT_MOMENT_NOT_AWARE",
+    "__post_init__=SNAPSHOT_ROW_DIVERGED",
+    "__post_init__=SNAPSHOT_ID_EXPECTED",
+    "__post_init__=SNAPSHOT_READ_COUNT_DIVERGED",
+)
+
+SNAPSHOT_IF_107: Final[tuple[str, ...]] = (
+    "_moment_from_text(document['captured_at'], field='captured_at') != captured x1",
+    "any((row.uid != wanted for row in report.rows)) x1",
+    "captured.tzinfo is None or captured.utcoffset() is None x1",
+    "captured_at is None x1",
+    "captured_at.tzinfo is None or captured_at.utcoffset() is None x1",
+    "card.uid != record.uid x1",
+    "constraint in SNAPSHOT_CONSTRAINT_WORDS x1",
+    "counted > limit x1",
+    "document['captured_at'] is None x1",
+    "document[SNAPSHOT_ENVELOPE_KIND_KEY] != SNAPSHOT_ENVELOPE_NAME x1",
+    "field in SNAPSHOT_DECIMAL_FIELDS x2",
+    "field in SNAPSHOT_MOMENT_FIELDS x2",
+    "keys != set(SNAPSHOT_ENVELOPE_KEYS) | {'captured_at'} x1",
+    "len(self.rows) != self.counted x1",
+    "len(uid) > NAME_MAX_CHARS x1",
+    "moment.tzinfo is None or moment.utcoffset() is None x1",
+    "not 0 < limit <= SNAPSHOT_WINDOW_ROWS_MAX x1",
+    "not constraint x1",
+    "not isinstance(body, Mapping) or set(body.keys()) != set(CARD_FIELDS) x1",
+    "not isinstance(body[field], bool) x1",
+    "not isinstance(captured_at, datetime) x2",
+    "not isinstance(document, Mapping) x1",
+    "not isinstance(moment, datetime) x1",
+    "not isinstance(payload, Mapping) x1",
+    "not isinstance(self.snapshot_id, UUID) x1",
+    "not isinstance(snapshot_id, UUID) x1",
+    "not isinstance(uid, str) or not uid.strip() x1",
+    "not isinstance(value, str) x1",
+    "not isinstance(value, str) or not value x1",
+    "not since < until x1",
+    "parsed.tzinfo is None or parsed.utcoffset() is None x1",
+    "raise:InstrumentSnapshotDataError x30",
+    "raise:InstrumentSnapshotSetupError x7",
+    "raise:error x2",
+    "returned[0][1] != uid or returned[0][2] != captured_at or returned[0][3] != payload x1",
+    "self.verdict not in SNAPSHOT_WRITE_VERDICTS x1",
+    "sqlstate in (SQLSTATE_CHECK_VIOLATION, SQLSTATE_UNIQUE_VIOLATION) x1",
+    "stored is None x1",
+    "stored.uid != uid or stored.captured_at != captured_at or dict(_as_mapping(stored.payload)) != payload x1",
+    "token in text x1",
+    "touched != 1 x1",
+    "value is None x1",
+    "value is not None x1",
+    "value is not None and (isinstance(value, bool) or not isinstance(value, int)) x1",
+    "value.tzinfo is None or value.utcoffset() is None x1",
+)
+
+SNAPSHOT_BOOL_107: Final[tuple[str, ...]] = (
+    "and (value is not None | isinstance(value, bool) or not isinstance(value, int)) x1",
+    "or (captured.tzinfo is None | captured.utcoffset() is None) x1",
+    "or (captured_at.tzinfo is None | captured_at.utcoffset() is None) x1",
+    "or (constraint | 'не названа') x1",
+    "or (getattr(diag, 'constraint_name', '') | '') x1",
+    "or (getattr(orig, 'sqlstate', '') | getattr(diag, 'sqlstate', '') | '') x1",
+    "or (isinstance(value, bool) | not isinstance(value, int)) x1",
+    "or (moment.tzinfo is None | moment.utcoffset() is None) x1",
+    "or (not isinstance(body, Mapping) | set(body.keys()) != set(CARD_FIELDS)) x1",
+    "or (not isinstance(uid, str) | not uid.strip()) x1",
+    "or (not isinstance(value, str) | not value) x1",
+    "or (parsed.tzinfo is None | parsed.utcoffset() is None) x1",
+    "or (returned[0][1] != uid | returned[0][2] != captured_at | returned[0][3] != payload) x1",
+    "or (session.scalar(select(func.count()).select_from(InstrumentSnapshotRecord)) | 0) x1",
+    "or (session.scalar(select(func.count()).select_from(InstrumentSnapshotRecord).where(*condition)) | 0) x1",
+    "or (session.scalar(select(func.count()).select_from(InstrumentSnapshotRecord).where(InstrumentSnapshotRecord.uid == wanted, InstrumentSnapshotRecord.captured_at == captured_at)) | 0) x1",
+    "or (stored.uid != uid | stored.captured_at != captured_at | dict(_as_mapping(stored.payload)) != payload) x1",
+    "or (value.tzinfo is None | value.utcoffset() is None) x1",
+)
+
+SNAPSHOT_COMPREHENSIONS_107: Final[tuple[str, ...]] = (
+    "for field if field not in SNAPSHOT_MOMENT_FIELDS + SNAPSHOT_DECIMAL_FIELDS + SNAPSHOT_INTEGER_FIELDS + SNAPSHOT_FLAG_FIELDS x1",
+)
+
+SNAPSHOT_RECORDS_107: Final[tuple[str, ...]] = (
+    "InstrumentSnapshotReadReport: len(self.rows) != self.counted x1",
+    "InstrumentSnapshotReport: not isinstance(self.snapshot_id, UUID) x1",
+    "InstrumentSnapshotReport: self.verdict not in SNAPSHOT_WRITE_VERDICTS x1",
+)
+
+SNAPSHOT_CALLS_107: Final[tuple[str, ...]] = (
+    "_snapshot_row=_as_mapping x1",
+    "_snapshot_row=_moment_from_text x1",
+    "append_instrument_snapshot=_as_mapping x1",
+    "append_instrument_snapshot=_require_uid x1",
+    "append_instrument_snapshot=snapshot_document x1",
+    "check_document=_moment_from_text x2",
+    "count_instrument_snapshots_at=_require_uid x1",
+    "parse_snapshot_document=_moment_from_text x1",
+    "read_instrument_snapshot_rows=_require_uid x1",
+    "read_newest_instrument_snapshot=_require_uid x1",
+    "snapshot_document=_moment_text x2",
+)
+
+SNAPSHOT_ARGS_107: Final[tuple[str, ...]] = (
+    "_as_mapping =  x2",
+    "_moment_from_text = field=captured_at x2",
+    "_moment_from_text = field=field x2",
+    "_moment_text = field=captured_at x1",
+    "_moment_text = field=field x1",
+    "_require_uid = word=SNAPSHOT_ARG_UID_BLANK | error=InstrumentSnapshotSetupError x3",
+    "_require_uid = word=SNAPSHOT_UID_BLANK x1",
+    "snapshot_document = captured_at=captured_at x1",
+)
+
+SNAPSHOT_SQLSTATE_107: Final[tuple[str, ...]] = (
+    "SQLSTATE_CHECK_VIOLATION=23514",
+    "SQLSTATE_UNIQUE_VIOLATION=23505",
+)
+
+SNAPSHOT_PUBLIC_107: Final[tuple[str, ...]] = (
+    "INSTRUMENT_SNAPSHOTS_RELATION_NAME",
+    "InstrumentSnapshotCarrierError",
+    "InstrumentSnapshotDataError",
+    "InstrumentSnapshotReadReport",
+    "InstrumentSnapshotReport",
+    "InstrumentSnapshotRow",
+    "InstrumentSnapshotSetupError",
+    "SNAPSHOT_ALL_REFUSALS",
+    "SNAPSHOT_APPENDED",
+    "SNAPSHOT_CONSTRAINT_WORDS",
+    "SNAPSHOT_DECIMAL_FIELDS",
+    "SNAPSHOT_ENVELOPE_CARD_KEY",
+    "SNAPSHOT_ENVELOPE_KEYS",
+    "SNAPSHOT_ENVELOPE_KIND_KEY",
+    "SNAPSHOT_ENVELOPE_NAME",
+    "SNAPSHOT_FLAG_FIELDS",
+    "SNAPSHOT_INTEGER_FIELDS",
+    "SNAPSHOT_MOMENT_FIELDS",
+    "SNAPSHOT_READ_REFUSALS",
+    "SNAPSHOT_TEXT_FIELDS",
+    "SNAPSHOT_WINDOW_ROWS_MAX",
+    "SNAPSHOT_WRITE_REFUSALS",
+    "SNAPSHOT_WRITE_VERDICTS",
+    "append_instrument_snapshot",
+    "check_document",
+    "count_instrument_snapshots",
+    "count_instrument_snapshots_at",
+    "parse_snapshot_document",
+    "read_instrument_snapshot_rows",
+    "read_newest_instrument_snapshot",
+    "snapshot_document",
+)
+
+
+def _реестры(модуль: ModuleType) -> dict[str, tuple[str, ...]]:
+    """Составы реестров носителя, снятые с дерева его исходника, а не с документации."""
+    _, дерево, _ = _module_code(модуль)
+    помощники = CARD_HELPERS_107 if модуль is card_carrier else SNAPSHOT_HELPERS_107
+    return {
+        "WORDS": tuple(carrier_code.имена_слов(дерево)),
+        "SEQUENCES": tuple(carrier_code.элементы_перечней(дерево)),
+        "DICTS": tuple(carrier_code.элементы_отображений(дерево)),
+        "RAISES": tuple(carrier_code.пары_возбуждений(дерево)),
+        "IF": tuple(carrier_code.знаки_ветвей(дерево)),
+        "BOOL": tuple(carrier_code.знаки_связок(дерево)),
+        "COMPREHENSIONS": tuple(carrier_code.знаки_циклов(дерево)),
+        "RECORDS": tuple(carrier_code.предпроверки_строк(дерево)),
+        "CALLS": tuple(carrier_code.вызовы_помощей(дерево, помощники)),
+        "ARGS": tuple(carrier_code.тексты_аргументов(дерево, помощники)),
+        "SQLSTATE": tuple(carrier_code.имена_состояний_базы(дерево)),
+        "PUBLIC": tuple(carrier_code.публичные_имена(дерево)),
+    }
+
+
+ЭТАЛОНЫ_107: Final[dict[str, dict[str, tuple[str, ...]]]] = {
+    "CARD": {
+        "WORDS": CARD_WORDS_107,
+        "SEQUENCES": CARD_SEQUENCES_107,
+        "DICTS": CARD_DICTS_107,
+        "RAISES": CARD_RAISES_107,
+        "IF": CARD_IF_107,
+        "BOOL": CARD_BOOL_107,
+        "COMPREHENSIONS": CARD_COMPREHENSIONS_107,
+        "RECORDS": CARD_RECORDS_107,
+        "CALLS": CARD_CALLS_107,
+        "ARGS": CARD_ARGS_107,
+        "SQLSTATE": CARD_SQLSTATE_107,
+        "PUBLIC": CARD_PUBLIC_107,
+    },
+    "SNAPSHOT": {
+        "WORDS": SNAPSHOT_WORDS_107,
+        "SEQUENCES": SNAPSHOT_SEQUENCES_107,
+        "DICTS": SNAPSHOT_DICTS_107,
+        "RAISES": SNAPSHOT_RAISES_107,
+        "IF": SNAPSHOT_IF_107,
+        "BOOL": SNAPSHOT_BOOL_107,
+        "COMPREHENSIONS": SNAPSHOT_COMPREHENSIONS_107,
+        "RECORDS": SNAPSHOT_RECORDS_107,
+        "CALLS": SNAPSHOT_CALLS_107,
+        "ARGS": SNAPSHOT_ARGS_107,
+        "SQLSTATE": SNAPSHOT_SQLSTATE_107,
+        "PUBLIC": SNAPSHOT_PUBLIC_107,
+    },
+}
+
+# Пол каждого реестра — замер головы: снять элемент, не поправив границу, нельзя; равенство
+# границы числу эталона красит и ход «литерал усох вместе с носителем».
+REGISTRY_MIN_107: Final[dict[str, int]] = {
+    "CARD_WORDS": 22,
+    "CARD_SEQUENCES": 30,
+    "CARD_DICTS": 7,
+    "CARD_RAISES": 19,
+    "CARD_IF": 31,
+    "CARD_BOOL": 13,
+    "CARD_COMPREHENSIONS": 2,
+    "CARD_RECORDS": 4,
+    "CARD_CALLS": 8,
+    "CARD_ARGS": 5,
+    "CARD_SQLSTATE": 2,
+    "CARD_PUBLIC": 28,
+    "SNAPSHOT_WORDS": 25,
+    "SNAPSHOT_SEQUENCES": 44,
+    "SNAPSHOT_DICTS": 2,
+    "SNAPSHOT_RAISES": 38,
+    "SNAPSHOT_IF": 45,
+    "SNAPSHOT_BOOL": 18,
+    "SNAPSHOT_COMPREHENSIONS": 1,
+    "SNAPSHOT_RECORDS": 3,
+    "SNAPSHOT_CALLS": 11,
+    "SNAPSHOT_ARGS": 8,
+    "SNAPSHOT_SQLSTATE": 2,
+    "SNAPSHOT_PUBLIC": 31,
+}
+
+
+def _сверить(группа: str, модуль: ModuleType, поля: tuple[str, ...]) -> None:
+    """Состав каждого названного реестра обязан совпасть с эталоном и не опуститься под пол."""
+    реестры = _реестры(модуль)
+    эталоны = ЭТАЛОНЫ_107[группа]
+    for поле in поля:
+        получено, ожидаемое = реестры[поле], эталоны[поле]
+        assert получено == ожидаемое, (
+            f"{группа}_{поле}: реестр разошёлся с замером ({len(получено)} против "
+            f"{len(ожидаемое)}): {sorted(set(ожидаемое) ^ set(получено))}"
+        )
+        пол = REGISTRY_MIN_107[f"{группа}_{поле}"]
+        assert (
+            len(получено) >= пол
+        ), f"{группа}_{поле}: реестр усох до {len(получено)} при поле {пол}"
+
+
+# ─── проверки закрытых реестров ──────────────────────────────────────────────────────────
+
+
+def test_носитель_ряда_называет_свои_слова_перечни_и_отображения_составом() -> None:
+    """`CARD_*`: имена слов, элементы перечней и пар «ключ=значение» — закрытым составом.
+
+    Снятый элемент перечня, подменённое слово и слитое отображение имён охран красят гейт:
+    перечень описывает состояние носителя, а не подстраивается под него (`ADR-105` раздел 15).
+    """
+    _сверить("CARD", card_carrier, ("WORDS", "SEQUENCES", "DICTS"))
+
+
+def test_носитель_истории_называет_свои_слова_перечни_и_отображения_составом() -> None:
+    """`SNAPSHOT_*`: 25 слов, 44 элемента перечней и пары отображения имён охран — составом.
+
+    Перечни родов карточки (`MOMENT`/`DECIMAL`/`INTEGER`/`FLAG`) держат разделение «момент,
+    деньги, целое, признак»: снятый элемент перечня означает, что поле проверят меньше полов.
+    """
+    _сверить("SNAPSHOT", snapshot_carrier, ("WORDS", "SEQUENCES", "DICTS"))
+
+
+def test_места_отказа_перечислены_парой_функция_имя_слова() -> None:
+    """Каждый `raise` назван парой `функция=имя_слова`: снятая ветвь красит гейт.
+
+    Прежняя оффлайн-половина не видела снятую ветвь «вставка не вернула строку» (ряд `R014`
+    матрицы подмен): следующим условием стояла та же константа с другим текстом причины, и
+    вердикт не менялся.
+    """
+    _сверить("CARD", card_carrier, ("RAISES",))
+    _сверить("SNAPSHOT", snapshot_carrier, ("RAISES",))
+
+
+def test_охраняющие_условия_и_роды_отказа_перечислены_знаками() -> None:
+    """Знак каждого охраняющего условия и род отказа с текстом: ослабленная охрана различима.
+
+    Тексты предикатов сверяются целиком, а не по «упомянутым признакам» (`ADR-098` п. 5,
+    находка `ADR-098` п. 15): снятая охрана непустого перечня и инверсия «ряд не подтверждён»
+    меняют знак, а не проходят молча.
+    """
+    _сверить("CARD", card_carrier, ("IF",))
+    _сверить("SNAPSHOT", snapshot_carrier, ("IF",))
+
+
+def test_связки_условий_и_фильтры_вычисляемых_перечней_перечислены() -> None:
+    """Знаки `or`/`and` и условия фильтров: подмена связки меняет знак реестра.
+
+    Запасы чтения диагностики (`getattr(orig, …) or getattr(diag, …) or ''`) и фильтр
+    «колонка не ключ» в вычисляемом перечне имён охран — места, где инверсия связки молча
+    превращает знакомую охрану в «нераспознанную» (приём `ADR-105` раздела 15).
+    """
+    _сверить("CARD", card_carrier, ("BOOL", "COMPREHENSIONS"))
+    _сверить("SNAPSHOT", snapshot_carrier, ("BOOL", "COMPREHENSIONS"))
+
+
+def test_предпроверки_строк_результата_перечислены_условиями() -> None:
+    """`__post_init__` отчётов: вердикт вне перечня, пустой вердикт рядом с причиной, счётцы.
+
+    Отчёт не вправе изобразить вердикт, которого у append-only отношения нет («заменено» и
+    «оставлено» — ряд `R038` матрицы подмен), а «строк меньше, чем насчитано» обязано
+    оставаться отказом строки, а не мягким усечением.
+    """
+    _сверить("CARD", card_carrier, ("RECORDS",))
+    _сверить("SNAPSHOT", snapshot_carrier, ("RECORDS",))
+
+
+def test_вызовы_вспомогательных_охран_перечислены_числом_и_текстами_условий() -> None:
+    """Сколько раз охрана вызвана и какими озвученными условиями: снятый вызов красит гейт.
+
+    `word=` и `field=` — способ, которым охрана называет своё слово и поле; снятый вызов и
+    подменённое имя поля меняют реестр текстов, даже когда вердикт вызывающей функции не
+    меняется (ряды `K` матрицы подмен).
+    """
+    _сверить("CARD", card_carrier, ("CALLS", "ARGS"))
+    _сверить("SNAPSHOT", snapshot_carrier, ("CALLS", "ARGS"))
+
+
+def test_коды_состояний_базы_и_состав_публичных_имён_перечислены() -> None:
+    """`SQLSTATE_*` и `__all__`: закрытый состав; снятое имя носителя красит гейт.
+
+    У обоих носителей по два кода: «нарушение `CHECK`» (23514) и «нарушен ключ» (23505);
+    пустая текстовая колонка приходит тем же кодом 23514 и различается именем охран. Снятие
+    одного из имён превращает знакомый отказ в «нераспознанны».
+    """
+    _сверить("CARD", card_carrier, ("SQLSTATE", "PUBLIC"))
+    _сверить("SNAPSHOT", snapshot_carrier, ("SQLSTATE", "PUBLIC"))
+
+
+def test_границы_реестров_стоят_на_замере_а_реестров_не_меньше_двадцати_четырёх() -> None:
+    """Пол каждого реестра равен числу эталона: «литерал усох вместе с носителем» красен.
+
+    Проверка держит и закрытость перечня реестров: у каждого носителя 12 реестров, всего 24 —
+    пропажа реестра из гейта не оставляется зелёной (приём `ADR-102`: набор ног и перечни
+    закрываются проверкой, а не молчанием).
+    """
+    границы = sorted(REGISTRY_MIN_107)
+    эталонные = sorted(f"{группа}_{поле}" for группа in ЭТАЛОНЫ_107 for поле in ЭТАЛОНЫ_107[группа])
+    assert (
+        границы == эталонные
+    ), f"перечень реестров разошёлся: {sorted(set(границы) ^ set(эталонные))}"
+    assert len(границы) == 24, f"реестров границ должно быть 24, получено {len(границы)}"
+    for ключ, пол in sorted(REGISTRY_MIN_107.items()):
+        группа, поле = ключ.split("_", 1)
+        длина = len(ЭТАЛОНЫ_107[группа][поле])
+        assert пол == длина, f"{ключ}: пол {пол} не равен замеру {длина}"
+    for группа, модуль in (("CARD", card_carrier), ("SNAPSHOT", snapshot_carrier)):
+        реестры = _реестры(модуль)
+        assert len(реестры) == 12, f"{группа}: у носителя обязано быть 12 реестров"
+        for поле, значения in реестры.items():
+            assert значения, f"{группа}_{поле}: пустой реестр"
 
 
 # ─── оформление ──────────────────────────────────────────────────────────────────────
