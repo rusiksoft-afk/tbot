@@ -3786,6 +3786,11 @@ jobs:
               echo "названное состояние «схема впереди кода»: репер базы $reper, голова прежнего образа $head; migrate прежнего набора при откате не запускается"
             fi
           done
+          # Замер направления обязан оставить файл-свидетельство с теми же токенами, из которых
+          # он собран: вердикт печатает guard-строку только прочитав этот файл, и исчезновение
+          # цикла сравнения лишает вердикт основания (`ADR-106`).
+          heads_flat=$(grep -oE '[0-9]{4}' "$work/heads-rollback.txt" | sort -u | paste -sd' ' -)
+          printf 'набор ревизий прежнего образа %s не впереди репера базы %s\n' "$heads_flat" "$reper" > "$work/direction-claim.txt"
           echo "набор голов прежнего образа прочитан: $heads_count"
           echo "основание порядка отката: ask 5f8879d2-9549-4469-92ed-557da0be8f05, выбор no_migrate_sql_reper (ADR-040 поправка 5)"
           echo "направление набора ревизий сверено: голова прежнего образа не впереди репера базы $reper"
@@ -3794,6 +3799,45 @@ jobs:
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/rehearsal"
+          # Находка 2026-12-15 (`docs/HANDOFF.md §1.225`, `ADR-106`): прежняя редакция шага читала
+          # `rev-before.txt` и `rev-after.txt` — имена, которых измерительные шаги не заводят с
+          # поправки 5 к `ADR-040`. Строка доклада печаталась пустой, guard-строка шла безусловно,
+          # а job оставался зелёным: отказ подстановки внутри `$(...)` не виден ни `set -e`, ни
+          # `pipefail`, ибо левая часть `… | tee` завершается последней успешной командой блока.
+          # Теперь шаг читает ровно те файлы, которые создают измерительные шаги; пустой счёт
+          # отказывает словами; guard-строка следует из файла замера направления — без замера
+          # вердикт не печатается вовсе.
+          if [ ! -s "$work/reper-before.unique.txt" ]; then
+            echo "FAIL: $work/reper-before.unique.txt пуст или отсутствует: репер базы до переключения не прочитан, вердикт нечем строить" >&2
+            exit 4
+          fi
+          if [ ! -s "$work/reper-after.unique.txt" ]; then
+            echo "FAIL: $work/reper-after.unique.txt пуст или отсутствует: репер базы после переключения не прочитан, вердикт нечем строить" >&2
+            exit 4
+          fi
+          if [ "$(grep -c . "$work/reper-before.unique.txt" || true)" -ne 1 ]; then
+            echo "FAIL: счёт репера до переключения называет не один токен: $(tr '\n' ' ' < "$work/reper-before.unique.txt")" >&2
+            exit 4
+          fi
+          if [ "$(grep -c . "$work/reper-after.unique.txt" || true)" -ne 1 ]; then
+            echo "FAIL: счёт репера после переключения называет не один токен: $(tr '\n' ' ' < "$work/reper-after.unique.txt")" >&2
+            exit 4
+          fi
+          reper_verdict_before=$(cat "$work/reper-before.unique.txt")
+          reper_verdict_after=$(cat "$work/reper-after.unique.txt")
+          if [ "$reper_verdict_before" != "$reper_verdict_after" ]; then
+            echo "FAIL: репер разошёлся: до переключения $reper_verdict_before, после $reper_verdict_after — докладывать совпадение было бы неправдой" >&2
+            exit 3
+          fi
+          if [ ! -s "$work/direction-claim.txt" ]; then
+            echo "FAIL: $work/direction-claim.txt пуст или отсутствует: шаг направления набора ревизий не оставил замера, печатать guard-строку нечем" >&2
+            exit 4
+          fi
+          if [ "$(grep -c . "$work/direction-claim.txt" || true)" -ne 1 ]; then
+            echo "FAIL: $work/direction-claim.txt называет не одну строку замера направления" >&2
+            exit 4
+          fi
+          direction_claim=$(cat "$work/direction-claim.txt")
           {
             echo "репетиция учебного отката версии (T-704, ADR-040 поправка 1): образы обоих"
             echo "наборов получены по digest, web и jobs переключены на набор отката, прежний код"
@@ -3803,8 +3847,8 @@ jobs:
             sed 's/^/  /' "$work/current-images.txt"
             echo "образы после переключения:"
             sed 's/^/  /' "$work/rollback-images.txt"
-            echo "репер базы до переключения: $(tr -d '[:space:]' < "$work/rev-before.txt"), после: $(tr -d '[:space:]' < "$work/rev-after.txt") (оба счёта — SQL по alembic_version)"
-            echo "набор ревизий прежнего образа не впереди репера базы; migrate прежнего набора при откате не запускался."
+            echo "репер базы до переключения: $reper_verdict_before, после: $reper_verdict_after (оба счёта — SQL по alembic_version); совпадают"
+            echo "$direction_claim; migrate прежнего набора при откате не запускался."
             echo "репетиция НЕ закрывает разворот на живой ВМ (T-717) и не измеряет RTO площадки."
           } | tee "$work/verdict.txt"
 

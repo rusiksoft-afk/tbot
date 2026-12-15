@@ -18,7 +18,7 @@ import ast
 import re
 import sys
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -2045,3 +2045,519 @@ def test_репетиция_отката_сверяет_набор_ревизи�
         "у головы ревизий пина отката заведена недостижимая проверка: непустой список по "
         "грамматике слотов покрывает её"
     )
+
+
+# ─── job репетиции: обменные файлы `runs`-шагов — закрытый реестр писателей и читателей (`ADR-106`) ──
+#
+# Находка 2026-12-15 (`docs/HANDOFF.md §1.225`, протокол окна `T-704` §9.4, `docs/runbook`
+# наблюдений этой сессии): шаг «вердикт репетиции» читал `rev-before.txt` и `rev-after.txt`,
+# которых измерительные шаги после поправки 5 к `ADR-040` не создают. Отказ подстановки внутри
+# `$(tr -d '[:space:]' < несуществующего файла)` не виден ни `set -e`, ни `pipefail`, поэтому
+# строка доклада печаталась с пустым значением, guard-строка «не впереди» — безусловно, и job
+# оставался зелёным без фактического замера.
+#
+# Прежние проверки этого job'а сверяют **точные строки шагов** — имя шага, вызовы, слова отказа,
+# — и не замечают, что имя файла, который пишут, разошлось с именем файла, который читают:
+# разрыв был именно здесь. Реестр закрывает этот разрыв: каждое литеральное имя `$work/<файл>`
+# из тела job'а обязано быть в реестре, и для каждого имени заперты шаг-писатель (точной
+# записывающей операцией), закрытый перечень шагов-читателей и порядок «писатель не позже
+# читателя». Переименование любой половины красит CI.
+#
+# Параметризованные имена (`$work/$setname.env`, `$work/$4-images.txt`, `$work/manifest-*`,
+# `$work/pull-*`) в грамматику реестра не попадают — это названная граница слоя: их писатель
+# и читатели pinned отдельными строками ниже.
+
+
+class _Exchange106(NamedTuple):
+    """Одно обменное имя: писатели, читатели, точные записывающие и читающие операции."""
+
+    name: str
+    writers: tuple[str, ...]
+    readers: tuple[str, ...]
+    write_statements: tuple[str, ...]
+    invocations: tuple[tuple[str, str], ...] = ()
+    read_statements: tuple[str, ...] = ()
+
+
+_STEP_HELPERS_106: Final = "разборщики набора: env-файл пина, образ контейнера, сверка текста"
+_STEP_PINS_106: Final = "оба набора читаются из истории пинов, а не из текста workflow"
+_STEP_WINDOW_106: Final = "предпосылки окна по полной истории (политика без процессов)"
+_STEP_PLAN_106: Final = "набор из плана окна сверяется с тем, что реально запускается"
+_STEP_ALEMBIC_106: Final = "Совместимость ревизий по Alembic: направление набора, а не совпадение"
+_STEP_MANIFEST_106: Final = (
+    "манифесты обоих наборов в реестре: pull по digest, локальной сборки нет"
+)
+_STEP_CATALOG_106: Final = (
+    "контур с нынешним пином: секреты по боевым путям, база, миграции, web, jobs"
+)
+_STEP_CURRENT_106: Final = "нынешний набор: готовность, ревизия схемы, чтение схемы своим кодом"
+_STEP_SWITCH_106: Final = "переключение на набор отката (форма команды с площадки) и замер окна"
+_STEP_ROLLBACK_106: Final = (
+    "прежний набор: готовность, схема не тронута, чтение схемы прежним кодом"
+)
+_STEP_VERDICT_106: Final = "вердикт репетиции"
+_STEP_FAILURE_106: Final = "журнал контейнеров при неудаче"
+
+_REHEARSAL_WORK_TOKEN_106: Final = re.compile(r"\$work/([A-Za-z0-9._-]+)")
+
+_REHEARSAL_EXCHANGE_106: Final[tuple[_Exchange106, ...]] = (
+    _Exchange106(
+        "current.env",
+        (_STEP_PINS_106,),
+        (_STEP_PINS_106, _STEP_CATALOG_106, _STEP_CURRENT_106),
+        ('git show "$pin_now:deploy/tbot.prod.env" > "$work/current.env"',),
+        read_statements=('compose "$work/current.env" up -d --wait --wait-timeout 240 postgres',),
+    ),
+    _Exchange106(
+        "rollback.env",
+        (_STEP_PINS_106,),
+        (_STEP_PINS_106, _STEP_SWITCH_106, _STEP_ROLLBACK_106),
+        ('git show "$pin_prev:deploy/tbot.prod.env" > "$work/rollback.env"',),
+        read_statements=('compose "$work/rollback.env" up -d --wait --wait-timeout 240 web jobs',),
+    ),
+    _Exchange106(
+        "current-pin.txt",
+        (_STEP_PINS_106,),
+        (_STEP_ALEMBIC_106,),
+        ('echo "$pin_now" > "$work/current-pin.txt"',),
+        read_statements=('cur_pin=$(cat "$work/current-pin.txt")',),
+    ),
+    _Exchange106(
+        "rollback-pin.txt",
+        (_STEP_PINS_106,),
+        (_STEP_ALEMBIC_106,),
+        ('echo "$pin_prev" > "$work/rollback-pin.txt"',),
+        read_statements=('rb_pin=$(cat "$work/rollback-pin.txt")',),
+    ),
+    _Exchange106(
+        "helpers.sh",
+        (_STEP_HELPERS_106,),
+        (
+            _STEP_PINS_106,
+            _STEP_PLAN_106,
+            _STEP_ALEMBIC_106,
+            _STEP_MANIFEST_106,
+            _STEP_CATALOG_106,
+            _STEP_CURRENT_106,
+            _STEP_SWITCH_106,
+            _STEP_ROLLBACK_106,
+        ),
+        ("cat > \"$work/helpers.sh\" <<'HELPERS'",),
+    ),
+    _Exchange106(
+        "window.txt",
+        (_STEP_WINDOW_106, _STEP_PLAN_106),
+        (_STEP_PLAN_106,),
+        (
+            'python3 scripts/dev.py deploy 2>&1 | tee "$work/window.txt"',
+            'python3 scripts/dev.py deploy > "$work/window.txt" 2>&1',
+        ),
+        read_statements=('text = (work / "window.txt").read_text(encoding="utf-8")',),
+    ),
+    _Exchange106(
+        "facts.json",
+        (_STEP_ALEMBIC_106,),
+        (_STEP_ALEMBIC_106,),
+        ("python3 - \"$work/facts.json\" <<'FACTS'",),
+        read_statements=('--migrations --facts "$work/facts.json"',),
+    ),
+    _Exchange106(
+        "revisions-current.txt",
+        (_STEP_ALEMBIC_106,),
+        (_STEP_ALEMBIC_106,),
+        ('echo "$cur_list" > "$work/revisions-current.txt"',),
+        read_statements=('to_lines "$work/revisions-current.txt" "$work/revisions-current.lines"',),
+    ),
+    _Exchange106(
+        "revisions-rollback.txt",
+        (_STEP_ALEMBIC_106,),
+        (_STEP_ALEMBIC_106,),
+        ('echo "$rb_list" > "$work/revisions-rollback.txt"',),
+        read_statements=(
+            'to_lines "$work/revisions-rollback.txt" "$work/revisions-rollback.lines"',
+        ),
+    ),
+    _Exchange106(
+        "revisions-head.txt",
+        (_STEP_ALEMBIC_106,),
+        (_STEP_ALEMBIC_106,),
+        ('echo "$head_list" > "$work/revisions-head.txt"',),
+        read_statements=('to_lines "$work/revisions-head.txt" "$work/revisions-head.lines"',),
+    ),
+    _Exchange106(
+        "revisions-current.lines",
+        (_STEP_ALEMBIC_106,),
+        (_STEP_ALEMBIC_106,),
+        ('to_lines "$work/revisions-current.txt" "$work/revisions-current.lines"',),
+        read_statements=(
+            'extra_rollback=$(comm -13 "$work/revisions-current.lines" "$work/revisions-rollback.lines")',
+        ),
+    ),
+    _Exchange106(
+        "revisions-rollback.lines",
+        (_STEP_ALEMBIC_106,),
+        (_STEP_ALEMBIC_106,),
+        ('to_lines "$work/revisions-rollback.txt" "$work/revisions-rollback.lines"',),
+        read_statements=(
+            'extra_rollback=$(comm -13 "$work/revisions-current.lines" "$work/revisions-rollback.lines")',
+            'added_head=$(comm -23 "$work/revisions-head.lines" "$work/revisions-rollback.lines")',
+        ),
+    ),
+    _Exchange106(
+        "revisions-head.lines",
+        (_STEP_ALEMBIC_106,),
+        (_STEP_ALEMBIC_106, _STEP_ROLLBACK_106),
+        ('to_lines "$work/revisions-head.txt" "$work/revisions-head.lines"',),
+        read_statements=(
+            'vanished_head=$(comm -13 "$work/revisions-head.lines" "$work/revisions-current.lines")',
+        ),
+    ),
+    _Exchange106(
+        "rev-current-alembic.raw",
+        (_STEP_CURRENT_106,),
+        (_STEP_CURRENT_106,),
+        (
+            'compose "$work/current.env" exec -T web alembic current > "$work/rev-current-alembic.raw"',
+        ),
+        read_statements=(
+            'tr -d \'\\r\' < "$work/rev-current-alembic.raw" > "$work/rev-current-alembic.txt"',
+        ),
+    ),
+    _Exchange106(
+        "rev-current-alembic.txt",
+        (_STEP_CURRENT_106,),
+        (_STEP_CURRENT_106,),
+        ('tr -d \'\\r\' < "$work/rev-current-alembic.raw" > "$work/rev-current-alembic.txt"',),
+        read_statements=("if ! grep -oE '[0-9]{4}' \"$work/rev-current-alembic.txt\" | sort -u |",),
+    ),
+    _Exchange106(
+        "reper-before.txt",
+        (_STEP_CURRENT_106,),
+        (_STEP_CURRENT_106,),
+        (
+            "sed -n 's/^репер базы: //p' \"$work/orm-before.raw\" | tr -d ' \\r' > \"$work/reper-before.txt\"",
+        ),
+        read_statements=('sort -u "$work/reper-before.txt" > "$work/reper-before.unique.txt"',),
+    ),
+    _Exchange106(
+        "reper-before.unique.txt",
+        (_STEP_CURRENT_106,),
+        (_STEP_CURRENT_106, _STEP_ROLLBACK_106, _STEP_VERDICT_106),
+        ('sort -u "$work/reper-before.txt" > "$work/reper-before.unique.txt"',),
+        read_statements=(
+            'if [ ! -s "$work/reper-before.unique.txt" ]; then',
+            'same_text "$work/reper-before.unique.txt" "$work/reper-after.unique.txt"',
+            'reper_verdict_before=$(cat "$work/reper-before.unique.txt")',
+        ),
+    ),
+    _Exchange106(
+        "orm-before.raw",
+        (_STEP_CURRENT_106,),
+        (_STEP_CURRENT_106,),
+        (
+            'compose "$work/current.env" exec -T web python - <<\'ORMREAD\' | tee "$work/orm-before.raw"',
+        ),
+    ),
+    _Exchange106(
+        "logs",
+        (_STEP_CATALOG_106,),
+        (),
+        ('logs="$work/logs"', 'mkdir -p "$logs"'),
+    ),
+    _Exchange106(
+        "switch.txt",
+        (_STEP_SWITCH_106,),
+        (_STEP_SWITCH_106, _STEP_VERDICT_106),
+        (
+            'printf \'переключение web/jobs на набор отката: %s с\\n\' "$switch_s" > "$work/switch.txt"',
+        ),
+        read_statements=('cat "$work/switch.txt"',),
+    ),
+    _Exchange106(
+        "orm-after.raw",
+        (_STEP_ROLLBACK_106,),
+        (_STEP_ROLLBACK_106,),
+        (
+            'compose "$work/rollback.env" exec -T web python - <<\'ORMREAD\' | tee "$work/orm-after.raw"',
+        ),
+    ),
+    _Exchange106(
+        "reper-after.txt",
+        (_STEP_ROLLBACK_106,),
+        (_STEP_ROLLBACK_106,),
+        (
+            "sed -n 's/^репер базы: //p' \"$work/orm-after.raw\" | tr -d ' \\r' > \"$work/reper-after.txt\"",
+        ),
+        read_statements=('sort -u "$work/reper-after.txt" > "$work/reper-after.unique.txt"',),
+    ),
+    _Exchange106(
+        "reper-after.unique.txt",
+        (_STEP_ROLLBACK_106,),
+        (_STEP_ROLLBACK_106, _STEP_VERDICT_106),
+        ('sort -u "$work/reper-after.txt" > "$work/reper-after.unique.txt"',),
+        read_statements=(
+            'if [ ! -s "$work/reper-after.unique.txt" ]; then',
+            'reper_verdict_after=$(cat "$work/reper-after.unique.txt")',
+        ),
+    ),
+    _Exchange106(
+        "heads-raw.txt",
+        (_STEP_ROLLBACK_106,),
+        (_STEP_ROLLBACK_106,),
+        ('compose "$work/rollback.env" exec -T web alembic heads > "$work/heads-raw.txt"',),
+        read_statements=('tr -d \'\\r\' < "$work/heads-raw.txt" > "$work/heads-rollback.txt"',),
+    ),
+    _Exchange106(
+        "heads-rollback.txt",
+        (_STEP_ROLLBACK_106,),
+        (_STEP_ROLLBACK_106,),
+        ('tr -d \'\\r\' < "$work/heads-raw.txt" > "$work/heads-rollback.txt"',),
+        read_statements=(
+            "heads_flat=$(grep -oE '[0-9]{4}' \"$work/heads-rollback.txt\" | sort -u | paste -sd' ' -)",
+        ),
+    ),
+    _Exchange106(
+        "direction-claim.txt",
+        (_STEP_ROLLBACK_106,),
+        (_STEP_VERDICT_106,),
+        (
+            'printf \'набор ревизий прежнего образа %s не впереди репера базы %s\\n\' "$heads_flat" "$reper" > "$work/direction-claim.txt"',
+        ),
+        read_statements=('direction_claim=$(cat "$work/direction-claim.txt")',),
+    ),
+    _Exchange106(
+        "current-images.txt",
+        (_STEP_HELPERS_106,),
+        (_STEP_ROLLBACK_106, _STEP_VERDICT_106),
+        ('printf \'%s %s\\n\' "$2" "$img" >> "$work/$4-images.txt"',),
+        invocations=(
+            (
+                _STEP_CURRENT_106,
+                'who_runs "$work/current.env" "$svc" "$(env_value "TBOT_${svc^^}_DIGEST" "$work/current.env")" current',
+            ),
+        ),
+        read_statements=(
+            'if [ ! -s "$work/current-images.txt" ]; then',
+            'before=$(awk -v s="$svc" \'$1 == s { print $2 }\' "$work/current-images.txt")',
+            "sed 's/^/  /' \"$work/current-images.txt\"",
+        ),
+    ),
+    _Exchange106(
+        "rollback-images.txt",
+        (_STEP_HELPERS_106,),
+        (_STEP_ROLLBACK_106, _STEP_VERDICT_106),
+        ('printf \'%s %s\\n\' "$2" "$img" >> "$work/$4-images.txt"',),
+        invocations=(
+            (
+                _STEP_ROLLBACK_106,
+                'who_runs "$work/rollback.env" "$svc" "$(env_value "TBOT_${svc^^}_DIGEST" "$work/rollback.env")" rollback',
+            ),
+        ),
+        read_statements=(
+            'after=$(awk -v s="$svc" \'$1 == s { print $2 }\' "$work/rollback-images.txt")',
+            "sed 's/^/  /' \"$work/rollback-images.txt\"",
+        ),
+    ),
+    _Exchange106(
+        "verdict.txt",
+        (_STEP_VERDICT_106,),
+        (),
+        ('} | tee "$work/verdict.txt"',),
+    ),
+)
+
+
+def _rehearsal_steps_106() -> list[tuple[int, str, str]]:
+    """Шаги job'а репетиции с `run`: номер, точное имя, код без комментариев."""
+    steps = _load(CI_FILE)["jobs"]["rollback-rehearsal"]["steps"]
+    return [
+        (index, str(step.get("name", "")), _code_only(str(step.get("run", ""))))
+        for index, step in enumerate(steps)
+        if isinstance(step.get("run"), str)
+    ]
+
+
+def _exit_after_106(text: str, phrase: str, expected: str) -> None:
+    """Закодированный отказ обязан называться ровно один раз и тут же завершать шаг кодом."""
+    lines = text.splitlines()
+    hits = [n for n, ln in enumerate(lines) if phrase in ln]
+    assert len(hits) == 1, f"отказ {phrase!r} встречается {len(hits)} раз, а не один"
+    window = [ln.strip() for ln in lines[hits[0] + 1 : hits[0] + 4]]
+    assert f"exit {expected}" in window, (
+        f"сразу после отказа {phrase!r} нет `exit {expected}`: доклад становится словами "
+        "без кода, и шаг может зелёным пройти мимо ненайденной предпосылки"
+    )
+
+
+def test_вердикт_репетиции_читает_файлы_замера_а_пустой_счёт_отказывает_словами() -> None:
+    """Вердикт репетиции строится только из фактических замеров и отказывает без замера.
+
+    Находка окна 2026-12-15 (`docs/HANDOFF.md §1.225`): шаг читал `rev-before.txt` и
+    `rev-after.txt`, которых шаги после поправки 5 к `ADR-040` не создают, — пустая подстановка,
+    безусловно напечатанная guard-строка, зелёный job. Здесь заперты три половины починки:
+    читатель (ровно файлы `reper-before.unique.txt`, `reper-after.unique.txt`,
+    `direction-claim.txt`), отказы пустого/многозначного счёта с кодом `4` и расхождения
+    репера с кодом `3`, и guard-строка направления, которая берётся из файла замера, а не
+    печатается литералом: без замера направления вердикт её не печатает вовсе.
+    """
+    steps = _rehearsal_steps_106()
+    code_of_steps = {name: code for _, name, code in steps}
+    verdict = code_of_steps[_STEP_VERDICT_106]
+    rollback = code_of_steps[_STEP_ROLLBACK_106]
+    job_code = "\n".join(code for _, _, code in steps)
+
+    # фантомные имена прежней редакции не имеют права вернуться ни в один шаг;
+    for phantom in ("rev-before.txt", "rev-after.txt"):
+        assert phantom not in job_code, (
+            f"в job'е снова появляется читаемое имя {phantom!r}, которое никто не пишет: "
+            "подстановка по отсутствующему файлу печатает пустоту, а `set -e`/`pipefail` "
+            "её не видят"
+        )
+
+    # пустой или отсутствующий счёт репера — отказ словами с кодом 4;
+    for guard in (
+        'if [ ! -s "$work/reper-before.unique.txt" ]; then',
+        'if [ ! -s "$work/reper-after.unique.txt" ]; then',
+        'if [ ! -s "$work/direction-claim.txt" ]; then',
+    ):
+        assert guard in verdict, f"шаг вердикта не guard'ит предпосылку: нет строки {guard!r}"
+    for refusal, code in (
+        ("репер базы до переключения не прочитан, вердикт нечем строить", "4"),
+        ("репер базы после переключения не прочитан, вердикт нечем строить", "4"),
+        ("шаг направления набора ревизий не оставил замера, печатать guard-строку нечем", "4"),
+        ("называет не одну строку замера направления", "4"),
+        ("репер разошёлся", "3"),
+    ):
+        _exit_after_106(verdict, refusal, code)
+
+    # каждый счёт обязан назвать ровно один токен: два токена — это не репер, а шум замера.
+    for guard in (
+        'if [ "$(grep -c . "$work/reper-before.unique.txt" || true)" -ne 1 ]; then',
+        'if [ "$(grep -c . "$work/reper-after.unique.txt" || true)" -ne 1 ]; then',
+        'if [ "$(grep -c . "$work/direction-claim.txt" || true)" -ne 1 ]; then',
+    ):
+        assert guard in verdict, f"счёт не обязан называть ровно один токен: нет {guard!r}"
+
+    # расхождение репера до и после переключения — красный исход с кодом 3, а не доклад;
+    assert 'if [ "$reper_verdict_before" != "$reper_verdict_after" ]; then' in verdict, (
+        "вердикт не сверяет репер до переключения с репером после: докладывать совпадение " "нечем"
+    )
+
+    # строка доклада называет оба значения и способ счёта;
+    assert (
+        'echo "репер базы до переключения: $reper_verdict_before, после: $reper_verdict_after '
+        '(оба счёта — SQL по alembic_version); совпадают"' in verdict
+    ), "зелёная строка репера не называет оба значения и оба счёта"
+
+    # guard-строка направления — из файла замера: литерал guard'а в шаге вердикта запрещён,
+    # иначе безусловно напечатанная строка снова отделится от замера.
+    assert "не впереди репера базы" not in verdict, (
+        "шаг вердикта печатает guard-строку направления литералом: она обязана читаться "
+        "из файла замера этого же замера"
+    )
+    assert (
+        'direction_claim=$(cat "$work/direction-claim.txt")' in verdict
+    ), "вердикт не читает guard-строку из файла замера"
+    assert (
+        'echo "$direction_claim; migrate прежнего набора при откате не запускался."' in verdict
+    ), "вердикт не присоединяет guard-строку замера к отметке решения заказчика"
+    assert (
+        rollback.count(
+            "printf 'набор ревизий прежнего образа %s не впереди репера базы %s\\n' "
+            '"$heads_flat" "$reper" > "$work/direction-claim.txt"'
+        )
+        == 1
+    ), "шаг прежнего набора не оставляет файл замера направления — guard-строке неоткуда взяться"
+
+
+def test_шаги_репетиции_обменные_файлы_закрытый_реестр_писателей_и_читателей() -> None:
+    """Каждое литеральное `$work/<файл>` в job'е — в реестре; писатель и читатели заперты.
+
+    Разрыв имени писателя и имени читателя — ровно тот дефект, который красит этот реестр
+    (находка `ADR-106`). Реестр закрытый: неизвестное имя, снятая записывающая операция,
+    шаг, читающий файл без записи в реестре, и читатель раньше писателя — отказ.
+    Параметризованные имена (`$work/$setname.env`, `$work/$4-images.txt`, `manifest-*`,
+    `pull-*`) в грамматику не входят — их писатели/читатели pinned отдельными строками
+    этого же теста; это названная граница слоя, а не пропуск.
+    """
+    steps = _rehearsal_steps_106()
+    code_of = {name: code for _, name, code in steps}
+    index_of = {name: index for index, name, _ in steps}
+    assert len(index_of) == len(steps), "имена шагов job'а репетиции не различимы"
+
+    occurrences: dict[str, set[str]] = {}
+    parameterized: set[str] = set()
+    for name, code in code_of.items():
+        for match in _REHEARSAL_WORK_TOKEN_106.finditer(code):
+            if code[match.end() : match.end() + 1] == "$":
+                parameterized.add(match.group(1))
+                continue
+            occurrences.setdefault(match.group(1), set()).add(name)
+
+    declared = {entry.name for entry in _REHEARSAL_EXCHANGE_106}
+    assert len(declared) == len(_REHEARSAL_EXCHANGE_106), "в реестре дубль имени"
+    unknown = set(occurrences) - declared
+    missing = declared - set(occurrences)
+    assert (
+        not unknown
+    ), f"реестр обменных файлов разошёлся с телом job'а: без реестра {sorted(unknown)}"
+    assert (
+        not missing
+    ), f"реестр обменных файлов разошёлся с телом job'а: в реестре без тела {sorted(missing)}"
+
+    for entry in _REHEARSAL_EXCHANGE_106:
+        allowed = set(entry.writers) | set(entry.readers) | {n for n, _ in entry.invocations}
+        undeclared = occurrences.get(entry.name, set()) - allowed
+        assert (
+            not undeclared
+        ), f"файл $work/{entry.name} читают/пишут шаги вне реестра: {sorted(undeclared)}"
+        for statement in entry.write_statements:
+            hits = [n for n, code in code_of.items() if statement in code]
+            assert len(hits) == 1, (
+                f"записывающая операция {statement!r} встречается {len(hits)} раз: "
+                "единственный писатель имени не запёрт"
+            )
+            assert hits[0] in entry.writers, (
+                f"записывающая операция {statement!r} живёт в шаге {hits[0]!r}, "
+                f"а писатели $work/{entry.name}: {sorted(entry.writers)}"
+            )
+        for reader in entry.readers:
+            assert (
+                f'"$work/{entry.name}"' in code_of[reader]
+            ), f'объявленный читатель {reader!r} не содержит литерального "$work/{entry.name}"'
+        for statement in entry.read_statements:
+            hits = [n for n, code in code_of.items() if statement in code]
+            assert hits, f"читающая операция {statement!r} не встречается ни в одном шаге"
+            assert set(hits) <= allowed, (
+                f"читающая операция {statement!r} встречается в шагах {sorted(hits)}, "
+                f"а разрешены только {sorted(allowed)}"
+            )
+        producers = [index_of[w] for w in entry.writers] + [
+            index_of[n] for n, _ in entry.invocations
+        ]
+        for reader in entry.readers:
+            assert (
+                min(producers) <= index_of[reader]
+            ), f"$work/{entry.name} читают в шаге {reader!r} раньше, чем пишет кто-либо"
+        for invoked, statement in entry.invocations:
+            assert (
+                statement in code_of[invoked]
+            ), f"вызов писателя {statement!r} пропал из шага {invoked!r}"
+
+    # параметризованные половины: писатель env-файлов один (шаг пинов), читатели — шаг
+    # манифестов и шаг журнала; запись образов — одна строка в разборщиках, вызовы — в двух
+    # шагах подъёма.
+    assert (
+        'digest=$(env_value "TBOT_${pkg^^}_DIGEST" "$work/$setname.env")'
+        in code_of[_STEP_MANIFEST_106]
+    ), "шаг манифестов перестал читать env-файлы по параметризованному имени"
+    assert (
+        'if [ -f "$work/$setname.env" ]; then' in code_of[_STEP_FAILURE_106]
+    ), "шаг журнала при неудаче перестал читать env-файлы по параметризованному имени"
+    assert parameterized, "в теле job'а не осталось ни одного параметризованного имени $work/"
+    assert {"manifest-", "pull-"} <= {
+        token for token in parameterized if token.endswith("-")
+    }, "параметризованные имена manifest-/pull- пропали из тела job'а без пересмотра границы"
+    assert (
+        "revisions-head.lines.tmp" not in occurrences
+    ), "в job'е появился промежуточный файл .tmp — его надо заводить отдельной записью реестра"
