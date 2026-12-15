@@ -139,6 +139,7 @@ from packages.storage.risk_limit_store import (
     RISK_LIMIT_BODY_DIVERGED,
     RISK_LIMIT_INSERTED_CAUSE,
     RISK_LIMIT_KEPT_CAUSE,
+    RISK_LIMIT_KEY_COLUMNS,
     RISK_LIMIT_REF_ID_FORBIDDEN_ON_GLOBAL,
     RISK_LIMIT_REMOVED_CAUSE,
     RISK_LIMIT_REPLACED_CAUSE,
@@ -671,9 +672,14 @@ def test_набор_колонок_пустые_значения_и_заводс
             assert (
                 data_type == "timestamp with time zone"
             ), f"`ts`: ожидался timestamptz, получено {data_type}"
-            assert default.startswith(
-                "now()"
-            ), f"`ts`: заводское значение {default!r} — `§4.8` называет `default now()`"
+            assert default == "", (
+                f"`ts`: заводское значение {default!r} — момент строки журнала это час РЕШЕНИЯ "
+                "гейта, а не час записи: носитель требует его значением, а заводское `now()` "
+                "позволило бы голому SQL подставить «час записи» вместо часа решения. Конвенция "
+                "`now()` держится у `updated_at` (прецеденты `users`/`credentials`/"
+                "`history_jobs`), у `ts` её нет намеренно, и эскиз `§4.8` заводского значения "
+                "для него не называет (`ADR-105` п. 5)"
+            )
         elif name == "id":
             assert (
                 data_type == "uuid"
@@ -770,6 +776,22 @@ def test_имена_охран_и_ключа_лежат_в_каталоге_а_�
         ), f"`{name}`: определение `{definition}` не называет колонку `{column}` тройки `§4.8`"
     positions = [int(part) for part in conkey.strip("{}").split(",")]
     assert len(positions) == 3, f"ключ держит {len(positions)} колонок, ожидание три: {conkey}"
+    # порядок колонок ключа читается вторым счётом по `attnum`, а не по печати определения:
+    # кавычки по зарезервированному `key` расставляет база (`ADR-099` — тот же приём)
+    key_columns = tuple(
+        str(row[0])
+        for row in admin_connection.execute(
+            "select a.attname"
+            "  from unnest(%s::int[]) with ordinality as k(attnum, ord)"
+            "  join pg_attribute a on a.attrelid = %s::regclass and a.attnum = k.attnum"
+            "  order by k.ord",
+            (positions, _LIMITS),
+        ).fetchall()
+    )
+    assert key_columns == RISK_LIMIT_KEY_COLUMNS, (
+        f"`{name}`: порядок колонок ключа по каталогу {key_columns}, ожидание"
+        f" {RISK_LIMIT_KEY_COLUMNS} — тройка `§4.8` держится этим порядком"
+    )
 
 
 def test_окна_перечня_журнала_держат_пары_колонок(
