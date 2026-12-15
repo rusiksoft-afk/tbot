@@ -472,7 +472,7 @@ def test_глобальный_ряд_с_ref_id_отказывает_словом
 
 
 def test_снятие_по_неполной_или_чужой_тройке_отказывает_до_базы() -> None:
-    cases = [
+    cases: list[tuple[dict[str, Any], str]] = [
         (
             {"scope": "cosmic", "ref_id": None, "key": "dedup_window_s"},
             RISK_ROW_EVENT_SCOPE_UNKNOWN,

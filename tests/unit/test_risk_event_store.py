@@ -118,18 +118,25 @@ def readings_of(doc: dict[str, object]) -> list[dict[str, object]]:
     return narrowed
 
 
-def denial_row(**over: object) -> RiskEventRow:
-    fields: dict[str, object] = {
-        "ts": STAMP,
-        "scope": "strategy",
-        "code": "R06",
-        "message": "спред выше разрешения",
-        "severity": "warn",
-        "ref_id": "instance-ci-t303",
-        "details": MappingProxyType({"rule": "R06"}),
-    }
-    fields.update(over)
-    return RiskEventRow(**fields)
+def denial_row(
+    *,
+    ts: datetime = STAMP,
+    scope: str = "strategy",
+    code: str = "R06",
+    message: str = "спред выше разрешения",
+    severity: str = "warn",
+    ref_id: str | None = "instance-ci-t303",
+    details: MappingProxyType[str, str] = MappingProxyType({"rule": "R06"}),
+) -> RiskEventRow:
+    return RiskEventRow(
+        ts=ts,
+        scope=scope,
+        code=code,
+        message=message,
+        severity=severity,
+        ref_id=ref_id,
+        details=details,
+    )
 
 
 def named_row(name: str = MARGIN_ENABLED_EVENT) -> RiskEventRow:
