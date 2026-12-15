@@ -13,15 +13,28 @@
 """
 
 import re
-from datetime import UTC, datetime, timedelta
+from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from typing import Any, Final
 
 import pytest
 
 from packages.risk_gate import checks as gate
 from packages.risk_gate import codes as gate_codes
+from packages.risk_gate import limits as gate_limits
 from packages.risk_gate import model as gate_model
-from packages.risk_gate.checks import DecisionContext, _looks_decimal, _looks_moment
+from packages.risk_gate.checks import (
+    DecisionContext,
+    _looks_decimal,
+    _looks_moment,
+    _not_reached,
+    _reading,
+    _unit,
+    _unmeasured,
+)
+from packages.risk_gate.model import RiskDataError, RiskSetupError
+from packages.strategy_engine.contract import Intent
 from tests.unit import risk_gate_rows as rows
 
 # ── вердикты и причины правил: код, вариант, вердикт, причина ───────────────
@@ -1083,3 +1096,2050 @@ def test_слова_отказов_конструкторов_стоят_в_за
     )
     for _tag, word in CTOR_CASES:
         assert word in locked, word
+
+
+# ── снимок модульного уровня: слова, числа, списки отдачи, реестры ─────────────────
+#
+# Зелёные ряды матрицы `ADR-102` модульного уровня (слова констант, числа, элементы
+# ``__all__``, литералы реестров) закрыты этим разделом: закреплены фактические значения
+# головы целиком. Раздел порождён съёмкой головы вне репозитория — способ перегенерировать
+# пины из рабочего дерева в репозитории не заводится (та же цена, что у таблиц выше).
+
+
+def _slova_r_strok(module: object) -> dict[str, str]:
+    return {
+        key: value
+        for key, value in vars(module).items()
+        if isinstance(value, str) and not key.startswith("_") and key == key.upper()
+    }
+
+
+SLOVA_MODEL = {
+    "RISK_ROW_TEXT_BLANK": "RISK_ROW_TEXT_BLANK",
+    "RISK_ROW_TEXT_TOO_LONG": "RISK_ROW_TEXT_TOO_LONG",
+    "RISK_ROW_MOMENT_NOT_AWARE": "RISK_ROW_MOMENT_NOT_AWARE",
+    "RISK_ROW_MOMENT_NOT_DATETIME": "RISK_ROW_MOMENT_NOT_DATETIME",
+    "RISK_ROW_DAY_NOT_DATE": "RISK_ROW_DAY_NOT_DATE",
+    "RISK_ROW_FLAG_NOT_BOOL": "RISK_ROW_FLAG_NOT_BOOL",
+    "RISK_ROW_COUNT_NOT_NON_NEGATIVE": "RISK_ROW_COUNT_NOT_NON_NEGATIVE",
+    "RISK_ROW_AMOUNT_NOT_NON_NEGATIVE": "RISK_ROW_AMOUNT_NOT_NON_NEGATIVE",
+    "RISK_ROW_AMOUNT_NOT_POSITIVE": "RISK_ROW_AMOUNT_NOT_POSITIVE",
+    "RISK_ROW_DECIMAL_EXPECTED": "RISK_ROW_DECIMAL_EXPECTED",
+    "RISK_ROW_METRIC_KIND": "RISK_ROW_METRIC_KIND",
+    "RISK_ROW_DOMAIN_VALUE": "RISK_ROW_DOMAIN_VALUE",
+    "RISK_ROW_LIMIT_RANGE_REVERSED": "RISK_ROW_LIMIT_RANGE_REVERSED",
+    "RISK_ROW_LIMIT_UNIT_MISMATCH": "RISK_ROW_LIMIT_UNIT_MISMATCH",
+    "RISK_ROW_LIMIT_SCOPE_UNKNOWN": "RISK_ROW_LIMIT_SCOPE_UNKNOWN",
+    "RISK_ROW_LIMIT_DUPLICATE": "RISK_ROW_LIMIT_DUPLICATE",
+    "RISK_ROW_EVENT_SEVERITY_UNKNOWN": "RISK_ROW_EVENT_SEVERITY_UNKNOWN",
+    "RISK_ROW_EVENT_CODE_UNKNOWN": "RISK_ROW_EVENT_CODE_UNKNOWN",
+    "RISK_ROW_EVENT_CODE_SHAPE": "RISK_ROW_EVENT_CODE_SHAPE",
+    "RISK_ROW_KILL_SWITCH_ID": "RISK_ROW_KILL_SWITCH_ID",
+    "RISK_ROW_KILL_SWITCH_RELEASE_INCOMPLETE": "RISK_ROW_KILL_SWITCH_RELEASE_INCOMPLETE",
+    "RISK_ROW_EVENT_SCOPE_UNKNOWN": "RISK_ROW_EVENT_SCOPE_UNKNOWN",
+    "RISK_ROW_LIMIT_KEY_UNKNOWN": "RISK_ROW_LIMIT_KEY_UNKNOWN",
+    "RISK_ROW_LIMIT_VALUE_NOT_DECIMAL": "RISK_ROW_LIMIT_VALUE_NOT_DECIMAL",
+    "RISK_ROW_LIMIT_UNIT_UNKNOWN": "RISK_ROW_LIMIT_UNIT_UNKNOWN",
+    "RISK_METRIC_NAME_UNKNOWN": "RISK_METRIC_NAME_UNKNOWN",
+    "RISK_METRIC_NAME_DUPLICATE": "RISK_METRIC_NAME_DUPLICATE",
+    "RISK_FACT_NOT_SUPPLIED": "RISK_FACT_NOT_SUPPLIED",
+    "RISK_CODE_NOT_IN_REGISTRY": "RISK_CODE_NOT_IN_REGISTRY",
+    "RISK_RULE_NUMBER_OUT_OF_RANGE": "RISK_RULE_NUMBER_OUT_OF_RANGE",
+    "RISK_CODE_NOT_APPENDED": "RISK_CODE_NOT_APPENDED",
+    "RISK_RULE_GROUP_UNKNOWN": "RISK_RULE_GROUP_UNKNOWN",
+    "RISK_RELAX_PAIR_UNKNOWN": "RISK_RELAX_PAIR_UNKNOWN",
+    "RISK_RELAX_NOT_HEURISTIC": "RISK_RELAX_NOT_HEURISTIC",
+    "RISK_RELAX_NOT_LESS_STRICT": "RISK_RELAX_NOT_LESS_STRICT",
+    "RISK_RELAX_NOT_DISABLING": "RISK_RELAX_NOT_DISABLING",
+    "RISK_RELAX_RECORD_MISSING": "RISK_RELAX_RECORD_MISSING",
+    "RISK_RELAX_VALUE_NOT_DECIMAL": "RISK_RELAX_VALUE_NOT_DECIMAL",
+    "RISK_RELAX_BASE_MISSING": "RISK_RELAX_BASE_MISSING",
+    "RISK_RELAX_TOTP_MISSING": "RISK_RELAX_TOTP_MISSING",
+    "RISK_ARG_TEXT_BLANK": "RISK_ARG_TEXT_BLANK",
+    "RISK_ARG_MOMENT_NOT_AWARE": "RISK_ARG_MOMENT_NOT_AWARE",
+    "RISK_ARG_VALUES_EMPTY": "RISK_ARG_VALUES_EMPTY",
+    "RISK_ARG_DUPLICATE": "RISK_ARG_DUPLICATE",
+    "RISK_ARG_ORDER_TYPE_UNKNOWN": "RISK_ARG_ORDER_TYPE_UNKNOWN",
+    "RISK_ARG_SIDE_UNKNOWN": "RISK_ARG_SIDE_UNKNOWN",
+    "RISK_ARG_INTENT_SHAPE": "RISK_ARG_INTENT_SHAPE",
+    "RISK_ARG_RULE_SET_UNKNOWN": "RISK_ARG_RULE_SET_UNKNOWN",
+    "DECISION_APPROVED": "approved",
+    "DECISION_DENIED": "denied",
+    "RULE_CODE_PREFIX": "R",
+    "RULE_PASSED": "passed",
+    "RULE_FAILED": "failed",
+    "RULE_NOT_APPLICABLE": "not_applicable",
+    "RULE_UNMEASURED": "unmeasured",
+    "METRIC_UNMEASURED": "RISK_METRIC_UNMEASURED",
+    "METRIC_NOT_REACHED": "RISK_METRIC_NOT_REACHED",
+    "METRIC_KIND_FLAG": "flag",
+    "METRIC_KIND_COUNT": "count",
+    "METRIC_KIND_AMOUNT": "amount",
+    "METRIC_KIND_LEVEL": "level",
+    "METRIC_KIND_TEXT": "text",
+    "METRIC_KIND_MOMENT": "moment",
+    "METRIC_KIND_LIST": "list",
+    "METRIC_KIND_SIGNED": "signed",
+    "UNIT_NONE": "none",
+    "UNIT_PERCENT": "percent",
+    "UNIT_BASIS_POINTS": "bps",
+    "UNIT_MILLISECONDS": "ms",
+    "UNIT_SECONDS": "s",
+    "UNIT_MINUTES": "min",
+    "UNIT_HOURS": "h",
+    "UNIT_LOTS": "lots",
+    "UNIT_SHARES": "shares",
+    "UNIT_ORDERS": "orders",
+    "UNIT_MISMATCHES": "mismatches",
+    "UNIT_CURRENCY": "currency",
+    "UNIT_FACTOR": "factor",
+    "UNIT_LEVELS": "levels",
+    "UNIT_FIELDS": "fields",
+    "UNIT_HANDLE": "handle",
+    "UNIT_STATE": "state",
+    "UNIT_LEVEL": "level",
+    "KILL_SWITCH_LEVEL_GLOBAL": "глобальный",
+    "KILL_SWITCH_LEVEL_USER": "пользовательский",
+    "KILL_SWITCH_LEVEL_AUTO": "автоматический",
+    "KILL_SWITCH_LEVEL_UNCARRIED": "RISK_KILL_SWITCH_LEVEL_UNCARRIED",
+    "MARGIN_ENABLED_EVENT": "margin_enabled",
+}
+
+OTDACHA_MODEL = [
+    "DECISION_APPROVED",
+    "DECISION_DENIED",
+    "DECISION_VALUES",
+    "EVENT_CODE_SHAPE_RE",
+    "EVENT_SEVERITIES",
+    "KILL_SWITCH_LEVELS",
+    "KILL_SWITCH_LEVEL_AUTO",
+    "KILL_SWITCH_LEVEL_GLOBAL",
+    "KILL_SWITCH_LEVEL_UNCARRIED",
+    "KILL_SWITCH_LEVEL_USER",
+    "LIMIT_SCOPES",
+    "MARGIN_ENABLED_EVENT",
+    "MESSAGE_MAX_CHARS",
+    "METRIC_KINDS",
+    "METRIC_KIND_AMOUNT",
+    "METRIC_KIND_COUNT",
+    "METRIC_KIND_FLAG",
+    "METRIC_KIND_LEVEL",
+    "METRIC_KIND_LIST",
+    "METRIC_KIND_MOMENT",
+    "METRIC_KIND_SIGNED",
+    "METRIC_KIND_TEXT",
+    "METRIC_NOT_REACHED",
+    "METRIC_UNITS",
+    "METRIC_UNMEASURED",
+    "ORDER_TYPES",
+    "ORDER_TYPES_MARKET_LIKE",
+    "PERCENT_BASE",
+    "RISK_ALL_REFUSALS",
+    "RISK_ARG_DUPLICATE",
+    "RISK_ARG_INTENT_SHAPE",
+    "RISK_ARG_MOMENT_NOT_AWARE",
+    "RISK_ARG_ORDER_TYPE_UNKNOWN",
+    "RISK_ARG_REFUSALS",
+    "RISK_ARG_RULE_SET_UNKNOWN",
+    "RISK_ARG_SIDE_UNKNOWN",
+    "RISK_ARG_TEXT_BLANK",
+    "RISK_ARG_VALUES_EMPTY",
+    "RISK_CODE_NOT_APPENDED",
+    "RISK_CODE_NOT_IN_REGISTRY",
+    "RISK_EVENT_NAMED_CODES",
+    "RISK_FACT_NOT_SUPPLIED",
+    "RISK_METRICS",
+    "RISK_METRIC_NAME_DUPLICATE",
+    "RISK_METRIC_NAME_UNKNOWN",
+    "RISK_RECORD_ASSIGNED_FIELDS",
+    "RISK_RELAX_BASE_MISSING",
+    "RISK_RELAX_NOT_DISABLING",
+    "RISK_RELAX_NOT_HEURISTIC",
+    "RISK_RELAX_NOT_LESS_STRICT",
+    "RISK_RELAX_PAIR_UNKNOWN",
+    "RISK_RELAX_RECORD_MISSING",
+    "RISK_RELAX_TOTP_MISSING",
+    "RISK_RELAX_VALUE_NOT_DECIMAL",
+    "RISK_ROW_AMOUNT_NOT_NON_NEGATIVE",
+    "RISK_ROW_AMOUNT_NOT_POSITIVE",
+    "RISK_ROW_COUNT_NOT_NON_NEGATIVE",
+    "RISK_ROW_DAY_NOT_DATE",
+    "RISK_ROW_DECIMAL_EXPECTED",
+    "RISK_ROW_DOMAIN_VALUE",
+    "RISK_ROW_EVENT_CODE_SHAPE",
+    "RISK_ROW_EVENT_CODE_UNKNOWN",
+    "RISK_ROW_EVENT_SCOPE_UNKNOWN",
+    "RISK_ROW_EVENT_SEVERITY_UNKNOWN",
+    "RISK_ROW_FLAG_NOT_BOOL",
+    "RISK_ROW_KILL_SWITCH_ID",
+    "RISK_ROW_KILL_SWITCH_RELEASE_INCOMPLETE",
+    "RISK_ROW_LIMIT_DUPLICATE",
+    "RISK_ROW_LIMIT_KEY_UNKNOWN",
+    "RISK_ROW_LIMIT_RANGE_REVERSED",
+    "RISK_ROW_LIMIT_SCOPE_UNKNOWN",
+    "RISK_ROW_LIMIT_UNIT_MISMATCH",
+    "RISK_ROW_LIMIT_UNIT_UNKNOWN",
+    "RISK_ROW_LIMIT_VALUE_NOT_DECIMAL",
+    "RISK_ROW_METRIC_KIND",
+    "RISK_ROW_MOMENT_NOT_AWARE",
+    "RISK_ROW_MOMENT_NOT_DATETIME",
+    "RISK_ROW_REFUSALS",
+    "RISK_ROW_TEXT_BLANK",
+    "RISK_ROW_TEXT_TOO_LONG",
+    "RISK_RULE_GROUP_UNKNOWN",
+    "RISK_RULE_NUMBER_OUT_OF_RANGE",
+    "RISK_TZ_SNAPSHOT_METRICS",
+    "RULE_CODE_DIGITS",
+    "RULE_CODE_FIRST",
+    "RULE_CODE_LAST",
+    "RULE_CODE_PREFIX",
+    "RULE_FAILED",
+    "RULE_NOT_APPLICABLE",
+    "RULE_PASSED",
+    "RULE_UNMEASURED",
+    "RULE_VERDICTS",
+    "SECONDS_PER_DAY",
+    "SECONDS_PER_HOUR",
+    "SECONDS_PER_MINUTE",
+    "SIDES",
+    "SNAPSHOT_CORE_METRICS",
+    "STRATEGY_STATES",
+    "STRATEGY_STATES_ORDER_ALLOWED",
+    "TEXT_MAX_CHARS",
+    "UNIT_BASIS_POINTS",
+    "UNIT_CURRENCY",
+    "UNIT_FACTOR",
+    "UNIT_FIELDS",
+    "UNIT_HANDLE",
+    "UNIT_HOURS",
+    "UNIT_LEVEL",
+    "UNIT_LEVELS",
+    "UNIT_LOTS",
+    "UNIT_MILLISECONDS",
+    "UNIT_MINUTES",
+    "UNIT_MISMATCHES",
+    "UNIT_NONE",
+    "UNIT_ORDERS",
+    "UNIT_PERCENT",
+    "UNIT_SECONDS",
+    "UNIT_SHARES",
+    "UNIT_STATE",
+    "AppliedRelaxation",
+    "Approved",
+    "Decision",
+    "Denied",
+    "KillSwitchRow",
+    "MetricReading",
+    "MetricSpec",
+    "RiskDataError",
+    "RiskError",
+    "RiskEventRow",
+    "RiskFacts",
+    "RiskSetupError",
+    "RiskSnapshot",
+    "RuleVerdict",
+    "check_metric_value",
+    "count_metrics_measured",
+    "count_metrics_not_reached",
+    "count_metrics_unmeasured",
+    "count_rules_evaluated",
+    "count_rules_failed",
+    "count_rules_not_applicable",
+    "count_rules_passed",
+    "count_rules_unmeasured",
+    "require_amount",
+    "require_argument_moment",
+    "require_argument_text",
+    "require_flag",
+    "require_known_value",
+    "require_positive_amount",
+    "require_row_day",
+    "require_row_moment",
+    "require_row_text",
+    "require_rule_code",
+    "rule_code_grammar",
+]
+
+SLOVA_CODES = {
+    "RISK_CODE_NOT_APPENDED": "RISK_CODE_NOT_APPENDED",
+    "RISK_CODE_NOT_IN_REGISTRY": "RISK_CODE_NOT_IN_REGISTRY",
+    "RISK_RULE_GROUP_UNKNOWN": "RISK_RULE_GROUP_UNKNOWN",
+    "RISK_RULE_NUMBER_OUT_OF_RANGE": "RISK_RULE_NUMBER_OUT_OF_RANGE",
+    "CODE_PREFIX": "R",
+    "CORE_RULES_BASIS": "остальные правила — ядро, понижению не подлежат (docs/tz/06 "
+    "§6.2, REQ-risk-gate-02)",
+}
+
+OTDACHA_CODES = [
+    "ALWAYS_CHECKED_RULE_CODES",
+    "CODE_NUMBER_WIDTH",
+    "CODE_PREFIX",
+    "CORE_RULES_BASIS",
+    "FIRST_FREE_RULE_NUMBER",
+    "GROUP_BOUNDS",
+    "GROUP_LETTERS",
+    "GROUP_TITLES",
+    "HEURISTIC_RULE_CODES",
+    "RISK_CODE_BY_TOKEN",
+    "RISK_CODE_NOT_APPENDED",
+    "RISK_CODE_NOT_IN_REGISTRY",
+    "RISK_RULES",
+    "RISK_RULE_BY_CODE",
+    "RISK_RULE_GROUP_UNKNOWN",
+    "RISK_RULE_NUMBER_OUT_OF_RANGE",
+    "RULE_COUNT",
+    "RiskRule",
+    "RiskSetupError",
+    "check_new_rule_number",
+    "codes_in_group",
+    "codes_in_order",
+    "group_of_number",
+    "is_heuristic",
+    "rule_by_code",
+    "rule_group",
+    "rule_number",
+    "rule_title",
+    "rule_title_by_number",
+    "rule_token",
+]
+
+SLOVA_LIMITS = {
+    "RISK_ROW_LIMIT_DUPLICATE": "RISK_ROW_LIMIT_DUPLICATE",
+    "RISK_ROW_LIMIT_KEY_UNKNOWN": "RISK_ROW_LIMIT_KEY_UNKNOWN",
+    "RISK_ROW_LIMIT_RANGE_REVERSED": "RISK_ROW_LIMIT_RANGE_REVERSED",
+    "RISK_ROW_LIMIT_SCOPE_UNKNOWN": "RISK_ROW_LIMIT_SCOPE_UNKNOWN",
+    "RISK_ROW_LIMIT_UNIT_MISMATCH": "RISK_ROW_LIMIT_UNIT_MISMATCH",
+    "RISK_ROW_LIMIT_UNIT_UNKNOWN": "RISK_ROW_LIMIT_UNIT_UNKNOWN",
+    "RISK_ROW_LIMIT_VALUE_NOT_DECIMAL": "RISK_ROW_LIMIT_VALUE_NOT_DECIMAL",
+    "RISK_ROW_TEXT_BLANK": "RISK_ROW_TEXT_BLANK",
+    "UNIT_BASIS_POINTS": "bps",
+    "UNIT_FACTOR": "factor",
+    "UNIT_LEVELS": "levels",
+    "UNIT_MILLISECONDS": "ms",
+    "UNIT_MINUTES": "min",
+    "UNIT_ORDERS": "orders",
+    "UNIT_PERCENT": "percent",
+    "UNIT_SECONDS": "s",
+    "BASIS_TZ_6_5": "tz-6.5",
+    "BASIS_TZ_6_1_ONLY": "tz-6.1-only",
+    "PRICE_BAND_INSURANCE_KEY": "price_band_insurance_pct",
+    "RISK_LIMIT_RULE_CODE": "R30",
+    "LIMIT_BASIS_UNKNOWN": "RISK_LIMIT_BASIS_UNKNOWN",
+    "LIMIT_VERDICT_UNKNOWN": "RISK_LIMIT_VERDICT_UNKNOWN",
+    "LIMIT_ROW_IN_RANGE": "RISK_LIMIT_ROW_IN_RANGE",
+    "LIMIT_ROW_OUT_OF_RANGE": "RISK_LIMIT_ROW_OUT_OF_RANGE",
+    "LIMIT_ROW_VALUE_UNDECLARED": "RISK_LIMIT_ROW_VALUE_UNDECLARED",
+    "LIMIT_ROW_ABOVE_CEILING": "RISK_LIMIT_ROW_ABOVE_CEILING",
+    "RAISE_ABOVE_CEILING_BASIS": "повышение выше верхней границы диапазона недоступно "
+    "оператору: только изменение системной константы через "
+    "PR + ADR + тест (docs/tz/06 §6.5)",
+}
+
+OTDACHA_LIMITS = [
+    "BASIS_TZ_6_1_ONLY",
+    "BASIS_TZ_6_5",
+    "BASIS_VALUES",
+    "CLOCK_SKEW_MAX_SECONDS",
+    "DISK_FREE_SHARE_MIN_PERCENT",
+    "EXPERT_CEREMONY_REQUIREMENTS",
+    "LIMIT_BASIS_UNKNOWN",
+    "LIMIT_ROW_ABOVE_CEILING",
+    "LIMIT_ROW_IN_RANGE",
+    "LIMIT_ROW_OUT_OF_RANGE",
+    "LIMIT_ROW_VALUE_UNDECLARED",
+    "LIMIT_ROW_VERDICTS",
+    "LIMIT_SCOPES",
+    "LIMIT_SETUP_REFUSALS",
+    "LIMIT_VERDICT_UNKNOWN",
+    "PRICE_BAND_INSURANCE_KEY",
+    "RAISE_ABOVE_CEILING_BASIS",
+    "READ_LIMIT_KEYS",
+    "RISK_LIMIT_KEYS",
+    "RISK_LIMIT_RULE_CODE",
+    "RISK_LIMIT_SPECS",
+    "RISK_ROW_LIMIT_DUPLICATE",
+    "RISK_ROW_LIMIT_KEY_UNKNOWN",
+    "RISK_ROW_LIMIT_RANGE_REVERSED",
+    "RISK_ROW_LIMIT_SCOPE_UNKNOWN",
+    "RISK_ROW_LIMIT_UNIT_MISMATCH",
+    "RISK_ROW_LIMIT_UNIT_UNKNOWN",
+    "RISK_ROW_LIMIT_VALUE_NOT_DECIMAL",
+    "RISK_ROW_TEXT_BLANK",
+    "RULE_TZ_NUMBERS",
+    "SCOPE_RANK",
+    "TZ_6_1_ONLY_COUNT",
+    "TZ_6_1_WITHOUT_DEFAULT_COUNT",
+    "TZ_6_5_ROW_COUNT",
+    "UNIT_BASIS_POINTS",
+    "UNIT_FACTOR",
+    "UNIT_LEVELS",
+    "UNIT_MILLISECONDS",
+    "UNIT_MINUTES",
+    "UNIT_ORDERS",
+    "UNIT_PERCENT",
+    "UNIT_SECONDS",
+    "UNREAD_LIMIT_KEYS",
+    "EffectiveLimits",
+    "LimitNote",
+    "LimitRow",
+    "LimitSpec",
+    "RiskDataError",
+    "RiskSetupError",
+    "notes_refusal_detail",
+    "require_row_moment",
+    "require_row_text",
+    "resolve_limits",
+]
+
+SLOVA_CHECKS = {
+    "MARGIN_ENABLED_EVENT": "margin_enabled",
+    "METRIC_NOT_REACHED": "RISK_METRIC_NOT_REACHED",
+    "METRIC_UNMEASURED": "RISK_METRIC_UNMEASURED",
+    "RISK_ARG_INTENT_SHAPE": "RISK_ARG_INTENT_SHAPE",
+    "RISK_ARG_TEXT_BLANK": "RISK_ARG_TEXT_BLANK",
+    "RISK_ARG_VALUES_EMPTY": "RISK_ARG_VALUES_EMPTY",
+    "RISK_CODE_NOT_IN_REGISTRY": "RISK_CODE_NOT_IN_REGISTRY",
+    "RISK_METRIC_NAME_UNKNOWN": "RISK_METRIC_NAME_UNKNOWN",
+    "RISK_RELAX_BASE_MISSING": "RISK_RELAX_BASE_MISSING",
+    "RISK_RELAX_NOT_DISABLING": "RISK_RELAX_NOT_DISABLING",
+    "RISK_RELAX_NOT_HEURISTIC": "RISK_RELAX_NOT_HEURISTIC",
+    "RISK_RELAX_NOT_LESS_STRICT": "RISK_RELAX_NOT_LESS_STRICT",
+    "RISK_RELAX_PAIR_UNKNOWN": "RISK_RELAX_PAIR_UNKNOWN",
+    "RISK_RELAX_RECORD_MISSING": "RISK_RELAX_RECORD_MISSING",
+    "RISK_RELAX_TOTP_MISSING": "RISK_RELAX_TOTP_MISSING",
+    "RISK_RELAX_VALUE_NOT_DECIMAL": "RISK_RELAX_VALUE_NOT_DECIMAL",
+    "RISK_ROW_DOMAIN_VALUE": "RISK_ROW_DOMAIN_VALUE",
+    "RISK_ROW_EVENT_CODE_UNKNOWN": "RISK_ROW_EVENT_CODE_UNKNOWN",
+    "RISK_ROW_LIMIT_KEY_UNKNOWN": "RISK_ROW_LIMIT_KEY_UNKNOWN",
+    "RULE_FAILED": "failed",
+    "RULE_NOT_APPLICABLE": "not_applicable",
+    "RULE_PASSED": "passed",
+    "RULE_UNMEASURED": "unmeasured",
+    "APPLICABILITY_ALWAYS": "всегда",
+    "APPLICABILITY_ORDER_KIND_MARKET": "только заявка без цены",
+    "APPLICABILITY_ORDER_KIND_WITH_PRICE": "только заявка с ценой",
+    "APPLICABILITY_SIDE_BUY": "только покупка",
+    "APPLICABILITY_SIDE_SELL_UNCOVERED": "только продажа без маржи",
+    "APPLICABILITY_MARGIN_ONLY": "только маржинальная сделка",
+    "MARGIN_CONFIRMATION_EVENT_CODE": "margin_enabled",
+    "MARGIN_CONFIRMATION_BASIS": "docs/tz/06 §6.6: подтверждения флага без записи "
+    "risk_events слой не принимает",
+    "PAYLOAD_KIND_DECIMAL": "decimal",
+    "PAYLOAD_KIND_COUNT": "count",
+    "PAYLOAD_KIND_FLAG": "flag",
+    "PAYLOAD_KIND_HANDLE": "handle",
+    "PAYLOAD_KIND_MOMENT": "moment",
+}
+
+OTDACHA_CHECKS = [
+    "APPLICABILITY_ALWAYS",
+    "APPLICABILITY_MARGIN_ONLY",
+    "APPLICABILITY_ORDER_KIND_MARKET",
+    "APPLICABILITY_ORDER_KIND_WITH_PRICE",
+    "APPLICABILITY_SIDE_BUY",
+    "APPLICABILITY_SIDE_SELL_UNCOVERED",
+    "APPLICABILITY_VALUES",
+    "CHECK_ORDER",
+    "CHECK_SPECS",
+    "CONTOUR_TOKENS",
+    "GUARD_FIELD_PAIR_SIZE",
+    "MARGIN_CONFIRMATION_BASIS",
+    "MARGIN_CONFIRMATION_EVENT_CODE",
+    "MARGIN_ENABLED_EVENT",
+    "METRIC_NOT_REACHED",
+    "METRIC_UNMEASURED",
+    "ORDER_TYPES",
+    "ORDER_TYPES_MARKET_LIKE",
+    "PAYLOAD_KINDS",
+    "PAYLOAD_KIND_COUNT",
+    "PAYLOAD_KIND_DECIMAL",
+    "PAYLOAD_KIND_FLAG",
+    "PAYLOAD_KIND_HANDLE",
+    "PAYLOAD_KIND_MOMENT",
+    "PERCENT_BASE",
+    "RELAXABLE_RULE_CODES",
+    "RELAXATION_PAIRS",
+    "RISK_ARG_INTENT_SHAPE",
+    "RISK_ARG_TEXT_BLANK",
+    "RISK_ARG_VALUES_EMPTY",
+    "RISK_CODE_NOT_IN_REGISTRY",
+    "RISK_INTENT_PAYLOAD_DOMAINS",
+    "RISK_INTENT_PAYLOAD_FIELDS",
+    "RISK_INTENT_PAYLOAD_OPTIONAL",
+    "RISK_METRIC_NAME_UNKNOWN",
+    "RISK_ORDER_TYPE_TO_CATALOG",
+    "RISK_RELAX_BASE_MISSING",
+    "RISK_RELAX_NOT_DISABLING",
+    "RISK_RELAX_NOT_HEURISTIC",
+    "RISK_RELAX_NOT_LESS_STRICT",
+    "RISK_RELAX_PAIR_UNKNOWN",
+    "RISK_RELAX_RECORD_MISSING",
+    "RISK_RELAX_TOTP_MISSING",
+    "RISK_RELAX_VALUE_NOT_DECIMAL",
+    "RISK_ROW_DOMAIN_VALUE",
+    "RISK_ROW_EVENT_CODE_UNKNOWN",
+    "RISK_ROW_LIMIT_KEY_UNKNOWN",
+    "RISK_SCHEDULE_DAY_PAIR",
+    "RISK_SESSION_WINDOW_PAIRS",
+    "RULE_FAILED",
+    "RULE_FUNCS",
+    "RULE_NOT_APPLICABLE",
+    "RULE_PASSED",
+    "RULE_UNMEASURED",
+    "SECONDS_PER_DAY",
+    "SECONDS_PER_HOUR",
+    "SECONDS_PER_MINUTE",
+    "SIDES",
+    "STRATEGY_STATES_ORDER_ALLOWED",
+    "UNSKIPPABLE_RULE_CODES",
+    "AppliedRelaxation",
+    "Approved",
+    "Decision",
+    "DecisionContext",
+    "Denied",
+    "KillSwitchRow",
+    "LimitView",
+    "MetricReading",
+    "RelaxationRecord",
+    "RiskEventRow",
+    "RiskSetupError",
+    "RiskSnapshot",
+    "RuleCheck",
+    "RuleFunction",
+    "RuleOutcome",
+    "RuleVerdict",
+    "build_limit_view",
+    "codes",
+    "decide",
+    "intent_domain_problems",
+    "intent_schema_problems",
+    "limits",
+    "require_argument_moment",
+    "rule_R01",
+    "rule_R02",
+    "rule_R03",
+    "rule_R04",
+    "rule_R05",
+    "rule_R06",
+    "rule_R07",
+    "rule_R08",
+    "rule_R09",
+    "rule_R10",
+    "rule_R11",
+    "rule_R12",
+    "rule_R13",
+    "rule_R14",
+    "rule_R15",
+    "rule_R16",
+    "rule_R17",
+    "rule_R18",
+    "rule_R19",
+    "rule_R20",
+    "rule_R21",
+    "rule_R22",
+    "rule_R23",
+    "rule_R24",
+    "rule_R25",
+    "rule_R26",
+    "rule_R27",
+    "rule_R28",
+    "rule_R29",
+    "rule_R30",
+    "rule_R31",
+    "rule_R32",
+    "rule_R33",
+    "rule_R34",
+    "rule_R35",
+]
+
+CHISLA_SNIMOK = {
+    "model": {
+        "TEXT_MAX_CHARS": 512,
+        "MESSAGE_MAX_CHARS": 240,
+        "SECONDS_PER_MINUTE": 60,
+        "SECONDS_PER_HOUR": 3600,
+        "SECONDS_PER_DAY": 86400,
+        "RULE_CODE_FIRST": 1,
+        "RULE_CODE_LAST": 35,
+        "RULE_CODE_DIGITS": 2,
+    },
+    "codes": {"RULE_COUNT": 35, "FIRST_FREE_RULE_NUMBER": 36, "CODE_NUMBER_WIDTH": 2},
+    "limits": {"TZ_6_5_ROW_COUNT": 15, "TZ_6_1_ONLY_COUNT": 4, "TZ_6_1_WITHOUT_DEFAULT_COUNT": 3},
+    "checks": {"GUARD_FIELD_PAIR_SIZE": 2},
+}
+
+PRAVILA_TABLE = [
+    (1, "R01", "A", "CONTOUR_REQUIRED", "контур стратегии явно задан и совпадает с контуром счёта"),
+    (2, "R02", "A", "BOOT_INCOMPLETE", "последовательность загрузки контура не завершена"),
+    (3, "R03", "A", "KILL_SWITCH_ENGAGED", "глобальный или пользовательский рубильник включён"),
+    (4, "R04", "A", "STRATEGY_NOT_RUNNING", "состояние стратегии не разрешает заявки"),
+    (5, "R05", "A", "STALE_DATA", "рыночные данные старше предела или есть разрыв потока"),
+    (6, "R06", "A", "RECONCILE_DIRTY", "последняя сверка позиций не пройдена"),
+    (7, "R07", "A", "QUARANTINED_INSTRUMENT", "инструмент в изоляции из-за неизвестной заявки"),
+    (8, "R08", "B", "INSTRUMENT_NOT_ALLOWED", "инструмента нет в белом списке стратегии"),
+    (9, "R09", "B", "INSTRUMENT_METADATA_MISSING", "карточка инструмента неполна или устарела"),
+    (10, "R10", "B", "TRADING_STATUS_FORBIDDEN", "статус торгов не разрешает данный род заявки"),
+    (11, "R11", "B", "OUTSIDE_SESSION", "вне торговой сессии, в клиринг или в защитный интервал"),
+    (12, "R12", "B", "PRICE_BAND", "цена вне допустимого коридора"),
+    (13, "R13", "B", "SPREAD_TOO_WIDE", "спред хуже предела ликвидности"),
+    (14, "R14", "B", "TICK_SIZE_MISMATCH", "цена не кратна шагу цены"),
+    (15, "R15", "C", "QUANTITY_NOT_LOT", "количество не кратно лоту или неположительное"),
+    (16, "R16", "C", "INSUFFICIENT_FUNDS", "покупка больше доступных средств"),
+    (17, "R17", "C", "INSUFFICIENT_POSITION", "продажа больше позиции без маржинальной торговли"),
+    (18, "R18", "C", "MARGIN_NOT_ALLOWED", "сделка создаёт непокрытую позицию без согласия"),
+    (19, "R19", "C", "MARGIN_UNSAFE", "маржинальная сделка приближает счёт к опасным порогам"),
+    (20, "R20", "C", "POSITION_LIMIT", "превышен лимит позиции или суммарного риска"),
+    (21, "R21", "C", "MAX_ORDERS_PER_INSTRUMENT", "слишком много активных заявок по инструменту"),
+    (22, "R22", "D", "DAILY_LOSS_LIMIT", "дневной убыток достиг лимита"),
+    (23, "R23", "D", "MAX_DRAWDOWN_STRATEGY", "просадка стратегии достигла предела"),
+    (24, "R24", "D", "SLIPPAGE_GUARD", "ожидаемое проскальзывание больше предела"),
+    (25, "R25", "D", "ORDER_RATE_LIMIT", "превышен темп заявок или бюджет API"),
+    (26, "R26", "D", "DUPLICATE_INTENT", "повторяющееся намерение в окне дедупликации"),
+    (27, "R27", "D", "UNKNOWN_INFLIGHT", "по инструменту есть заявка в состоянии неизвестности"),
+    (28, "R28", "E", "INTENT_SCHEMA_INVALID", "намерение не прошло схему и типы"),
+    (29, "R29", "E", "PARAMS_HASH_MISMATCH", "параметры стратегии изменились в обход интерфейса"),
+    (30, "R30", "E", "RISK_CONFIG_OUT_OF_RANGE", "значения лимитов вне разрешённого диапазона"),
+    (31, "R31", "E", "TOKEN_INVALID_OR_EXPIRED", "токен брокера недействителен или истёк"),
+    (32, "R32", "E", "CLOCK_SKEW", "расхождение часов превышает предел"),
+    (33, "R33", "E", "DB_UNHEALTHY", "база недоступна или в режиме только для чтения"),
+    (34, "R34", "E", "DISK_FULL", "свободное место на диске базы ниже предела"),
+    (35, "R35", "E", "MANUAL_HOLD", "оператор поставил ручной стоп торговли по счёту"),
+]
+
+OBHOD_ORDER = [
+    "R01",
+    "R02",
+    "R03",
+    "R04",
+    "R05",
+    "R06",
+    "R07",
+    "R08",
+    "R09",
+    "R10",
+    "R11",
+    "R12",
+    "R13",
+    "R14",
+    "R15",
+    "R16",
+    "R17",
+    "R18",
+    "R19",
+    "R20",
+    "R21",
+    "R22",
+    "R23",
+    "R24",
+    "R25",
+    "R26",
+    "R27",
+    "R28",
+    "R29",
+    "R30",
+    "R31",
+    "R32",
+    "R33",
+    "R34",
+    "R35",
+]
+
+GRAMMATIKA_KODOV = [
+    "R01",
+    "R02",
+    "R03",
+    "R04",
+    "R05",
+    "R06",
+    "R07",
+    "R08",
+    "R09",
+    "R10",
+    "R11",
+    "R12",
+    "R13",
+    "R14",
+    "R15",
+    "R16",
+    "R17",
+    "R18",
+    "R19",
+    "R20",
+    "R21",
+    "R22",
+    "R23",
+    "R24",
+    "R25",
+    "R26",
+    "R27",
+    "R28",
+    "R29",
+    "R30",
+    "R31",
+    "R32",
+    "R33",
+    "R34",
+    "R35",
+]
+
+GRUPPY_LETTERS = ["A", "B", "C", "D", "E"]
+
+GRUPPY_TITLES = {
+    "A": "Контекст и режим",
+    "B": "Инструмент и биржа",
+    "C": "Объём и покрытие",
+    "D": "Убыток и темп",
+    "E": "Целостность и безопасность",
+}
+
+GRUPPY_BOUNDS = {
+    "A": ["R01", "R07"],
+    "B": ["R08", "R14"],
+    "C": ["R15", "R21"],
+    "D": ["R22", "R27"],
+    "E": ["R28", "R35"],
+}
+
+GRUPPY_CODES = {
+    "A": ["R01", "R02", "R03", "R04", "R05", "R06", "R07"],
+    "B": ["R08", "R09", "R10", "R11", "R12", "R13", "R14"],
+    "C": ["R15", "R16", "R17", "R18", "R19", "R20", "R21"],
+    "D": ["R22", "R23", "R24", "R25", "R26", "R27"],
+    "E": ["R28", "R29", "R30", "R31", "R32", "R33", "R34", "R35"],
+}
+
+VSEGDA_PROVERYAETSYA = ["R01", "R02", "R03", "R04", "R30", "R32", "R33", "R34", "R35"]
+
+EVRISTIKI = ["R12", "R13", "R24"]
+
+PONYZHENIE_PARI = {
+    "R12": ["price_band_insurance_pct"],
+    "R13": ["max_spread_bps"],
+    "R24": ["max_slippage_bps"],
+}
+
+PRIMENENIE_ZNACH = [
+    "всегда",
+    "только заявка без цены",
+    "только заявка с ценой",
+    "только покупка",
+    "только продажа без маржи",
+    "только маржинальная сделка",
+]
+
+KONTURY_TOKENS = ["sandbox", "paper", "production"]
+
+ROD_ZAYAVOK_KATALOG = {"limit": "LIMIT", "market": "MARKET", "bestprice": "BESTPRICE"}
+
+KARTOCHKI_PRAVIL = {
+    "R01": ("всегда", ["contour_strategy", "contour_credential"], [], []),
+    "R02": ("всегда", ["boot_complete"], [], []),
+    "R03": ("всегда", ["kill_switch_engaged", "kill_switch_reason"], [], []),
+    "R04": ("всегда", ["strategy_state"], [], []),
+    "R05": (
+        "всегда",
+        ["market_data_age_ms", "market_stream_gap_detected"],
+        ["max_price_age_ms"],
+        [],
+    ),
+    "R06": ("всегда", ["reconcile_passed", "position_mismatch_count"], [], []),
+    "R07": ("всегда", ["instrument_quarantined"], [], []),
+    "R08": ("всегда", ["catalog_admission_verdict"], [], []),
+    "R09": ("всегда", ["metadata_missing_fields", "metadata_age_hours", "instrument_lot"], [], []),
+    "R10": ("всегда", ["trading_status_token", "availability_verdict"], [], []),
+    "R11": ("всегда", ["session_verdict"], ["session_guard_min"], []),
+    "R12": (
+        "всегда",
+        ["last_price", "price_band_low", "price_band_high"],
+        ["price_band_insurance_pct"],
+        ["price_band_insurance_pct"],
+    ),
+    "R13": ("всегда", ["spread_bps"], ["max_spread_bps"], ["max_spread_bps"]),
+    "R14": ("только заявка с ценой", ["min_price_increment"], [], []),
+    "R15": ("всегда", ["instrument_lot", "quantity_lots_declared", "requested_shares"], [], []),
+    "R16": (
+        "только покупка",
+        ["buy_max_lots", "buy_max_market_lots", "quantity_lots_declared"],
+        [],
+        [],
+    ),
+    "R17": ("только продажа без маржи", ["position_lots"], [], []),
+    "R18": (
+        "всегда",
+        ["creates_uncovered_position", "margin_flag_confirmed", "margin_confirmation_recorded"],
+        [],
+        [],
+    ),
+    "R19": (
+        "только маржинальная сделка",
+        ["funds_sufficiency_level", "missing_funds_amount"],
+        ["margin_safety_min"],
+        [],
+    ),
+    "R20": (
+        "всегда",
+        ["equity", "position_market_value", "total_exposure_value"],
+        ["max_position_pct", "max_total_exposure_pct"],
+        [],
+    ),
+    "R21": ("всегда", ["active_orders_for_instrument"], ["max_active_orders_per_instrument"], []),
+    "R22": (
+        "всегда",
+        ["day_pnl", "day_start_equity", "daily_block_engaged"],
+        ["daily_loss_limit_pct"],
+        [],
+    ),
+    "R23": ("всегда", ["strategy_drawdown_pct"], ["grid.max_drawdown_pct"], []),
+    "R24": (
+        "только заявка без цены",
+        ["expected_slippage_bps"],
+        ["max_slippage_bps"],
+        ["max_slippage_bps"],
+    ),
+    "R25": (
+        "всегда",
+        ["strategy_orders_last_minute", "api_budget_allows"],
+        ["max_orders_per_min_per_strategy"],
+        [],
+    ),
+    "R26": ("всегда", ["duplicate_intent_in_window"], ["dedup_window_s"], []),
+    "R27": ("всегда", ["unknown_inflight_order"], [], []),
+    "R28": ("всегда", ["intent_schema_valid"], [], []),
+    "R29": ("всегда", ["params_hash_declared", "params_hash_current"], [], []),
+    "R30": ("всегда", ["limit_rows_refused"], [], []),
+    "R31": ("всегда", ["token_valid", "token_expires_at"], [], []),
+    "R32": ("всегда", ["clock_skew_seconds"], [], []),
+    "R33": ("всегда", ["db_healthy", "db_read_only"], [], []),
+    "R34": ("всегда", ["db_disk_free_share_pct"], [], []),
+    "R35": ("всегда", ["manual_hold_engaged"], [], []),
+}
+
+METRIKI_REGISTRY = [
+    ("contour_strategy", "text", "state", []),
+    ("contour_credential", "text", "state", []),
+    ("boot_complete", "flag", "none", []),
+    ("kill_switch_engaged", "flag", "none", []),
+    ("kill_switch_reason", "text", "none", []),
+    ("strategy_state", "text", "state", []),
+    ("market_data_age_ms", "count", "ms", []),
+    ("market_stream_gap_detected", "flag", "none", []),
+    ("reconcile_passed", "flag", "none", []),
+    ("position_mismatch_count", "count", "mismatches", []),
+    ("instrument_quarantined", "flag", "none", []),
+    (
+        "catalog_admission_verdict",
+        "text",
+        "state",
+        [
+            "CATALOG_ADMITTED",
+            "CATALOG_CARD_DELETED",
+            "CATALOG_CARD_FIELDS_MISSING",
+            "CATALOG_METADATA_STALE_24H",
+            "CATALOG_METADATA_CONFIRMATION_UNMEASURED",
+            "CATALOG_WHITELIST_EMPTY",
+            "CATALOG_WHITELIST_DIMENSION_MISSING",
+            "INSTRUMENT_NOT_ALLOWED",
+            "CATALOG_WRONG_INSTRUMENT_TYPE",
+            "CATALOG_WRONG_TRADING_SECTION",
+            "CATALOG_UNTRADABLE",
+        ],
+    ),
+    ("metadata_missing_fields", "list", "fields", []),
+    ("metadata_age_hours", "amount", "h", []),
+    ("instrument_lot", "count", "lots", []),
+    (
+        "trading_status_token",
+        "text",
+        "state",
+        [
+            "NOT_AVAILABLE_FOR_TRADING",
+            "OPENING_PERIOD",
+            "CLOSING_PERIOD",
+            "BREAK_IN_TRADING",
+            "NORMAL_TRADING",
+            "CLOSING_AUCTION",
+            "DARK_POOL_AUCTION",
+            "DISCRETE_AUCTION",
+            "OPENING_AUCTION_PERIOD",
+            "TRADING_AT_CLOSING_AUCTION_PRICE",
+            "SESSION_ASSIGNED",
+            "SESSION_CLOSE",
+            "SESSION_OPEN",
+            "STABILIZATION_AUCTION",
+        ],
+    ),
+    (
+        "availability_verdict",
+        "text",
+        "state",
+        [
+            "TRADING_STATUS_ALLOWED",
+            "TRADING_STATUS_FORBIDDEN",
+            "CATALOG_ORDER_TYPE_UNAVAILABLE",
+            "CATALOG_ORDER_FLAG_NOT_NAMED",
+            "CATALOG_STATUS_STALE_30S",
+        ],
+    ),
+    (
+        "session_verdict",
+        "text",
+        "state",
+        ["CATALOG_SCHEDULE_WINDOW_OPEN", "CATALOG_SCHEDULE_WINDOW_CLOSED"],
+    ),
+    ("last_price", "amount", "currency", []),
+    ("price_band_low", "amount", "currency", []),
+    ("price_band_high", "amount", "currency", []),
+    ("spread_bps", "amount", "bps", []),
+    ("min_price_increment", "amount", "currency", []),
+    ("requested_shares", "signed", "shares", []),
+    ("quantity_lots_declared", "signed", "lots", []),
+    ("buy_max_lots", "count", "lots", []),
+    ("buy_max_market_lots", "count", "lots", []),
+    ("position_lots", "signed", "lots", []),
+    ("creates_uncovered_position", "flag", "none", []),
+    ("margin_flag_confirmed", "flag", "none", []),
+    ("margin_confirmation_recorded", "flag", "none", []),
+    ("limit_rows_refused", "count", "none", []),
+    ("funds_sufficiency_level", "level", "factor", []),
+    ("missing_funds_amount", "amount", "currency", []),
+    ("equity", "amount", "currency", []),
+    ("day_pnl", "signed", "currency", []),
+    ("day_start_equity", "amount", "currency", []),
+    ("position_market_value", "amount", "currency", []),
+    ("total_exposure_value", "amount", "currency", []),
+    ("active_orders_for_instrument", "count", "orders", []),
+    ("daily_block_engaged", "flag", "none", []),
+    ("strategy_drawdown_pct", "amount", "percent", []),
+    ("expected_slippage_bps", "amount", "bps", []),
+    ("max_slippage_bps_declared", "amount", "bps", []),
+    ("max_slippage_bps_row", "amount", "bps", []),
+    ("strategy_orders_last_minute", "count", "orders", []),
+    ("api_budget_allows", "flag", "none", []),
+    ("duplicate_intent_in_window", "flag", "none", []),
+    ("unknown_inflight_order", "flag", "none", []),
+    ("intent_schema_valid", "flag", "none", []),
+    ("params_hash_declared", "text", "handle", []),
+    ("params_hash_current", "text", "handle", []),
+    ("token_valid", "flag", "none", []),
+    ("token_expires_at", "moment", "none", []),
+    ("clock_skew_seconds", "amount", "s", []),
+    ("db_healthy", "flag", "none", []),
+    ("db_read_only", "flag", "none", []),
+    ("db_disk_free_share_pct", "amount", "percent", []),
+    ("manual_hold_engaged", "flag", "none", []),
+]
+
+LIMITY_REGISTRY = [
+    ("capital_max_pct_per_strategy", "percent", "5", "1", "10", "tz-6.5"),
+    ("capital_safety_factor", "factor", "0.9", "0.5", "1.0", "tz-6.5"),
+    ("daily_loss_limit_pct", "percent", "3", "1", "5", "tz-6.5"),
+    ("max_position_pct", "percent", "5", "1", "10", "tz-6.5"),
+    ("max_total_exposure_pct", "percent", "30", "10", "50", "tz-6.5"),
+    ("grid.levels_max", "levels", "6", "1", "6", "tz-6.5"),
+    ("grid.volume_mult_max", "factor", "1.3", "1.0", "1.3", "tz-6.5"),
+    ("grid.max_drawdown_pct", "percent", "4", "1", "15", "tz-6.5"),
+    ("ta.risk_per_trade_pct", "percent", "0.5", "0.1", "2", "tz-6.5"),
+    ("margin_safety_min", "factor", "1.35", "1.2", "3.0", "tz-6.5"),
+    ("max_orders_per_min_per_strategy", "orders", "12", "1", "30", "tz-6.5"),
+    ("max_active_orders_per_instrument", "orders", "10", "1", "20", "tz-6.5"),
+    ("max_price_age_ms", "ms", "3000", "500", "60000", "tz-6.5"),
+    ("dedup_window_s", "s", "5", "0", "60", "tz-6.5"),
+    ("flatten_on_disconnect_s", "s", "0", "0", "300", "tz-6.5"),
+    ("max_spread_bps", "bps", None, None, None, "tz-6.1-only"),
+    ("max_slippage_bps", "bps", None, None, None, "tz-6.1-only"),
+    ("session_guard_min", "min", None, None, None, "tz-6.1-only"),
+    ("price_band_insurance_pct", "percent", "20", None, None, "tz-6.1-only"),
+]
+
+MELKIE_PERECHNI = {
+    "model.METRIC_KINDS": ["flag", "count", "amount", "level", "text", "moment", "list", "signed"],
+    "model.METRIC_UNITS": [
+        "none",
+        "percent",
+        "bps",
+        "ms",
+        "s",
+        "min",
+        "h",
+        "lots",
+        "shares",
+        "orders",
+        "mismatches",
+        "currency",
+        "factor",
+        "levels",
+        "fields",
+        "handle",
+        "state",
+        "level",
+    ],
+    "model.STRATEGY_STATES": [
+        "draft",
+        "armed",
+        "running",
+        "paused",
+        "stopped",
+        "blocked_by_risk",
+        "error",
+        "quarantined",
+        "archived",
+    ],
+    "model.STRATEGY_STATES_ORDER_ALLOWED": ["armed", "running"],
+    "model.EVENT_SEVERITIES": ["info", "warn", "error"],
+    "model.ORDER_TYPES": ["limit", "market", "bestprice"],
+    "model.ORDER_TYPES_MARKET_LIKE": ["market", "bestprice"],
+    "model.SIDES": ["buy", "sell"],
+    "model.LIMIT_SCOPES": ["global", "user", "strategy"],
+    "model.DECISION_VALUES": ["approved", "denied"],
+    "model.KILL_SWITCH_LEVELS": ["глобальный", "пользовательский", "автоматический"],
+    "model.RISK_EVENT_NAMED_CODES": ["margin_enabled"],
+    "model.RULE_VERDICTS": ["passed", "failed", "not_applicable", "unmeasured"],
+    "checks.PAYLOAD_KINDS": ["decimal", "count", "flag", "handle", "moment"],
+    "limits.BASIS_VALUES": ["tz-6.5", "tz-6.1-only"],
+    "limits.LIMIT_ROW_VERDICTS": [
+        "RISK_LIMIT_ROW_IN_RANGE",
+        "RISK_LIMIT_ROW_OUT_OF_RANGE",
+        "RISK_ROW_LIMIT_KEY_UNKNOWN",
+        "RISK_LIMIT_ROW_VALUE_UNDECLARED",
+        "RISK_ROW_LIMIT_DUPLICATE",
+        "RISK_LIMIT_ROW_ABOVE_CEILING",
+    ],
+    "limits.SCOPE_RANK": {"global": 0, "user": 1, "strategy": 2},
+    "limits.EXPERT_CEREMONY": [
+        "двойным TOTP-подтверждением",
+        "обязательной записью в `risk_events`",
+    ],
+}
+
+
+def test_строковые_константы_слоя_заперты_значением_и_наличием() -> None:
+    assert _slova_r_strok(gate_model) == SLOVA_MODEL
+    assert _slova_r_strok(gate_codes) == SLOVA_CODES
+    assert _slova_r_strok(gate_limits) == SLOVA_LIMITS
+    assert _slova_r_strok(gate) == SLOVA_CHECKS
+
+
+def test_списки_отдачи_заперты_порядком_и_без_повторов() -> None:
+    for module, locked in (
+        (gate_model, OTDACHA_MODEL),
+        (gate_codes, OTDACHA_CODES),
+        (gate_limits, OTDACHA_LIMITS),
+        (gate, OTDACHA_CHECKS),
+    ):
+        names = list(module.__all__)
+        assert len(names) == len(set(names)), names
+        assert tuple(names) == tuple(locked), names
+
+
+def test_числа_модульного_уровня_заперты() -> None:
+    modules = {"model": gate_model, "codes": gate_codes, "limits": gate_limits, "checks": gate}
+    for tag, values in CHISLA_SNIMOK.items():
+        for name, value in values.items():
+            assert getattr(modules[tag], name) == value, (tag, name)
+    assert Decimal("100") == gate_model.PERCENT_BASE
+
+
+def test_перечень_правил_заперт_строкой_а_функции_читают_его() -> None:
+    assert [(r.number, r.code, r.group, r.token, r.title) for r in gate_codes.RISK_RULES] == (
+        PRAVILA_TABLE
+    )
+    for number, code, group, token, title in PRAVILA_TABLE:
+        assert gate_codes.rule_by_code(code).token == token, code
+        assert gate_codes.rule_token(code) == token, code
+        assert gate_codes.rule_title(code) == title, code
+        assert gate_codes.rule_group(code) == group, code
+        assert gate_codes.rule_number(code) == number, code
+        assert gate_codes.rule_title_by_number(number).code == code, number
+
+
+def test_группы_порядок_неснимаемые_и_эвристики_заперты() -> None:
+    assert list(gate_codes.GROUP_LETTERS) == GRUPPY_LETTERS
+    assert dict(gate_codes.GROUP_TITLES) == GRUPPY_TITLES
+    assert {k: list(v) for k, v in gate_codes.GROUP_BOUNDS.items()} == GRUPPY_BOUNDS
+    assert {
+        letter: list(gate_codes.codes_in_group(letter)) for letter in gate_codes.GROUP_LETTERS
+    } == GRUPPY_CODES
+    assert list(gate_codes.ALWAYS_CHECKED_RULE_CODES) == VSEGDA_PROVERYAETSYA
+    assert list(gate_codes.HEURISTIC_RULE_CODES) == EVRISTIKI
+    assert tuple(VSEGDA_PROVERYAETSYA) == gate.UNSKIPPABLE_RULE_CODES
+    assert gate.RELAXABLE_RULE_CODES == gate_codes.HEURISTIC_RULE_CODES
+    assert {k: list(v) for k, v in gate.RELAXATION_PAIRS.items()} == PONYZHENIE_PARI
+    assert list(gate.CHECK_ORDER) == OBHOD_ORDER
+    assert list(gate_model.rule_code_grammar()) == GRAMMATIKA_KODOV
+
+
+def test_карточки_правил_заперты_таблицей_а_метрики_из_реестра() -> None:
+    got = {
+        code: (s.applicability, list(s.metrics), list(s.limit_keys), list(s.relaxation_keys))
+        for code, s in gate.CHECK_SPECS.items()
+    }
+    assert got == KARTOCHKI_PRAVIL
+    assert list(gate.CHECK_SPECS) == list(KARTOCHKI_PRAVIL)
+    assert list(gate.APPLICABILITY_VALUES) == PRIMENENIE_ZNACH
+    assert list(gate.CONTOUR_TOKENS) == KONTURY_TOKENS
+    assert dict(gate.RISK_ORDER_TYPE_TO_CATALOG) == ROD_ZAYAVOK_KATALOG
+    assert set(KARTOCHKI_PRAVIL) == {row[1] for row in PRAVILA_TABLE}
+    for _code, (_app, metrics, limit_keys, relax_keys) in KARTOCHKI_PRAVIL.items():
+        for name in metrics:
+            assert name in gate_model.RISK_METRICS, (_code, name)
+        for key in limit_keys + relax_keys:
+            assert key in gate_limits.RISK_LIMIT_SPECS, (_code, key)
+
+
+def test_реестр_метрик_заперт_строкой_а_единицу_читает_слой() -> None:
+    got = [(n, s.kind, s.unit, list(s.domain)) for n, s in gate_model.RISK_METRICS.items()]
+    assert got == METRIKI_REGISTRY
+    for name, _kind, unit, _domain in METRIKI_REGISTRY:
+        assert _unit(name) == unit, name
+
+
+def test_реестр_лимитов_заперт_строкой() -> None:
+    got = [
+        (
+            k,
+            s.unit,
+            None if s.core_default is None else str(s.core_default),
+            None if s.operator_min is None else str(s.operator_min),
+            None if s.operator_max is None else str(s.operator_max),
+            s.basis,
+        )
+        for k, s in gate_limits.RISK_LIMIT_SPECS.items()
+    ]
+    assert got == LIMITY_REGISTRY
+    assert len(LIMITY_REGISTRY) == (
+        CHISLA_SNIMOK["limits"]["TZ_6_5_ROW_COUNT"] + CHISLA_SNIMOK["limits"]["TZ_6_1_ONLY_COUNT"]
+    )
+
+
+def test_мелкие_перечни_заперты_составом() -> None:
+    got = {
+        "model.METRIC_KINDS": list(gate_model.METRIC_KINDS),
+        "model.METRIC_UNITS": list(gate_model.METRIC_UNITS),
+        "model.STRATEGY_STATES": list(gate_model.STRATEGY_STATES),
+        "model.STRATEGY_STATES_ORDER_ALLOWED": list(gate_model.STRATEGY_STATES_ORDER_ALLOWED),
+        "model.EVENT_SEVERITIES": list(gate_model.EVENT_SEVERITIES),
+        "model.ORDER_TYPES": list(gate_model.ORDER_TYPES),
+        "model.ORDER_TYPES_MARKET_LIKE": list(gate_model.ORDER_TYPES_MARKET_LIKE),
+        "model.SIDES": list(gate_model.SIDES),
+        "model.LIMIT_SCOPES": list(gate_model.LIMIT_SCOPES),
+        "model.DECISION_VALUES": list(gate_model.DECISION_VALUES),
+        "model.KILL_SWITCH_LEVELS": list(gate_model.KILL_SWITCH_LEVELS),
+        "model.RISK_EVENT_NAMED_CODES": list(gate_model.RISK_EVENT_NAMED_CODES),
+        "model.RULE_VERDICTS": list(gate_model.RULE_VERDICTS),
+        "checks.PAYLOAD_KINDS": list(gate.PAYLOAD_KINDS),
+        "limits.BASIS_VALUES": list(gate_limits.BASIS_VALUES),
+        "limits.LIMIT_ROW_VERDICTS": list(gate_limits.LIMIT_ROW_VERDICTS),
+        "limits.SCOPE_RANK": dict(gate_limits.SCOPE_RANK),
+        "limits.EXPERT_CEREMONY": list(gate_limits.EXPERT_CEREMONY_REQUIREMENTS),
+    }
+    assert got == MELKIE_PERECHNI
+
+
+# ── пробы конструкторов, домена намерения и состояний обхода ──────────────────────
+#
+# Красные ряды матрицы `ADR-102` семейств `R` (снятый отказ), `K` (оператор ветви), `N`
+# (сдвиг числа) и `T` закрыты вызовами: отказ поднимается названным классом и называется
+# словом рода до двоеточия. Половинки, где снятие ветви молча принимает значение, здесь же.
+
+M_OMIT: Final = object()
+ПЛОХИЕ_ЧТЕНИЯ: Final[dict[str, Any]] = {"a": "x"}
+ПЛОХИЕ_ЛИМИТЫ: Final[dict[str, Any]] = {"max_spread_bps": 5}
+ПЛОХОЙ_ФЛАГ: Final[Any] = "x"
+ПЛОХИЕ_ДЕТАЛИ_КЛЮЧ: Final[Any] = {"": "v"}
+ПЛОХИЕ_ДЕТАЛИ_ЗНАЧЕНИЕ: Final[Any] = {"k": " "}
+ПЛОХОЕ_ЧИСЛО: Final[Any] = 5
+ПЛОХАЯ_ЕДИНИЦА: Final[Any] = 1
+ПЛОХАЯ_ОБЛАСТЬ: Final[dict[str, Any]] = {"max_spread_bps": 1}
+M: Final = rows.MOMENT
+NAIVE: Final = rows.MOMENT.replace(tzinfo=None)
+SNAP: Final = gate.RiskSnapshot(readings={}, limits={}, rule_verdicts=())
+
+CTOR2: dict[str, Callable[[], object]] = {
+    # MetricSpec
+    "MetricSpec: род вне закрытых": lambda: gate_model.MetricSpec(
+        name="м", kind="вне", unit="none"
+    ),
+    "MetricSpec: домен у count": lambda: gate_model.MetricSpec(
+        name="м", kind="count", unit="shares", domain=("а",)
+    ),
+    "MetricSpec: домен у flag": lambda: gate_model.MetricSpec(
+        name="м", kind="flag", unit="none", domain=("а",)
+    ),
+    "MetricSpec: единица вне списка": lambda: gate_model.MetricSpec(
+        name="м", kind="count", unit="метры"
+    ),
+    "MetricSpec: домен у amount": lambda: gate_model.MetricSpec(
+        name="м", kind="amount", unit="none", domain=("а",)
+    ),
+    "MetricSpec: имя пустое": lambda: gate_model.MetricSpec(name="", kind="count", unit="none"),
+    "MetricSpec: имя с пробелом": lambda: gate_model.MetricSpec(
+        name="две а", kind="count", unit="none"
+    ),
+    "MetricSpec: имя не stripped": lambda: gate_model.MetricSpec(
+        name=" а", kind="count", unit="none"
+    ),
+    # MetricReading
+    "MetricReading: имя вне реестра": lambda: gate_model.MetricReading(
+        name="zzz", value=1, unit="шт"
+    ),
+    "MetricReading: единица вне списка": lambda: gate_model.MetricReading(
+        name="equity", value=Decimal(1), unit="метры"
+    ),
+    "MetricReading: unmeasured со значением": lambda: gate_model.MetricReading(
+        name="equity", value=Decimal(1), unit=gate_model.METRIC_UNMEASURED
+    ),
+    "MetricReading: unmeasured без причины": lambda: gate_model.MetricReading(
+        name="equity", value=None, unit=gate_model.METRIC_UNMEASURED
+    ),
+    "MetricReading: единица не карточки": lambda: gate_model.MetricReading(
+        name="equity", value=Decimal(1), unit="percent"
+    ),
+    # check_metric_value через MetricReading
+    "check: flag не bool": lambda: gate_model.MetricReading(
+        name="reconcile_passed", value=1, unit="none"
+    ),
+    "check: count float": lambda: gate_model.MetricReading(
+        name="position_mismatch_count", value=1.5, unit="mismatches"
+    ),
+    "check: count отрицательный": lambda: gate_model.MetricReading(
+        name="position_mismatch_count", value=-1, unit="mismatches"
+    ),
+    "check: signed не Decimal": lambda: gate_model.MetricReading(
+        name="day_pnl", value=1, unit="currency"
+    ),
+    "check: amount не Decimal": lambda: gate_model.MetricReading(
+        name="equity", value=1, unit="currency"
+    ),
+    "check: amount отрицательный": lambda: gate_model.MetricReading(
+        name="equity", value=Decimal(-1), unit="currency"
+    ),
+    "check: level ноль": lambda: gate_model.MetricReading(
+        name="funds_sufficiency_level", value=Decimal(0), unit="factor"
+    ),
+    "check: moment без пояса": lambda: gate_model.MetricReading(
+        name="token_expires_at", value=NAIVE, unit="none"
+    ),
+    "check: list не кортеж": lambda: gate_model.MetricReading(
+        name="metadata_missing_fields", value=["x"], unit="fields"
+    ),
+    "check: text вне домена": lambda: gate_model.MetricReading(
+        name="catalog_admission_verdict", value="zzz", unit="state"
+    ),
+    # RiskFacts
+    "RiskFacts: имя вне реестра": lambda: gate_model.RiskFacts(values={"zzz": 1}),
+    "RiskFacts: не подано": lambda: gate_model.RiskFacts(values={"equity": None}),
+    "RiskFacts: .value(нет такого)": lambda: gate_model.RiskFacts(values={}).value("zzz"),
+    # RuleVerdict
+    "RuleVerdict: код вне grammar": lambda: gate_model.RuleVerdict(
+        code="Q1", verdict="passed", reason="x"
+    ),
+    "RuleVerdict: вердикт вне": lambda: gate_model.RuleVerdict(
+        code="R05", verdict="вне", reason="x"
+    ),
+    "RuleVerdict: пустая причина": lambda: gate_model.RuleVerdict(
+        code="R05", verdict="passed", reason=" "
+    ),
+    "RuleVerdict: метрика вне реестра": lambda: gate_model.RuleVerdict(
+        code="R05", verdict="passed", reason="x", metrics=("zzz",)
+    ),
+    "RuleVerdict: failed без метрик": lambda: gate_model.RuleVerdict(
+        code="R05", verdict="failed", reason="x"
+    ),
+    # AppliedRelaxation
+    "AppliedRelaxation: пустой ключ": lambda: gate_model.AppliedRelaxation(
+        code="R13", limit_key="", before=Decimal(1), after=Decimal(2)
+    ),
+    "AppliedRelaxation: после меньше до": lambda: gate_model.AppliedRelaxation(
+        code="R13", limit_key="max_spread_bps", before=Decimal(2), after=Decimal(1)
+    ),
+    # RiskSnapshot
+    "RiskSnapshot: ряд не MetricReading": lambda: gate_model.RiskSnapshot(
+        readings=ПЛОХИЕ_ЧТЕНИЯ, limits={}, rule_verdicts=()
+    ),
+    "RiskSnapshot: дубль имени метрики": lambda: gate_model.RiskSnapshot(
+        readings={
+            "a": gate_model.MetricReading(name="equity", value=Decimal(1), unit="currency"),
+            "b": gate_model.MetricReading(name="equity", value=Decimal(2), unit="currency"),
+        },
+        limits={},
+        rule_verdicts=(),
+    ),
+    "RiskSnapshot: лимит не Decimal": lambda: gate_model.RiskSnapshot(
+        readings={}, limits=ПЛОХИЕ_ЛИМИТЫ, rule_verdicts=()
+    ),
+    "RiskSnapshot: дубль правила": lambda: gate_model.RiskSnapshot(
+        readings={},
+        limits={},
+        rule_verdicts=(
+            gate_model.RuleVerdict(code="R05", verdict="passed", reason="x"),
+            gate_model.RuleVerdict(code="R05", verdict="passed", reason="x"),
+        ),
+    ),
+    # Denied/Approved
+    "Denied: пустая причина": lambda: gate_model.Denied(code="R34", reason=" ", risk_snapshot=SNAP),
+    "Denied: код вне grammar": lambda: gate_model.Denied(
+        code="R99", reason="нет", risk_snapshot=SNAP
+    ),
+    # require_*
+    "require_row_text: ровно пол": lambda: gate_model.require_row_text("а", where="тест", floor=1),
+    "require_row_text: ниже пола": lambda: gate_model.require_row_text("", where="тест", floor=1),
+    "require_row_text: потолок": lambda: gate_model.require_row_text("а" * 512, where="тест"),
+    "require_row_text: выше потолка": lambda: gate_model.require_row_text("а" * 513, where="тест"),
+    "require_row_text: не строка": lambda: gate_model.require_row_text(5, where="тест"),
+    "require_argument_text: не строка": lambda: gate_model.require_argument_text(5, where="тест"),
+    "require_argument_text: пустая": lambda: gate_model.require_argument_text("", where="тест"),
+    "require_argument_text: длиннее потолка": lambda: gate_model.require_argument_text(
+        "а" * 513, where="тест"
+    ),
+    "require_row_moment: без пояса": lambda: gate_model.require_row_moment(NAIVE, where="тест"),
+    "require_row_moment: не момент": lambda: gate_model.require_row_moment("x", where="тест"),
+    "require_argument_moment: без пояса": lambda: gate_model.require_argument_moment(
+        NAIVE, where="тест"
+    ),
+    "require_row_day: datetime": lambda: gate_model.require_row_day(M, where="тест"),
+    "require_row_day: не дата": lambda: gate_model.require_row_day("x", where="тест"),
+    "require_flag: не флаг": lambda: gate_model.require_flag("x", where="тест"),
+    "require_amount: не Decimal": lambda: gate_model.require_amount(5, where="тест"),
+    "require_amount: отрицательный": lambda: gate_model.require_amount(Decimal(-1), where="тест"),
+    "require_positive_amount: ноль": lambda: gate_model.require_positive_amount(
+        Decimal(0), where="тест"
+    ),
+    "require_positive_amount: Decimal ок": lambda: gate_model.require_positive_amount(
+        Decimal(1), where="тест"
+    ),
+    "require_known_value: вне": lambda: gate_model.require_known_value(
+        "zzz", allowed=("а",), where="тест", word="СЛОВО"
+    ),
+    # KillSwitchRow
+    "KillSwitchRow: id не 1": lambda: gate_model.KillSwitchRow(engaged=False, id=2),
+    "KillSwitchRow: engaged не флаг": lambda: gate_model.KillSwitchRow(engaged=ПЛОХОЙ_ФЛАГ),
+    "KillSwitchRow: включён без причины": lambda: gate_model.KillSwitchRow(
+        engaged=True, engaged_by="admin", engaged_at=M
+    ),
+    "KillSwitchRow: включён без оператора": lambda: gate_model.KillSwitchRow(
+        engaged=True, reason="р", engaged_at=M
+    ),
+    "KillSwitchRow: включён без момента": lambda: gate_model.KillSwitchRow(
+        engaged=True, reason="р", engaged_by="admin"
+    ),
+    "KillSwitchRow: released по отдельности": lambda: gate_model.KillSwitchRow(
+        engaged=False, released_by="admin"
+    ),
+    "KillSwitchRow: released_at без пояса": lambda: gate_model.KillSwitchRow(
+        engaged=False, released_by="admin", released_at=NAIVE
+    ),
+    # RiskEventRow
+    "RiskEventRow: ts без пояса": lambda: gate_model.RiskEventRow(NAIVE, "global", "R13", "х"),
+    "RiskEventRow: scope вне": lambda: gate_model.RiskEventRow(M, "вне", "R13", "х"),
+    "RiskEventRow: severity вне": lambda: gate_model.RiskEventRow(
+        M, "global", "R13", "х", severity="вне"
+    ),
+    "RiskEventRow: message пусто": lambda: gate_model.RiskEventRow(M, "global", "R13", " "),
+    "RiskEventRow: код не формы": lambda: gate_model.RiskEventRow(M, "global", "нет", "х"),
+    "RiskEventRow: код вне перечня": lambda: gate_model.RiskEventRow(M, "global", "R99", "х"),
+    "RiskEventRow: ключ деталей пуст": lambda: gate_model.RiskEventRow(
+        M, "global", "R13", "х", details=ПЛОХИЕ_ДЕТАЛИ_КЛЮЧ
+    ),
+    "RiskEventRow: значение деталей пусто": lambda: gate_model.RiskEventRow(
+        M, "global", "R13", "х", details=ПЛОХИЕ_ДЕТАЛИ_ЗНАЧЕНИЕ
+    ),
+    # LimitSpec
+    "LimitSpec: ключ короткий": lambda: gate_limits.LimitSpec(
+        key="а",
+        unit="percent",
+        core_default=Decimal(1),
+        operator_min=None,
+        operator_max=None,
+        basis=gate_limits.BASIS_TZ_6_5,
+    ),
+    "LimitSpec: основание вне": lambda: gate_limits.LimitSpec(
+        key="zz_key",
+        unit="percent",
+        core_default=Decimal(1),
+        operator_min=None,
+        operator_max=None,
+        basis="вне",
+    ),
+    "LimitSpec: единица вне": lambda: gate_limits.LimitSpec(
+        key="zz_key",
+        unit="метры",
+        core_default=Decimal(1),
+        operator_min=None,
+        operator_max=None,
+        basis=gate_limits.BASIS_TZ_6_5,
+    ),
+    "LimitSpec: коридор не Decimal": lambda: gate_limits.LimitSpec(
+        key="zz_key",
+        unit="percent",
+        core_default=Decimal(1),
+        operator_min=ПЛОХОЕ_ЧИСЛО,
+        operator_max=None,
+        basis=gate_limits.BASIS_TZ_6_5,
+    ),
+    "LimitSpec: значение не Decimal": lambda: gate_limits.LimitSpec(
+        key="zz_key",
+        unit="percent",
+        core_default=ПЛОХОЕ_ЧИСЛО,
+        operator_min=None,
+        operator_max=None,
+        basis=gate_limits.BASIS_TZ_6_5,
+    ),
+    "LimitSpec: коридор перевёрнут": lambda: gate_limits.LimitSpec(
+        key="zz_key",
+        unit="percent",
+        core_default=Decimal(1),
+        operator_min=Decimal(9),
+        operator_max=Decimal(1),
+        basis=gate_limits.BASIS_TZ_6_5,
+    ),
+    # LimitRow
+    "LimitRow: ключ вне реестра": lambda: gate_limits.LimitRow(
+        key="zz_key", value=Decimal(1), unit="percent"
+    ),
+    "LimitRow: значение не Decimal": lambda: gate_limits.LimitRow(
+        key="max_spread_bps", value=ПЛОХАЯ_ЕДИНИЦА, unit="bps"
+    ),
+    "LimitRow: scope вне": lambda: gate_limits.LimitRow(
+        key="max_spread_bps", value=Decimal(1), scope="вне", unit="bps"
+    ),
+    "LimitRow: unit не карточки": lambda: gate_limits.LimitRow(
+        key="max_spread_bps", value=Decimal(1), unit="percent"
+    ),
+    "LimitRow: unit пустая": lambda: gate_limits.LimitRow(
+        key="max_spread_bps", value=Decimal(1), unit=""
+    ),
+    "LimitRow: границы не Decimal": lambda: gate_limits.LimitRow(
+        key="max_spread_bps", value=Decimal(1), unit="bps", min_ok=ПЛОХОЕ_ЧИСЛО
+    ),
+    "LimitRow: границы перевёрнуты": lambda: gate_limits.LimitRow(
+        key="max_spread_bps", value=Decimal(1), unit="bps", min_ok=Decimal(9), max_ok=Decimal(1)
+    ),
+    "LimitRow: scope вне global без ref_id": lambda: gate_limits.LimitRow(
+        key="max_spread_bps", value=Decimal(1), scope="user", unit="bps"
+    ),
+    "LimitRow: ref_id пробел": lambda: gate_limits.LimitRow(
+        key="max_spread_bps", value=Decimal(1), scope="user", ref_id=" ", unit="bps"
+    ),
+    "LimitRow: updated_by пробел": lambda: gate_limits.LimitRow(
+        key="max_spread_bps", value=Decimal(1), unit="bps", updated_by=" "
+    ),
+    "LimitRow: updated_at без пояса": lambda: gate_limits.LimitRow(
+        key="max_spread_bps", value=Decimal(1), unit="bps", updated_at=NAIVE
+    ),
+    # LimitNote / EffectiveLimits
+    "LimitNote: вердикт вне": lambda: gate_limits.LimitNote(
+        verdict="вне", key="max_spread_bps", detail="x"
+    ),
+    "LimitNote: деталь пусто": lambda: gate_limits.LimitNote(
+        verdict=gate_limits.LIMIT_ROW_VERDICTS[0], key="max_spread_bps", detail=" "
+    ),
+    "EffectiveLimits: ключ вне реестра": lambda: gate_limits.EffectiveLimits(
+        values={"zz_key": Decimal(1)}
+    ),
+    "EffectiveLimits: значение не Decimal": lambda: gate_limits.EffectiveLimits(
+        values=ПЛОХАЯ_ОБЛАСТЬ
+    ),
+    "EffectiveLimits: value_of вне реестра": lambda: gate_limits.EffectiveLimits(
+        values={}
+    ).value_of("zz_key"),
+    "EffectiveLimits: value_of не подано": lambda: gate_limits.EffectiveLimits(values={}).value_of(
+        "max_spread_bps"
+    ),
+    # RuleCheck
+    "RuleCheck: группа против реестра": lambda: gate.RuleCheck(
+        code="R05", group="Z", applicability="всегда", metrics=()
+    ),
+    "RuleCheck: применение вне": lambda: gate.RuleCheck(
+        code="R05", group="A", applicability="вне", metrics=()
+    ),
+    "RuleCheck: метрика вне реестра": lambda: gate.RuleCheck(
+        code="R05", group="A", applicability="всегда", metrics=("zzz",)
+    ),
+    "RuleCheck: лимит вне реестра": lambda: gate.RuleCheck(
+        code="R05", group="A", applicability="всегда", metrics=(), limit_keys=("zzz",)
+    ),
+    "RuleCheck: понижение не эвристике": lambda: gate.RuleCheck(
+        code="R05",
+        group="A",
+        applicability="всегда",
+        metrics=(),
+        relaxation_keys=("max_price_age_ms",),
+    ),
+    "RuleCheck: без описания": lambda: gate.RuleCheck(
+        code="R05", group="A", applicability="всегда", metrics=(), note=" "
+    ),
+    # RelaxationRecord
+    "RelaxationRecord: код вне перечня": lambda: gate.RelaxationRecord(
+        code="R99",
+        limit_key="max_spread_bps",
+        value=Decimal(1),
+        totp_confirmed_twice=True,
+        record=None,
+        basis="х",
+    ),
+    "RelaxationRecord: код не понижается": lambda: gate.RelaxationRecord(
+        code="R01",
+        limit_key="max_spread_bps",
+        value=Decimal(1),
+        totp_confirmed_twice=True,
+        record=None,
+        basis="х",
+    ),
+    "RelaxationRecord: ключ не пара": lambda: gate.RelaxationRecord(
+        code="R13",
+        limit_key="max_position_pct",
+        value=Decimal(1),
+        totp_confirmed_twice=True,
+        record=None,
+        basis="х",
+    ),
+    "RelaxationRecord: запись чужого кода": lambda: gate.RelaxationRecord(
+        code="R13",
+        limit_key="max_spread_bps",
+        value=Decimal(1),
+        totp_confirmed_twice=True,
+        record=gate_model.RiskEventRow(M, "global", "R12", "х"),
+        basis="х",
+    ),
+    "RelaxationRecord: значение не Decimal": lambda: gate.RelaxationRecord(
+        code="R13",
+        limit_key="max_spread_bps",
+        value=ПЛОХАЯ_ЕДИНИЦА,
+        totp_confirmed_twice=True,
+        record=None,
+        basis="х",
+    ),
+    "RelaxationRecord: ноль снимает правило": lambda: gate.RelaxationRecord(
+        code="R13",
+        limit_key="max_spread_bps",
+        value=Decimal(0),
+        totp_confirmed_twice=True,
+        record=None,
+        basis="х",
+    ),
+    "RelaxationRecord: без двойного TOTP": lambda: gate.RelaxationRecord(
+        code="R13",
+        limit_key="max_spread_bps",
+        value=Decimal(31),
+        totp_confirmed_twice=False,
+        record=None,
+        basis="х",
+    ),
+    "RelaxationRecord: без записи": lambda: gate.RelaxationRecord(
+        code="R13",
+        limit_key="max_spread_bps",
+        value=Decimal(31),
+        totp_confirmed_twice=True,
+        record=None,
+        basis="х",
+    ),
+    "RelaxationRecord: без основания": lambda: gate.RelaxationRecord(
+        code="R13",
+        limit_key="max_spread_bps",
+        value=Decimal(31),
+        totp_confirmed_twice=True,
+        record=gate_model.RiskEventRow(M, "global", "R13", "х"),
+        basis=" ",
+    ),
+    # RuleOutcome
+    "RuleOutcome: пустая причина у failed": lambda: gate.RuleOutcome(gate.RULE_FAILED, "", ()),
+    # DecisionContext
+    "DecisionContext: now без пояса": lambda: rows.context(now=NAIVE),
+    "DecisionContext: token без пояса": lambda: rows.context(token_expires_at=NAIVE),
+    "DecisionContext: контур вне токенов": lambda: rows.context(contour="вне"),
+    "DecisionContext: намерение не намерение": lambda: rows.context(intent="x"),
+    "DecisionContext: лимиты не разрешены": lambda: rows.context(resolved="x"),
+    "DecisionContext: понижение не той формы": lambda: rows.context(relaxations=("x",)),
+    # helpers checks
+    "_unit: имя вне реестра": lambda: _unit("zzz"),
+    "_reading: не подано": lambda: _reading("equity", None),
+    "_not_reached: причина зовёт оба кода": lambda: _not_reached("equity", "R05", "R04"),
+    # codes
+    "rule_title_by_number(0)": lambda: gate_codes.rule_title_by_number(0),
+    "rule_title_by_number(36)": lambda: gate_codes.rule_title_by_number(36),
+    "rule_title_by_number(True)": lambda: gate_codes.rule_title_by_number(True),
+    "codes_in_group('Z')": lambda: gate_codes.codes_in_group("Z"),
+    "rule_group('R99')": lambda: gate_codes.rule_group("R99"),
+}
+
+CTOR2_OZHIDANIYA: Final = {
+    "MetricSpec: род вне закрытых": ("RiskDataError", "RISK_ROW_DOMAIN_VALUE"),
+    "MetricSpec: домен у count": ("RiskDataError", "RISK_ROW_DOMAIN_VALUE"),
+    "MetricSpec: домен у flag": ("RiskDataError", "RISK_ROW_DOMAIN_VALUE"),
+    "MetricSpec: единица вне списка": ("RiskDataError", "RISK_ROW_DOMAIN_VALUE"),
+    "MetricSpec: домен у amount": ("RiskDataError", "RISK_ROW_DOMAIN_VALUE"),
+    "MetricSpec: имя пустое": ("RiskDataError", "RISK_ROW_TEXT_BLANK"),
+    "MetricSpec: имя с пробелом": ("RiskDataError", "RISK_ROW_TEXT_BLANK"),
+    "MetricSpec: имя не stripped": ("RiskDataError", "RISK_ROW_TEXT_BLANK"),
+    "MetricReading: имя вне реестра": ("RiskDataError", "RISK_METRIC_NAME_UNKNOWN"),
+    "MetricReading: единица вне списка": ("RiskDataError", "RISK_ROW_DOMAIN_VALUE"),
+    "MetricReading: unmeasured со значением": ("RiskDataError", "RISK_ROW_METRIC_KIND"),
+    "MetricReading: unmeasured без причины": ("RiskDataError", "RISK_ROW_TEXT_BLANK"),
+    "MetricReading: единица не карточки": ("RiskDataError", "RISK_ROW_LIMIT_UNIT_MISMATCH"),
+    "check: flag не bool": ("RiskDataError", "RISK_ROW_METRIC_KIND"),
+    "check: count float": ("RiskDataError", "RISK_ROW_METRIC_KIND"),
+    "check: count отрицательный": ("RiskDataError", "RISK_ROW_METRIC_KIND"),
+    "check: signed не Decimal": ("RiskDataError", "RISK_ROW_DECIMAL_EXPECTED"),
+    "check: amount не Decimal": ("RiskDataError", "RISK_ROW_METRIC_KIND"),
+    "check: amount отрицательный": ("RiskDataError", "RISK_ROW_AMOUNT_NOT_NON_NEGATIVE"),
+    "check: level ноль": ("RiskDataError", "RISK_ROW_AMOUNT_NOT_POSITIVE"),
+    "check: moment без пояса": ("RiskDataError", "RISK_ROW_MOMENT_NOT_AWARE"),
+    "check: list не кортеж": ("RiskDataError", "RISK_ROW_METRIC_KIND"),
+    "check: text вне домена": ("RiskDataError", "RISK_ROW_DOMAIN_VALUE"),
+    "RiskFacts: имя вне реестра": ("RiskDataError", "RISK_METRIC_NAME_UNKNOWN"),
+    "RiskFacts: не подано": ("RiskDataError", "RISK_FACT_NOT_SUPPLIED"),
+    "RiskFacts: .value(нет такого)": ("RiskSetupError", "RISK_FACT_NOT_SUPPLIED"),
+    "RuleVerdict: код вне grammar": ("RiskDataError", "RISK_CODE_NOT_IN_REGISTRY"),
+    "RuleVerdict: вердикт вне": ("RiskDataError", "RISK_ROW_DOMAIN_VALUE"),
+    "RuleVerdict: пустая причина": ("RiskDataError", "RISK_ROW_TEXT_BLANK"),
+    "RuleVerdict: метрика вне реестра": ("RiskDataError", "RISK_METRIC_NAME_UNKNOWN"),
+    "RuleVerdict: failed без метрик": ("RiskDataError", "RISK_ROW_TEXT_BLANK"),
+    "AppliedRelaxation: пустой ключ": ("RiskDataError", "RISK_ROW_TEXT_BLANK"),
+    "AppliedRelaxation: после меньше до": ("RiskDataError", "RISK_ROW_LIMIT_RANGE_REVERSED"),
+    "RiskSnapshot: ряд не MetricReading": ("RiskDataError", "RISK_ROW_METRIC_KIND"),
+    "RiskSnapshot: дубль имени метрики": ("RiskDataError", "RISK_METRIC_NAME_DUPLICATE"),
+    "RiskSnapshot: лимит не Decimal": ("RiskDataError", "RISK_ROW_AMOUNT_NOT_NON_NEGATIVE"),
+    "RiskSnapshot: дубль правила": ("RiskDataError", "RISK_ARG_DUPLICATE"),
+    "Denied: пустая причина": ("RiskDataError", "RISK_ROW_TEXT_BLANK"),
+    "Denied: код вне grammar": ("RiskDataError", "RISK_CODE_NOT_IN_REGISTRY"),
+    "require_row_text: ниже пола": ("RiskDataError", "RISK_ROW_TEXT_BLANK"),
+    "require_row_text: выше потолка": ("RiskDataError", "RISK_ROW_TEXT_TOO_LONG"),
+    "require_row_text: не строка": ("RiskDataError", "RISK_ROW_TEXT_BLANK"),
+    "require_argument_text: не строка": ("RiskSetupError", "RISK_ARG_TEXT_BLANK"),
+    "require_argument_text: пустая": ("RiskSetupError", "RISK_ARG_TEXT_BLANK"),
+    "require_argument_text: длиннее потолка": ("RiskSetupError", "RISK_ROW_TEXT_TOO_LONG"),
+    "require_row_moment: без пояса": ("RiskDataError", "RISK_ROW_MOMENT_NOT_AWARE"),
+    "require_row_moment: не момент": ("RiskDataError", "RISK_ROW_MOMENT_NOT_DATETIME"),
+    "require_argument_moment: без пояса": ("RiskSetupError", "RISK_ARG_MOMENT_NOT_AWARE"),
+    "require_row_day: datetime": ("RiskDataError", "RISK_ROW_DAY_NOT_DATE"),
+    "require_row_day: не дата": ("RiskDataError", "RISK_ROW_DAY_NOT_DATE"),
+    "require_flag: не флаг": ("RiskDataError", "RISK_ROW_FLAG_NOT_BOOL"),
+    "require_amount: не Decimal": ("RiskDataError", "RISK_ROW_AMOUNT_NOT_NON_NEGATIVE"),
+    "require_amount: отрицательный": ("RiskDataError", "RISK_ROW_AMOUNT_NOT_NON_NEGATIVE"),
+    "require_positive_amount: ноль": ("RiskDataError", "RISK_ROW_AMOUNT_NOT_POSITIVE"),
+    "require_known_value: вне": ("RiskDataError", "СЛОВО"),
+    "KillSwitchRow: id не 1": ("RiskDataError", "RISK_ROW_KILL_SWITCH_ID"),
+    "KillSwitchRow: engaged не флаг": ("RiskDataError", "RISK_ROW_FLAG_NOT_BOOL"),
+    "KillSwitchRow: включён без причины": ("RiskDataError", "RISK_ROW_TEXT_BLANK"),
+    "KillSwitchRow: включён без оператора": ("RiskDataError", "RISK_ROW_TEXT_BLANK"),
+    "KillSwitchRow: включён без момента": ("RiskDataError", "RISK_ROW_MOMENT_NOT_DATETIME"),
+    "KillSwitchRow: released по отдельности": (
+        "RiskDataError",
+        "RISK_ROW_KILL_SWITCH_RELEASE_INCOMPLETE",
+    ),
+    "KillSwitchRow: released_at без пояса": ("RiskDataError", "RISK_ROW_MOMENT_NOT_AWARE"),
+    "RiskEventRow: ts без пояса": ("RiskDataError", "RISK_ROW_MOMENT_NOT_AWARE"),
+    "RiskEventRow: scope вне": ("RiskDataError", "RISK_ROW_EVENT_SCOPE_UNKNOWN"),
+    "RiskEventRow: severity вне": ("RiskDataError", "RISK_ROW_EVENT_SEVERITY_UNKNOWN"),
+    "RiskEventRow: message пусто": ("RiskDataError", "RISK_ROW_TEXT_BLANK"),
+    "RiskEventRow: код не формы": ("RiskDataError", "RISK_ROW_EVENT_CODE_SHAPE"),
+    "RiskEventRow: код вне перечня": ("RiskDataError", "RISK_CODE_NOT_IN_REGISTRY"),
+    "RiskEventRow: ключ деталей пуст": ("RiskDataError", "RISK_ROW_TEXT_BLANK"),
+    "RiskEventRow: значение деталей пусто": ("RiskDataError", "RISK_ROW_TEXT_BLANK"),
+    "LimitSpec: ключ короткий": ("RiskDataError", "RISK_ROW_TEXT_BLANK"),
+    "LimitSpec: основание вне": ("RiskDataError", "RISK_LIMIT_BASIS_UNKNOWN"),
+    "LimitSpec: единица вне": ("RiskDataError", "RISK_ROW_LIMIT_UNIT_UNKNOWN"),
+    "LimitSpec: коридор не Decimal": ("RiskDataError", "RISK_ROW_LIMIT_VALUE_NOT_DECIMAL"),
+    "LimitSpec: значение не Decimal": ("RiskDataError", "RISK_ROW_LIMIT_VALUE_NOT_DECIMAL"),
+    "LimitSpec: коридор перевёрнут": ("RiskDataError", "RISK_ROW_LIMIT_RANGE_REVERSED"),
+    "LimitRow: ключ вне реестра": ("RiskDataError", "RISK_ROW_LIMIT_KEY_UNKNOWN"),
+    "LimitRow: значение не Decimal": ("RiskDataError", "RISK_ROW_LIMIT_VALUE_NOT_DECIMAL"),
+    "LimitRow: scope вне": ("RiskDataError", "RISK_ROW_LIMIT_SCOPE_UNKNOWN"),
+    "LimitRow: unit не карточки": ("RiskDataError", "RISK_ROW_LIMIT_UNIT_MISMATCH"),
+    "LimitRow: unit пустая": ("RiskDataError", "RISK_ROW_LIMIT_UNIT_UNKNOWN"),
+    "LimitRow: границы не Decimal": ("RiskDataError", "RISK_ROW_LIMIT_VALUE_NOT_DECIMAL"),
+    "LimitRow: границы перевёрнуты": ("RiskDataError", "RISK_ROW_LIMIT_RANGE_REVERSED"),
+    "LimitRow: scope вне global без ref_id": ("RiskDataError", "RISK_ROW_TEXT_BLANK"),
+    "LimitRow: ref_id пробел": ("RiskDataError", "RISK_ROW_TEXT_BLANK"),
+    "LimitRow: updated_by пробел": ("RiskDataError", "RISK_ROW_TEXT_BLANK"),
+    "LimitRow: updated_at без пояса": ("RiskDataError", "RISK_ROW_MOMENT_NOT_AWARE"),
+    "LimitNote: вердикт вне": ("RiskDataError", "RISK_LIMIT_VERDICT_UNKNOWN"),
+    "LimitNote: деталь пусто": ("RiskDataError", "RISK_ROW_TEXT_BLANK"),
+    "EffectiveLimits: ключ вне реестра": ("RiskDataError", "RISK_ROW_LIMIT_KEY_UNKNOWN"),
+    "EffectiveLimits: значение не Decimal": ("RiskDataError", "RISK_ROW_LIMIT_VALUE_NOT_DECIMAL"),
+    "EffectiveLimits: value_of вне реестра": ("RiskSetupError", "RISK_ROW_LIMIT_KEY_UNKNOWN"),
+    "EffectiveLimits: value_of не подано": ("RiskSetupError", "RISK_LIMIT_ROW_VALUE_UNDECLARED"),
+    "RuleCheck: группа против реестра": ("RiskSetupError", "RISK_CODE_NOT_IN_REGISTRY"),
+    "RuleCheck: применение вне": ("RiskSetupError", "RISK_ARG_VALUES_EMPTY"),
+    "RuleCheck: метрика вне реестра": ("RiskSetupError", "RISK_METRIC_NAME_UNKNOWN"),
+    "RuleCheck: лимит вне реестра": ("RiskSetupError", "RISK_ROW_LIMIT_KEY_UNKNOWN"),
+    "RuleCheck: понижение не эвристике": ("RiskSetupError", "RISK_RELAX_NOT_HEURISTIC"),
+    "RuleCheck: без описания": ("RiskSetupError", "RISK_ARG_TEXT_BLANK"),
+    "RelaxationRecord: код вне перечня": ("RiskSetupError", "RISK_CODE_NOT_IN_REGISTRY"),
+    "RelaxationRecord: код не понижается": ("RiskSetupError", "RISK_RELAX_NOT_HEURISTIC"),
+    "RelaxationRecord: ключ не пара": ("RiskSetupError", "RISK_RELAX_PAIR_UNKNOWN"),
+    "RelaxationRecord: запись чужого кода": ("RiskSetupError", "RISK_ROW_EVENT_CODE_UNKNOWN"),
+    "RelaxationRecord: значение не Decimal": ("RiskSetupError", "RISK_RELAX_VALUE_NOT_DECIMAL"),
+    "RelaxationRecord: ноль снимает правило": ("RiskSetupError", "RISK_RELAX_NOT_DISABLING"),
+    "RelaxationRecord: без двойного TOTP": ("RiskSetupError", "RISK_RELAX_TOTP_MISSING"),
+    "RelaxationRecord: без записи": ("RiskSetupError", "RISK_RELAX_RECORD_MISSING"),
+    "RelaxationRecord: без основания": ("RiskSetupError", "RISK_RELAX_RECORD_MISSING"),
+    "RuleOutcome: пустая причина у failed": ("RiskSetupError", "RISK_ARG_TEXT_BLANK"),
+    "DecisionContext: now без пояса": ("RiskSetupError", "RISK_ARG_MOMENT_NOT_AWARE"),
+    "DecisionContext: token без пояса": ("RiskSetupError", "RISK_ARG_MOMENT_NOT_AWARE"),
+    "DecisionContext: контур вне токенов": ("RiskSetupError", "RISK_ROW_DOMAIN_VALUE"),
+    "DecisionContext: намерение не намерение": ("RiskSetupError", "RISK_ARG_INTENT_SHAPE"),
+    "DecisionContext: лимиты не разрешены": ("RiskSetupError", "RISK_ARG_VALUES_EMPTY"),
+    "DecisionContext: понижение не той формы": ("RiskSetupError", "RISK_ARG_VALUES_EMPTY"),
+    "_unit: имя вне реестра": ("RiskSetupError", "RISK_METRIC_NAME_UNKNOWN"),
+    "rule_title_by_number(0)": ("RiskSetupError", "RISK_RULE_NUMBER_OUT_OF_RANGE"),
+    "rule_title_by_number(36)": ("RiskSetupError", "RISK_RULE_NUMBER_OUT_OF_RANGE"),
+    "rule_title_by_number(True)": ("RiskSetupError", "RISK_RULE_NUMBER_OUT_OF_RANGE"),
+    "codes_in_group('Z')": ("RiskSetupError", "RISK_RULE_GROUP_UNKNOWN"),
+    "rule_group('R99')": ("RiskSetupError", "RISK_CODE_NOT_IN_REGISTRY"),
+}
+
+
+# ── пробы домена намерения, обхода, лимитных сверок и границ ──────────────────────
+
+
+def _намерение_вне_домена(**изменение: object) -> Intent:
+    """Обход валидации конструктора намерения: поле ставится после создания ряда.
+
+    Нужен, чтобы носитель риск-гейта сам ответил на вопрос «названо ли значение»,
+    а не чужая проверка `packages.strategy_engine.contract`.
+    """
+    base = rows.intent()
+    import dataclasses
+
+    clone = type(base).__new__(type(base))
+    for field in dataclasses.fields(base):
+        object.__setattr__(clone, field.name, изменение.get(field.name, getattr(base, field.name)))
+    return clone
+
+
+СЛОВА_НАМЕРЕНИЯ: Final = {
+    "база": (),
+    "side": ("намерение side='zzz' вне перечня",),
+    "order_type": ("намерение order_type='zzz' вне перечня", "намерение zzz несёт цену 300"),
+    "price_type": ("намерение price_type='zzz' вне перечня",),
+    "time_in_force": ("намерение time_in_force='zzz' вне перечня",),
+}
+
+
+def test_доменные_слова_намерения_перечислены_словом_носителя() -> None:
+    base = rows.intent()
+    assert tuple(gate.intent_domain_problems(base)) == СЛОВА_НАМЕРЕНИЯ["база"]
+    for поле in ("side", "order_type", "price_type", "time_in_force"):
+        problems = gate.intent_domain_problems(_намерение_вне_домена(**{поле: "zzz"}))
+        assert tuple(problems) == СЛОВА_НАМЕРЕНИЯ[поле], поле
+
+
+def test_счётчики_базового_решения_заперты_числами() -> None:
+    решение = gate.decide(rows.context())
+    снимок = решение.risk_snapshot
+    assert решение.decision == gate_model.DECISION_APPROVED
+    assert решение.code is None
+    assert gate_model.count_rules_evaluated(снимок) == 35
+    assert gate_model.count_rules_passed(снимок) == 32
+    assert gate_model.count_rules_failed(снимок) == 0
+    assert gate_model.count_rules_unmeasured(снимок) == 0
+    assert gate_model.count_rules_not_applicable(снимок) == 3
+    assert gate_model.count_metrics_measured(снимок) == 53
+    assert gate_model.count_metrics_unmeasured(снимок) == 3
+    assert gate_model.count_metrics_not_reached(снимок) == 0
+    assert type(снимок.readings).__name__ == "mappingproxy"
+    assert type(снимок.limits).__name__ == "mappingproxy"
+
+
+def test_остановка_обхода_названа_кодом_причиной_и_остатком() -> None:
+    решение = gate.decide(rows.context(strategy_state="paused"))
+    assert решение.decision == gate_model.DECISION_DENIED
+    assert решение.code == "R04"
+    assert решение.reason == (
+        "R04 состояние paused заявок не разрешает (§4.7; неизвестное состояние тоже — "
+        "ADR-070 запрещает мутации до сверки)"
+    )
+    снято = [
+        r
+        for r in решение.risk_snapshot.readings.values()
+        if r.unit == gate_model.METRIC_NOT_REACHED
+    ]
+    assert gate_model.count_metrics_not_reached(решение.risk_snapshot) == len(снято) == 51
+    первые = снято
+    assert первые[0].reason == (
+        "правило R05 не исполнялось: обход оборвался на R04 "
+        "(значение не мерилось, а не «мерилось и прошло»)"
+    )
+    assert первые[0].value is None
+
+
+def test_снятие_слов_неизмерено_и_не_дошло_заперто() -> None:
+    неизм = _unmeasured("equity", "причина")
+    assert неизм.unit == gate_model.METRIC_UNMEASURED
+    assert неизм.value is None
+    assert неизм.reason == "причина"
+    не_дошло = _not_reached("equity", "R20", "R13")
+    assert не_дошло.reason == (
+        "правило R20 не исполнялось: обход оборвался на R13 "
+        "(значение не мерилось, а не «мерилось и прошло»)"
+    )
+    assert _reading("equity", None).unit == gate_model.METRIC_UNMEASURED
+
+
+def test_сверка_лимитов_выбор_области_и_примечания_заперты() -> None:
+    ряды = (
+        gate_limits.LimitRow(key="max_spread_bps", value=Decimal("30"), scope="global", unit="bps"),
+        gate_limits.LimitRow(
+            key="max_spread_bps", value=Decimal("40"), scope="user", ref_id="u1", unit="bps"
+        ),
+        gate_limits.LimitRow(
+            key="max_spread_bps", value=Decimal("50"), scope="strategy", ref_id="s1", unit="bps"
+        ),
+    )
+    разбор = gate_limits.resolve_limits(ряды)
+    assert str(разбор.value_of("max_spread_bps")) == "50"
+    assert [(n.verdict, n.key) for n in разбор.notes] == [
+        ("RISK_LIMIT_ROW_VALUE_UNDECLARED", "max_slippage_bps"),
+        ("RISK_LIMIT_ROW_VALUE_UNDECLARED", "session_guard_min"),
+    ]
+    assert type(разбор.values).__name__ == "mappingproxy"
+    assert type(разбор.notes).__name__ == "tuple"
+
+    один = gate_limits.resolve_limits(
+        (
+            gate_limits.LimitRow(
+                key="max_spread_bps", value=Decimal("999"), scope="global", unit="bps"
+            ),
+        )
+    )
+    assert один.has("max_spread_bps")
+    assert {k: str(v) for k, v in один.values.items()} == {
+        "max_spread_bps": "999",
+        "capital_max_pct_per_strategy": "5",
+        "capital_safety_factor": "0.9",
+        "daily_loss_limit_pct": "3",
+        "max_position_pct": "5",
+        "max_total_exposure_pct": "30",
+        "grid.levels_max": "6",
+        "grid.volume_mult_max": "1.3",
+        "grid.max_drawdown_pct": "4",
+        "ta.risk_per_trade_pct": "0.5",
+        "margin_safety_min": "1.35",
+        "max_orders_per_min_per_strategy": "12",
+        "max_active_orders_per_instrument": "10",
+        "max_price_age_ms": "3000",
+        "dedup_window_s": "5",
+        "flatten_on_disconnect_s": "0",
+        "price_band_insurance_pct": "20",
+    }
+
+
+def test_причины_на_границах_коридора_лотности_и_страховки() -> None:
+    for код, варианты in ПРАВИЛА_ГРАНИЦ.items():
+        for вариант, (ожидание_вердикта, ожидание_причины) in варианты.items():
+            контекст, свод = _границный_контекст(код, вариант)
+            итог = gate.RULE_FUNCS[код](контекст, свод)
+            assert итог.verdict == ожидание_вердикта, (код, вариант)
+            if ожидание_причины is not None:
+                assert итог.reason == ожидание_причины, (код, вариант)
+
+
+def _границный_контекст(код: str, вариант: str) -> tuple[gate.DecisionContext, gate.LimitView]:
+    if вариант == "r12/страховка ровный низ 240":
+        return (
+            rows.context(
+                intent=rows.intent(limit_price=Decimal("240")),
+                last_price=Decimal("300"),
+                price_band_low=None,
+                price_band_high=None,
+            ),
+            rows.limit_view(),
+        )
+    if вариант == "r12/страховка на шаг ниже низа":
+        return (
+            rows.context(
+                intent=rows.intent(limit_price=Decimal("239.99")),
+                last_price=Decimal("300"),
+                price_band_low=None,
+                price_band_high=None,
+            ),
+            rows.limit_view(),
+        )
+    if вариант == "r12/страховка ровный верх 360":
+        return (
+            rows.context(
+                intent=rows.intent(limit_price=Decimal("360")),
+                last_price=Decimal("300"),
+                price_band_low=None,
+                price_band_high=None,
+            ),
+            rows.limit_view(),
+        )
+    if вариант == "r12/страховка на шаг выше верха":
+        return (
+            rows.context(
+                intent=rows.intent(limit_price=Decimal("360.01")),
+                last_price=Decimal("300"),
+                price_band_low=None,
+                price_band_high=None,
+            ),
+            rows.limit_view(),
+        )
+    if вариант == "r12/ровная нижняя граница биржи":
+        return (
+            rows.context(
+                intent=rows.intent(limit_price=Decimal("90")),
+                price_band_low=Decimal("90"),
+                price_band_high=Decimal("110"),
+            ),
+            rows.limit_view(),
+        )
+    if вариант == "r12/ровная верхняя граница биржи":
+        return (
+            rows.context(
+                intent=rows.intent(limit_price=Decimal("110")),
+                price_band_low=Decimal("90"),
+                price_band_high=Decimal("110"),
+            ),
+            rows.limit_view(),
+        )
+    if вариант == "r12/нет границы и нет значения страховки":
+        база = rows.limit_view()
+        значения = {k: v for k, v in база.values.items() if k != "price_band_insurance_pct"}
+        свод = gate.build_limit_view(gate_limits.EffectiveLimits(values=значения), ())
+        return (
+            rows.context(
+                intent=rows.intent(limit_price=Decimal("240")),
+                last_price=Decimal("300"),
+                price_band_low=None,
+                price_band_high=None,
+            ),
+            свод,
+        )
+    if вариант == "r15/штуки ровно кратно":
+        return rows.context(
+            intent=rows.intent(quantity_lots=2), requested_shares=20
+        ), rows.limit_view()
+    if вариант == "r15/штуки на одну меньше":
+        return rows.context(
+            intent=rows.intent(quantity_lots=2), requested_shares=19
+        ), rows.limit_view()
+    if вариант == "r15/лоты без объявленных штук":
+        return (
+            rows.context(intent=rows.intent(quantity_lots=2), requested_shares=None),
+            rows.limit_view(),
+        )
+    raise AssertionError(f"неизвестный вариант границы: {код} {вариант}")
+
+
+ПРАВИЛА_ГРАНИЦ: Final = {
+    "R12": {
+        "r12/страховка ровный низ 240": (
+            "passed",
+            "цена 240 внутри коридора 240.0…360.0 (страховка ±20 % от последней цены)",
+        ),
+        "r12/страховка на шаг ниже низа": (
+            "failed",
+            "R12 цена 239.99 вне коридора 240.0…360.0 (страховка ±20 % от последней цены)",
+        ),
+        "r12/страховка ровный верх 360": (
+            "passed",
+            "цена 360 внутри коридора 240.0…360.0 (страховка ±20 % от последней цены)",
+        ),
+        "r12/страховка на шаг выше верха": (
+            "failed",
+            "R12 цена 360.01 вне коридора 240.0…360.0 (страховка ±20 % от последней цены)",
+        ),
+        "r12/ровная нижняя граница биржи": (
+            "passed",
+            "цена 90 внутри коридора 90…110 (границы биржи/конфига)",
+        ),
+        "r12/ровная верхняя граница биржи": (
+            "passed",
+            "цена 110 внутри коридора 90…110 (границы биржи/конфига)",
+        ),
+        "r12/нет границы и нет значения страховки": (
+            "unmeasured",
+            "R12 границ биржи нет, а значения price_band_insurance_pct (страховка §6.1 п. 12) "
+            "нет — коридор не измерен",
+        ),
+    },
+    "R15": {
+        "r15/штуки ровно кратно": ("passed", "20 штук кратно лотности 10, лотов 2"),
+        "r15/штуки на одну меньше": ("failed", "R15 19 штук не кратно лотности 10 (§6.1 п. 15)"),
+        "r15/лоты без объявленных штук": (
+            "passed",
+            "2 лотов больше нуля; кратность лотности 10 к штукам не применялась — "
+            "количество в штуках не объявлено (§6.1 п. 15, названная граница)",
+        ),
+    },
+}
+
+ОШИБКИ_РОДА: Final = {
+    "RiskDataError": RiskDataError,
+    "RiskSetupError": RiskSetupError,
+}
+
+
+def test_отказы_конструкторов_слоя_названы_родом_и_словом() -> None:
+    assert len(CTOR2) == 126, sorted(CTOR2)
+    assert set(CTOR2_OZHIDANIYA) == set(CTOR2) - set(ПОЛОЖИТЕЛЬНЫЕ_ТОЧКИ)
+    for тег, (имя_рода, слово) in CTOR2_OZHIDANIYA.items():
+        with pytest.raises(ОШИБКИ_РОДА[имя_рода]) as отклик:
+            CTOR2[тег]()
+        assert str(отклик.value).split(":", 1)[0] == слово, тег
+
+
+ПОЛОЖИТЕЛЬНЫЕ_ТОЧКИ: Final = (
+    "require_row_text: ровно пол",
+    "require_row_text: потолок",
+    "require_positive_amount: Decimal ок",
+    "_reading: не подано",
+    "_not_reached: причина зовёт оба кода",
+)
+
+
+def test_положительные_точки_конструкторских_охран() -> None:
+    assert gate_model.require_row_text("а", where="тест") == "а"
+    assert len(gate_model.require_row_text("а" * 512, where="тест")) == 512
+    assert gate_model.require_row_text("zz", where="ключ", floor=2) == "zz"
+    assert len(gate_model.require_argument_text("а" * 512, where="тест")) == 512
+    assert gate_model.require_amount(Decimal("0"), where="тест") == Decimal("0")
+    assert gate_model.require_positive_amount(Decimal("1"), where="тест") == Decimal("1")
+    assert gate_model.require_row_day(date(2026, 12, 15), where="тест") == date(2026, 12, 15)
+    понижение = gate.RelaxationRecord(
+        code="R13",
+        limit_key="max_spread_bps",
+        value=Decimal("31"),
+        totp_confirmed_twice=True,
+        record=gate_model.RiskEventRow(rows.MOMENT, "global", "R13", "понижение"),
+        basis="учение ADR-102",
+    ).applied(Decimal("30"))
+    assert str(понижение.before) == "30"
+    assert str(понижение.after) == "31"
+    равное = gate_model.AppliedRelaxation(
+        code="R13", limit_key="max_spread_bps", before=Decimal("5"), after=Decimal("5")
+    )
+    assert равное.after == Decimal("5")
+
+
+def test_отказы_реестра_правил_названы_точным_текстом() -> None:
+    with pytest.raises(RiskSetupError) as отклик:
+        gate_codes.RiskRule(number=1, code="Q1", token="X", group="A", title="т")
+    assert str(отклик.value) == "RISK_CODE_NOT_IN_REGISTRY: код Q1"
+    with pytest.raises(RiskSetupError) as отклик:
+        gate_codes.RiskRule(number=1, code="R01", token="X", group="Z", title="т")
+    assert str(отклик.value) == "RISK_RULE_GROUP_UNKNOWN: Z"
+    with pytest.raises(RiskSetupError) as отклик:
+        gate_codes.RiskRule(number=1, code="R01", token="х", group="A", title="т")
+    assert str(отклик.value) == "RISK_CODE_NOT_IN_REGISTRY: токен х"
+    with pytest.raises(RiskSetupError) as отклик:
+        gate_codes.RiskRule(number=1, code="R01", token="X", group="A", title=" ")
+    assert str(отклик.value) == "RISK_CODE_NOT_IN_REGISTRY: название R01 пустое"
+    with pytest.raises(RiskSetupError) as отклик:
+        gate_codes.RiskRule(number=1, code="R012", token="X", group="A", title="т")
+    assert str(отклик.value) == "RISK_CODE_NOT_IN_REGISTRY: код R012"
+
+
+def test_находка_строка_результата_правила_не_охраняет_форму_ряда() -> None:
+    """Названная граница головы: `RuleOutcome` не проверяет форму `readings`.
+
+    Список вместо кортежа рядов доживает до атрибута — строка ниже закрепляет это
+    как наблюдаемое поведение головы `ADR-102` (находка матрицы, закрытая словами,
+    а не молчанием): ужесточение формы — отдельный срез носителя, не этот.
+    """
+    подсудимый: Any = ["не ряд"]
+    итог = gate.RuleOutcome(gate.RULE_PASSED, "слово", подсудимый)
+    assert [str(элемент) for элемент in итог.readings] == ["не ряд"]
+    assert type(итог.readings).__name__ == "list"
