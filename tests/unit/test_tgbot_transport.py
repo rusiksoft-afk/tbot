@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 from pathlib import Path
 from typing import cast
@@ -181,6 +182,45 @@ def test_туннель_настраивается_через_секрет_па�
     settings = Settings(secrets_dir=secrets_dir)
     proxy = settings.tg_proxy_url()
     assert proxy is not None
-    assert proxy.startswith("socks5h://tgbot:localParol1234567890@127.0.0.1:10800")
+    assert proxy.startswith("socks5://tgbot:localParol1234567890@127.0.0.1:10800")
     masked = mask_text(f"подключение к {proxy}")
     assert "localParol1234567890" not in masked
+
+
+def test_схема_прокси_принимается_закреплённым_httpx(secrets_dir: Path) -> None:
+    """Найденный живой отказ: закреплённый `httpx 0.27.2` отвергает `socks5h` ещё до сети.
+
+    Проверка строит транспорт ровно тем же способом, что процесс `tgbot`, и на обеих
+    формах URL (с паролем и без). Параллельно назван отказ написания `socks5h`:
+    без него пин становился бы недостижимым («httpx вообще ничего не отвергает»).
+    """
+    (secrets_dir / "tg_socks_password").write_text("localParol1234567890", encoding="utf-8")
+    settings = Settings(secrets_dir=secrets_dir)
+    with_password = settings.tg_proxy_url()
+    assert with_password is not None
+    plain = Settings(
+        secrets_dir=secrets_dir, telegram=TelegramSection(socks_user=None)
+    ).tg_proxy_url()
+    assert plain is not None
+    assert with_password.startswith("socks5://")
+    assert plain.startswith("socks5://")
+    for url in (with_password, plain):
+        with httpx.Client(proxy=url, timeout=1.0):
+            pass
+    with pytest.raises(ValueError, match="Unknown scheme"):
+        httpx.Client(proxy="socks5h://tgbot@127.0.0.1:10800", timeout=1.0)
+
+
+def test_имя_цели_уходит_прокси_адресом_без_локального_резолва() -> None:
+    """Замер закреплённой связки: в написании `socks5` цель не резолвится локально.
+
+    Иначе снятие буквы `h` перенесло бы разрешение имени на прод, а DNS площадки
+    отдаёт недоступный адрес (`docs/research/03 §3.4`). Живая половина — метрика
+    адреса выхода в окне подъёма (`ADR-103`).
+    """
+    import httpcore._sync.socks_proxy as socks_module
+
+    source = inspect.getsource(socks_module)
+    assert "SOCKS5CommandRequest.from_address" in source
+    assert "SOCKS5Command.CONNECT, (host, port)" in source
+    assert "getaddrinfo" not in source

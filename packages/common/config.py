@@ -277,7 +277,16 @@ class Settings(BaseSettings):
         return self
 
     def tg_proxy_url(self) -> str | None:
-        """URL SOCKS-транспорта для httpx (`socks5h` — разрешение имени на стороне узла B).
+        """URL SOCKS-транспорта для httpx (`ADR-103`).
+
+        Написание схемы — `socks5`: закреплённый `httpx 0.27.2` отвергает `socks5h`
+        (`httpx/_config.py`: разрешённые схемы — `http`, `https`, `socks5`), а разрешение
+        имени цели от этого не переносится на прод: закреплённый `httpcore 1.0.9` отдаёт
+        хост как адрес SOCKS-команды CONNECT без локального резолва
+        (`httpcore/_sync/socks_proxy.py`, `SOCKS5CommandRequest.from_address(CONNECT,
+        (host, port))` — замер закреплённой связки; живая половина — метрика
+        `tg_egress_exit` в окне подъёма). Смысл туннеля — разрешение имени на узле B —
+        сохраняет этот факт, а не буква `h` в написании.
 
         Возвращаемое значение содержит пароль: в логи и в вывод оно не попадает
         (маскирование — `packages.common.logging`). `None` — если выбран путь `direct`.
@@ -286,10 +295,10 @@ class Settings(BaseSettings):
         if section.transport == "direct":
             return None
         if self.tg_socks_password is None:
-            return f"socks5h://{section.socks_host}:{section.socks_port}"
+            return f"socks5://{section.socks_host}:{section.socks_port}"
         user = section.socks_user or "tgbot"
         password = self.tg_socks_password.get_secret_value()
-        return f"socks5h://{user}:{password}@{section.socks_host}:{section.socks_port}"
+        return f"socks5://{user}:{password}@{section.socks_host}:{section.socks_port}"
 
 
 def _collect_secret_key_paths(mapping: object, prefix: str = "") -> list[str]:

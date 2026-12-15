@@ -47,7 +47,7 @@ job'ом `quality / suppress-growth` (`SUPPRESSION_BASELINE`). Рост 14 → 1
 |---|---|---|---|
 | 1–2 | `apps/engine/main.py:66,127` | `pragma: no cover` | `run()` и `__main__`: обработчики сигналов, цикл heartbeat, остановка. Проверяются job'ом `compose-smoke` (реальный процесс в контейнере), а не юнит-тестом с подменой `signal.signal` |
 | 3–4 | `apps/jobs/main.py:213,274` | `pragma: no cover` | То же для `jobs`; реестр задач и проверки готовности покрыты тестами |
-| 5–6 | `apps/tgbot/main.py:175,261` | `pragma: no cover` | То же для `tgbot`; `probe_transport`, `probe_egress_exit`, проверки готовности покрыты тестами с подставным HTTP-клиентом (`tests/unit/test_tgbot_transport.py`) |
+| 5–6 | `apps/tgbot/main.py:176,262` | `pragma: no cover` | То же для `tgbot`; `probe_transport`, `probe_egress_exit`, проверки готовности покрыты тестами с подставным HTTP-клиентом (`tests/unit/test_tgbot_transport.py`) |
 | 7–8 | `apps/web/main.py:517,546` | `pragma: no cover` | Запуск `uvicorn`; само приложение (`create_app`, маршруты, `/readyz`) покрыто интеграционными тестами через `TestClient` |
 | 9–10 | `packages/common/config.py:219,220` | `noqa: ARG003` | Состав аргументов `settings_customise_sources` определён библиотекой: pydantic-settings вызывает её по именам параметров, переименование «для линтера» сломает загрузку конфигурации. Неиспользуемые источники (`dotenv`, `file_secret`) намеренно не возвращаются — секреты читаются только из `secrets_dir` |
 | 11–12 | `scripts/deploy_check.py:22,141` | `nosec B404`, `nosec B603` | То же для скрипта проверки площадки: фиксированные аргументы (`timedatectl show …`, `df`, `free`). Замечание B607 (частичный путь исполняемого файла) **не подавлено, а исправлено**: путь берётся из `shutil.which` и передаётся абсолютным |
