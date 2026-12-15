@@ -91,3 +91,4 @@ docs/acceptance/_private/
 !.env.example
 # временные файлы сообщений коммитов (пишутся под `git commit -F`, в историю не должны)
 .git-msg-*
+.tbot-tmp/

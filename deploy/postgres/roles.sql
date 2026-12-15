@@ -94,6 +94,15 @@ ALTER TABLE strategy_events OWNER TO CURRENT_USER;
 -- состояние, поэтому для неё обязательны обе строки — возврат владения здесь и отзыв прав в
 -- п. 4.3 ниже (тот же приём, что у `web_audit_outbox` и `strategy_events`).
 ALTER TABLE risk_events OWNER TO CURRENT_USER;
+-- `instrument_snapshots` — пятой таблицей реестра append-only стала история карточки
+-- инструмента (TZ §4.3, `REQ-instrument-catalog-03`, `T-203` срез `R2`, `ADR-107`, ревизия
+-- `0015`): строка снимка — доказательство того, какой была карточка в названный час, а правка
+-- подменила бы прошлое, по которому бэктест и разбор прошлых сделок обязаны воспроизвестись.
+-- Для неё обязательны обе строки — возврат владения здесь и отзыв прав в п. 4.4 ниже (тот же
+-- приём, что `ADR-025` п. 6, `ADR-095` п. 6 и `ADR-105` п. 8). `instruments` в реестре нет
+-- намеренно: карточка инструмента обновляется источником (`REQ-instrument-catalog-02`), и
+-- `UPDATE` ей нужен (п. 3.5).
+ALTER TABLE instrument_snapshots OWNER TO CURRENT_USER;
 
 -- 3) Все таблицы текущей схемы: полный DML.
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO tbot_app;
@@ -174,6 +183,24 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE history_jobs TO tbot_app;
 --      `ADR-018`, `ADR-051` п. 5).
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE risk_limits TO tbot_app;
 
+-- 3.5) Каталог инструментов (`instruments`, TZ §4.3, `REQ-instrument-catalog-01…02`,
+--      `T-203` срез `R2`, `ADR-107`, ревизия `0015`) — полный DML явным перечнем по
+--      конкретному объекту: после п. 2.1 и оптовой выдачи п. 3 раздача по умолчанию п. 5 —
+--      единственная автоматическая половина, и она не называет отношение словом (находки
+--      `credentials`/`candles`/`history_jobs`/`risk_limits` закрыты одинаково).
+--      `UPDATE` обязателен: карточку правит источник, повторное подтверждение `lot`,
+--      `min_price_increment` и статуса — законная операция
+--      (`REQ-instrument-catalog-02`), а носитель `packages/storage/instrument_store.py`
+--      обновляет тело предикатом `ON CONFLICT … DO UPDATE … WHERE` (`ADR-098` п. 5,
+--      `ADR-105` п. 5). `DELETE` называется, а не отзывается: `instruments` НЕ входит в
+--      `APPEND_ONLY_TABLES` — карточка это рабочее состояние каталога, а не доказательство;
+--      доказательство «какой была карточка в этот час» — строка `instrument_snapshots`
+--      (п. 4.4), у неё отзыв полный. Снятие инструмента при этом не удаление ряда: `§4.3`
+--      даёт на это `deleted_at`, а история обязана переживать ряд (`ADR-107` п. 6).
+--      `REFERENCES` не отзывается: ссылок на каталог в эскизе `§4.3` нет, и запрещать ссылку
+--      на справочник схема не вправе (прецеденты `ADR-006`, `ADR-018`, `ADR-051` п. 5).
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE instruments TO tbot_app;
+
 -- 4) Журнал — только дописывание и чтение (REQ-identity-04). Явная выдача `SELECT`/`INSERT`
 --    держится рядом с отзывом намеренно: после п. 2.1 журнал мог принадлежать приложению, и
 --    права по п. 3 на него мог выдать не текущий владелец.
@@ -221,6 +248,21 @@ REVOKE UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE strategy_events FR
 --      владения владельцу раздача DML из п. 3 на эту таблицу не распространяется.
 GRANT SELECT, INSERT ON TABLE risk_events TO tbot_app;
 REVOKE UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE risk_events FROM tbot_app;
+
+-- 4.4) Пятая таблица реестра — `instrument_snapshots` (история карточки инструмента, TZ §4.3,
+--      `REQ-instrument-catalog-03`, `T-203` срез `R2`, `ADR-107`, ревизия `0015`). Смысл
+--      отзыва тот же, что у четырёх прежних: строка снимка — доказательство («вот какой была
+--      карточка этого `uid` в этот час»), а `REQ-instrument-catalog-03` требует именно
+--      историю, чтобы расчёты бэктеста и разбора прошлых сделок были воспроизводимы (сплиты,
+--      изменение лотности). Правка или удаление такой строки подменили бы прошлое, и
+--      прогон, названный воспроизведённым, перестал бы им быть молча — без отказа и без следа.
+--      `REFERENCES` отзывается по той же причине, что у журналов: историю нельзя делать целью
+--      внешнего ключа, строки которого правят; `TRIGGER` — чтобы никто не навесил на неё
+--      обновление «по случайному поводу». Явная выдача `SELECT`/`INSERT` нужна по той же
+--      причине, что и для трёх прежних таблиц реестра: после возврата владения владельцу
+--      раздача DML из п. 3 на эту таблицу не распространяется.
+GRANT SELECT, INSERT ON TABLE instrument_snapshots TO tbot_app;
+REVOKE UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE instrument_snapshots FROM tbot_app;
 
 -- 5) Таблицы, которые появятся в следующих ревизиях, получают полный DML автоматически.
 --    Без этого новая таблица была бы невидима для приложения до ближайшего ручного `GRANT`.

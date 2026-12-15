@@ -306,3 +306,50 @@ tier = "advisory"
 # Момент самой свежей строки журнала (`-` когда строк нет): хвост журнала — не цепочка хэшей,
 # поэтому сверяется только позиция, а содержание строк остаётся в самом дампе.
 sql = "select coalesce(max(ts)::text, '-') from risk_events"
+
+# Каталог инструментов и история карточки (`T-203` срез `R2`, ревизия `0015`, `ADR-107`).
+# Жёсткий ярус — форма обоих отношений: рядов каталога много (тысячи инструментов), а смысл
+# записи держат охраны (`ck_instruments_*` — непустой идентификатор и положительная лотность,
+# `ck_instruments_min_price_increment_positive` — шаг цены), без них восстановленная копия
+# приняла бы карточку, по которой нельзя рассчитать заявку (`REQ-instrument-catalog-02`,
+# `§6.1` п. 9 `R09`), и это читается отказом копии, а не расхождением счётчика.
+[[query]]
+name = "instruments_key"
+tier = "hard"
+# Первичный ключ `uid` — единственный носитель правила «один инструмент — один ряд»: без него
+# повторная доставка карточки создала бы второй ряд, и «каталог» начал бы отвечать на вопрос
+# о лотности двумя значениями (носитель `packages/storage/instrument_store.py` опирается на
+# `ON CONFLICT (uid)` — слова `INSTRUMENT_KEY_MISMATCH` без этой охраны не было бы).
+sql = "select count(*) from pg_constraint where contype = 'p' and conname = 'pk_instruments'"
+
+[[query]]
+name = "instruments_checks"
+tier = "hard"
+# Восемь охран строки карточки: шесть непустых идентификаторов (`uid`, `ticker`, `class_code`,
+# `instrument_type`, `exchange`, `real_exchange` — они же ключ whitelist допуска `ADR-100`) и два
+# арифметических `CHECK`. Порядок имён — порядок объявления в модели.
+sql = "select count(*) from pg_constraint where conname in ('ck_instruments_uid_not_blank', 'ck_instruments_ticker_not_blank', 'ck_instruments_class_code_not_blank', 'ck_instruments_instrument_type_not_blank', 'ck_instruments_exchange_not_blank', 'ck_instruments_real_exchange_not_blank', 'ck_instruments_lot_positive', 'ck_instruments_min_price_increment_positive')"
+
+[[query]]
+name = "instrument_snapshots_checks"
+tier = "hard"
+# Форма истории карточки: первичный ключ строки и охрана непустого `uid`. Права на отзыв
+# `UPDATE`/`DELETE` в дамп копии не попадают (`ADR-025` п. 6 — тот же приём, что у
+# `strategy_events_checks` и `risk_events_checks`), поэтому форма — то, что копия обязана
+# доказать: пустой `uid` в снимке означал бы доказательство без инструмента.
+sql = "select count(*) from pg_constraint where conname in ('pk_instrument_snapshots', 'ck_instrument_snapshots_uid_not_blank')"
+
+# Счётчики — `advisory`: между снятием значений и дампом контур каталога мог законно принять
+# новое подтверждение источника (та же причина, что у `candles_count` и `history_jobs_count`).
+[[query]]
+name = "instruments_count"
+tier = "advisory"
+sql = "select count(*) from instruments"
+
+[[query]]
+name = "instrument_snapshots_last_moment"
+tier = "advisory"
+# Час самого свежего снимка (`-` когда строк нет): история карточки — не цепочка хэшей, поэтому
+# сверяется только позиция, а содержание строк остаётся в самом дампе (приём
+# `risk_events_last_moment`).
+sql = "select coalesce(max(captured_at)::text, '-') from instrument_snapshots"

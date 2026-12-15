@@ -1747,3 +1747,379 @@ class RiskEventRecord(Base):
             "перепроверяет слой ленты (`ADR-105` п. 6)."
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# Строки каталога инструментов и история карточки (`docs/tz/04 §4.3`, задача `T-203`
+# срез `R2`, `ADR-107`). Домены торговых статусов, расписаний и классов торгов здесь
+# не заводятся вторым перечнем: их держит слой `packages/instrument_catalog`
+# (`STATUS_TOKENS`, `CARD_TZ35_TOKENS`, `CARD_TZ43_COLUMNS`), а схема обязана сойтись с ним
+# числом колонок и родом значений — иначе каталог разошёлся бы с карточкой до первой записи
+# (`ADR-100` п. 2, приём `ADR-105` п. 3, где домены `scope`/`severity` тоже выводятся из слоя).
+#
+# Отношений `trading_schedules` и `instrument_trading_status` здесь нет намеренно: их заводит
+# следующий срез этой же задачи (`R2b`), и отношение без носителя строк в схеме означало бы
+# второй, не сверяемый ничем способ писать в него (`ADR-107` п. 10).
+# ---------------------------------------------------------------------------
+
+INSTRUMENTS_RELATION_NAME: Final = "instruments"
+INSTRUMENT_SNAPSHOTS_RELATION_NAME: Final = "instrument_snapshots"
+
+#: Колонки, обязанные быть **непустой** строкой. Кортеж — единственный источник трёх вещей:
+#: `nullable=False` у колонок (кроме первичного ключа, где `NOT NULL` неявный), охран
+#: `ck_instruments_<колонка>_not_blank` и сверки с закрытым перечнем форм слоя: у
+#: `packages/instrument_catalog.card.CARD_FIELD_KINDS` ровно те же поля имеют форму `text`.
+#: Пустая строка неотличима от «значения нет» для человека и для допуска (`docs/tz/01 §1.4`
+#: решает whitelist по `ticker`/`class_code`/`instrument_type`/`exchange`), поэтому пустое
+#: написание обязано отвергать и база, и носитель.
+INSTRUMENT_NOT_BLANK_COLUMNS: Final[tuple[str, ...]] = (
+    "uid",
+    "ticker",
+    "class_code",
+    "instrument_type",
+    "exchange",
+    "real_exchange",
+)
+
+#: Колонки, которых нет в строке эскиза `docs/tz/04 §4.3`, но которые требует `docs/tz/03
+#: §3.5`. Отступление записано с основанием (`ADR-107` п. 4): `liquidation` — обязательный
+#: токен карточки из `§3.5`, и без колонки ответить «есть ли данные
+#: для расчёта заявки» по хранимому ряду было бы невозможно, а прятать значение в `instrument_snapshots.payload` нельзя:
+#: карточка читается из `instruments`, а снимок — история для бэктеста (`§4.3`, комментарий
+#: самой строки эскиза).
+INSTRUMENT_COLUMNS_OUTSIDE_TZ43: Final[tuple[str, ...]] = ("liquidation",)
+
+INSTRUMENT_UPDATED_AT_INDEX_NAME: Final = "ix_instruments_updated_at"
+INSTRUMENT_SNAPSHOT_WINDOW_INDEX_NAME: Final = "ix_instrument_snapshots_uid_captured_at"
+
+
+class InstrumentRecord(Base):
+    """Ряд каталога инструментов: карточка инструмента `uid` (`§4.3`, `T-203` `R2`, `ADR-107`).
+
+    Отношение держит ровно то, что обязана выдержать база независимо от того, кто пишет.
+
+    - **ряда без опознавателя быть не может** — `NOT NULL` и `ck_instruments_<колонка>_not_blank`
+      по шести колонкам кортежа `INSTRUMENT_NOT_BLANK_COLUMNS`. Первичный ключ — `uid`
+      (инструментальный идентификатор источника, `§4.3`): второй ряд на тот же `uid`
+      физически невозможен, и именно на него отвечает карточка (`ADR-100` п. 6 —
+      `CATALOG_ROW_KEY_MISMATCH`). Суррогатного `id` нет намеренно: эскиз называет
+      `uid text pk`, а ссылка загрузчика каталога приходит инструментальным `uid`, а не
+      внутренним номером (`ADR-107` п. 4).
+    - **нулевой лотности и нулевого шага цены быть не может** —
+      `ck_instruments_lot_positive` и `ck_instruments_min_price_increment_positive` (оба `CHECK`
+      стоит в эскизе `§4.3`). Пустое значение при этом законно, и это названное отступление от
+      `not null` эскиза: `REQ-instrument-catalog-01` требует отказа **заявке**, а не строке —
+      карточка без `lot`/`min_price_increment` обязана быть сохранена, чтобы слой доложил
+      `CATALOG_CARD_FIELDS_MISSING`, а `REQ-instrument-catalog-02` и `R09` (`docs/tz/06 §6.1`
+      п. 9) оценивали возраст её подтверждения (`ADR-100` п. 3, `ADR-107` п. 4).
+    - **ряд обязан иметь индекс по моменту подтверждения** — `ix_instruments_updated_at`:
+      `REQ-instrument-catalog-02` предписывает обновлять каталог «раз в 6 ч» и требует, чтобы
+      запись с метаданными старше 24 ч не участвовала в расчёте заявок; обход «какие ряды
+      протухли» без индекса читал бы всю таблицу на каждом цикле обновления.
+
+    Правил записи здесь нет намеренно: порядок замены ряда, отказ стереть момент подтверждения
+    и отказ принять подтверждение старше хранимого держит носитель
+    `packages/storage/instrument_store.py` предикатом `ON CONFLICT … WHERE`, собранным одной
+    функцией (`ADR-098` п. 5, `ADR-105` п. 5). Пары «`instrument_snapshots` ↔ `instruments`»
+    внешним ключом тоже нет: `§4.3` его не объявляет, а история карточки обязана переживать
+    ряд, которого уже нет (`ADR-107` п. 6).
+    """
+
+    __tablename__ = INSTRUMENTS_RELATION_NAME
+    __table_args__ = (
+        *(
+            CheckConstraint(f"{column} <> ''", name=f"{column}_not_blank")
+            for column in INSTRUMENT_NOT_BLANK_COLUMNS
+        ),
+        CheckConstraint("lot is null or lot > 0", name="lot_positive"),
+        CheckConstraint(
+            "min_price_increment is null or min_price_increment > 0",
+            name="min_price_increment_positive",
+        ),
+        Index(INSTRUMENT_UPDATED_AT_INDEX_NAME, "updated_at"),
+        {
+            "comment": (
+                "Каталог инструментов: карточка инструмента по строке §4.3 (uid, лотность, "
+                "шаг цены, валюта, статус,Flags доступности). Первичный ключ — инструментальный "
+                "uid источника; REQ-instrument-catalog-01 требует, чтобы карточка без lot/"
+                "min_price_increment/валюты была сохранена и дала слою вердикт «данных нет», а "
+                "не отказ записи; REQ-instrument-catalog-02 требует возраст подтверждения "
+                "(updated_at = момент последнего подтверждения источника) и обновление раз в 6 ч. "
+                "История карточки — instrument_snapshots (REQ-instrument-catalog-03). Правила "
+                "повторной доставки ряда держит packages/storage/instrument_store.py, а не схема."
+            )
+        },
+    )
+
+    uid: Mapped[str] = mapped_column(
+        Text,
+        primary_key=True,
+        comment=(
+            "Инструментальный идентификатор (`uid text pk` из `§4.3`). Значение приносит "
+            "источник, база его не генерирует. Первичный ключ держит и «ряда два нет», и "
+            "вопрос «на какой `uid` отвечает карточка» (`ADR-100` п. 6)."
+        ),
+    )
+    figi: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment=(
+            "FIGI (`figi text` из `§4.3`). `§3.5` требует поддерживать его «только для "
+            "обратной совместимости», поэтому пустое значение законно "
+            "(`CARD_LEGACY_FIELDS` слоя)."
+        ),
+    )
+    ticker: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        comment=(
+            "Тикер (`ticker text` из `§4.3`). Признак whitelist допуска (`docs/tz/01 §1.4`) и "
+            "поле формы `text` слоя — пустое написание отвергают и база, и носитель."
+        ),
+    )
+    class_code: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        comment=(
+            "Код класса торгов (`class_code text` из `§4.3`). Признак whitelist допуска и "
+            "поле формы `text` слоя."
+        ),
+    )
+    name: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment=(
+            "Наименование инструмента (`name text` из `§4.3`). Человекочитаемое сведение: "
+            "на расчёт заявки и на допуск не влияет (`CARD_FIELD_ROLES` — роль «сведения»), "
+            "поэтому пустое значение законно."
+        ),
+    )
+    instrument_type: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        comment=(
+            "Род инструмента (`instrument_type text` из `§4.3`). Признак whitelist допуска и "
+            "поле формы `text` слоя. Перечня родов в схеме нет намеренно: перечень держит "
+            "слой источника данных, второй разошёлся бы с ним (`ADR-095` п. 3, `ADR-099` п. 4)."
+        ),
+    )
+    exchange: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        comment=(
+            "Биржа (`exchange text` из `§4.3`). Признак whitelist допуска и поле формы `text` "
+            "слоя; расписание торгов этого значения здесь не держится (`trading_schedules` — "
+            "`R2b`)."
+        ),
+    )
+    real_exchange: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        comment=(
+            "Реальная площадка торгов (`real_exchange text` из `§4.3`). Пара «`exchange`/"
+            "`real_exchange`» названа `§3.5` одним токеном, но это два разных поля слоя и две "
+            "разные колонки эскиза (`CARD_TZ35_TO_FIELD`)."
+        ),
+    )
+    currency: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment=(
+            "Валюта расчётов (`currency text` из `§4.3`). Одно из трёх полей расчёта заявки "
+            "(`R09`); пустое значение законно и обязано быть сохранено, иначе вердикт "
+            "`CATALOG_CARD_FIELDS_MISSING` было бы нечем построить."
+        ),
+    )
+    lot: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment=(
+            "Лотность (`lot int not null check (lot>0)` из `§4.3`). `CHECK` сохранён, "
+            "`NOT NULL` снят — названное отступление с основанием `REQ-instrument-catalog-01` "
+            "(`ADR-107` п. 4). Целое, не вещественное: `REQ-storage-02`."
+        ),
+    )
+    min_price_increment: Mapped[Decimal | None] = mapped_column(
+        NUMERIC(20, 8),
+        nullable=True,
+        comment=(
+            "Шаг цены (`min_price_increment numeric(20,8) not null check (>0)` из `§4.3`). Тот "
+            "же сохранённый `CHECK` и снятый `NOT NULL`. Восемь знаков после запятой — "
+            "стоимость шага округляется молча, поэтому границы разряда держит носитель "
+            "(прецедент `ADR-098` п. 4)."
+        ),
+    )
+    price: Mapped[Decimal | None] = mapped_column(
+        NUMERIC(20, 8),
+        nullable=True,
+        comment=(
+            "Актуальная цена (`price numeric(20,8)` из `§4.3`). `§3.5` пишет пару "
+            "`first_price`/`price`; отдельной колонки `first_price` нет — названное расхождение "
+            "(`CARD_TZ35_TOKENS_UNMODELED`, `ADR-100` п. 8), и этим срезом оно не «починено»."
+        ),
+    )
+    tradable: Mapped[bool | None] = mapped_column(
+        Boolean,
+        nullable=True,
+        comment=(
+            "Признак торгуемости (`tradable bool` из `§4.3`). Доступность: пустое значение "
+            "законно, и «нет значения» неотлично от «нельзя» только потому, что допуск "
+            "требует измеримого признака (`ADR-100` п. 7)."
+        ),
+    )
+    status: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment=(
+            "Торговый статус карточки (`status text` из `§4.3`; `§3.5` называет тот же домен "
+            "именем `InstrumentStatus`). Домен держит слой (`STATUS_TOKENS` — 14 токенов "
+            "`§3.4`), а не схема: второй перечень в DDL разошёлся бы с ним (`ADR-095` п. 3, "
+            "`ADR-100` п. 4). Пустое значение законно: статус мог не приехать."
+        ),
+    )
+    sector: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="Сектор экономики (`sector text` из `§4.3`) — классификация, пустое значение законно.",
+    )
+    country: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="Страна эмитента (`country text` из `§4.3`) — классификация, пустое значение законно.",
+    )
+    liquidation: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment=(
+            "Расчётный режим (`liquidation`): токен `docs/tz/03 §3.5`, которого в эскизе `§4.3` "
+            "нет — названное отступление с основанием (`ADR-100` п. 8, `ADR-107` п. 4)."
+        ),
+    )
+    first_one_min_trading: Mapped[datetime | None] = mapped_column(
+        TIMESTAMPTZ,
+        nullable=True,
+        comment=(
+            "Момент первой минуты торгов (`first_one_min_trading` из `§4.3`) — сведение, "
+            "пустое значение законно."
+        ),
+    )
+    is_in_default_portfolio: Mapped[bool | None] = mapped_column(
+        Boolean,
+        nullable=True,
+        comment="Флаг базового портфеля (`is_in_default_portfolio bool` из `§4.3`).",
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMPTZ,
+        nullable=True,
+        comment=(
+            "Момент снятия инструмента (`deleted_at` из `§4.3`). Ряд при этом остаётся: "
+            "снятие — состояние карточки, а не удаление строки, иначе история "
+            "`instrument_snapshots` осталась бы без ряда, к которому относилась (`ADR-107` п. 6)."
+        ),
+    )
+    updated_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMPTZ,
+        nullable=True,
+        comment=(
+            "Момент последнего подтверждения источника (`updated_at` из `§4.3`; слоем "
+            "называется `confirmed_at` — `CARD_TZ43_TO_FIELD`). Заводского `now()` нет "
+            "намеренно: момент приносит источник, а не час записи, иначе возраст "
+            "подтверждения `REQ-instrument-catalog-02` считался бы по часам базы (приём "
+            "`ADR-105` п. 14 п. 10)."
+        ),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<InstrumentRecord uid={self.uid!r} ticker={self.ticker!r} "
+            f"state={'снят' if self.deleted_at is not None else 'в_каталоге'} "
+            f"confirmed_at={self.updated_at!r}>"
+        )
+
+
+class InstrumentSnapshotRecord(Base):
+    """Снимок карточки инструмента (`§4.3`, `REQ-instrument-catalog-03`, `ADR-107`).
+
+    Пятой таблицей реестра append-only (`packages/storage/base.py:APPEND_ONLY_TABLES`)
+    это отношение становится потому, что смысл строки — доказательство того, какой была
+    карточка в названный час: `REQ-instrument-catalog-03` требует историю изменений
+    «чтобы расчёты бэктеста и разбора прошлых сделок были воспроизводимы (сплиты, изменение
+    лотности)». Правка такой строки подменяет прошлое, и бэктест перестает воспроизводиться
+    молча — поэтому `deploy/postgres/roles.sql` п. 2.1/4.4 держит владельца и отзыв
+    `UPDATE`/`DELETE`/`TRUNCATE` (тот же приём, что `ADR-025` п. 6, `ADR-095` п. 6,
+    `ADR-105` п. 8).
+
+    - **`id` — `uuid`, значение выдаёт приложение** (`§2.7`, прецеденты `credentials.id` —
+      `ADR-051` п. 4, `history_jobs.id` — `ADR-099` п. 3): в строке эскиза `id bigserial`, а
+      колонок с `serial` в проекте нет — названное отступление (`ADR-107` п. 4).
+    - **пустого опознавателя быть не может** — `ck_instrument_snapshots_uid_not_blank`.
+      `uid` не ссылается на `instruments` внешним ключом: `§4.3` ссылки не объявляет, а
+      история обязана переживать ряд каталога, снятый позже (`ADR-107` п. 6).
+    - **`captured_at` — без заводского `now()`**: момент снимка приносит источник.
+      Заводское `now()` превратило бы час карточки в час записи и рассогласовало бы
+      воспроизводимость бэктеста с моментом сигнала (`ADR-105` п. 14 п. 10 — тот же разбор
+      у `risk_events.ts`).
+    - **`payload jsonb not null`** — «сырое» содержимое карточки, как `details jsonb` у
+      `risk_events` и `account_snapshots` (`§4.5`): форма содержимого замкнута носителем, а
+      не схемой, потому что `jsonb` принимает любой JSON, а правила ключей держит общий
+      отказ секретных имён (`ADR-107` п. 7).
+    """
+
+    __tablename__ = INSTRUMENT_SNAPSHOTS_RELATION_NAME
+    __table_args__ = (
+        CheckConstraint("uid <> ''", name="uid_not_blank"),
+        Index(INSTRUMENT_SNAPSHOT_WINDOW_INDEX_NAME, "uid", "captured_at"),
+        {
+            "comment": (
+                "История карточки инструмента (REQ-instrument-catalog-03): строка «вот какой "
+                "была карточка этого uid в этот час». Append-only: права приложения — SELECT и "
+                "INSERT, UPDATE/DELETE/TRUNCATE отозваны (deploy/postgres/roles.sql п. 4.4). "
+                "Индекс (uid, captured_at) держит окно истории одного инструмента, которой "
+                "читает бэктест и разбор прошлых сделок."
+            )
+        },
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        primary_key=True,
+        default=_new_uuid,
+        comment=(
+            "Идентификатор строки (`id` из `§4.3`). Значение выдаёт приложение (`uuid7`, "
+            "`§2.7`), счётчика нет: строка снимается по одному вызову носителя, и ссылаться "
+            "на неё будет только разбор истории."
+        ),
+    )
+    uid: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        comment=(
+            "Инструментальный идентификатор (`uid text` из `§4.3`). Внешнего ключа нет "
+            "намеренно: история обязана переживать ряд каталога (`ADR-107` п. 6)."
+        ),
+    )
+    captured_at: Mapped[datetime] = mapped_column(
+        TIMESTAMPTZ,
+        nullable=False,
+        comment=(
+            "Час, к которому относится снимок (`captured_at` из `§4.3`). Приносит источник; "
+            "заводского `now()` нет."
+        ),
+    )
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        nullable=False,
+        comment=(
+            "Содержимое карточки, как её принёс источник (`payload jsonb` из `§4.3`). Форма "
+            "замкнута носителем `packages/storage/instrument_snapshot_store.py`: JSON-совместимые "
+            "значения, ключи не похожи на материал секрета (отказ общий с политикой журнала), "
+            "вещественных типов нет (`REQ-storage-02`)."
+        ),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<InstrumentSnapshotRecord id={self.id!r} uid={self.uid!r} "
+            f"captured_at={self.captured_at!r} payload=<содержимое не печатается> "
+            f"keys={len(self.payload) if self.payload is not None else 0}>"
+        )

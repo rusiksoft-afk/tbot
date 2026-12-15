@@ -355,6 +355,119 @@ def test_отношение_risk_events_журнальное_и_отзыв_по�
         )
 
 
+def test_отношение_instruments_получает_полный_dml_явным_перечнем() -> None:
+    """`instruments` (`0015`, `ADR-107`, `T-203` `R2`): карточка обновляется источником.
+
+    Явный перечень нужен по той же причине, что раздачи на `credentials`, `candles`,
+    `history_jobs` и `risk_limits`: «приложение ведёт каталог инструментов» обязано быть
+    названо именем таблицы и четырьмя глаголами, а не следовать из оптовой выдачи п. 3 и прав
+    по умолчанию п. 5. Снятие `UPDATE` сломало бы повторное подтверждение карточки
+    (`REQ-instrument-catalog-02` требует обновления раз в 6 ч), а вместе с ним и
+    `upsert` носителя `packages/storage/instrument_store.py`.
+    """
+    sql = _sql()
+    assert "instruments" not in APPEND_ONLY_TABLES, (
+        "`instruments` попало в реестр append-only: карточка перестала бы обновляться "
+        "источником, а `REQ-instrument-catalog-02` (обновление раз в 6 ч и возраст "
+        "подтверждения) стало бы неисполнимым"
+    )
+    assert re.search(
+        r"GRANT\s+SELECT,\s*INSERT,\s*UPDATE,\s*DELETE\s+ON\s+TABLE\s+instruments\s+TO\s+tbot_app",
+        sql,
+        re.IGNORECASE,
+    ), (
+        "в deploy/postgres/roles.sql нет явной выдачи SELECT/INSERT/UPDATE/DELETE на "
+        "`instruments`: оптовая выдача п. 3 и права по умолчанию п. 5 не называют отношение "
+        "именем, и «приложение правит карточку» перестаёт быть проверяемым"
+    )
+    revoked = [
+        line.strip()
+        for line in sql.splitlines()
+        if re.match(r"REVOKE[^;]*\bON\s+TABLE\s+instruments\b", line.strip(), re.IGNORECASE)
+    ]
+    assert not revoked, (
+        f"в deploy/postgres/roles.sql появился отзыв прав на `instruments` ({revoked}): "
+        "повторное подтверждение карточки и снятие инструмента (`deleted_at`) отказали бы с 42501"
+    )
+    block = _section(sql, "3.5)")
+    for marker in (
+        "REQ-instrument-catalog-02",
+        "packages/storage/instrument_store.py",
+        "instrument_snapshots",
+        "APPEND_ONLY_TABLES",
+    ):
+        assert marker in block, (
+            f"в комментарии к раздаче на `instruments` пропал {marker}: отношение выглядит "
+            "рядовой справочной таблицей, а смысл раздачи (карточку правит источник, а "
+            "доказательство — в снимке) перестаёт быть зафиксированным"
+        )
+    carrier = ROOT / "packages" / "storage" / "instrument_store.py"
+    assert carrier.is_file(), f"нет носителя строк каталога: {carrier}"
+    source = carrier.read_text(encoding="utf-8")
+    for guard in ("build_upsert_statement", "write_instrument_card"):
+        assert f"def {guard}" in source, (
+            f"в носителе нет функции {guard}: «правило повторной доставки — предикат "
+            "оператора» перестало быть текстом оператора, и «правила нет» неотлично от "
+            "«правило есть, но оно не применяется»"
+        )
+
+
+def test_отношение_instrument_snapshots_журнальное_и_отзыв_полный() -> None:
+    """`instrument_snapshots` (`0015`, `ADR-107`, `T-203` `R2`): пятая таблица реестра.
+
+    Строка снимка — доказательство того, какой была карточка в названный час
+    (`REQ-instrument-catalog-03`: история нужна, чтобы расчёты бэктеста и разбора прошлых
+    сделок были воспроизводимы). Правка подменила бы прошлое молча, поэтому отзыв держит база,
+    явная выдача `SELECT`/`INSERT` названа (после возврата владения п. 3 на таблицу реестра не
+    распространяется), а возврата владения требует тот же шаг, что у четырёх прежних таблиц.
+    """
+    sql = _sql()
+    assert "instrument_snapshots" in APPEND_ONLY_TABLES, (
+        "`instrument_snapshots` выпала из реестра append-only: носитель строк истории потерял "
+        "бы машинное напоминание о праве базы, и правка прошлого, по которому сверяют бэктест, "
+        "стала бы законной операцией приложения"
+    )
+    assert re.search(
+        r"GRANT\s+SELECT,\s*INSERT\s+ON\s+TABLE\s+instrument_snapshots\s+TO\s+tbot_app",
+        sql,
+        re.IGNORECASE,
+    ), (
+        "нет явной выдачи SELECT/INSERT на `instrument_snapshots`: после возврата владения "
+        "приложение не смогло бы дописывать историю карточки"
+    )
+    assert re.search(
+        r"REVOKE\s+UPDATE,\s*DELETE,\s*TRUNCATE,\s*REFERENCES,\s*TRIGGER\s+ON\s+TABLE"
+        r"\s+instrument_snapshots",
+        sql,
+        re.IGNORECASE,
+    ), (
+        "у `instrument_snapshots` нет полного отзыва прав: строку истории можно было бы "
+        "переписать ролью приложения, и прогон, названный воспроизведённым, перестал бы им быть "
+        "без отказа и без следа"
+    )
+    assert re.search(
+        r"ALTER\s+TABLE\s+instrument_snapshots\s+OWNER\s+TO\s+CURRENT_USER", sql, re.IGNORECASE
+    ), (
+        "`instrument_snapshots` не возвращается владельцу схемы: журнальный шаг (владение + "
+        "выдача + отзыв) оказался бы неполным по прецеденту "
+        "`audit_log`/`web_audit_outbox`/`strategy_events`/`risk_events`"
+    )
+    block = _section(sql, "4.4)")
+    for marker in ("REQ-instrument-catalog-03", "§4.3", "бэктест"):
+        assert marker in block, (
+            f"в комментарии к отзыву на `instrument_snapshots` пропал {marker}: основание "
+            "отзыва перестаёт называть, какое именно доказательство защищает база"
+        )
+    carrier = ROOT / "packages" / "storage" / "instrument_snapshot_store.py"
+    assert carrier.is_file(), f"нет носителя строк истории карточки: {carrier}"
+    source = carrier.read_text(encoding="utf-8")
+    for guard in ("append_instrument_snapshot", "read_instrument_snapshot_rows"):
+        assert f"def {guard}" in source, (
+            f"в носителе нет функции {guard}: «публикация перечитывает строку» и «окно "
+            "истории читается» перестали быть текстом оператора"
+        )
+
+
 def test_в_файле_прав_нет_секретов() -> None:
     sql = _sql()
     forbidden = [token for token in ("PASSWORD", "IDENTIFIED BY") if token in sql.upper()]
