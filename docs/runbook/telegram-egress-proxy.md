@@ -15,10 +15,14 @@ tgbot (прод, контейнер) → socks5://host.docker.internal:10800 (SO
              адрес моста, слушатель входа связан с правилом `allow-from` из
              `deploy/vps/ufw.rules` (`ADR-104`); с самого хоста это тот же вход на 127.0.0.1;
              имя цели приложение отдаёт прокси как адрес SOCKS-команды — `ADR-103`)
-             → outbound shadowsocks 2022-blake3-aes-256-gcm
-             → WebSocket over TLS: rusiksoft.ru:443 (LE-сертификат, путь-за-маской)
+             → outbound vless (xtls-rprx-vision) по tcp/tls на rusiksoft.ru:443
+               (LE-сертификат; живой замер конфига 2026-12-15 — прежний текст про
+               shadowsocks-2022 + WebSocket описывал намерение установки 2026-11-19,
+               фактическая связка названа в `docs/HANDOFF.md` §1.219)
              → вход Xray на узле B (127.0.0.1:10800, тег in-10800-tcpudp)
              → маршрутизация по тегу входа → явный outbound → api.telegram.org
+               (финальный адрес выхода наблюдает Cloudflare NL — цепочка исходящего
+               узла B, вне допуска; деталь — `docs/HANDOFF.md` §1.219)
 ```
 
 Почему так, а не «SOCKS наружу + TLS-обёртка»: ключ Shadowsocks-2022 по сети не передаётся
