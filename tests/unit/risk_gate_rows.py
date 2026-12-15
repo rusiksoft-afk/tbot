@@ -49,7 +49,7 @@ RESOLVED_GREEN = gate_limits.resolve_limits(LIMIT_ROWS_GREEN)
 
 def instrument_card(
     *,
-    lot: int = 10,
+    lot: int | None = 10,
     tick: Decimal | None = Decimal("0.01"),
     confirmed_at: datetime | None = MOMENT - timedelta(hours=1),
     deleted_at: datetime | None = None,

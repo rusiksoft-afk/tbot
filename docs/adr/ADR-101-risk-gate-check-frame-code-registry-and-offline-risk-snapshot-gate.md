@@ -201,8 +201,8 @@ TOTP-подтверждение (`RISK_RELAX_TOTP_MISSING`) и запись в `
 | Константа гейта | Значение |
 | --- | --- |
 | `MIN_LAYER_FILES` | 4 |
-| `MIN_SLICE_TEST_FILES` | 3 |
-| `MIN_SLICE_UNIT_TESTS` | 156 |
+| `MIN_SLICE_TEST_FILES` | 4 |
+| `MIN_SLICE_UNIT_TESTS` | 164 |
 | `MIN_GATE_CHECKS` | 26 |
 | `MIN_RULE_CODES` | 35 |
 | `MIN_TZ_RULE_ITEMS` | 35 |
