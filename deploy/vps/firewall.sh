@@ -79,6 +79,39 @@ while IFS= read -r raw || [[ -n "$raw" ]]; do
             spec="${rest%% comment*}"
             commands+=("ufw allow $spec")
             ;;
+        allow-from)
+            # allow-from <подсеть-источник> <порт>/<протокол> comment <назначение>
+            # -> ufw allow from <подсеть> to any port <порт> proto <протокол> comment <назначение>
+            # Основание такого правила — ответ заказчика `a_listener_ufw` (ask
+            # 2de097d7-b485-4b3b-8df1-5cacfb44d888, ADR-104): путь контейнера tgbot к
+            # хозяйскому SOCKS-входу туннеля. Без источника порт запрещён (`ADR-003`, TZ §8.5).
+            # Назначение — один токен без пробелов: команды исполняются разбиением на слова,
+            # многословное назначение разбор ломал бы молча.
+            subnet="${rest%% *}"
+            tail="${rest#* }"
+            if [[ "$tail" != *" comment "* ]]; then
+                echo "у правила allow-from обязательно назначение (comment <словом>), получено: $raw" >&2
+                exit 2
+            fi
+            spec="${tail%% comment*}"
+            comment="${tail##* comment }"
+            comment="$(echo "$comment" | xargs)"
+            port="${spec%%/*}"
+            proto="${spec##*/}"
+            if [[ ! "$subnet" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$ ]]; then
+                echo "для allow-from нужна подсеть вида a.b.c.d/n, получено: $raw" >&2
+                exit 2
+            fi
+            if [[ ! "$port" =~ ^[0-9]+$ ]] || [[ "$proto" != "tcp" && "$proto" != "udp" ]]; then
+                echo "для allow-from нужны порт и протокол вида <порт>/<tcp|udp>, получено: $raw" >&2
+                exit 2
+            fi
+            if [[ -z "$comment" || "$comment" == *" "* ]]; then
+                echo "у правила allow-from обязано быть назначение одним словом, получено: $raw" >&2
+                exit 2
+            fi
+            commands+=("ufw allow from $subnet to any port $port proto $proto comment $comment")
+            ;;
         *)
             echo "неизвестная строка правила: $raw" >&2
             exit 2

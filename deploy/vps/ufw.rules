@@ -29,6 +29,19 @@ allow 80/tcp comment http-to-https
 allow 443/tcp comment caddy-panel
 allow 443/udp comment caddy-http3
 
+# Вход контейнеров к хозяйскому клиенту туннеля Telegram (ответ заказчика от 2026-12-15,
+# ask `2de097d7-b485-4b3b-8df1-5cacfb44d888`, ответ `a_listener_ufw`; оформление —
+# `docs/adr/ADR-104-telegram-tunnel-container-entry-ufw-and-listener-gate.md`).
+# Контейнер `tgbot` обращается к SOCKS-входу туннеля через шлюз docker-сети
+# (`host.docker.internal`), поэтому правило обязано существовать — но только с явным
+# источником: `172.16.0.0/12` это диапазон docker-мостов, наружу порт 10800 остаётся
+# закрыт (политика deny incoming и отсутствие правила без источника). Парольная
+# аутентификация SOCKS сохраняется как второй контроль
+# (`docs/runbook/telegram-egress-proxy.md`). Голое правило без источника для этого порта
+# запрещено контрактом `test_vps_artifacts` (тот же перечень внутренних портов, что и для
+# публикаций состава).
+allow-from 172.16.0.0/12 10800/tcp comment tgbot-tunnel-entry
+
 # Публикуемых портов сверх этого нет: база (`5432`) и внутренние сервисы (`8080/9101/9103`)
 # наружу не смотрят — в боевом составе они не публикуются, а dev-публикация — только loopback
 # (см. deploy/compose.override.yaml и тест compose-контракта).

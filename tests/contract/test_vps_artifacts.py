@@ -12,6 +12,8 @@ import base64
 import importlib.util
 import json
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -52,6 +54,14 @@ ALLOWED_INBOUND = {"22/tcp", "80/tcp", "443/tcp", "443/udp"}
 MUST_NOT_BE_PUBLIC = ("5432", "8080", "9101", "9102", "9103", "10800")
 # Разрешённые исключения в ignoreip fail2ban: только loopback и приватные сети.
 PRIVATE_IGNORE = {"127.0.0.1/8", "::1", "10.0.0.0/8", "192.168.0.0/16"}
+
+#: Закрытый реестр входящих правил с явным источником (`ADR-104`, ответ заказчика
+#: `a_listener_ufw` от 2026-12-15, ask `2de097d7-b485-4b3b-8df1-5cacfb44d888`):
+#: docker-подсети → SOCKS-порт хозяйского туннеля. Число docker-сетей и их подсети
+#: динамичны, а `default-address-pools` в `daemon.json` лежит внутри `172.16.0.0/12`, поэтому
+#: диапазон один на все мосты. Расширять реестр без нового ответа заказчика нельзя; голое
+#: `allow 10800` запрещено проверкой ниже при любом раскладе.
+ALLOWED_INBOUND_FROM = {"allow-from 172.16.0.0/12 10800/tcp comment tgbot-tunnel-entry"}
 
 
 def _rules_lines() -> list[str]:
@@ -124,6 +134,85 @@ def test_внутренние_порты_не_публикуются_наруж�
     text = RULES.read_text(encoding="utf-8")
     for port in MUST_NOT_BE_PUBLIC:
         assert f"allow {port}" not in text, f"правило открывает внутренний порт {port}"
+
+
+def _allow_from_lines() -> list[str]:
+    return [line for line in _rules_lines() if line.startswith("allow-from ")]
+
+
+def test_правила_с_источником_закрыты_перечнем() -> None:
+    """Правила `allow-from` — замкнутый реестр: добавление нового источника или порта без
+    нового ответа заказчика красит CI; дубль строки красен, отсутствие назначения красено."""
+    lines = _allow_from_lines()
+    assert len(lines) == len(set(lines)), f"в файле дубль правил с источником: {lines}"
+    assert (
+        set(lines) == ALLOWED_INBOUND_FROM
+    ), f"набор правил с источником разошёлся с реестром ADR-104: {sorted(set(lines) ^ ALLOWED_INBOUND_FROM)}"
+    for line in lines:
+        assert " comment " in line, f"у правила с источником нет назначения: {line!r}"
+
+
+def test_скрипт_понимает_правила_с_источником() -> None:
+    """`firewall.sh` обязан собирать из такой строки команду ufw с подсетью, портом,
+    протоколом и назначением — и называть отказ при битом формате."""
+    script = FIREWALL.read_text(encoding="utf-8")
+    assert "allow-from)" in script, "разбор правил более не понимает allow-from"
+    assert (
+        'commands+=("ufw allow from $subnet to any port $port proto $proto comment $comment")'
+        in script
+    ), "шаблон команды для правила с источником разошёлся с форматом ufw"
+    assert "нужна подсеть вида a.b.c.d/n" in script, "отказ при битой подсети потерял текст"
+
+
+def _run_firewall_show(rules_text: str, tmp_path: Path) -> subprocess.CompletedProcess[str]:
+    script_dir = tmp_path / "vps"
+    script_dir.mkdir(exist_ok=True)
+    shutil.copy(FIREWALL, script_dir / "firewall.sh")
+    (script_dir / "ufw.rules").write_text(rules_text, encoding="utf-8", newline="\n")
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("нет bash — половина проверяется в CI на Ubuntu")
+    return subprocess.run(
+        [bash, str(script_dir / "firewall.sh")],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+def test_показ_команд_собирает_эталонный_набор(tmp_path: Path) -> None:
+    """Поведенная половина: разбор штатного файла правил обязан напечатать ровно те команды,
+    которые нужны площадке; выпадение правила из набора или поломка формата красит CI."""
+    proc = _run_firewall_show(RULES.read_text(encoding="utf-8"), tmp_path)
+    assert proc.returncode == 0, f"разбор штатного файла правил отказал: {proc.stderr}"
+    for expected in (
+        "ufw allow 22/tcp",
+        "ufw allow 80/tcp",
+        "ufw allow 443/tcp",
+        "ufw allow 443/udp",
+        "ufw allow from 172.16.0.0/12 to any port 10800 proto tcp comment tgbot-tunnel-entry",
+        "ufw --force enable",
+    ):
+        assert expected in proc.stdout, f"в разборе нет команды: {expected}"
+    # Голая форма `allow` в предсуществующей грамматике носителя снимает назначение при
+    # сборке команды (назначение держат файл и гейт), а ветви правил — порядок в файле.
+    assert proc.stdout.count("ufw allow from") == 1, "правило с источником задублировано"
+
+
+def test_битые_правила_с_источником_отвергаются_до_исполнения(tmp_path: Path) -> None:
+    """Молча разобранный битый формат — это дыра: правило не создаётся, а выглядит применённым.
+    Каждая поломка обязана дать код `2` и текст отказа."""
+    broken = {
+        "нет маски подсети": "allow-from 172.16.0.1 10800/tcp comment x\n",
+        "нет протокола": "allow-from 172.16.0.0/12 10800 comment x\n",
+        "нет назначения": "allow-from 172.16.0.0/12 10800/tcp\n",
+        "чужой протокол": "allow-from 172.16.0.0/12 10800/sctp comment x\n",
+    }
+    for name, line in broken.items():
+        proc = _run_firewall_show(line, tmp_path)
+        assert (
+            proc.returncode == 2
+        ), f"{name}: скрипт принял битое правило с кодом {proc.returncode}"
 
 
 def test_политики_уф_соответствуют_тз() -> None:
