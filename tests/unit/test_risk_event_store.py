@@ -48,8 +48,17 @@ from sqlalchemy.sql.elements import ClauseElement
 
 from packages.risk_gate.model import (
     MARGIN_ENABLED_EVENT,
+    METRIC_KIND_AMOUNT,
+    METRIC_KIND_COUNT,
+    METRIC_KIND_FLAG,
+    METRIC_KIND_LEVEL,
+    METRIC_KIND_LIST,
+    METRIC_KIND_MOMENT,
+    METRIC_KIND_SIGNED,
+    METRIC_KIND_TEXT,
     METRIC_NOT_REACHED,
     METRIC_UNMEASURED,
+    RISK_METRICS,
     RISK_ROW_EVENT_CODE_SHAPE,
     RISK_ROW_EVENT_SCOPE_UNKNOWN,
     RISK_ROW_EVENT_SEVERITY_UNKNOWN,
@@ -437,6 +446,164 @@ def test_кривая_строка_базы_названа_словом_а_не_
     assert carrier.RISK_EVENT_DOC_SHAPE in str(форма.value)
 
 
+def _readings_named(doc: dict[str, object]) -> list[dict[str, object]]:
+    rows = doc["readings"]
+    assert isinstance(rows, list)
+    out: list[dict[str, object]] = []
+    for row in rows:
+        assert isinstance(row, dict)
+        out.append({str(key): value for key, value in row.items()})
+    return out
+
+
+def _doc_with_reading(
+    имя: str, значение: object, единица: str | None = None, причина: str = "замер пробы"
+) -> dict[str, object]:
+    """Снимок из одной метрики, напечатанный писателем: правится только клетка `value`.
+
+    Единицу берёт реестр слоя (`RISK_ROW_LIMIT_UNIT_MISMATCH` сторожит соответствие метрике),
+    отсутствие печатается своей единицей — её подаёт вызов явно.
+    """
+    единица_ряда = RISK_METRICS[имя].unit if единица is None else единица
+    эталон = RiskSnapshot(
+        readings={имя: reading(имя, значение, единица_ряда, причина)},
+        limits={},
+        rule_verdicts=(),
+    )
+    return carrier.snapshot_to_document(эталон)
+
+
+#: Род метрики → законное значение ряда (когда у метрики нет домена) и значение чужого рода.
+ЗАКОННЫЕ_ПО_ROДУ: dict[str, object] = {
+    METRIC_KIND_FLAG: True,
+    METRIC_KIND_COUNT: 12,
+    METRIC_KIND_AMOUNT: Decimal("10"),
+    METRIC_KIND_SIGNED: Decimal("-3"),
+    METRIC_KIND_LEVEL: Decimal("1"),
+    METRIC_KIND_MOMENT: STAMP,
+    METRIC_KIND_TEXT: "замер",
+    METRIC_KIND_LIST: ("a", "b"),
+}
+ЧУЖИЕ_ЗНАЧЕНИЯ: dict[str, object] = {
+    METRIC_KIND_FLAG: "истина",
+    METRIC_KIND_COUNT: "12",
+    METRIC_KIND_AMOUNT: True,
+    METRIC_KIND_SIGNED: 7,
+    METRIC_KIND_LEVEL: 1,
+    METRIC_KIND_MOMENT: STAMP.replace(tzinfo=None),
+    METRIC_KIND_TEXT: 5,
+    METRIC_KIND_LIST: "одна строка",
+}
+
+#: Род → слово, которым половина чтения обязана назвать значение чужого рода.
+СЛОВО_ПО_RODU: dict[str, str] = {
+    METRIC_KIND_FLAG: carrier.RISK_EVENT_VALUE_FORM,
+    METRIC_KIND_COUNT: carrier.RISK_EVENT_VALUE_FORM,
+    METRIC_KIND_TEXT: carrier.RISK_EVENT_VALUE_FORM,
+    METRIC_KIND_LIST: carrier.RISK_EVENT_VALUE_FORM,
+    METRIC_KIND_AMOUNT: carrier.RISK_EVENT_DECIMAL_FORM,
+    METRIC_KIND_SIGNED: carrier.RISK_EVENT_DECIMAL_FORM,
+    METRIC_KIND_LEVEL: carrier.RISK_EVENT_DECIMAL_FORM,
+    METRIC_KIND_MOMENT: carrier.RISK_EVENT_MOMENT_FORM,
+}
+
+
+def _эталон_значения(имя: str, kind: str) -> object:
+    """Законное значение ряда: домен метрики важнее родового эталона (`RISK_ROW_DOMAIN_VALUE`)."""
+    spec = RISK_METRICS[имя]
+    if spec.domain:
+        return spec.domain[0]
+    return ЗАКОННЫЕ_ПО_ROДУ[kind]
+
+
+def test_разбор_значения_метрики_по_роду_называет_слово_каждого_рода() -> None:
+    """Восемь родов `§6.2` — восемь ветвей разбора, и у каждой своё слово.
+
+    Значение не того рода уедет в `MetricReading` чужим типом, и страница `§9.3` п. 7
+    напечатала бы число там, где флаг (`ADR-105` п. 6). Для `amount`/`signed`/`level` и
+    `moment` словом рода служит отдельная ветвь (`DECIMAL_FORM`, `MOMENT_FORM`) —
+    сопоставление заперто здесь, а не выводится из кода носителя.
+    """
+    первый_по_роду: dict[str, str] = {}
+    for имя, spec in sorted(RISK_METRICS.items()):
+        первый_по_роду.setdefault(spec.kind, имя)
+    assert set(первый_по_роду) == set(
+        СЛОВО_ПО_RODU
+    ), f"реестр метрик слоя принёс роды вне закрытого набора: {sorted(первый_по_роду)}"
+    for kind, имя in sorted(первый_по_роду.items()):
+        эталон = _эталон_значения(имя, kind)
+        чужое = ЧУЖИЕ_ЗНАЧЕНИЯ[kind]
+        документ = _doc_with_reading(имя, эталон)
+        разобранный = carrier.parse_snapshot_document(документ)
+        assert разобранный.readings[имя].value == эталон or str(
+            разобранный.readings[имя].value
+        ) == str(эталон), f"{kind}: эталонное значение не читается обратно"
+        ряд = _readings_named(документ)[0]
+        ряд["value"] = чужое
+        with pytest.raises(RiskEventDataError) as отказ:
+            carrier.parse_snapshot_document({**документ, "readings": [ряд]})
+        assert СЛОВО_ПО_RODU[kind] in str(отказ.value), f"{kind}: разбор назвал {отказ.value}"
+        assert имя in str(отказ.value), f"{kind}: отказ не назвал имя метрики"
+
+
+def test_ряд_метрики_с_моментом_текстом_отсекает_слой_до_писателя_носителя() -> None:
+    """Ветвь `VALUE_FORM` у писателя момента достижима только сквозь охрану ряда.
+
+    `MetricReading.__post_init__` зовёт `check_metric_value`, и текстовый момент отказывает
+    слоем (`RISK_ROW_MOMENT_NOT_DATETIME`) ещё до того, как носитель успеет его напечатать.
+    Это названная страховка носителя, а не мёртвая находка: порядок отказов заперт здесь —
+    иначе «носитель назвал своё слово» и «слой назвал своё» были бы неразличимы.
+    """
+    имя = next(имя for имя, spec in sorted(RISK_METRICS.items()) if spec.kind == METRIC_KIND_MOMENT)
+    with pytest.raises(RiskDataError) as слой:
+        reading(имя, "2026-12-15T00:00:00+00:00", RISK_METRICS[имя].unit, "замер пробы")
+    assert "RISK_ROW_MOMENT_NOT_DATETIME" in str(слой.value)
+    assert имя in str(слой.value)
+
+
+def test_отсутствие_метрики_обязано_быть_парой_с_причиной_тремя_половинами() -> None:
+    """Пара `unit` + причина охраняется одной ветвью, но проба мерит три её половины.
+
+    `§6.2`: отсутствие значения — это `unit=RISK_METRIC_UNMEASURED`/`RISK_METRIC_NOT_REACHED`
+    с причиной, а не `null` с единицей. Снять любую половину предиката — значит разрешить
+    `null` с чужой единицей или отсутствие без объяснения.
+    """
+    документ = _doc_with_reading("spread_bps", None, METRIC_UNMEASURED, "брокер молчит")
+    ряд = _readings_named(документ)[0]
+    assert ряд["value"] is None, "писатель не напечатал отсутствие значением"
+    for what, unit, reason in (
+        ("единица не из перечня отсутствия", "percent", "брокер молчит"),
+        ("причины нет вовсе", METRIC_UNMEASURED, ""),
+        ("причина не строка", METRIC_NOT_REACHED, None),
+    ):
+        ряд["unit"] = unit
+        ряд["reason"] = reason
+        with pytest.raises(RiskEventDataError) as отказ:
+            carrier.parse_snapshot_document({**документ, "readings": [ряд]})
+        assert carrier.RISK_EVENT_ABSENCE_FORM in str(
+            отказ.value
+        ), f"{what}: разбор назвал {отказ.value}"
+        assert "spread_bps" in str(отказ.value), f"{what}: отказ не назвал имя метрики"
+
+
+def test_отказ_базы_при_чтении_строки_и_при_проверке_наличия_названы_одним_словом() -> None:
+    """Две точки чтения (`select` строки и пара счётцов) не выезжают с чужим кодом состояния.
+
+    Без ветви разбора `DBAPIError` читатель получил бы сырой `DatabaseError`: страница `§9.3`
+    п. 7 упала бы, а не назвала отказ словом носителя.
+    """
+    session = _ScriptedSession((db_error("42601", "синтаксис запроса к risk_events"),))
+    with pytest.raises(RiskEventDataError) as чтение:
+        carrier.read_risk_event(as_session(session), uuid.uuid4())
+    assert carrier.RISK_EVENT_READ_FAILED in str(чтение.value)
+    session2 = _ScriptedSession((db_error("42883", "нет колонки code"),))
+    with pytest.raises(RiskEventDataError) as наличие:
+        carrier.named_event_present(
+            as_session(session2), name=MARGIN_ENABLED_EVENT, scope="global", ref_id=None
+        )
+    assert carrier.RISK_EVENT_READ_FAILED in str(наличие.value)
+
+
 def test_род_named_с_кодом_RNN_отказывается_до_вердикта() -> None:
     doc: dict[str, object] = {
         "envelope": EVENT_ENVELOPE,
@@ -454,6 +621,51 @@ def test_род_named_с_кодом_RNN_отказывается_до_верди
             ref_id=None,
         )
     assert carrier.RISK_EVENT_NAMED_CODE_UNKNOWN in str(поймано.value)
+
+
+def test_relaxation_кода_который_нельзя_понизить_отказывается_словом_носителя() -> None:
+    """Род `relaxation` обязан называть правило из `RELAXABLE_RULE_CODES` (`§6.4`).
+
+    Слово `RISK_EVENT_RECORD_CODE_MISMATCH` было объявлено закрытым перечнем, но ни одна
+    ветвь его не выставляла (`ADR-105` раздел 14 п. 2): строка журнала с родом `relaxation`
+    и кодом `R05` проходила молча, хотя слоя понижать строгость `R05` не позволяет.
+    """
+    with pytest.raises(RiskEventDataError) as отказ:
+        carrier.event_to_document(
+            denial_row(code="R05"), EVENT_KIND_RELAXATION, relaxation=relaxation_doc()
+        )
+    assert carrier.RISK_EVENT_RECORD_CODE_MISMATCH in str(отказ.value)
+    assert "R05" in str(отказ.value)
+    # законное понижение того же документа остаётся зелёным — отказывает именно код ряда
+    doc = carrier.event_to_document(
+        denial_row(code="R12"), EVENT_KIND_RELAXATION, relaxation=relaxation_doc()
+    )
+    assert doc["kind"] == EVENT_KIND_RELAXATION
+
+
+def test_relaxation_кода_R05_при_разборе_строки_базы_называется_тем_же_словом() -> None:
+    """Половина чтения отказывает тем же словом: база приняла бы такую строку законной."""
+    with pytest.raises(RiskEventDataError) as отказ:
+        carrier.parse_event_document(
+            {
+                "envelope": EVENT_ENVELOPE,
+                "kind": EVENT_KIND_RELAXATION,
+                "fields": {},
+                "relaxation": {
+                    "code": "R12",
+                    "limit_key": "max_spread_bps",
+                    "before": "25",
+                    "after": "30",
+                },
+            },
+            ts=STAMP,
+            scope="user",
+            code="R05",
+            message="строка, которую база приняла без охраны рода",
+            severity="warn",
+            ref_id="u-1",
+        )
+    assert carrier.RISK_EVENT_RECORD_CODE_MISMATCH in str(отказ.value)
 
 
 def test_документ_denial_содержит_конверт_и_обязательные_ключи() -> None:
@@ -614,10 +826,37 @@ def test_named_event_row_проверяет_имя_раньше_конструк
 # --- закрытые перечни и чистота ------------------------------------------------------------------
 
 
+def _слова_выставленные_ветвью(tree: ast.Module, prefixes: tuple[str, ...]) -> set[str]:
+    """Имена слов отказа, которые носитель реально выставляет: `raise`, `return`, аргумент вызова.
+
+    Подсчёт вхождений в текст файла для этой цели не годится (`ADR-105` раздел 14 п. 2):
+    объявление константы и запись в закрытый перечень уже дают два вхождения, поэтому
+    объявленное, но никем не выставляемое слово оставалось зелёным.
+    """
+    выставлено: set[str] = set()
+    for node in ast.walk(tree):
+        корни: list[ast.expr] = []
+        if isinstance(node, ast.Raise) and node.exc is not None:
+            корни = [node.exc]
+        elif isinstance(node, ast.Return) and node.value is not None:
+            корни = [node.value]
+        elif isinstance(node, ast.Call):
+            корни = [*node.args, *(kw.value for kw in node.keywords)]
+        for корень in корни:
+            for inner in ast.walk(корень):
+                if isinstance(inner, ast.Name) and inner.id.startswith(prefixes):
+                    выставлено.add(inner.id)
+    return выставлено
+
+
 def test_каждое_слово_отказа_выставлено_ветвью_а_вердикт_публикации_один() -> None:
+    выставлено = _слова_выставленные_ветвью(_TREE, ("RISK_EVENT_", "RISK_ROW_"))
     for word in carrier.RISK_EVENT_REFUSALS:
         assert word.isupper(), word
-        assert CARRIER_SOURCE.count(word) >= 2, f"слово {word} объявлено, но не выставлено"
+        assert word in выставлено, f"слово {word} объявлено, но ни одной ветвью не выставлено"
+    assert (
+        set(carrier.RISK_EVENT_LAYER_REFUSALS) <= выставлено
+    ), "переиспользованные слоем слова обязан выставлять хотя бы один `raise` носителя"
     assert carrier.RISK_EVENT_VERDICTS == (carrier.RISK_EVENT_PUBLISHED,)
     assert set(carrier.EVENT_RECORD_KINDS) == {
         EVENT_KIND_DENIAL,

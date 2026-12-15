@@ -768,16 +768,52 @@ def test_таблица_вердикт_причина_замкнута_на_об
 # --- закрытые перечни слов -------------------------------------------------------------------------------
 
 
+def _слова_выставленные_ветвью(tree: ast.Module, prefixes: tuple[str, ...]) -> set[str]:
+    """Имена слов отказа, которые носитель реально выставляет: `raise`, `return`, аргумент вызова.
+
+    Подсчёт вхождений в текст файла для этой цели не годится (`ADR-105` раздел 14 п. 2):
+    объявление константы и запись в закрытый перечень уже дают два вхождения, поэтому
+    объявленное, но никем не выставляемое слово оставалось зелёным.
+    """
+    выставлено: set[str] = set()
+    for node in ast.walk(tree):
+        корни: list[ast.expr] = []
+        if isinstance(node, ast.Raise) and node.exc is not None:
+            корни = [node.exc]
+        elif isinstance(node, ast.Return) and node.value is not None:
+            корни = [node.value]
+        elif isinstance(node, ast.Call):
+            корни = [*node.args, *(kw.value for kw in node.keywords)]
+        for корень in корни:
+            for inner in ast.walk(корень):
+                if isinstance(inner, ast.Name) and inner.id.startswith(prefixes):
+                    выставлено.add(inner.id)
+    return выставлено
+
+
 def test_каждое_слово_отказа_равняется_своему_имени_и_выставлено_ветвью() -> None:
     """Свои слова: значение равняется имени (приём `ADR-099`) и выставлено хотя бы одной ветвью.
 
     Переиспользованные слоем слова проверяются в носителе только на упоминание в закрытом
     перечне: их выставляют ветви `resolve_limits`/`RiskEventRow`, а не этот носитель.
     """
+    выставлено = _слова_выставленные_ветвью(_TREE, ("RISK_LIMIT_", "RISK_ROW_", "LIMIT_ROW_"))
     for word in carrier.RISK_LIMIT_WRITE_REFUSALS:
         assert word == word.upper(), word
-        uses = CARRIER_SOURCE.count(word)
-        assert uses >= 2, f"слово {word} объявлено, но ни одной ветвью не выставлено"
+        assert word in выставлено, f"слово {word} объявлено, но ни одной ветвью не выставлено"
+    # слова, которые выставляет не этот носитель, а `resolve_limits`: в отказ они попадают
+    # значением `note.verdict`, и каждый такой случай стоит отдельной поведенческой пробой
+    # (`test_пара_двух_одинаковых_троек_в_пачке_называется_словом_слоя`,
+    # `test_ряд_вне_коридора_...`). Отдельным словом, а не молчанием.
+    переиспользованные = {
+        RISK_ROW_LIMIT_DUPLICATE,
+        LIMIT_ROW_OUT_OF_RANGE,
+        LIMIT_ROW_ABOVE_CEILING,
+    }
+    assert set(carrier.RISK_LIMIT_REFUSALS) - выставлено == переиспользованные, (
+        f"перечень слов без собственной ветви разошёлся: "
+        f"{sorted(set(carrier.RISK_LIMIT_REFUSALS) - выставлено)}"
+    )
     layer_names = {
         "RISK_ROW_LIMIT_DUPLICATE",
         "LIMIT_ROW_OUT_OF_RANGE",

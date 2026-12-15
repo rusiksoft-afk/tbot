@@ -25,8 +25,11 @@ jsonb)`; `§6.4` — «код `RNN` — публичный протокол, п�
   `relaxation` (снятие разрешения понижением строгости, документ `relaxation` обязателен);
 - кросс-охрана «код ↔ род» переснимает правила `ADR-101`: именованное событие обязано быть
   из `RISK_EVENT_NAMED_CODES` и обязано быть родом `named`; код формы `RNN` — родом
-  `denial`/`relaxation`; выдуманное имя и код вне перечня отказывают до записи словом,
-  а не оседают в базе;
+  `denial`/`relaxation`; код рода `relaxation` обязан входить в закрытый перечень
+  `RELAXABLE_RULE_CODES` слоя (`§6.4`: понижают строгость только `R12`, `R13`, `R24`) —
+  иначе строка называет снятие разрешения там, где слоям понижать нечего
+  (`RISK_EVENT_RECORD_CODE_MISMATCH`); выдуманное имя и код вне перечня отказывают до
+  записи словом, а не оседают в базе;
 - значения снимка кодируются **по роду метрики** из `RISK_METRICS`: `flag` — `bool`,
   `count` — целое, `amount`/`signed`/`level` — строка `Decimal` (JSON-число отвергается:
   `float` в риск-слою запрещён `ADR-101`), `moment` — ISO-строка с поясом, `text`/`list` —
@@ -74,6 +77,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
+from packages.risk_gate.checks import RELAXABLE_RULE_CODES
 from packages.risk_gate.model import (
     LIMIT_SCOPES,
     METRIC_KIND_AMOUNT,
@@ -524,13 +528,24 @@ def _require_code_shape(code: str) -> None:
 
 
 def _cross_guard_code_kind(code: str, kind: str) -> None:
-    """Кросс-охрана «код ↔ род записи» (`ADR-101`: строка разбирается двумя перечнями)."""
+    """Кросс-охрана «код ↔ род записи» (`ADR-101`: строка разбирается двумя перечнями).
+
+    Род `relaxation` держит вторую половину охраны: понижать строгость слой позволяет только
+    правилам закрытого перечня `RELAXABLE_RULE_CODES` (`§6.4`, пары `RELAXATION_PAIRS`),
+    поэтому строка журнала с кодом иного правила и родом `relaxation` — дефект данных, а не
+    законная запись: иначе «снятие разрешения» можно было бы приписать любому правилу.
+    """
     if kind not in EVENT_RECORD_KINDS:
         raise RiskEventSetupError(f"{RISK_EVENT_RECORD_KIND_UNKNOWN}: {kind}")
     if kind == EVENT_KIND_NAMED:
         _require_named_code(code)
         return
     _require_code_shape(code)
+    if kind == EVENT_KIND_RELAXATION and code not in RELAXABLE_RULE_CODES:
+        raise RiskEventDataError(
+            f"{RISK_EVENT_RECORD_CODE_MISMATCH}: {code} — род relaxation понижает строгость "
+            f"только правил {RELAXABLE_RULE_CODES} (`§6.4`), а не любого кода `RNN`"
+        )
 
 
 def event_to_document(

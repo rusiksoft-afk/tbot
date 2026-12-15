@@ -122,6 +122,7 @@ from packages.storage.risk_event_store import (
     RISK_EVENT_ENVELOPE_UNKNOWN,
     RISK_EVENT_NAMED_CODE_UNKNOWN,
     RISK_EVENT_PUBLISHED,
+    RISK_EVENT_RECORD_CODE_MISMATCH,
     RISK_EVENT_RECORD_KIND_UNKNOWN,
     RISK_EVENT_RELAXATION_REQUIRED,
     RISK_EVENT_SNAPSHOT_REQUIRED,
@@ -1527,7 +1528,7 @@ def test_кривой_конверт_в_базе_назван_читателем
 def test_вымышленное_имя_чужой_род_и_именованное_имя_с_кодом_отказа_названы_при_чтении(
     session: Session, admin_connection: psycopg.Connection[tuple[Any, ...]]
 ) -> None:
-    """Три строки журнала, которые база сочла законными: разбор называет каждую словом.
+    """Четыре строки журнала, которые база сочла законными: разбор называет каждую словом.
 
     `§6.4` прямо запрещает перенумерацию кодов, поэтому «выдуманное имя в базе выглядит законной
     строкой журнала» — это не метафора: непустота `code` — единственная проверка кода в схеме.
@@ -1536,6 +1537,9 @@ def test_вымышленное_имя_чужой_род_и_именованно
     `RISK_ROW_EVENT_CODE_SHAPE`; род записи вне `EVENT_RECORD_KINDS` —
     `RISK_EVENT_RECORD_KIND_UNKNOWN`; род `named` с кодом `RNN` —
     `RISK_EVENT_NAMED_CODE_UNKNOWN`, потому что перечень `§6.6` закрыт и шире грамматики `RNN`.
+    род `relaxation` с кодом правила, которого нет в `RELAXABLE_RULE_CODES` —
+    `RISK_EVENT_RECORD_CODE_MISMATCH`: схема держит форму `code`, но не pairing «род из
+    `details` ↔ правило, которое слой вообще позволяет понижать» (`ADR-105` раздел 14 п. 2).
 
     Документ собирается из **законной** строки и правятся только колонка `code` и ключ `kind`:
     ряд слоя с вымышленным именем не создаётся (`ADR-101`), поэтому единственный способ получить
@@ -1548,6 +1552,10 @@ def test_вымышленное_имя_чужой_род_и_именованно
     named_document["kind"] = EVENT_KIND_NAMED
     foreign_kind_document = dict(base_document)
     foreign_kind_document["kind"] = "mystery"
+    relaxation_document = event_to_document(
+        _event_view_row(code="R12"), EVENT_KIND_RELAXATION, relaxation=_relaxation()
+    )
+    assert relaxation_document["kind"] == EVENT_KIND_RELAXATION, "документ понижения собран криво"
     cases = (
         (
             "код `made_up_event` (ни `§6.6`, ни `RNN`)",
@@ -1557,6 +1565,12 @@ def test_вымышленное_имя_чужой_род_и_именованно
         ),
         ("род записи `mystery`", "R07", foreign_kind_document, RISK_EVENT_RECORD_KIND_UNKNOWN),
         ("род `named` с кодом `R07`", "R07", named_document, RISK_EVENT_NAMED_CODE_UNKNOWN),
+        (
+            "род `relaxation` с кодом `R05` (его понизить нельзя)",
+            "R05",
+            relaxation_document,
+            RISK_EVENT_RECORD_CODE_MISMATCH,
+        ),
     )
     for what, code, document, word in cases:
         event_id = uuid.uuid4()
