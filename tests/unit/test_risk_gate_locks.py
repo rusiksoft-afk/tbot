@@ -3248,6 +3248,13 @@ def _границный_контекст(код: str, вариант: str) -> tu
         )
     if вариант == "r25/темп на шаг ниже предела":
         return rows.context(strategy_orders_last_minute=11), rows.limit_view()
+    if вариант == "r14/market несёт цену":
+        return (
+            rows.context(
+                intent=_намерение_вне_домена(order_type="market", limit_price=Decimal(300))
+            ),
+            rows.limit_view(),
+        )
     if вариант == "r25/темп ровно предела":
         return rows.context(strategy_orders_last_minute=12), rows.limit_view()
     raise AssertionError(f"неизвестный вариант границы: {код} {вариант}")
@@ -3452,6 +3459,12 @@ def _границный_контекст(код: str, вариант: str) -> tu
             "(объявлено стратегией 20, рядом 20)",
         ),
     },
+    "R14": {
+        "r14/market несёт цену": (
+            "not_applicable",
+            "R14 у заявки этого рода цены нет — кратность шагу не к чему применять",
+        ),
+    },
     "R25": {
         "r25/темп на шаг ниже предела": (
             "passed",
@@ -3550,6 +3563,7 @@ def test_находка_строка_результата_правила_не_о
     # (состав намерения) -> точный кортеж слов разбора домена: у законного состава
     # слов нет, а `market` с ценой назван словом с самой ценой
     ("limit", "цена"): (),
+    ("limit", "без цены"): ("намерение limit не несёт цены",),
     ("market", "без цены"): (),
     ("market", "цена"): ("намерение market несёт цену 300",),
 }
@@ -3743,6 +3757,9 @@ def test_слова_намерения_второй_пробы_домена_за
         ("market", "цена"): tuple(
             gate.intent_domain_problems(_намерение_вне_домена(order_type="market"))
         ),
+        ("limit", "без цены"): tuple(
+            gate.intent_domain_problems(_намерение_вне_домена(order_type="limit", limit_price=None))
+        ),
     }
     assert слова == СЛОВА_НАМЕРЕНИЯ_ВТОРОЙ
 
@@ -3932,3 +3949,99 @@ def test_сверка_рядов_на_границе_потолка_двойни
     )
     разбор_разных = gate_limits.resolve_limits((*rows.LIMIT_ROWS_GREEN, двойник_а, разные))
     assert [n.key for n in разбор_разных.notes if n.key == "max_position_pct"] == []
+
+
+def test_нормализация_обёрток_конструктором_заперта_типом() -> None:
+    """Конструкторы перекладывают вход в неизменяемые обёртки сами. Вызывающий слой
+    (`decide`, `resolve_limits`) подаёт уже завёрнутые значения, и снятие шага
+    перекладки снаружи не видно; проба обходит это конструктором с незавернутым
+    входом — снятая перекладка красит пробу типом поля."""
+    ряд = gate_model.RuleVerdict(
+        code="R01",
+        metrics=("last_price",),
+        verdict=gate_model.RULE_PASSED,
+        reason="р",
+    )
+    незавернутые_ряды: Any = [ряд]
+    незавернутые_снятия: Any = []
+    незавернутые_значения: Any = {"max_spread_bps": Decimal(3)}
+    незавернутые_замечания: Any = []
+    снимок = gate_model.RiskSnapshot(
+        readings={},
+        limits={},
+        rule_verdicts=незавернутые_ряды,
+        relaxations=незавернутые_снятия,
+    )
+    assert type(снимок.rule_verdicts).__name__ == "tuple"
+    assert type(снимок.relaxations).__name__ == "tuple"
+    assert type(снимок.readings).__name__ == "mappingproxy"
+    assert type(снимок.limits).__name__ == "mappingproxy"
+    свод = gate_limits.EffectiveLimits(values=незавернутые_значения, notes=незавернутые_замечания)
+    assert type(свод.values).__name__ == "mappingproxy"
+    assert type(свод.notes).__name__ == "tuple"
+    assert свод.value_of("max_spread_bps") == Decimal(3)
+
+
+def test_ряды_чтения_проб_r18_и_r24_заперты_значением_и_судьбой() -> None:
+    """Чтение `margin_confirmation_recorded` заперто значением (переворот
+    `is not` -> `is` меняет его), а чтение `max_slippage_bps_row` без ряда —
+    судьбой `не_достигнут` с причиной (подмена `is` -> `is not` вносит туда
+    пустое значение)."""
+    запись = gate_model.RiskEventRow(
+        ts=_СУТОК,
+        scope="global",
+        code=gate.MARGIN_CONFIRMATION_EVENT_CODE,
+        message="р",
+    )
+    итог = gate.RULE_FUNCS["R18"](
+        rows.context(
+            intent=rows.intent(allow_margin=True),
+            margin_flag_confirmed=True,
+            margin_confirmation=запись,
+            creates_uncovered_position=True,
+        ),
+        rows.limit_view(),
+    )
+    assert итог.verdict == "passed"
+    assert итог.reason == "непокрытая позиция согласована флагом и записью risk_events"
+    значения = {чтение.name: чтение.value for чтение in итог.readings}
+    assert значения["margin_confirmation_recorded"] is True
+
+    свод = rows.limit_view(
+        rows=tuple(r for r in rows.LIMIT_ROWS_GREEN if r.key != "max_slippage_bps")
+    )
+    итог = gate.RULE_FUNCS["R24"](
+        rows.context(intent=_намерение_вне_домена(order_type="market")), свод
+    )
+    судьбы = {чтение.name: (чтение.value, чтение.unit, чтение.reason) for чтение in итог.readings}
+    assert судьбы["max_slippage_bps_row"] == (
+        None,
+        gate.METRIC_UNMEASURED,
+        "ряда max_slippage_bps нет",
+    )
+
+
+def test_посылки_названных_эквивалентностей_заперты_каталогом() -> None:
+    """Посылки четырёх названных зелёных рядов держатся каталогом, а не словами:
+    у лимитов нет карточек с одной границей (`B032`), все пары окон расписания
+    размера `GUARD_FIELD_PAIR_SIZE` (`B040`), у пределов `R21`/`R25` есть ядро
+    значения по умолчанию — ветвь «предела нет» достижима только у ключей без
+    ядра (`X065`/`X066`), а стоп-обход отмечает `не_достигнут` ненулевое число
+    показателей (`N109`: значение `-1` по умолчанию под охраной `>= 0`)."""
+    обоих = sum(
+        1
+        for spec in gate_limits.RISK_LIMIT_SPECS.values()
+        if (spec.operator_min is None) == (spec.operator_max is None)
+    )
+    assert обоих == len(gate_limits.RISK_LIMIT_SPECS)
+    размеры = {окно: len(пара) for окно, пара in gate.RISK_SESSION_WINDOW_PAIRS.items()}
+    assert set(размеры.values()) == {gate.GUARD_FIELD_PAIR_SIZE}
+    assert gate_limits.RISK_LIMIT_SPECS["max_active_orders_per_instrument"].core_default is not None
+    assert gate_limits.RISK_LIMIT_SPECS["max_orders_per_min_per_strategy"].core_default is not None
+
+    снятый = gate.decide(rows.context(credential_contour="production")).risk_snapshot
+    отметки = [
+        чтение for чтение in снятый.readings.values() if чтение.unit == gate.METRIC_NOT_REACHED
+    ]
+    assert len(отметки) > 0
+    assert gate_model.count_metrics_not_reached(снятый) == len(отметки)

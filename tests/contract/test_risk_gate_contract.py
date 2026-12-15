@@ -53,7 +53,7 @@ ADR_101_PATH = (
 
 MIN_LAYER_FILES = 4
 MIN_SLICE_TEST_FILES = 4
-MIN_SLICE_UNIT_TESTS = 189
+MIN_SLICE_UNIT_TESTS = 192
 MIN_GATE_CHECKS = 26
 MIN_RULE_CODES = 35
 MIN_TZ_RULE_ITEMS = 35
@@ -71,7 +71,7 @@ SLICE_FILE_TEST_FLOORS: dict[str, int] = {
     "tests/unit/test_risk_gate_frame.py": 41,
     "tests/unit/test_risk_gate_rules.py": 81,
     "tests/unit/test_risk_gate_limits.py": 34,
-    "tests/unit/test_risk_gate_locks.py": 33,
+    "tests/unit/test_risk_gate_locks.py": 36,
 }
 
 #: Отметки оформления: индивидуальный пол на каждую (`ADR-089` приём).
