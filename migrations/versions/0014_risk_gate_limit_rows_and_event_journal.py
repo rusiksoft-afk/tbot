@@ -18,9 +18,13 @@ updated_at)` и `risk_events (id uuid pk, ts, scope, code, message, severity, re
 Что здесь закрыто и чем именно:
 
 - **повтора одной и той же тройки `scope`/`ref_id`/`key` не может быть** —
-  `uq_risk_limits_scope_ref_id_key` держит ровно `UNIQUE (scope, ref_id, key)` текста `§4.8`;
+  `uq_risk_limits_scope_ref_id_key` держит `UNIQUE NULLS NOT DISTINCT (scope, ref_id, key)`;
   `ADR-101` утверждал это отношение словом `RISK_ROW_LIMIT_DUPLICATE` — у слова появился
-  носитель в схеме, и носитель обязан называть то же отношение (`ADR-105` п. 3);
+  носитель в схеме, и носитель обязан называть то же отношение (`ADR-105` п. 3).
+  `NULLS NOT DISTINCT` — названное отступление от текста `§4.8` (`ADR-105` п. 3.1): у
+  `global`-уровня `ref_id` пуст, а обычный `UNIQUE` пустые значения считает несовпадающими:
+  две глобальные строки одного ключа вошли бы в таблицу молча, и слово
+  `RISK_ROW_LIMIT_DUPLICATE` осталось бы без носителя (`ADR-105` п. 3.1);
 - **pairing уровня и идентификатора** — `ck_risk_limits_ref_id_pairing`:
   `(scope = 'global' and ref_id is null) or (scope <> 'global' and ref_id is not null and
   ref_id <> '')`. Слой отказывает только половину «пустой `ref_id` при непустом уровне»
@@ -200,6 +204,7 @@ def upgrade() -> None:
             "ref_id",
             "key",
             name=op.f("uq_risk_limits_scope_ref_id_key"),
+            postgresql_nulls_not_distinct=True,
         ),
     )
     op.create_check_constraint(
@@ -213,9 +218,7 @@ def upgrade() -> None:
         "(scope = 'global' AND ref_id IS NULL) OR "
         "(scope <> 'global' AND ref_id IS NOT NULL AND ref_id <> '')",
     )
-    op.create_check_constraint(
-        op.f("ck_risk_limits_key_not_blank"), "risk_limits", "key <> ''"
-    )
+    op.create_check_constraint(op.f("ck_risk_limits_key_not_blank"), "risk_limits", "key <> ''")
 
     op.create_table(
         "risk_events",
@@ -300,17 +303,13 @@ def upgrade() -> None:
     )
     op.create_index(op.f("ix_risk_events_ts"), "risk_events", ["ts"])
     op.create_index(op.f("ix_risk_events_scope_ref_id"), "risk_events", ["scope", "ref_id"])
-    op.create_index(
-        op.f("ix_risk_events_severity_ts"), "risk_events", ["severity", "ts"]
-    )
+    op.create_index(op.f("ix_risk_events_severity_ts"), "risk_events", ["severity", "ts"])
     op.create_check_constraint(
         op.f("ck_risk_events_severity"),
         "risk_events",
         "severity IN ('info', 'warn', 'error')",
     )
-    op.create_check_constraint(
-        op.f("ck_risk_events_code_not_blank"), "risk_events", "code <> ''"
-    )
+    op.create_check_constraint(op.f("ck_risk_events_code_not_blank"), "risk_events", "code <> ''")
 
 
 def downgrade() -> None:

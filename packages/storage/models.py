@@ -1519,9 +1519,12 @@ class RiskLimitRecord(Base):
       первичного ключа; прецедент — `history_jobs.id` (`ADR-099` п. 3). Натуральный ключ
       держится **отдельным** `UNIQUE`, а не первичным ключом;
     - **двойного ряда на одну тройку `scope`/`ref_id`/`key` не может быть** —
-      `uq_risk_limits_scope_ref_id_key` держит ровно `UNIQUE (scope, ref_id, key)` из `§4.8`;
+      `uq_risk_limits_scope_ref_id_key` держит `UNIQUE NULLS NOT DISTINCT (scope, ref_id, key)`;
       `ADR-101` назвал это отношение словом `RISK_ROW_LIMIT_DUPLICATE` — у слова появился
-      носитель в схеме;
+      носитель в схеме. `NULLS NOT DISTINCT` (PostgreSQL 15+) — названное отступление от текста
+      `§4.8` (там `UNIQUE` без этого слова): у `global`-уровня `ref_id` пуст, а пустые значения
+      обычный `UNIQUE` считает несовпадающими, поэтому две глобальные строки одного ключа
+      проходили бы молча (`ADR-105` п. 3.1);
     - **pairing**: у `global` — пустой `ref_id`, у остальных уровней — непустой; половину
       «непустой при непустом уровне» отказывает слой (`RISK_ROW_TEXT_BLANK`), половину «пустой
       при `global`» — только `ck_risk_limits_ref_id_pairing` (находка среза, `ADR-105` п. 5);
@@ -1535,7 +1538,13 @@ class RiskLimitRecord(Base):
 
     __tablename__ = RISK_LIMITS_RELATION_NAME
     __table_args__ = (
-        UniqueConstraint("scope", "ref_id", "key", name=RISK_LIMIT_UNIQUE_KEY_NAME),
+        UniqueConstraint(
+            "scope",
+            "ref_id",
+            "key",
+            name=RISK_LIMIT_UNIQUE_KEY_NAME,
+            postgresql_nulls_not_distinct=True,
+        ),
         CheckConstraint(f"scope IN {LIMIT_SCOPES!r}", name="scope"),
         CheckConstraint(
             "(scope = 'global' AND ref_id IS NULL) OR "
