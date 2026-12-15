@@ -254,6 +254,27 @@ def run(statement: Insert) -> str:
     return str(statement.compile(dialect=_DIALECT, compile_kwargs={"literal_binds": True}))
 
 
+class _MutatingOperatorResult(_Result):
+    """Оператор, который правит **тот же** объект записи (`ADR-105` п. 5.1).
+
+    Перечитка с `populate_existing` после `upsert` обновляет запись из identity map, а не
+    создаёт вторую: живая база отвечает именно так, и проба обязана это воспроизвести,
+    иначе «счёт до» переживёт оператора молча (находка живого прогона `T-303` `R4`).
+    """
+
+    def __init__(
+        self, *, ids: tuple[Any, ...], stored: RiskLimitRecord, delivered: RiskLimitRecord
+    ) -> None:
+        super().__init__(ids=ids)
+        self._stored = stored
+        self._delivered = delivered
+
+    def scalars(self) -> _Result:
+        for column in RISK_LIMIT_BODY_COLUMNS:
+            setattr(self._stored, column, getattr(self._delivered, column))
+        return super().scalars()
+
+
 # --- форма оператора -------------------------------------------------------------------------------
 
 
@@ -334,6 +355,35 @@ def test_изменённое_тело_заменяется_а_не_добавл
     assert report.verdict == RISK_LIMIT_ROW_REPLACED
     assert report.cause == RISK_LIMIT_REPLACED_CAUSE
     assert report.body_equal is False
+
+
+def test_счёт_до_снимается_значениями_а_не_объектом_записи() -> None:
+    """Живая находка `T-303` `R4`: «счёт до» обязан пережить оператора.
+
+    Прежняя проба замены подавала два **разных** объекта, и объект «до» оставался со старым
+    телом. Живая база перечитывает ряд в ту же запись (`populate_existing`), и если
+    носитель держит объект, а не значения, замена называется «тело совпало», а база при этом
+    хранит новое значение — то есть исход доставки был бы назван неверно.
+    """
+    src = row(value="30")
+    stored = record(row(value="5"))
+    delivered = record(src)
+    session = _ScriptedSession(
+        (
+            _Result(record=stored),
+            _MutatingOperatorResult(ids=(stored.id,), stored=stored, delivered=delivered),
+            _Result(record=stored),
+        )
+    )
+    report = carrier.write_limit_row(as_session(session), src)
+    assert report.verdict == RISK_LIMIT_ROW_REPLACED, (
+        "замена названа «сохранено»: счёт до держится объектом записи, который "
+        "populate_existing обновляет после оператора (ADR-105 п. 5.1)"
+    )
+    assert report.cause == RISK_LIMIT_REPLACED_CAUSE
+    assert report.body_equal is False, "счёт тела повтора обязан считаться по значениям «до»"
+    assert report.pre_existing is True
+    assert session.finished()
 
 
 def test_строка_пропала_между_оператором_и_перечиткой_это_отказ_а_не_вердикт() -> None:

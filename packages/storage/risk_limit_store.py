@@ -488,15 +488,22 @@ def write_limit_rows(
     """Доставить пачку рядов разрешения: либо приняты все, либо не принято ничего.
 
     Порядок: предпроверка рядом и пачкой целиком (слой + свои охраны) → на каждый ряд
-    (счёт до: существование тройки и тело) → один оператор `upsert` → счётчик строк →
-    (счёт после: перечитывание тройки с `populate_existing` и сверка семи колонок тела).
-    Транзакцию держит вызывающий слой: носитель не выполняет `commit`.
+    (счёт до: существование тройки и тело — **значениями**, а не объектом записи, `ADR-105`
+    п. 5.1) → один оператор `upsert` → счётчик строк → (счёт после: перечитывание тройки с
+    `populate_existing` и сверка семи колонок тела). Транзакцию держит вызывающий слой:
+    носитель не выполняет `commit`.
     """
     _require_rows_acceptable(rows)
     reports: list[RiskLimitWriteReport] = []
     for row in rows:
         scope, ref_id, key = _require_triple(row.scope, row.ref_id, row.key)
         before = _read_triple(session, scope, ref_id, key)
+        # «Счёт до» обязан быть снят **значениями** до оператора: `populate_existing` при
+        # перечитке после `upsert` обновляет тот же объект записи из identity map
+        # (`ADR-105` п. 5.1, находка живого прогона `T-303` `R4`), поэтому сохранённая сюда
+        # запись после оператора — это уже счёт после, и замена выглядела бы «тело совпало».
+        pre_existing = before is not None
+        before_body = _body_tuple(before) if before is not None else None
         statement = build_upsert_statement(row).returning(RiskLimitRecord.id)
         try:
             result = session.execute(statement)
@@ -525,9 +532,9 @@ def write_limit_rows(
                 f"с доставленным (ожидалось {expected}, получено {observed}) — оба счёта: "
                 "доставленный ряд и перечитка с populate_existing"
             )
-        if before is None:
+        if not pre_existing:
             verdict, cause = RISK_LIMIT_ROW_INSERTED, RISK_LIMIT_INSERTED_CAUSE
-        elif _body_tuple(before) == expected:
+        elif before_body == expected:
             verdict, cause = RISK_LIMIT_ROW_KEPT_EQUAL, RISK_LIMIT_KEPT_CAUSE
         else:
             verdict, cause = RISK_LIMIT_ROW_REPLACED, RISK_LIMIT_REPLACED_CAUSE
@@ -539,8 +546,8 @@ def write_limit_rows(
                 ref_id=ref_id,
                 key=key,
                 rowcount=rowcount,
-                pre_existing=before is not None,
-                body_equal=before is not None and _body_tuple(before) == expected,
+                pre_existing=pre_existing,
+                body_equal=before_body is not None and before_body == expected,
             )
         )
     return tuple(reports)

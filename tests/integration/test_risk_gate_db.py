@@ -581,6 +581,9 @@ _LIMIT_COLUMNS: Final = (
 _EVENT_COLUMNS: Final = ("id", "ts", "scope", "code", "message", "severity", "ref_id", "details")
 _LIMIT_NULLABLE: Final = frozenset({"ref_id", "min_ok", "max_ok", "updated_by"})
 _EVENT_NULLABLE: Final = frozenset({"ref_id", "details"})
+#: Индекс первичного ключа журнала: имя даёт табличная конвенция, к окнам перечня `§9.3` п. 7
+#: он отношения не имеет — сверка обязана называть его отдельно, а не исключать из разбора.
+_PK_EVENTS_INDEX: Final = "pk_risk_events"
 
 
 def _column_shapes(
@@ -638,6 +641,13 @@ def test_набор_колонок_пустые_значения_и_заводс
                 f"`updated_at`: заводское значение {default!r} — прецедент"
                 " `users`/`credentials`/`history_jobs` потерян"
             )
+        elif name == "id":
+            assert (
+                data_type == "uuid"
+            ), f"`{_LIMITS}.id`: ожидался uuid, получено {data_type} — номер выдаёт приложение (`§2.7`)"
+            assert (
+                default == ""
+            ), f"`{_LIMITS}.id`: заводское значение {default!r} — счётчика у номера быть не должно"
         else:
             assert data_type == "text", f"`{name}`: ожидался text, получено {data_type}"
         if name == "scope":
@@ -664,6 +674,13 @@ def test_набор_колонок_пустые_значения_и_заводс
             assert default.startswith(
                 "now()"
             ), f"`ts`: заводское значение {default!r} — `§4.8` называет `default now()`"
+        elif name == "id":
+            assert (
+                data_type == "uuid"
+            ), f"`{_EVENTS}.id`: ожидался uuid, получено {data_type} — номер выдаёт приложение (`§2.7`)"
+            assert (
+                default == ""
+            ), f"`{_EVENTS}.id`: заводское значение {default!r} — счётчика у номера быть не должно"
         else:
             assert data_type == "text", f"`{_EVENTS}.{name}`: ожидался text, получено {data_type}"
         if name == "severity":
@@ -751,7 +768,7 @@ def test_имена_охран_и_ключа_лежат_в_каталоге_а_�
         assert (
             column in definition
         ), f"`{name}`: определение `{definition}` не называет колонку `{column}` тройки `§4.8`"
-    positions = [int(part) for part in conkey.strip("()").split(",")]
+    positions = [int(part) for part in conkey.strip("{}").split(",")]
     assert len(positions) == 3, f"ключ держит {len(positions)} колонок, ожидание три: {conkey}"
 
 
@@ -776,10 +793,14 @@ def test_окна_перечня_журнала_держат_пары_колон
         (_EVENTS,),
     ).fetchall()
     found = {str(row[0]): str(row[1]) for row in rows}
+    # индекс первичного ключа база создаёт по табличной конвенции; перечню окон `§9.3` п. 7 он
+    # не принадлежит, и проба обязана отличать окна перечня от индекса ключа, а не делать вид,
+    # что его нет (иначе «лишний индекс» прошёл бы молча в другую сторону)
     expected = {
         RISK_EVENT_MOMENT_INDEX_NAME: "ts",
         RISK_EVENT_SCOPE_INDEX_NAME: "scope,ref_id",
         RISK_EVENT_SEVERITY_INDEX_NAME: "severity,ts",
+        _PK_EVENTS_INDEX: "id",
     }
     assert (
         found == expected
@@ -795,7 +816,7 @@ def test_номера_строк_выдаёт_приложение_а_счётч
     `§2.7` запрещает счётчики: проба читает номер из базы и `pg_class.relkind`, а не текст ревизии.
     """
     written = write_limit_row(app_session, _row(value=Decimal("4")))
-    publish_risk_event(app_session, _event_view_row(), EVENT_KIND_DENIAL)
+    publish_risk_event(app_session, _event_view_row(), EVENT_KIND_DENIAL, snapshot=_snapshot())
     app_session.commit()
     assert (
         written.verdict == RISK_LIMIT_ROW_INSERTED
@@ -1365,13 +1386,13 @@ def test_род_записи_журнала_сверяется_до_обраще
     Отказ обязан называться до базы, а «строка журнала не записана» видно числом строк, а не только
     текстом отказа — иначе половинчатая запись выглядела бы успехом. Род `named` с кодом отказа
     `RNN` называется словом `RISK_EVENT_NAMED_CODE_UNKNOWN` (перечень `§6.6` шире грамматики `RNN`),
-    а именованное имя с родом `denial` — грамmatикой кода `RISK_ROW_EVENT_CODE_SHAPE`.
+    а именованное имя с родом `denial` — грамматикой кода `RISK_ROW_EVENT_CODE_SHAPE`.
     """
     with pytest.raises(RiskEventDataError, match=RISK_EVENT_SNAPSHOT_REQUIRED):
         publish_risk_event(app_session, _event_view_row(), EVENT_KIND_DENIAL)
     with pytest.raises(RiskEventSetupError, match=RISK_EVENT_NAMED_CODE_UNKNOWN):
         publish_risk_event(app_session, _event_view_row(code="R07"), EVENT_KIND_NAMED)
-    with pytest.raises(RiskDataError, match=RISK_ROW_EVENT_CODE_SHAPE):
+    with pytest.raises(RiskEventDataError, match=RISK_ROW_EVENT_CODE_SHAPE):
         publish_risk_event(
             app_session,
             _event_view_row(code=MARGIN_ENABLED_EVENT),
