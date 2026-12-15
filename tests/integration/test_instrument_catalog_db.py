@@ -753,11 +753,15 @@ def test_окно_истории_полуоткрыто_и_свежайший_с
     )
     assert again.captured_at == _WINDOW_UNTIL, again
 
+    # окно, целиком стоящее **за** последней строкой: пустой ответ назван числом, а не молчанием
+    за = _WINDOW_UNTIL + timedelta(hours=1)
     outside = snapshots.read_instrument_snapshot_rows(
-        session, uid, since=_WINDOW_UNTIL, until=_WINDOW_UNTIL + timedelta(hours=1)
+        session, uid, since=за, until=за + timedelta(hours=1)
     )
     assert outside.rows == (), outside
     assert outside.counted == 0, outside
+    # строка ровно на границе `until` осталась за первым окном — см. window.rows выше:
+    # полуоткрытый интервал [since, until) не включает верхнюю границу
 
 
 def test_снимок_переживает_снятый_ряд_каталога(session: Session) -> None:
