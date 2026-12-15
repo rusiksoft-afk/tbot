@@ -12,10 +12,12 @@
 пины. Правка строки таблицы — осознанный акт, рецензируемый по диффу.
 """
 
+import dataclasses
 import re
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Any, Final
 
 import pytest
@@ -2935,6 +2937,23 @@ def test_причины_на_границах_коридора_лотности_
                 assert итог.reason == ожидание_причины, (код, вариант)
 
 
+_СУТОК: Final = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
+
+
+def _свод_со_значением(ключ: str, значение: Decimal) -> gate.LimitView:
+    """Тот же набор рядов, но у названного ключа другое значение (ряд есть всегда)."""
+    ряды = tuple(
+        dataclasses.replace(ряд, value=значение) if ряд.key == ключ else ряд
+        for ряд in rows.LIMIT_ROWS_GREEN
+    )
+    return rows.limit_view(rows=ряды)
+
+
+def _свод_без_ключа(ключ: str) -> gate.LimitView:
+    """Ряд названного ключа снят: у ключа нет значения по умолчанию §6.5 — его нет вовсе."""
+    return rows.limit_view(rows=tuple(ряд for ряд in rows.LIMIT_ROWS_GREEN if ряд.key != ключ))
+
+
 def _границный_контекст(код: str, вариант: str) -> tuple[gate.DecisionContext, gate.LimitView]:
     if вариант == "r12/страховка ровный низ 240":
         return (
@@ -3020,6 +3039,217 @@ def _границный_контекст(код: str, вариант: str) -> tu
             rows.context(intent=rows.intent(quantity_lots=2), requested_shares=None),
             rows.limit_view(),
         )
+    if вариант == "r01/контур токена не совпал":
+        return rows.context(credential_contour="production"), rows.limit_view()
+    if вариант == "r05/ровный возраст предела":
+        return rows.context(market_data_age_ms=3000), rows.limit_view()
+    if вариант == "r05/возраст на шаг выше предела":
+        return rows.context(market_data_age_ms=3001), rows.limit_view()
+    if вариант == "r06/расхождение одно":
+        return rows.context(position_mismatch_count=1), rows.limit_view()
+    if вариант == "r11/запас ровно порог":
+        return rows.context(), _свод_со_значением("session_guard_min", Decimal(190))
+    if вариант == "r11/запас на шаг меньше порога":
+        return rows.context(), _свод_со_значением("session_guard_min", Decimal(191))
+    if вариант == "r12/market с ценой":
+        return (
+            rows.context(
+                intent=_намерение_вне_домена(order_type="market"),
+                price_band_low=Decimal(90),
+                price_band_high=Decimal(110),
+                last_price=Decimal(100),
+            ),
+            rows.limit_view(),
+        )
+    if вариант == "r12/market без цены":
+        return (
+            rows.context(
+                intent=_намерение_вне_домена(order_type="market", limit_price=None),
+                price_band_low=Decimal(90),
+                price_band_high=Decimal(110),
+                last_price=Decimal(100),
+            ),
+            rows.limit_view(),
+        )
+    if вариант == "r12/только нижняя граница пары":
+        return (
+            rows.context(price_band_low=Decimal(90), price_band_high=None),
+            rows.limit_view(),
+        )
+    if вариант == "r13/спред ровно предела":
+        return rows.context(spread_bps=Decimal(10)), _свод_со_значением(
+            "max_spread_bps", Decimal(10)
+        )
+    if вариант == "r13/спред на шаг выше предела":
+        return rows.context(spread_bps=Decimal(11)), _свод_со_значением(
+            "max_spread_bps", Decimal(10)
+        )
+    if вариант == "r15/лоты ноль":
+        return (
+            rows.context(intent=_намерение_вне_домена(quantity_lots=0)),
+            rows.limit_view(),
+        )
+    if вариант == "r15/штука одна на лот десять":
+        return (
+            rows.context(intent=_намерение_вне_домена(quantity_lots=1), requested_shares=1),
+            rows.limit_view(),
+        )
+    if вариант == "r16/доступно ровно":
+        return (
+            rows.context(intent=rows.intent(quantity_lots=5), buy_max_lots=5),
+            rows.limit_view(),
+        )
+    if вариант == "r16/доступно на шаг меньше":
+        return (
+            rows.context(intent=rows.intent(quantity_lots=5), buy_max_lots=4),
+            rows.limit_view(),
+        )
+    if вариант == "r16/рыночная доступно ровно":
+        return (
+            rows.context(
+                intent=_намерение_вне_домена(order_type="market", limit_price=None),
+                buy_max_market_lots=5,
+            ),
+            rows.limit_view(),
+        )
+    if вариант == "r17/продажа ровно позиции":
+        return rows.context(intent=rows.intent(side="sell")), rows.limit_view()
+    if вариант == "r18/подтверждено без записи":
+        return (
+            rows.context(intent=rows.intent(allow_margin=True), margin_flag_confirmed=True),
+            rows.limit_view(),
+        )
+    if вариант == "r18/запись названа чужим кодом":
+        return (
+            rows.context(
+                intent=rows.intent(allow_margin=True),
+                margin_flag_confirmed=True,
+                margin_confirmation=gate_model.RiskEventRow(
+                    ts=_СУТОК, scope="global", code="R07", message="не то событие"
+                ),
+            ),
+            rows.limit_view(),
+        )
+    if вариант == "r18/флаг не подтверждён":
+        return rows.context(intent=rows.intent(allow_margin=True)), rows.limit_view()
+    if вариант == "r19/уровень ровно пола":
+        return (
+            rows.context(
+                funds_sufficiency_level=Decimal("1.35"),
+                creates_uncovered_position=True,
+                intent=rows.intent(allow_margin=True),
+            ),
+            rows.limit_view(),
+        )
+    if вариант == "r19/уровень на шаг ниже пола":
+        return (
+            rows.context(
+                funds_sufficiency_level=Decimal("1.34"),
+                creates_uncovered_position=True,
+                intent=rows.intent(allow_margin=True),
+            ),
+            rows.limit_view(),
+        )
+    if вариант == "r19/пропуск ровно ноль":
+        return (
+            rows.context(
+                missing_funds_amount=Decimal(0),
+                funds_sufficiency_level=Decimal("1.35"),
+                creates_uncovered_position=True,
+                intent=rows.intent(allow_margin=True),
+            ),
+            rows.limit_view(),
+        )
+    if вариант == "r19/пропуск на шаг выше нуля":
+        return (
+            rows.context(
+                missing_funds_amount=Decimal("0.01"),
+                creates_uncovered_position=True,
+                intent=rows.intent(allow_margin=True),
+            ),
+            rows.limit_view(),
+        )
+    if вариант == "r19/пропуск один":
+        return (
+            rows.context(
+                missing_funds_amount=Decimal(1),
+                creates_uncovered_position=True,
+                intent=rows.intent(allow_margin=True),
+            ),
+            rows.limit_view(),
+        )
+    if вариант == "r20/позиция ровно потолка":
+        return (
+            rows.context(
+                position_market_value=Decimal(5),
+                total_exposure_value=Decimal(5),
+                equity=Decimal(100),
+            ),
+            rows.limit_view(),
+        )
+    if вариант == "r20/позиция на шаг выше потолка":
+        return (
+            rows.context(
+                position_market_value=Decimal("5.01"),
+                total_exposure_value=Decimal(5),
+                equity=Decimal(100),
+            ),
+            rows.limit_view(),
+        )
+    if вариант == "r20/риск ровно потолка":
+        return (
+            rows.context(
+                position_market_value=Decimal(5),
+                total_exposure_value=Decimal(30),
+                equity=Decimal(100),
+            ),
+            rows.limit_view(),
+        )
+    if вариант == "r20/риск на шаг выше потолка":
+        return (
+            rows.context(
+                position_market_value=Decimal(5),
+                total_exposure_value=Decimal("30.01"),
+                equity=Decimal(100),
+            ),
+            rows.limit_view(),
+        )
+    if вариант == "r20/эквити нет":
+        return rows.context(equity=None), rows.limit_view()
+    if вариант == "r21/заявки ровно предела":
+        return rows.context(active_orders_for_instrument=10), rows.limit_view()
+    if вариант == "r22/нулевая дневная база":
+        return rows.context(day_start_equity=Decimal(0)), rows.limit_view()
+    if вариант == "r22/убыток ровно предела":
+        return (
+            rows.context(day_start_equity=Decimal(100), day_pnl=Decimal(-3)),
+            rows.limit_view(),
+        )
+    if вариант == "r24/market без ряда":
+        return (
+            rows.context(intent=_намерение_вне_домена(order_type="market")),
+            _свод_без_ключа("max_slippage_bps"),
+        )
+    if вариант == "r24/market ровно строгого предела":
+        return (
+            rows.context(
+                intent=_намерение_вне_домена(order_type="market"),
+                expected_slippage_bps=Decimal(20),
+            ),
+            _свод_со_значением("max_slippage_bps", Decimal(20)),
+        )
+    if вариант == "r24/market на шаг выше строгого предела":
+        return (
+            rows.context(
+                intent=_намерение_вне_домена(order_type="market"),
+                expected_slippage_bps=Decimal("20.01"),
+            ),
+            _свод_со_значением("max_slippage_bps", Decimal(20)),
+        )
+    if вариант == "r25/темп на шаг ниже предела":
+        return rows.context(strategy_orders_last_minute=11), rows.limit_view()
+    if вариант == "r25/темп ровно предела":
+        return rows.context(strategy_orders_last_minute=12), rows.limit_view()
     raise AssertionError(f"неизвестный вариант границы: {код} {вариант}")
 
 
@@ -3054,6 +3284,18 @@ def _границный_контекст(код: str, вариант: str) -> tu
             "R12 границ биржи нет, а значения price_band_insurance_pct (страховка §6.1 п. 12) "
             "нет — коридор не измерен",
         ),
+        "r12/market с ценой": (
+            "passed",
+            "цена 100 внутри коридора 90…110 (границы биржи/конфига)",
+        ),
+        "r12/market без цены": (
+            "passed",
+            "цена 100 внутри коридора 90…110 (границы биржи/конфига)",
+        ),
+        "r12/только нижняя граница пары": (
+            "passed",
+            "цена 300 внутри коридора 240.0…360.0 (страховка ±20 % от последней цены)",
+        ),
     },
     "R15": {
         "r15/штуки ровно кратно": ("passed", "20 штук кратно лотности 10, лотов 2"),
@@ -3062,6 +3304,162 @@ def _границный_контекст(код: str, вариант: str) -> tu
             "passed",
             "2 лотов больше нуля; кратность лотности 10 к штукам не применялась — "
             "количество в штуках не объявлено (§6.1 п. 15, названная граница)",
+        ),
+        "r15/лоты ноль": (
+            "failed",
+            "R15 количество неположительное: лотов 0, штук 10 (§6.1 п. 15: «или ≤0»)",
+        ),
+        "r15/штука одна на лот десять": (
+            "failed",
+            "R15 1 штук не кратно лотности 10 (§6.1 п. 15)",
+        ),
+    },
+    "R01": {
+        "r01/контур токена не совпал": (
+            "failed",
+            "R01 контур стратегии paper не совпадает с контуром токена production",
+        ),
+    },
+    "R05": {
+        "r05/ровный возраст предела": (
+            "passed",
+            "данные возрастом 3000 мс свежее предела 3000",
+        ),
+        "r05/возраст на шаг выше предела": (
+            "failed",
+            "R05 рыночные данные старше 3000 мс: возраст 3001 мс",
+        ),
+    },
+    "R06": {
+        "r06/расхождение одно": (
+            "failed",
+            "R06 расхождений позиций 1: торговать по ним нельзя, пока не разобрались (§6.7)",
+        ),
+    },
+    "R11": {
+        "r11/запас ровно порог": (
+            "passed",
+            "сессия основная сессия открыта, запас 190 мин не меньше 190",
+        ),
+        "r11/запас на шаг меньше порога": (
+            "failed",
+            "R11 до границы сессии 190 мин, а защитный интервал 191 мин (§6.1 п. 11)",
+        ),
+    },
+    "R13": {
+        "r13/спред ровно предела": ("passed", "спред 10 бп в пределах 10"),
+        "r13/спред на шаг выше предела": (
+            "failed",
+            "R13 спред 11 бп хуже предела 10 бп",
+        ),
+    },
+    "R16": {
+        "r16/доступно ровно": ("passed", "доступно 5 лотов на покупку 5"),
+        "r16/доступно на шаг меньше": (
+            "failed",
+            "R16 покупка 5 лотов больше доступных 4 (buy_max_lots)",
+        ),
+        "r16/рыночная доступно ровно": ("passed", "доступно 5 лотов на покупку 1"),
+    },
+    "R17": {
+        "r17/продажа ровно позиции": ("passed", "продажи 1 лотов хватает позиции 10"),
+    },
+    "R18": {
+        "r18/подтверждено без записи": (
+            "unmeasured",
+            "R18 флаг маржи подтверждён, а записи risk_events нет: §6.6 требует "
+            "циеремонию (UI + TOTP + warning + запись), а не булево значение; "
+            "docs/tz/06 §6.6: подтверждения флага без записи risk_events слой не принимает",
+        ),
+        "r18/запись названа чужим кодом": (
+            "failed",
+            "R18 запись маржи названа 'R07', а подтверждение флага ведётся записью "
+            "'margin_enabled' (§6.6 п. 4: одно имя на событие, второго перечня оснований нет)",
+        ),
+        "r18/флаг не подтверждён": (
+            "failed",
+            "R18 флаг маржинальной торговли не подтверждён (AC-risk-gate-04: «без "
+            "подтверждённого флага → R18»; §6.6: UI + TOTP + warning + запись)",
+        ),
+    },
+    "R19": {
+        "r19/уровень ровно пола": ("passed", "достаточность 1.35 не ниже 1.35"),
+        "r19/уровень на шаг ниже пола": (
+            "failed",
+            "R19 уровень достаточности 1.34 ниже порога 1.35",
+        ),
+        "r19/пропуск ровно ноль": ("passed", "достаточность 1.35 не ниже 1.35"),
+        "r19/пропуск на шаг выше нуля": (
+            "failed",
+            "R19 не хватает средств 0.01 (§6.1 п. 19: «>0»)",
+        ),
+        "r19/пропуск один": ("failed", "R19 не хватает средств 1 (§6.1 п. 19: «>0»)"),
+    },
+    "R20": {
+        "r20/позиция ровно потолка": (
+            "passed",
+            "позиция не больше 5 и суммарный риск не больше 30",
+        ),
+        "r20/позиция на шаг выше потолка": (
+            "failed",
+            "R20 позиция 5.01 больше 5 % эквити (5)",
+        ),
+        "r20/риск ровно потолка": (
+            "passed",
+            "позиция не больше 5 и суммарный риск не больше 30",
+        ),
+        "r20/риск на шаг выше потолка": (
+            "failed",
+            "R20 суммарный риск 30.01 больше 30 % эквити (30)",
+        ),
+        "r20/эквити нет": (
+            "unmeasured",
+            "R20 эквити, объёмов позиции/суммарного риска или порогов "
+            "max_position_pct/max_total_exposure_pct не хватает",
+        ),
+    },
+    "R21": {
+        "r21/заявки ровно предела": (
+            "failed",
+            "R21 активных заявок 10 при пределе 10: новое размещение не оставляет "
+            "места на отзыв (§6.1 п. 21)",
+        ),
+    },
+    "R22": {
+        "r22/нулевая дневная база": (
+            "unmeasured",
+            "R22 стартовой дневной эквити (или ненулевого её значения) либо предела "
+            "daily_loss_limit_pct нет — долю убытка не посчитать",
+        ),
+        "r22/убыток ровно предела": (
+            "failed",
+            "R22 дневной убыток 3.00 % стартовой эквити достиг предела 3 % "
+            "(дальше — блок до следующего торгового дня)",
+        ),
+    },
+    "R24": {
+        "r24/market без ряда": (
+            "passed",
+            "проскальзывание 5 бп не больше 20 (объявлено 20, ряд None)",
+        ),
+        "r24/market ровно строгого предела": (
+            "passed",
+            "проскальзывание 20 бп не больше 20 (объявлено 20, ряд 20)",
+        ),
+        "r24/market на шаг выше строгого предела": (
+            "failed",
+            "R24 ожидаемое проскальзывание 20.01 бп больше строгого предела 20 бп "
+            "(объявлено стратегией 20, рядом 20)",
+        ),
+    },
+    "R25": {
+        "r25/темп на шаг ниже предела": (
+            "passed",
+            "темп 11 при пределе 12, бюджет позволяет",
+        ),
+        "r25/темп ровно предела": (
+            "failed",
+            "R25 заявок за минуту 12 при пределе 12 (защита от цикла самоподдержки, §6.1 п. 25)",
         ),
     },
 }
@@ -3143,3 +3541,394 @@ def test_находка_строка_результата_правила_не_о
     итог = gate.RuleOutcome(gate.RULE_PASSED, "слово", подсудимый)
     assert [str(элемент) for элемент in итог.readings] == ["не ряд"]
     assert type(итог.readings).__name__ == "list"
+
+
+# ── вторая волна: слова намерения, охраны одним знаком, полные тексты отказов,
+#    счётцы синтетика, первый стоп, границы сверки рядов ────────────────────────
+
+СЛОВА_НАМЕРЕНИЯ_ВТОРОЙ: Final = {
+    # (состав намерения) -> точный кортеж слов разбора домена: у законного состава
+    # слов нет, а `market` с ценой назван словом с самой ценой
+    ("limit", "цена"): (),
+    ("market", "без цены"): (),
+    ("market", "цена"): ("намерение market несёт цену 300",),
+}
+
+ОТКАЗЫ_ВТОРОЙ_ВОЛНЫ: Final = {
+    # вызов -> (род, полный текст отказа; не подстрока)
+    "facts текст числа вместо строки": (
+        "RiskDataError",
+        "RISK_ROW_METRIC_KIND: contour_strategy ждёт непустую строку, получено int",
+    ),
+    "момент ряда строкой": (
+        "RiskDataError",
+        "RISK_ROW_MOMENT_NOT_DATETIME: тест (str)",
+    ),
+    "момент аргумента строкой": (
+        "RiskSetupError",
+        "RISK_ARG_MOMENT_NOT_AWARE: тест (str)",
+    ),
+    "код правила None": ("RiskSetupError", "RISK_CODE_NOT_IN_REGISTRY: None"),
+    "вердикт исхода вне домена": ("RiskSetupError", "RISK_ARG_VALUES_EMPTY: вердикт вне"),
+    "причина отказа пробелом": (
+        "RiskDataError",
+        "RISK_ROW_TEXT_BLANK: отказ: причина короче 1",
+    ),
+    "известное значение пустое": ("RiskDataError", "RISK_ROW_TEXT_BLANK: тест короче 1"),
+    "details события пустое": (
+        "RiskDataError",
+        "RISK_ROW_TEXT_BLANK: risk_events.details к короче 1",
+    ),
+    "снятие правила нулём": (
+        "RiskSetupError",
+        "RISK_RELAX_NOT_DISABLING: R13 max_spread_bps = 0 "
+        "(ноль снимает правило, а понижать строгость — значит двигать границу)",
+    ),
+    "причина unmeasured пустая": (
+        "RiskDataError",
+        "RISK_ROW_TEXT_BLANK: equity: причина короче 1",
+    ),
+    "ключ ряда короче 2": (
+        "RiskDataError",
+        "RISK_ROW_TEXT_BLANK: ключ ряда лимита короче 2",
+    ),
+    "ключ карточки короче 2": (
+        "RiskDataError",
+        "RISK_ROW_TEXT_BLANK: ключ лимита короче 2",
+    ),
+}
+
+СЧЕТЦЫ_СИНТЕТИКА: Final = {
+    # имя счётца -> (функция счёта, закреплённое число снимка-тройки)
+    "count_rules_evaluated": (gate_model.count_rules_evaluated, 3),
+    "count_rules_passed": (gate_model.count_rules_passed, 1),
+    "count_rules_not_applicable": (gate_model.count_rules_not_applicable, 1),
+    "count_rules_unmeasured": (gate_model.count_rules_unmeasured, 1),
+    "count_rules_failed": (gate_model.count_rules_failed, 0),
+    "count_metrics_measured": (gate_model.count_metrics_measured, 1),
+    "count_metrics_unmeasured": (gate_model.count_metrics_unmeasured, 1),
+    "count_metrics_not_reached": (gate_model.count_metrics_not_reached, 1),
+}
+
+ОТРИЦАНИЯ_ВТОРОЙ: Final = (
+    # (род отказа, проба конструктора) — односимвольный сосед проходит, пустое — нет
+    (
+        "MetricReading причина пробелом",
+        RiskDataError,
+        lambda: gate_model.MetricReading(
+            name="equity", value=None, unit=gate_model.METRIC_UNMEASURED, reason=" "
+        ),
+    ),
+    (
+        "Denied причина пробелом",
+        RiskDataError,
+        lambda: gate_model.Denied(
+            code="R34",
+            reason=" ",
+            risk_snapshot=gate.decide(rows.context()).risk_snapshot,
+        ),
+    ),
+    (
+        "require_known_value пустое",
+        RiskDataError,
+        lambda: gate_model.require_known_value("", allowed=("а",), where="тест", word="W"),
+    ),
+    (
+        "details события пустое значение",
+        RiskDataError,
+        lambda: gate_model.RiskEventRow(
+            ts=_СУТОК, scope="global", code="R34", message="р", details=MappingProxyType({"к": ""})
+        ),
+    ),
+    (
+        "RelaxationRecord ноль снимает правило",
+        RiskSetupError,
+        lambda: gate.RelaxationRecord(
+            code="R13",
+            limit_key="max_spread_bps",
+            value=Decimal(0),
+            totp_confirmed_twice=True,
+            record=gate_model.RiskEventRow(ts=_СУТОК, scope="global", code="R13", message="р"),
+            basis="т",
+        ),
+    ),
+    (
+        "LimitSpec ключ короче 2",
+        RiskDataError,
+        lambda: gate_limits.LimitSpec(
+            key="z",
+            unit="percent",
+            core_default=None,
+            operator_min=None,
+            operator_max=None,
+            basis="tz-6.5",
+        ),
+    ),
+    (
+        "LimitRow ключ короче 2",
+        RiskDataError,
+        lambda: gate_limits.LimitRow(key="z", value=Decimal(1), unit="bps"),
+    ),
+    (
+        "LimitRow границы перевёрнуты ровно на один",
+        RiskDataError,
+        lambda: dataclasses.replace(
+            next(r for r in rows.LIMIT_ROWS_GREEN if r.key == "max_spread_bps"),
+            min_ok=Decimal(2),
+            max_ok=Decimal(1),
+        ),
+    ),
+)
+
+
+def _синтетический_снимок() -> gate_model.RiskSnapshot:
+    """Снимок из трёх рядов правил и трёх показателей разной судьбы."""
+    ряд_измерен = gate_model.MetricReading(
+        name="equity", value=Decimal(1), unit=gate_model.RISK_METRICS["equity"].unit
+    )
+    ряд_неизмерен = gate_model.MetricReading(
+        name="requested_shares",
+        value=None,
+        unit=gate_model.METRIC_UNMEASURED,
+        reason="а",
+    )
+    ряд_недостигнут = gate_model.MetricReading(
+        name="active_orders_for_instrument",
+        value=None,
+        unit=gate_model.METRIC_NOT_REACHED,
+        reason="а",
+    )
+    return gate_model.RiskSnapshot(
+        readings={
+            "equity": ряд_измерен,
+            "requested_shares": ряд_неизмерен,
+            "active_orders_for_instrument": ряд_недостигнут,
+        },
+        limits={},
+        rule_verdicts=(
+            gate_model.RuleVerdict(
+                code="R01",
+                metrics=("last_price",),
+                verdict=gate_model.RULE_PASSED,
+                reason="р",
+            ),
+            gate_model.RuleVerdict(
+                code="R02",
+                metrics=("last_price",),
+                verdict=gate_model.RULE_UNMEASURED,
+                reason="р",
+            ),
+            gate_model.RuleVerdict(
+                code="R03",
+                metrics=("last_price",),
+                verdict=gate_model.RULE_NOT_APPLICABLE,
+                reason="р",
+            ),
+        ),
+    )
+
+
+def test_слова_намерения_второй_пробы_домена_заперты() -> None:
+    """Домен намерения: законный состав не назван ничем, `market` с ценой — слово
+    с самой ценой; пустой кортеж первой строки и слово третьей держатся проверкой."""
+    слова = {
+        ("limit", "цена"): tuple(
+            gate.intent_domain_problems(_намерение_вне_домена(order_type="limit"))
+        ),
+        ("market", "без цены"): tuple(
+            gate.intent_domain_problems(
+                _намерение_вне_домена(order_type="market", limit_price=None)
+            )
+        ),
+        ("market", "цена"): tuple(
+            gate.intent_domain_problems(_намерение_вне_домена(order_type="market"))
+        ),
+    }
+    assert слова == СЛОВА_НАМЕРЕНИЯ_ВТОРОЙ
+
+
+def test_охраны_одним_знаком_половинки_заперты_до_вердикта() -> None:
+    """Каждая halves-охрана заперта парой: односимвольное значение проходит и
+    доживает до поля, пустое/пробельное отвергнуто родом отказа до вердикта."""
+    assert (
+        gate_model.MetricReading(
+            name="equity", value=None, unit=gate_model.METRIC_UNMEASURED, reason="а"
+        ).reason
+        == "а"
+    )
+    assert (
+        gate_model.AppliedRelaxation(
+            code="R13", limit_key="а", before=Decimal(5), after=Decimal(5)
+        ).limit_key
+        == "а"
+    )
+    assert gate_model.require_known_value("а", allowed=("а",), where="тест", word="W") == "а"
+    событие = gate_model.RiskEventRow(
+        ts=_СУТОК, scope="global", code="R34", message="р", details=MappingProxyType({"а": "б"})
+    )
+    assert dict(событие.details) == {"а": "б"}
+    плотная = gate.decide(rows.context()).risk_snapshot
+    assert gate_model.Denied(code="R34", reason="а", risk_snapshot=плотная).reason == "а"
+    assert (
+        gate_limits.LimitSpec(
+            key="zz",
+            unit="percent",
+            core_default=None,
+            operator_min=None,
+            operator_max=None,
+            basis="tz-6.5",
+        ).key
+        == "zz"
+    )
+    ряд = next(r for r in rows.LIMIT_ROWS_GREEN if r.key == "max_spread_bps")
+    assert dataclasses.replace(ряд, min_ok=Decimal(1), max_ok=Decimal(1)).key == ("max_spread_bps")
+    заметка = gate_limits.LimitNote("RISK_LIMIT_ROW_VALUE_UNDECLARED", "max_spread_bps", "а")
+    assert заметка.detail == "а"
+    assert dataclasses.replace(ряд, scope="user", ref_id="а").ref_id == "а"
+    расслабление = gate.RelaxationRecord(
+        code="R13",
+        limit_key="max_spread_bps",
+        value=Decimal(1),
+        totp_confirmed_twice=True,
+        record=gate_model.RiskEventRow(ts=_СУТОК, scope="global", code="R13", message="р"),
+        basis="т",
+    )
+    assert расслабление.value == Decimal(1)
+    факты = gate_model.RiskFacts(values={"equity": Decimal(1)})
+    assert (факты.has("equity"), факты.has("margin_used")) == (True, False)
+
+    for _, род, проба in ОТРИЦАНИЯ_ВТОРОЙ:
+        with pytest.raises(род):
+            проба()
+
+
+def test_тексты_отказов_второй_волны_заперты_полностью() -> None:
+    """Полные тексты отказов (не подстроки): перефразирование прозы отказа — это
+    красный прогон, потому что проза тоже пин."""
+    пустой_код: Any = None  # намеренно не str: отказ обязан быть до разбора
+    вызовы: dict[str, Callable[[], object]] = {
+        "facts текст числа вместо строки": lambda: gate_model.RiskFacts(
+            values={"contour_strategy": 5}
+        ),
+        "момент ряда строкой": lambda: gate_model.require_row_moment("строка", where="тест"),
+        "момент аргумента строкой": lambda: gate_model.require_argument_moment(
+            "строка", where="тест"
+        ),
+        "код правила None": lambda: gate_codes.rule_by_code(пустой_код),
+        "вердикт исхода вне домена": lambda: gate.RuleOutcome(verdict="вне", reason="р"),
+        "причина отказа пробелом": lambda: gate_model.Denied(
+            code="R34",
+            reason=" ",
+            risk_snapshot=gate.decide(rows.context()).risk_snapshot,
+        ),
+        "известное значение пустое": lambda: gate_model.require_known_value(
+            "", allowed=("а",), where="тест", word="W"
+        ),
+        "details события пустое": lambda: gate_model.RiskEventRow(
+            ts=_СУТОК, scope="global", code="R34", message="р", details=MappingProxyType({"к": ""})
+        ),
+        "снятие правила нулём": lambda: gate.RelaxationRecord(
+            code="R13",
+            limit_key="max_spread_bps",
+            value=Decimal(0),
+            totp_confirmed_twice=True,
+            record=gate_model.RiskEventRow(ts=_СУТОК, scope="global", code="R13", message="р"),
+            basis="т",
+        ),
+        "причина unmeasured пустая": lambda: gate_model.MetricReading(
+            name="equity", value=None, unit=gate_model.METRIC_UNMEASURED, reason=""
+        ),
+        "ключ ряда короче 2": lambda: gate_limits.LimitRow(key="z", value=Decimal(1), unit="bps"),
+        "ключ карточки короче 2": lambda: gate_limits.LimitSpec(
+            key="z",
+            unit="percent",
+            core_default=None,
+            operator_min=None,
+            operator_max=None,
+            basis="tz-6.5",
+        ),
+    }
+    for имя, (имя_рода, текст) in ОТКАЗЫ_ВТОРОЙ_ВОЛНЫ.items():
+        род = RiskDataError if имя_рода == "RiskDataError" else RiskSetupError
+        with pytest.raises(род) as ловушка:
+            вызовы[имя]()
+        assert str(ловушка.value) == текст, имя
+
+    карточка = gate_codes.rule_by_code("R07")
+    assert (карточка.number, карточка.code) == (7, "R07")
+
+
+def test_счётцы_синтетического_снимка_и_виды_обёрток_заперты() -> None:
+    """Восемь счётцев пересчитаны на снимке-тройке; виды обёрток (tuple против
+    mappingproxy) заперты типом, а не содержимым."""
+    снимок = _синтетический_снимок()
+    for имя, (счётц, ожидание) in СЧЕТЦЫ_СИНТЕТИКА.items():
+        assert счётц(снимок) == ожидание, имя
+    assert type(снимок.readings).__name__ == "mappingproxy"
+    assert type(снимок.limits).__name__ == "mappingproxy"
+    assert type(снимок.rule_verdicts).__name__ == "tuple"
+    assert type(снимок.relaxations).__name__ == "tuple"
+    факты = gate_model.RiskFacts(values={"equity": Decimal(1)})
+    assert type(факты.values).__name__ == "mappingproxy"
+    разбор = gate_limits.resolve_limits(rows.LIMIT_ROWS_GREEN)
+    assert type(разбор.values).__name__ == "mappingproxy"
+    assert type(разбор.notes).__name__ == "tuple"
+    плотная = gate.decide(rows.context()).risk_snapshot
+    assert type(плотная.rule_verdicts).__name__ == "tuple"
+    assert type(плотная.relaxations).__name__ == "tuple"
+    assert len(плотная.rule_verdicts) == 35
+
+
+def test_первый_стоп_R01_заперт_кодом_причиной_и_счётцами() -> None:
+    """Несовпадение контура — стоп на первом правиле: один ряд verdicts, один
+    отказ, код и причина R07 закреплены, счётцы показывают остановку разбора."""
+    решение = gate.decide(rows.context(credential_contour="production"))
+    снимок = решение.risk_snapshot
+    assert (решение.decision, решение.code) == ("denied", "R01")
+    assert решение.reason == (
+        "R01 контур стратегии paper не совпадает с контуром токена production"
+    )
+    assert gate_model.count_rules_evaluated(снимок) == 1
+    assert gate_model.count_rules_failed(снимок) == 1
+    assert gate_model.count_rules_passed(снимок) == 0
+    assert gate_model.count_rules_unmeasured(снимок) == 0
+    assert gate_model.count_rules_not_applicable(снимок) == 0
+    assert len(снимок.rule_verdicts) == 1
+    assert len(снимок.readings) == 57
+
+
+def test_сверка_рядов_на_границе_потолка_двойников_и_разных_ссылок() -> None:
+    """Граница коридора разрешена (ряд ровно на потолке — не выход), двойник
+    тройки называется, пара разных `ref_id` двойником не считается."""
+    на_потолке = gate_limits.LimitRow(key="max_position_pct", value=Decimal(10), unit="percent")
+    разбор = gate_limits.resolve_limits((*rows.LIMIT_ROWS_GREEN, на_потолке))
+    assert разбор.values["max_position_pct"] == Decimal(10)
+    assert [n.key for n in разбор.notes if n.key == "max_position_pct"] == []
+
+    двойник_а = gate_limits.LimitRow(
+        key="max_position_pct",
+        value=Decimal(9),
+        unit="percent",
+        scope="user",
+        ref_id="u-1",
+    )
+    двойник_б = gate_limits.LimitRow(
+        key="max_position_pct",
+        value=Decimal(9),
+        unit="percent",
+        scope="user",
+        ref_id="u-1",
+    )
+    разбор_двух = gate_limits.resolve_limits((*rows.LIMIT_ROWS_GREEN, двойник_а, двойник_б))
+    двойники = [n.key for n in разбор_двух.notes if n.verdict == "RISK_ROW_LIMIT_DUPLICATE"]
+    assert двойники == ["max_position_pct"]
+
+    разные = gate_limits.LimitRow(
+        key="max_position_pct",
+        value=Decimal(9),
+        unit="percent",
+        scope="user",
+        ref_id="u-2",
+    )
+    разбор_разных = gate_limits.resolve_limits((*rows.LIMIT_ROWS_GREEN, двойник_а, разные))
+    assert [n.key for n in разбор_разных.notes if n.key == "max_position_pct"] == []
