@@ -3505,6 +3505,10 @@ def test_положительные_точки_конструкторских_о
     assert gate_model.require_row_text("а", where="тест") == "а"
     assert len(gate_model.require_row_text("а" * 512, where="тест")) == 512
     assert gate_model.require_row_text("zz", where="ключ", floor=2) == "zz"
+    ряд_один_знак = gate_limits.LimitRow(
+        key="max_spread_bps", value=Decimal(1), unit="bps", updated_by="а"
+    )
+    assert ряд_один_знак.updated_by == "а"
     assert len(gate_model.require_argument_text("а" * 512, where="тест")) == 512
     assert gate_model.require_amount(Decimal("0"), where="тест") == Decimal("0")
     assert gate_model.require_positive_amount(Decimal("1"), where="тест") == Decimal("1")
