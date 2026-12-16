@@ -5565,6 +5565,298 @@ def test_границы_оформления_ADR_094_читаются_из_но�
     assert not wrong, "число оформления разъехалось с числом носителя: " + "; ".join(wrong)
 
 
+# --- закрытие предупреждения прогона: имя журнала и имя без производителя (`ADR-113`) ------
+
+#: Имя события журнала, названное дополнением к редакции 1.0 `§8.7`. Правка закрытого перечня —
+#: решение заказчика (пакет `d527e442-c7be-4144-9c64-b6c4541ea546`, ответ `create_agent_amends`,
+#: позиция `docs/HANDOFF.md §4` п. 30): агент исполняет её пометкой к редакции, а не молча, и
+#: та же пометка обязана читаться в тексте ТЗ.
+WARNING_CLOSE_EVENT: Final = "backtest.warning_closed"
+
+#: Основания правки, обязанные читаться в `§8.7`, в `§11.4` и в оформлении полным токеном
+#: (приём `LIFECYCLE_CLOSURE_MARKS`): усохший перечень красит голову, а не перестаёт требовать
+#: одно из оснований. Значение пакета ответов взято из `docs/HANDOFF.md §4` п. 30 без пересъёмки.
+WARNING_CLOSE_MARKS: Final[tuple[str, ...]] = (
+    "d527e442-c7be-4144-9c64-b6c4541ea546",
+    "create_agent_amends",
+    "ADR-113",
+    "2026-12-17",
+)
+MIN_WARNING_CLOSE_MARKS_COUNT: Final[int] = 4
+
+#: Имя ответа заказчика в тексте ТЗ обязано читаться закавыченным: без кавычек подмена
+#: `create_agent_amends` на `create_agent_amend` остаётся подстрокой (приём `ADR-094`).
+WARNING_CLOSE_ANSWER_MARK: Final = "create_agent_amends"
+
+#: Пометка правки ТЗ: без неё правка закрытого перечня событий агентом не отличалась бы от
+#: самовольной (`ADR-019`: репозиторий публичный, историю не переписывать).
+WARNING_CLOSE_AMENDMENT: Final = "Дополнение к редакции 1.0"
+
+#: Названные состояния предупреждения карточки прогона. Это состояние карточки, а не код
+#: предупреждения: обратное держит проба ниже (`tz_warning_code_order` по голове ТЗ).
+WARNING_CLOSE_STATE_LABELS: Final[tuple[str, ...]] = ("«незакрыто»", "«предупреждение закрыто»")
+MIN_WARNING_CLOSE_STATE_LABELS: Final[int] = 2
+
+#: Притязания правки `§11.4` о том, чем именно закрывается предупреждение. Текстовый реестр
+#: держит смысл закрытия: без него правка могла бы назвать состояния, но не сказать, что
+#: закрытие совершает подтверждение оператора (приём `REMAINDER_CLAIM_MARKS_097`).
+WARNING_CLOSE_STATE_CLAIMS: Final[tuple[str, ...]] = (
+    "только от явного подтверждения оператора",
+    "не от времени",
+    "не от перезапуска страницы",
+    "не от повторного расчёта тех же кодов",
+)
+MIN_WARNING_CLOSE_STATE_CLAIMS: Final[int] = 4
+
+#: Имена группы `backtest.` закрытого реестра, у которых производителя ещё нет, — с причиной.
+#: Перечень обязан разойтись, когда срез носителя подтверждения заведёт писателя: имя переезжает
+#: в `WARNING_CLOSE_PRODUCED_NAMES`, а не исчезает из реестра молча. Тот же приём, что
+#: `IDENTITY_EVENTS_WITHOUT_PRODUCER` контракта `ADR-025` и `AUDIT_MISSING_NAMES` `ADR-094`.
+WARNING_CLOSE_UNPRODUCED_NAMES: Final[frozenset[str]] = frozenset({WARNING_CLOSE_EVENT})
+WARNING_CLOSE_PRODUCED_NAMES: Final[frozenset[str]] = frozenset()
+MIN_WARNING_CLOSE_GROUP: Final[int] = 1
+
+#: Число имён закрытого реестра по замеру этой головы: перечень не имеет права усохать молча
+#: (прежняя проверка читала только состав пунктов `§8.7`, а размер реестра не держала).
+MIN_AUDIT_ACTIONS_NAMES: Final[int] = 43
+
+#: Реестр имён живёт в `packages/identity`; поиск производителя читает весь код кроме него.
+AUDIT_REGISTRY_SOURCE: Final = ROOT / "packages" / "identity" / "audit.py"
+PRODUCER_SCAN_ROOTS: Final[tuple[Path, ...]] = (ROOT / "packages", ROOT / "apps")
+
+#: Оформление этого среза и его таблица границ: имя строки обязано совпасть с именем константы
+#: проверки, а число — со значением константы (приём `FLOOR_FORMS_094`).
+ADR_113: Final = (
+    ROOT
+    / "docs"
+    / "adr"
+    / "ADR-113-backtest-warning-closed-journal-name-and-unproduced-name-gate.md"
+)
+ADR_113_FLOOR_SECTION: Final = "Границы среза (`ADR-113`)"
+FLOOR_FORMS_113: Final[tuple[str, ...]] = (
+    "MIN_WARNING_CLOSE_MARKS_COUNT",
+    "MIN_WARNING_CLOSE_STATE_LABELS",
+    "MIN_WARNING_CLOSE_STATE_CLAIMS",
+    "MIN_WARNING_CLOSE_GROUP",
+    "MIN_AUDIT_ACTIONS_NAMES",
+    "MIN_ADR_113_FLOOR_ROWS",
+)
+MIN_ADR_113_FLOOR_ROWS: Final[int] = 6
+
+
+def _warning_close_paragraph(text: str) -> str:
+    """Один абзац правки ТЗ, называющий имя. Пометка и основания читаются по секции целиком.
+
+    Абзацев, называющих имя, обязан быть ровно один: второй означал бы, что правка разошлась по
+    двум местам одного раздела, и «дополнение» больше не читается как одна правка с одним
+    основанием.
+    """
+    paragraphs = [part for part in text.split("\n\n") if WARNING_CLOSE_EVENT in part]
+    if len(paragraphs) != 1:
+        raise AssertionError(
+            f"абзацев, называющих {WARNING_CLOSE_EVENT!r}: {len(paragraphs)}, а ждём ровно один"
+        )
+    return paragraphs[0]
+
+
+def _full_token_re(token: str) -> re.Pattern[str]:
+    """Границы токена: `create_agent_amend` названным именем ответа не считается."""
+    return re.compile(r"(?<![0-9A-Za-z_])" + re.escape(token) + r"(?![0-9A-Za-z_])")
+
+
+def _flat(text: str) -> str:
+    """Текст без переносов и подъёмов: правка ТЗ набрана перенесёнными строками."""
+    return re.sub(r"\s+", " ", text)
+
+
+def test_имя_закрытия_предупреждения_в_реестре_и_в_тексте_8_7_в_обе_стороны() -> None:
+    """Имя живёт и в закрытом реестре, и пунктом перечня `§8.7`, и ничего лишнего.
+
+    Находка этого среза — названное расхождение: `§11.4` `REQ-backtest-03` требует явное
+    подтверждение оператора с записью в журнал, а закрытый перечень `§8.7` такого имени не
+    называл. Ответ заказчика `create_agent_amends` (`docs/HANDOFF.md §4` п. 30) уполномочил
+    агента исправить ТЗ, поэтому правка лежит в тексте с пометкой к редакции, а не в коде: агент
+    не имел права изобрести имя и записать его в реестр без пункта ТЗ, и не имел права оставить
+    реестр без имени, которое назвал заказчик.
+
+    Сверка двусторонняя: имя реестра без пункта перечня — красная голова, пункт перечня без
+    имени реестра — тоже. Основания (пакет, ответ, номер оформления, дата) обязан называть и
+    `§8.7`, и `§11.4`: основание, названное только в одном месте, позволяет второй половине
+    правки выглядеть самовольной.
+    """
+    section = re.search(
+        r"## 8\.7 .*\n(.*?)(?=\n## )", TZ_SECURITY.read_text(encoding="utf-8"), re.S
+    )
+    assert section is not None, "в ТЗ нет секции 8.7 — сверка имени потеряла основание"
+    body = section.group(0)
+
+    assert len(AUDIT_ACTIONS) >= MIN_AUDIT_ACTIONS_NAMES, (
+        f"в закрытом реестре {len(AUDIT_ACTIONS)} имён, а граница {MIN_AUDIT_ACTIONS_NAMES}:"
+        " перечень не имеет права усохать молча"
+    )
+    assert WARNING_CLOSE_EVENT in AUDIT_ACTIONS, (
+        f"реестр `AUDIT_ACTIONS` не содержит {WARNING_CLOSE_EVENT!r}: правка ТЗ есть, а реестра"
+        " нет — страница не сможет предъявить это имя"
+    )
+
+    group = {name for name in AUDIT_ACTIONS if name.startswith("backtest.")}
+    assert len(group) >= MIN_WARNING_CLOSE_GROUP, (
+        f"имён группы `backtest.` в реестре {len(group)}, а ждём не меньше"
+        f" {MIN_WARNING_CLOSE_GROUP}: снятое имя перечня не имеет права исчезать молча"
+    )
+    bullets = set(re.findall(r"^- `(backtest\.[a-z_]+)`", body, re.M))
+    lost = sorted(group - bullets)
+    assert not lost, f"есть в реестре, но не названо пунктом перечня `§8.7`: {lost}"
+    invented = sorted(bullets - group)
+    assert (
+        not invented
+    ), f"`§8.7` называет имя группы `backtest.`, которого нет в реестре: {invented}"
+
+    paragraph = _warning_close_paragraph(body)
+    assert paragraph.lstrip().startswith(f"- `{WARNING_CLOSE_EVENT}`"), (
+        "дополнение закрытого перечня событий набрано не пунктом перечня: имя обязано стоять"
+        " пунктом, а не prose-упоминанием"
+    )
+    assert WARNING_CLOSE_AMENDMENT in _flat(body), (
+        f"в `§8.7` нет пометки правки {WARNING_CLOSE_AMENDMENT!r}: агентская правка закрытого"
+        " перечня без пометки к редакции неотличима от самовольной"
+    )
+    for mark in WARNING_CLOSE_MARKS:
+        assert _full_token_re(mark).search(_flat(body)), (
+            f"основание правки {mark!r} не читается полным токеном в `§8.7`: подменённое"
+            " основание перестаёт быть ссылкой на решение заказчика"
+        )
+    assert (
+        f"`{WARNING_CLOSE_ANSWER_MARK}`" in body
+    ), f"имя ответа заказчика {WARNING_CLOSE_ANSWER_MARK!r} в `§8.7` не закавычено"
+    assert len(bullets) == len(group) == MIN_WARNING_CLOSE_GROUP, (
+        "состав группы `backtest.` разошёлся с перечнем: сверка в обе стороны перестала быть"
+        " закрытой"
+    )
+
+
+def test_состояние_закрытия_названо_в_тексте_11_4_и_не_становится_кодом() -> None:
+    """`§11.4` называет состояния и имя; кодов предупреждений по-прежнему ровно четыре.
+
+    Дополнение к редакции не имеет права превратить состояние карточки в пятый код: `§11.4`
+    перечисляет предупреждения закрытым списком, а порядок четырёх кодов держит `ADR-062`.
+    """
+    section = tz_section("## 11.4 Прозрачность результата", "## 11.5")
+    flat = _flat(section)
+
+    named = [label for label in WARNING_CLOSE_STATE_LABELS if label in flat]
+    assert (
+        len(named) == len(WARNING_CLOSE_STATE_LABELS) == MIN_WARNING_CLOSE_STATE_LABELS
+    ), f"названные состояния закрытия: {named}, а ждём {list(WARNING_CLOSE_STATE_LABELS)}"
+    assert f"`{WARNING_CLOSE_EVENT}`" in section, (
+        "`§11.4` не называет имя журнала, которым закрывается предупреждение: правка `§8.7`"
+        " осталась бы без требования в разделе предупреждений"
+    )
+    paragraph = _warning_close_paragraph(section)
+    flat_paragraph = _flat(paragraph)
+    for claim in WARNING_CLOSE_STATE_CLAIMS:
+        assert claim in flat, (
+            f"правка `§11.4` не называет притязание {claim!r}: состояния есть, а чем именно"
+            " закрывается предупреждение — не сказано"
+        )
+    assert (
+        len(WARNING_CLOSE_STATE_CLAIMS) >= MIN_WARNING_CLOSE_STATE_CLAIMS
+    ), "перечень притязаний усох ниже границы среза"
+    assert (
+        "audit_log" in flat_paragraph
+    ), "закрытие не называет журнал: строка `audit_log` — то, что требует `REQ-backtest-03`"
+    assert "§8.7" in flat_paragraph, (
+        "абзац `§11.4` не указывает на закрытый перечень `§8.7`: имя могло бы читаться"
+        " выдуманным этим разделом"
+    )
+    assert (
+        WARNING_CLOSE_AMENDMENT in flat
+    ), f"в `§11.4` нет пометки правки {WARNING_CLOSE_AMENDMENT!r}"
+    for mark in WARNING_CLOSE_MARKS:
+        assert _full_token_re(mark).search(
+            flat
+        ), f"основание правки {mark!r} не читается полным токеном в `§11.4`"
+
+    codes = tz_warning_code_order()
+    assert codes == list(WARNING_TZ_ORDER_EXPECTED), (
+        f"дополнение `§11.4` изменило перечень кодов: {codes}, а ждём"
+        f" {list(WARNING_TZ_ORDER_EXPECTED)}"
+    )
+    assert WARNING_CLOSE_EVENT not in codes, "имя журнала стало кодом предупреждения"
+    assert (
+        WARNING_CLOSE_EVENT.rsplit(".", 1)[-1] not in codes
+    ), "слово закрытия вошло в перечень кодов в другой форме"
+
+
+def test_имя_закрытия_не_имеет_производителя_и_это_названо_закрытым_перечнем() -> None:
+    """Имя есть в реестре, писателя нет — и это названо перечнем, а не молчанием.
+
+    Производителя заводит только срез носителя подтверждения (состояние карточки и отношение
+    базы на следующем свободном слоте ревизий после `0015`). Пока его нет, закрытый перечень
+    `WARNING_CLOSE_UNPRODUCED_NAMES` держит находку: когда срез заведёт писателя, перечень
+    обязан разойтись и красить CI, пока писатель не назван, — снятие имени или перечня на
+    красноту не меняет (приём `IDENTITY_EVENTS_WITHOUT_PRODUCER`).
+    """
+    produced: set[str] = set()
+    for root in PRODUCER_SCAN_ROOTS:
+        for path in sorted(root.rglob("*.py")):
+            if "__pycache__" in path.parts or path == AUDIT_REGISTRY_SOURCE:
+                continue
+            if WARNING_CLOSE_EVENT in path.read_text(encoding="utf-8"):
+                produced.add(str(path.relative_to(ROOT)))
+    assert produced == set(WARNING_CLOSE_PRODUCED_NAMES), (
+        f"у имени {WARNING_CLOSE_EVENT!r} появился писатель {sorted(produced)}, а закрытый"
+        f" перечень производителей его не называет: срез носителя подтверждения обязан"
+        " перенести имя из перечня без производителя в `WARNING_CLOSE_PRODUCED_NAMES`"
+    )
+
+    group = {name for name in AUDIT_ACTIONS if name.startswith("backtest.")}
+    assert group == set(WARNING_CLOSE_UNPRODUCED_NAMES) | set(WARNING_CLOSE_PRODUCED_NAMES), (
+        f"группа `backtest.` реестра {sorted(group)} не совпала с закрытыми перечнями"
+        f" производителей: имена без писателя"
+        f" {sorted(WARNING_CLOSE_UNPRODUCED_NAMES)}, имена с писателем"
+        f" {sorted(WARNING_CLOSE_PRODUCED_NAMES)}"
+    )
+    assert not (
+        set(WARNING_CLOSE_UNPRODUCED_NAMES) & set(WARNING_CLOSE_PRODUCED_NAMES)
+    ), "одно имя стоит и с производителем, и без него"
+
+    adr = ADR_113.read_text(encoding="utf-8")
+    assert WARNING_CLOSE_EVENT in adr, "оформление среза не называет имя журнала"
+    assert "0015" in adr, (
+        "оформление не называет следующий свободный слот ревизий: граница носителя подтверждения"
+        " не должна читаться домыслом"
+    )
+    for mark in WARNING_CLOSE_MARKS:
+        assert mark in adr, f"оформление среза не называет основание правки {mark!r}"
+
+
+def test_границы_оформления_ADR_113_читаются_из_носителя() -> None:
+    """Таблица границ `ADR-113` обязана называть те же числа, что держат проверки.
+
+    Приём `ADR-094`: без машинной сверки чисел таблица границ — проза, снятый пол или
+    опущенная строка оставили бы CI зелёным при усохшем правиле.
+    """
+    text = ADR_113.read_text(encoding="utf-8")
+    section = text.split(ADR_113_FLOOR_SECTION, 1)[1].split("\n## ", 1)[0]
+    rows = re.findall(r"^\|\s*`([A-Z_0-9]+)`\s*\|\s*(\d+)\s*\|", section, re.MULTILINE)
+    assert rows, f"в оформлении нет таблицы границ раздела {ADR_113_FLOOR_SECTION!r}"
+    declared = {name: int(value) for name, value in rows}
+    assert (
+        len(rows) >= MIN_ADR_113_FLOOR_ROWS
+    ), f"строк таблицы границ {len(rows)}, а граница {MIN_ADR_113_FLOOR_ROWS}"
+    missing = sorted(set(FLOOR_FORMS_113) - set(declared))
+    assert not missing, f"граница не названа в таблице оформления: {missing}"
+    extra = sorted(set(declared) - set(FLOOR_FORMS_113))
+    assert not extra, f"таблица называет границу вне закрытого перечня проверки: {extra}"
+    wrong = []
+    for name in FLOOR_FORMS_113:
+        holder = globals().get(name)
+        if holder != declared[name]:
+            wrong.append(f"{name}: оформление пишет {declared[name]}, носитель — {holder!r}")
+    assert not wrong, "число оформления разъехалось с числом носителя: " + "; ".join(wrong)
+
+
 def test_слова_отказа_и_правила_TOTP_замкнуты_и_достижимы() -> None:
     """Каждое слово отказа звучит в носителе не один раз, а TOTP требуют ровно две операции."""
     source = lifecycle_layer_source()
