@@ -106,7 +106,7 @@ MIN_POSTINIT_PROBLEMS: Final = 16
 MIN_MEASURE_CALLS: Final = 4
 MIN_REPORT_CALLS: Final = 5
 MIN_CARRIER_ATTRS: Final = 10
-MIN_ADR_108_MARKERS: Final = 25
+MIN_ADR_108_MARKERS: Final = 38
 MIN_DOC_TABLE_ROWS: Final = 14
 MIN_WORD_USES_EACH: Final = 2
 
@@ -1140,6 +1140,19 @@ def test_оформление_обязано_называть_решение_и_
         "49720515966",
         "49723291104",
         "49725614498",
+        "`a657b70`",
+        "`7eba406`",
+        "209",
+        "забракована",
+        "`K585`",
+        "`N1005`",
+        "`X748`",
+        "`X1346`",
+        "`X1963`",
+        "`S051`",
+        "`Z710`",
+        "`N1027`",
+        "`N2654а`",
     )
     найденные = [отметка for отметка in отметки if отметка in текст]
     assert (
