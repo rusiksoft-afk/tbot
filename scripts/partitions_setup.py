@@ -730,7 +730,7 @@ def run(
         print(f"причина: {error.detail}", file=stream_err)
         return EXIT_USAGE
     except ConfigError as error:
-        pass
+        print(f"отказ: конфигурация процесса не прочитана: {error}", file=stream_err)
         return EXIT_USAGE
 
     try:
