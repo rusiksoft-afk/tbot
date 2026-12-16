@@ -76,6 +76,13 @@ RISK_ROW_TEXT_TOO_LONG: Final = "RISK_ROW_TEXT_TOO_LONG"
 RISK_ROW_MOMENT_NOT_AWARE: Final = "RISK_ROW_MOMENT_NOT_AWARE"
 #: Дата вместо момента (или наоборот): `updated_at` — момент, а не день.
 RISK_ROW_MOMENT_NOT_DATETIME: Final = "RISK_ROW_MOMENT_NOT_DATETIME"
+#: Момент ряда передан текстом — строка вида `moment(text)`. Находка живого прогона
+#: `49563505228`: такой ряд проходил слой и обоих носителей и отказывала только база
+#: (`23514`, `ck_risk_events_ts_not_null`). «Текст вместо момента» обязан отличаться и от
+#: «это не момент», и от «момент без пояса»: ISO-текст — законная форма **документа** снимка
+#: (`risk-snapshot/1`, `_moment_text`/`_parse_moment` носителя), поэтому отказ момента в
+#: строке не имеет права выглядеть отказом разбора документа (`ADR-110`).
+RISK_ROW_MOMENT_AS_TEXT: Final = "RISK_ROW_MOMENT_AS_TEXT"
 #: День ряда: в поле дня лежит `datetime`, а не `date`.
 RISK_ROW_DAY_NOT_DATE: Final = "RISK_ROW_DAY_NOT_DATE"
 #: Флаг ряда не `bool`: `1`/`"true"` из источника флагом не становится.
@@ -157,6 +164,10 @@ RISK_RELAX_TOTP_MISSING: Final = "RISK_RELAX_TOTP_MISSING"
 RISK_ARG_TEXT_BLANK: Final = "RISK_ARG_TEXT_BLANK"
 #: Момент вызова (`now`) без часового пояса.
 RISK_ARG_MOMENT_NOT_AWARE: Final = "RISK_ARG_MOMENT_NOT_AWARE"
+#: Момент аргумента вызова передан текстом: то же различие, что у строки, но словом вызова.
+RISK_ARG_MOMENT_AS_TEXT: Final = "RISK_ARG_MOMENT_AS_TEXT"
+#: Момент аргумента вызова не `datetime` и не текст: число, дата, `None`.
+RISK_ARG_MOMENT_NOT_DATETIME: Final = "RISK_ARG_MOMENT_NOT_DATETIME"
 #: Набор значений пуст: такое решение не совпало бы ни с одним рядом.
 RISK_ARG_VALUES_EMPTY: Final = "RISK_ARG_VALUES_EMPTY"
 #: Повторяющийся аргумент: одно имя не может значить два значения.
@@ -182,6 +193,7 @@ RISK_ROW_REFUSALS: Final[tuple[str, ...]] = (
     RISK_ROW_TEXT_TOO_LONG,
     RISK_ROW_MOMENT_NOT_AWARE,
     RISK_ROW_MOMENT_NOT_DATETIME,
+    RISK_ROW_MOMENT_AS_TEXT,
     RISK_ROW_DAY_NOT_DATE,
     RISK_ROW_FLAG_NOT_BOOL,
     RISK_ROW_COUNT_NOT_NON_NEGATIVE,
@@ -224,6 +236,8 @@ RISK_ARG_REFUSALS: Final[tuple[str, ...]] = (
     RISK_RELAX_TOTP_MISSING,
     RISK_ARG_TEXT_BLANK,
     RISK_ARG_MOMENT_NOT_AWARE,
+    RISK_ARG_MOMENT_AS_TEXT,
+    RISK_ARG_MOMENT_NOT_DATETIME,
     RISK_ARG_VALUES_EMPTY,
     RISK_ARG_DUPLICATE,
     RISK_ARG_ORDER_TYPE_UNKNOWN,
@@ -880,7 +894,15 @@ def require_argument_text(value: object, *, where: str) -> str:
 
 
 def require_row_moment(value: object, *, where: str) -> datetime:
-    """Момент ряда: наивное время в системе не живёт (`docs/tz/02 §2.7`)."""
+    """Момент ряда: осознанный `datetime` (`docs/tz/02 §2.7`); текст — отдельное слово.
+
+    Три формы дефекта называются тремя словами: текст вместо момента, не момент вовсе,
+    момент без пояса. Порядок ветвей — часть правила: текстовая ветвь стоит **до**
+    проверки рода, иначе `str` попадал бы под слово «не момент» и находка
+    `49563505228` осталась бы неразличимой (`ADR-110`).
+    """
+    if isinstance(value, str):
+        raise RiskDataError(f"{RISK_ROW_MOMENT_AS_TEXT}: {where}")
     if not isinstance(value, datetime):
         raise RiskDataError(f"{RISK_ROW_MOMENT_NOT_DATETIME}: {where} ({type(value).__name__})")
     if value.tzinfo is None or value.tzinfo.utcoffset(value) is None:
@@ -889,9 +911,15 @@ def require_row_moment(value: object, *, where: str) -> datetime:
 
 
 def require_argument_moment(value: object, *, where: str) -> datetime:
-    """Момент вызова (`now`): отказ называется словом вызова, а не словом ряда."""
+    """Момент вызова (`now`): отказ называется словом вызова, а не словом ряда.
+
+    Ветвь текста стоит до проверки рода — иначе аргумент-строка назывался бы «момент без
+    пояса», хотя пояс ни при чём (`ADR-110`).
+    """
+    if isinstance(value, str):
+        raise RiskSetupError(f"{RISK_ARG_MOMENT_AS_TEXT}: {where}")
     if not isinstance(value, datetime):
-        raise RiskSetupError(f"{RISK_ARG_MOMENT_NOT_AWARE}: {where} ({type(value).__name__})")
+        raise RiskSetupError(f"{RISK_ARG_MOMENT_NOT_DATETIME}: {where} ({type(value).__name__})")
     if value.tzinfo is None or value.tzinfo.utcoffset(value) is None:
         raise RiskSetupError(f"{RISK_ARG_MOMENT_NOT_AWARE}: {where}")
     return value
@@ -1019,10 +1047,11 @@ class KillSwitchRow:
             require_row_text(
                 self.engaged_by or "", where="kill_switch.engaged_by (§6.3: кто включил)"
             )
-            require_row_moment(
-                self.engaged_at if self.engaged_at is not None else "",
-                where="kill_switch.engaged_at",
-            )
+            if self.engaged_at is None:
+                raise RiskDataError(
+                    f"{RISK_ROW_MOMENT_NOT_DATETIME}: kill_switch.engaged_at момента нет (§6.3)"
+                )
+            require_row_moment(self.engaged_at, where="kill_switch.engaged_at")
         if (self.released_by is None) != (self.released_at is None):
             raise RiskDataError(
                 f"{RISK_ROW_KILL_SWITCH_RELEASE_INCOMPLETE}: released_by/released_at названы "
@@ -1114,7 +1143,9 @@ __all__ = [
     "RISK_ALL_REFUSALS",
     "RISK_ARG_DUPLICATE",
     "RISK_ARG_INTENT_SHAPE",
+    "RISK_ARG_MOMENT_AS_TEXT",
     "RISK_ARG_MOMENT_NOT_AWARE",
+    "RISK_ARG_MOMENT_NOT_DATETIME",
     "RISK_ARG_ORDER_TYPE_UNKNOWN",
     "RISK_ARG_REFUSALS",
     "RISK_ARG_RULE_SET_UNKNOWN",
@@ -1158,6 +1189,7 @@ __all__ = [
     "RISK_ROW_LIMIT_UNIT_UNKNOWN",
     "RISK_ROW_LIMIT_VALUE_NOT_DECIMAL",
     "RISK_ROW_METRIC_KIND",
+    "RISK_ROW_MOMENT_AS_TEXT",
     "RISK_ROW_MOMENT_NOT_AWARE",
     "RISK_ROW_MOMENT_NOT_DATETIME",
     "RISK_ROW_REFUSALS",

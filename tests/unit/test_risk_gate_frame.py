@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
+from datetime import date
 from decimal import Decimal
 from types import MappingProxyType
 from typing import Any
@@ -448,6 +449,9 @@ def test_неизмеренный_ряд_обязан_назвать_причи�
 def test_момент_метрики_должен_быть_моментом() -> None:
     with pytest.raises(RiskDataError) as caught:
         gate_model.MetricReading(name="token_expires_at", value="завтра", unit="none")
+    assert gate_model.RISK_ROW_MOMENT_AS_TEXT in str(caught.value)
+    with pytest.raises(RiskDataError) as caught:
+        gate_model.MetricReading(name="token_expires_at", value=date(2026, 12, 20), unit="none")
     assert gate_model.RISK_ROW_MOMENT_NOT_DATETIME in str(caught.value)
 
 

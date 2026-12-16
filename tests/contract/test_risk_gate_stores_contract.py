@@ -45,6 +45,17 @@ import yaml
 
 from packages.risk_gate import HEURISTIC_RULE_CODES
 from packages.risk_gate.checks import RELAXABLE_RULE_CODES as CARRIER_RELAXABLE_RULE_CODES
+from packages.risk_gate.model import (
+    RISK_ALL_REFUSALS as LAYER_ALL_REFUSALS,
+)
+from packages.risk_gate.model import (
+    RISK_ARG_MOMENT_AS_TEXT,
+    RISK_ARG_MOMENT_NOT_AWARE,
+    RISK_ARG_MOMENT_NOT_DATETIME,
+    RISK_ROW_MOMENT_AS_TEXT,
+    RISK_ROW_MOMENT_NOT_AWARE,
+    RISK_ROW_MOMENT_NOT_DATETIME,
+)
 from packages.risk_gate.model import RISK_EVENT_NAMED_CODES as CARRIER_EVENT_NAMED_CODES
 from packages.storage import models
 from packages.storage import risk_event_store as event_carrier
@@ -743,6 +754,35 @@ MIN_SLICE_TEST_FILES_105: Final = 4
 MIN_LIVE_STEP_RUNS: Final = 1
 ADR_105_REFUSAL_WORDS_MIN: Final = 14
 
+#: Моментные слова слоя, которые **не** имеют права звучать из носителей: форму дефекта
+#: называет слой, и второго слова о том же дефекте у проекта быть не может (`ADR-110`).
+LAYER_MOMENT_WORDS: Final[tuple[str, ...]] = (
+    RISK_ROW_MOMENT_AS_TEXT,
+    RISK_ROW_MOMENT_NOT_DATETIME,
+    RISK_ROW_MOMENT_NOT_AWARE,
+    RISK_ARG_MOMENT_AS_TEXT,
+    RISK_ARG_MOMENT_NOT_DATETIME,
+    RISK_ARG_MOMENT_NOT_AWARE,
+)
+MAX_CARRIER_MOMENT_WORDS: Final = 0
+
+#: Два собственных моментных слова носителей — названная граница, а не дубль слоя:
+#: `RISK_EVENT_MOMENT_FORM` говорит о форме момента **в документе снимка** (текст там
+#: законен, `ADR-105` п. 11), `RISK_LIMIT_ROW_MISSING_MOMENT` — об **отсутствии** момента.
+#: Третьего слова о моменте у носителей нет; ни одно из этих двух не совпадает со словом слоя.
+CARRIER_OWN_MOMENT_WORDS: Final[dict[str, tuple[str, ...]]] = {
+    "risk_event_store": ("RISK_EVENT_MOMENT_FORM",),
+    "risk_limit_store": ("RISK_LIMIT_ROW_MISSING_MOMENT",),
+}
+
+#: Ряды носителей собираются слоем: между носителем и базой стоит охрана формы момента
+#: (`ADR-110`). Знак и число — место в тексте модуля-носителя.
+CARRIER_LAYER_ROW_CALLS: Final[dict[str, tuple[str, int]]] = {
+    "risk_event_store": ("RiskEventRow(", 2),
+    "risk_limit_store": ("LimitRow(", 1),
+}
+MIN_CARRIER_LAYER_ROW_CALLS: Final = 3
+
 SLICE_TEST_FILES_105: tuple[str, ...] = (
     "tests/unit/test_risk_limit_store.py",
     "tests/unit/test_risk_event_store.py",
@@ -802,6 +842,8 @@ FLOOR_FORMS_105: dict[str, int] = {
     "MIN_LIMIT_SQLSTATE_CODES": MIN_LIMIT_SQLSTATE_CODES,
     "MIN_EVENT_SQLSTATE_CODES": MIN_EVENT_SQLSTATE_CODES,
     "MIN_LIMIT_GUARD_APPEND_WORDS": MIN_LIMIT_GUARD_APPEND_WORDS,
+    "MAX_CARRIER_MOMENT_WORDS": MAX_CARRIER_MOMENT_WORDS,
+    "MIN_CARRIER_LAYER_ROW_CALLS": MIN_CARRIER_LAYER_ROW_CALLS,
 }
 
 
@@ -1273,6 +1315,44 @@ def test_оформление_называет_свои_отметки_и_гра
             f"таблица границ оформления не содержит строки `{имя}` | {значение} | — число гейта"
             " и документ разошлись"
         )
+
+
+def test_момент_текстом_отсекается_слоем_а_носитель_своего_слова_не_произносит() -> None:
+    """Носители строк `risk_limits` и `risk_events` не называют моментного слова сами.
+
+    Находка живого прогона `49563505228` (`ADR-105` п. 15.4): `moment(text)` долетал до базы,
+    и отказ давала база (`23514`, `ck_risk_events_ts_not_null`). Срез `ADR-110` перевёл
+    границу в слой. Здесь заперты два следствия:
+
+    - ни одного моментного слова слоя в текстах носителей — иначе в проекте завелось бы
+      второе слово о том же дефекте и разбор строки базы снова начал бы спорить со слоем;
+    - ряд журнала и ряд разрешения носители строят **слоем** (`RiskEventRow(`, `LimitRow(`),
+      поэтому охрана формы момента стоит до всякого `INSERT`, а снятая точка отличается
+        числом вызовов.
+    """
+    for источник, метка in ((LIMIT_SOURCE, "risk_limit_store"), (EVENT_SOURCE, "risk_event_store")):
+        чужие = [слово for слово in LAYER_MOMENT_WORDS if слово in источник]
+        assert not чужие, f"{метка}: носитель произносит моментное слово слоя: {чужие}"
+    всего = 0
+    for метка, (знак, ожидание) in CARRIER_LAYER_ROW_CALLS.items():
+        источник = LIMIT_SOURCE if метка == "risk_limit_store" else EVENT_SOURCE
+        факт = источник.count(знак)
+        assert факт == ожидание, f"{метка}: `{знак}` — {факт}, ожидание {ожидание}"
+        всего += факт
+    assert всего >= MIN_CARRIER_LAYER_ROW_CALLS, всего
+    assert len(LAYER_MOMENT_WORDS) == 6, LAYER_MOMENT_WORDS
+    for метка, имена in CARRIER_OWN_MOMENT_WORDS.items():
+        источник = LIMIT_SOURCE if метка == "risk_limit_store" else EVENT_SOURCE
+        for имя in имена:
+            assert имя in источник, f"{метка}: названного слова носителя нет — {имя}"
+            assert имя not in LAYER_ALL_REFUSALS, f"{имя}: слово слоя и слово носителя совпали"
+    собственные = {
+        имя
+        for источник in (LIMIT_SOURCE, EVENT_SOURCE)
+        for имя in re.findall(r"^(?:RISK|LIMIT)[A-Z_0-9]*MOMENT[A-Z_0-9]*\b", источник, re.M)
+    }
+    эталон = {имя for имена in CARRIER_OWN_MOMENT_WORDS.values() for имя in имена}
+    assert собственные == эталон, sorted(собственные ^ эталон)
 
 
 def test_разбор_отказа_базы_держит_запас_чтения_закрытым_составом_знаков() -> None:

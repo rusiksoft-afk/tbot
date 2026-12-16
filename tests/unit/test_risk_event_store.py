@@ -63,6 +63,7 @@ from packages.risk_gate.model import (
     RISK_ROW_EVENT_CODE_SHAPE,
     RISK_ROW_EVENT_SCOPE_UNKNOWN,
     RISK_ROW_EVENT_SEVERITY_UNKNOWN,
+    RISK_ROW_MOMENT_AS_TEXT,
     RISK_ROW_MOMENT_NOT_AWARE,
     AppliedRelaxation,
     MetricReading,
@@ -573,14 +574,18 @@ def test_ряд_метрики_с_моментом_текстом_отсекае
     """Ветвь `VALUE_FORM` у писателя момента достижима только сквозь охрану ряда.
 
     `MetricReading.__post_init__` зовёт `check_metric_value`, и текстовый момент отказывает
-    слоем (`RISK_ROW_MOMENT_NOT_DATETIME`) ещё до того, как носитель успеет его напечатать.
+    слоем (`RISK_ROW_MOMENT_AS_TEXT`) ещё до того, как носитель успеет его напечатать.
     Это названная страховка носителя, а не мёртвая находка: порядок отказов заперт здесь —
-    иначе «носитель назвал своё слово» и «слой назвал своё» были бы неразличимы.
+    иначе «носитель назвал своё слово» и «слой назвал своё» были бы неразличимы. Слово
+    именно `AS_TEXT`, а не `NOT_DATETIME`: находка живого прогона `49563505228` показала,
+    что ISO-текст проходил слой и обоих носителей, и отказывала только база (`23514`,
+    `ck_risk_events_ts_not_null`) — форма дефекта обязана называться словом слоя
+    (`ADR-110`).
     """
     имя = next(имя for имя, spec in sorted(RISK_METRICS.items()) if spec.kind == METRIC_KIND_MOMENT)
     with pytest.raises(RiskDataError) as слой:
         reading(имя, "2026-12-15T00:00:00+00:00", RISK_METRICS[имя].unit, "замер пробы")
-    assert "RISK_ROW_MOMENT_NOT_DATETIME" in str(слой.value)
+    assert RISK_ROW_MOMENT_AS_TEXT in str(слой.value)
     assert имя in str(слой.value)
 
 

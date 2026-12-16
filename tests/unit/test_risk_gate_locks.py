@@ -1121,6 +1121,7 @@ SLOVA_MODEL = {
     "RISK_ROW_TEXT_TOO_LONG": "RISK_ROW_TEXT_TOO_LONG",
     "RISK_ROW_MOMENT_NOT_AWARE": "RISK_ROW_MOMENT_NOT_AWARE",
     "RISK_ROW_MOMENT_NOT_DATETIME": "RISK_ROW_MOMENT_NOT_DATETIME",
+    "RISK_ROW_MOMENT_AS_TEXT": "RISK_ROW_MOMENT_AS_TEXT",
     "RISK_ROW_DAY_NOT_DATE": "RISK_ROW_DAY_NOT_DATE",
     "RISK_ROW_FLAG_NOT_BOOL": "RISK_ROW_FLAG_NOT_BOOL",
     "RISK_ROW_COUNT_NOT_NON_NEGATIVE": "RISK_ROW_COUNT_NOT_NON_NEGATIVE",
@@ -1159,6 +1160,8 @@ SLOVA_MODEL = {
     "RISK_RELAX_TOTP_MISSING": "RISK_RELAX_TOTP_MISSING",
     "RISK_ARG_TEXT_BLANK": "RISK_ARG_TEXT_BLANK",
     "RISK_ARG_MOMENT_NOT_AWARE": "RISK_ARG_MOMENT_NOT_AWARE",
+    "RISK_ARG_MOMENT_AS_TEXT": "RISK_ARG_MOMENT_AS_TEXT",
+    "RISK_ARG_MOMENT_NOT_DATETIME": "RISK_ARG_MOMENT_NOT_DATETIME",
     "RISK_ARG_VALUES_EMPTY": "RISK_ARG_VALUES_EMPTY",
     "RISK_ARG_DUPLICATE": "RISK_ARG_DUPLICATE",
     "RISK_ARG_ORDER_TYPE_UNKNOWN": "RISK_ARG_ORDER_TYPE_UNKNOWN",
@@ -1239,7 +1242,9 @@ OTDACHA_MODEL = [
     "RISK_ALL_REFUSALS",
     "RISK_ARG_DUPLICATE",
     "RISK_ARG_INTENT_SHAPE",
+    "RISK_ARG_MOMENT_AS_TEXT",
     "RISK_ARG_MOMENT_NOT_AWARE",
+    "RISK_ARG_MOMENT_NOT_DATETIME",
     "RISK_ARG_ORDER_TYPE_UNKNOWN",
     "RISK_ARG_REFUSALS",
     "RISK_ARG_RULE_SET_UNKNOWN",
@@ -1283,6 +1288,7 @@ OTDACHA_MODEL = [
     "RISK_ROW_LIMIT_UNIT_UNKNOWN",
     "RISK_ROW_LIMIT_VALUE_NOT_DECIMAL",
     "RISK_ROW_METRIC_KIND",
+    "RISK_ROW_MOMENT_AS_TEXT",
     "RISK_ROW_MOMENT_NOT_AWARE",
     "RISK_ROW_MOMENT_NOT_DATETIME",
     "RISK_ROW_REFUSALS",
@@ -2254,6 +2260,10 @@ M_OMIT: Final = object()
 ПЛОХАЯ_ОБЛАСТЬ: Final[dict[str, Any]] = {"max_spread_bps": 1}
 M: Final = rows.MOMENT
 NAIVE: Final = rows.MOMENT.replace(tzinfo=None)
+# Момент текстом и момент датой: `Any` — те же приём, что `ПЛОХИЕ_ДЕТАЛИ_*`, иначе
+# типизатор не даёт подать в конструктор заведомо чужой род (`ADR-110`).
+ПЛОХОЙ_МОМЕНТ_ТЕКСТОМ: Final[Any] = "2026-12-15T10:00:00+00:00"
+ПЛОХОЙ_МОМЕНТ_ДАТОЙ: Final[Any] = date(2026, 12, 15)
 SNAP: Final = gate.RiskSnapshot(readings={}, limits={}, rule_verdicts=())
 
 CTOR2: dict[str, Callable[[], object]] = {
@@ -2394,9 +2404,20 @@ CTOR2: dict[str, Callable[[], object]] = {
         "а" * 513, where="тест"
     ),
     "require_row_moment: без пояса": lambda: gate_model.require_row_moment(NAIVE, where="тест"),
-    "require_row_moment: не момент": lambda: gate_model.require_row_moment("x", where="тест"),
+    "require_row_moment: текст вместо момента": lambda: gate_model.require_row_moment(
+        ПЛОХОЙ_МОМЕНТ_ТЕКСТОМ, where="тест"
+    ),
+    "require_row_moment: не момент и не текст": lambda: gate_model.require_row_moment(
+        ПЛОХОЙ_МОМЕНТ_ДАТОЙ, where="тест"
+    ),
     "require_argument_moment: без пояса": lambda: gate_model.require_argument_moment(
         NAIVE, where="тест"
+    ),
+    "require_argument_moment: текст вместо момента": lambda: gate_model.require_argument_moment(
+        ПЛОХОЙ_МОМЕНТ_ТЕКСТОМ, where="тест"
+    ),
+    "require_argument_moment: не момент и не текст": lambda: gate_model.require_argument_moment(
+        None, where="тест"
     ),
     "require_row_day: datetime": lambda: gate_model.require_row_day(M, where="тест"),
     "require_row_day: не дата": lambda: gate_model.require_row_day("x", where="тест"),
@@ -2662,6 +2683,34 @@ CTOR2: dict[str, Callable[[], object]] = {
     "rule_title_by_number(True)": lambda: gate_codes.rule_title_by_number(True),
     "codes_in_group('Z')": lambda: gate_codes.codes_in_group("Z"),
     "rule_group('R99')": lambda: gate_codes.rule_group("R99"),
+    # момент текстом в каждой точке слоя: находка живого прогона `49563505228` (`ADR-110`)
+    "MetricReading: момент метрики текстом": lambda: gate_model.MetricReading(
+        name="token_expires_at", value=ПЛОХОЙ_МОМЕНТ_ТЕКСТОМ, unit="none"
+    ),
+    "check_metric_value: момент текстом": lambda: gate_model.check_metric_value(
+        "token_expires_at", ПЛОХОЙ_МОМЕНТ_ТЕКСТОМ
+    ),
+    "RiskFacts: момент текстом": lambda: gate_model.RiskFacts(
+        values={"token_expires_at": ПЛОХОЙ_МОМЕНТ_ТЕКСТОМ}
+    ),
+    "RiskEventRow: ts текстом": lambda: gate_model.RiskEventRow(
+        ПЛОХОЙ_МОМЕНТ_ТЕКСТОМ, "global", "R07", "проверка ADR-110"
+    ),
+    "KillSwitchRow: включён моментом текстом": lambda: gate_model.KillSwitchRow(
+        engaged=True, reason="р", engaged_by="admin", engaged_at=ПЛОХОЙ_МОМЕНТ_ТЕКСТОМ
+    ),
+    "KillSwitchRow: released_at текстом": lambda: gate_model.KillSwitchRow(
+        engaged=False, released_by="admin", released_at=ПЛОХОЙ_МОМЕНТ_ТЕКСТОМ
+    ),
+    "LimitRow: updated_at текстом": lambda: gate_limits.LimitRow(
+        key="max_position_pct",
+        value=Decimal("5"),
+        unit="percent",
+        updated_by="operator",
+        updated_at=ПЛОХОЙ_МОМЕНТ_ТЕКСТОМ,
+    ),
+    "DecisionContext: now текстом": lambda: rows.context(now=ПЛОХОЙ_МОМЕНТ_ТЕКСТОМ),
+    "DecisionContext: token текстом": lambda: rows.context(token_expires_at=ПЛОХОЙ_МОМЕНТ_ТЕКСТОМ),
 }
 
 CTOR2_OZHIDANIYA: Final = {
@@ -2711,8 +2760,23 @@ CTOR2_OZHIDANIYA: Final = {
     "require_argument_text: пустая": ("RiskSetupError", "RISK_ARG_TEXT_BLANK"),
     "require_argument_text: длиннее потолка": ("RiskSetupError", "RISK_ROW_TEXT_TOO_LONG"),
     "require_row_moment: без пояса": ("RiskDataError", "RISK_ROW_MOMENT_NOT_AWARE"),
-    "require_row_moment: не момент": ("RiskDataError", "RISK_ROW_MOMENT_NOT_DATETIME"),
+    "require_row_moment: текст вместо момента": (
+        "RiskDataError",
+        "RISK_ROW_MOMENT_AS_TEXT",
+    ),
+    "require_row_moment: не момент и не текст": (
+        "RiskDataError",
+        "RISK_ROW_MOMENT_NOT_DATETIME",
+    ),
     "require_argument_moment: без пояса": ("RiskSetupError", "RISK_ARG_MOMENT_NOT_AWARE"),
+    "require_argument_moment: текст вместо момента": (
+        "RiskSetupError",
+        "RISK_ARG_MOMENT_AS_TEXT",
+    ),
+    "require_argument_moment: не момент и не текст": (
+        "RiskSetupError",
+        "RISK_ARG_MOMENT_NOT_DATETIME",
+    ),
     "require_row_day: datetime": ("RiskDataError", "RISK_ROW_DAY_NOT_DATE"),
     "require_row_day: не дата": ("RiskDataError", "RISK_ROW_DAY_NOT_DATE"),
     "require_flag: не флаг": ("RiskDataError", "RISK_ROW_FLAG_NOT_BOOL"),
@@ -2789,6 +2853,15 @@ CTOR2_OZHIDANIYA: Final = {
     "rule_title_by_number(True)": ("RiskSetupError", "RISK_RULE_NUMBER_OUT_OF_RANGE"),
     "codes_in_group('Z')": ("RiskSetupError", "RISK_RULE_GROUP_UNKNOWN"),
     "rule_group('R99')": ("RiskSetupError", "RISK_CODE_NOT_IN_REGISTRY"),
+    "MetricReading: момент метрики текстом": ("RiskDataError", "RISK_ROW_MOMENT_AS_TEXT"),
+    "check_metric_value: момент текстом": ("RiskDataError", "RISK_ROW_MOMENT_AS_TEXT"),
+    "RiskFacts: момент текстом": ("RiskDataError", "RISK_ROW_MOMENT_AS_TEXT"),
+    "RiskEventRow: ts текстом": ("RiskDataError", "RISK_ROW_MOMENT_AS_TEXT"),
+    "KillSwitchRow: включён моментом текстом": ("RiskDataError", "RISK_ROW_MOMENT_AS_TEXT"),
+    "KillSwitchRow: released_at текстом": ("RiskDataError", "RISK_ROW_MOMENT_AS_TEXT"),
+    "LimitRow: updated_at текстом": ("RiskDataError", "RISK_ROW_MOMENT_AS_TEXT"),
+    "DecisionContext: now текстом": ("RiskSetupError", "RISK_ARG_MOMENT_AS_TEXT"),
+    "DecisionContext: token текстом": ("RiskSetupError", "RISK_ARG_MOMENT_AS_TEXT"),
 }
 
 
@@ -3484,7 +3557,7 @@ def _границный_контекст(код: str, вариант: str) -> tu
 
 
 def test_отказы_конструкторов_слоя_названы_родом_и_словом() -> None:
-    assert len(CTOR2) == 126, sorted(CTOR2)
+    assert len(CTOR2) == 138, sorted(CTOR2)
     assert set(CTOR2_OZHIDANIYA) == set(CTOR2) - set(ПОЛОЖИТЕЛЬНЫЕ_ТОЧКИ)
     for тег, (имя_рода, слово) in CTOR2_OZHIDANIYA.items():
         with pytest.raises(ОШИБКИ_РОДА[имя_рода]) as отклик:
@@ -3527,6 +3600,86 @@ def test_положительные_точки_конструкторских_о
         code="R13", limit_key="max_spread_bps", before=Decimal("5"), after=Decimal("5")
     )
     assert равное.after == Decimal("5")
+
+
+#: Закрытый реестр точек, где слой обязан увидеть момент: тег отказа из `CTOR2`.
+#: Новый тег с моментным словом, не внесённый сюда, красит проверку ниже — иначе
+#: «момент текстом» мог бы назваться в одной точке и смолчать в остальных (`ADR-110`).
+МОМЕНТНЫЕ_ТОЧКИ_СЛОЯ: Final[tuple[str, ...]] = (
+    "require_row_moment: без пояса",
+    "require_row_moment: текст вместо момента",
+    "require_row_moment: не момент и не текст",
+    "check: moment без пояса",
+    "MetricReading: момент метрики текстом",
+    "check_metric_value: момент текстом",
+    "RiskFacts: момент текстом",
+    "RiskEventRow: ts без пояса",
+    "RiskEventRow: ts текстом",
+    "KillSwitchRow: включён без момента",
+    "KillSwitchRow: включён моментом текстом",
+    "KillSwitchRow: released_at без пояса",
+    "KillSwitchRow: released_at текстом",
+    "LimitRow: updated_at без пояса",
+    "LimitRow: updated_at текстом",
+    "require_argument_moment: без пояса",
+    "require_argument_moment: текст вместо момента",
+    "require_argument_moment: не момент и не текст",
+    "DecisionContext: now без пояса",
+    "DecisionContext: now текстом",
+    "DecisionContext: token без пояса",
+    "DecisionContext: token текстом",
+)
+
+#: Шесть моментных слов: три на конце ряда и три на конце вызова. Седьмого нет —
+#: отсутствие момента называется прозой под словом «не момент» (названная граница).
+МОМЕНТНЫЕ_СЛОВА: Final[tuple[str, ...]] = (
+    "RISK_ROW_MOMENT_AS_TEXT",
+    "RISK_ROW_MOMENT_NOT_DATETIME",
+    "RISK_ROW_MOMENT_NOT_AWARE",
+    "RISK_ARG_MOMENT_AS_TEXT",
+    "RISK_ARG_MOMENT_NOT_DATETIME",
+    "RISK_ARG_MOMENT_NOT_AWARE",
+)
+
+
+def test_моментные_точки_слоя_замкнуты_реестром_и_тремя_словами_на_каждом_конце() -> None:
+    """Точки, где слой требует момент, названы реестром; текст, не-момент и наивное время
+    различаются словами, а «моментного» слова вне перечня завести нельзя.
+
+    Основание — находка живого прогона `49563505228` (`ADR-105` п. 15.7): строка снимка с
+    моментом текстом проходила слой и обоих носителей, и отказывала только база (`23514`,
+    `ck_risk_events_ts_not_null`). Реестр держит, что на **каждом** конце (ряд и аргумент
+    вызова) момент отказывает тремя словами, и что снятая ветвь текста красит батарею:
+    тогда тег «текст вместо момента» ждёт `AS_TEXT`, а слой назовёт `NOT_DATETIME`
+    (`ADR-110`).
+    """
+    assert len(set(МОМЕНТНЫЕ_ТОЧКИ_СЛОЯ)) == len(МОМЕНТНЫЕ_ТОЧКИ_СЛОЯ), "дубли тегов в реестре"
+    for тег in МОМЕНТНЫЕ_ТОЧКИ_СЛОЯ:
+        assert тег in CTOR2_OZHIDANIYA, f"тега нет среди отказов конструкторов: {тег}"
+    слова_реестра = {CTOR2_OZHIDANIYA[тег][1] for тег in МОМЕНТНЫЕ_ТОЧКИ_СЛОЯ}
+    assert слова_реестра == set(МОМЕНТНЫЕ_СЛОВА), sorted(слова_реестра ^ set(МОМЕНТНЫЕ_СЛОВА))
+    чужие = {
+        тег: слово
+        for тег, (_род, слово) in CTOR2_OZHIDANIYA.items()
+        if слово in МОМЕНТНЫЕ_СЛОВА and тег not in МОМЕНТНЫЕ_ТОЧКИ_СЛОЯ
+    }
+    assert not чужие, f"моментное слово вне реестра точек: {sorted(чужие.items())}"
+    for сторона in ("RISK_ROW_MOMENT", "RISK_ARG_MOMENT"):
+        имена = tuple(слово for слово in МОМЕНТНЫЕ_СЛОВА if слово.startswith(сторона))
+        assert имена == (
+            f"{сторона}_AS_TEXT",
+            f"{сторона}_NOT_DATETIME",
+            f"{сторона}_NOT_AWARE",
+        ), имена
+        for слово in имена:
+            assert getattr(gate_model, слово) == слово, слово
+            assert слово in gate_model.RISK_ALL_REFUSALS, слово
+    точки_ряда = {т for т in МОМЕНТНЫЕ_ТОЧКИ_СЛОЯ if CTOR2_OZHIDANIYA[т][1].startswith("RISK_ROW")}
+    точки_аргумента = {
+        т for т in МОМЕНТНЫЕ_ТОЧКИ_СЛОЯ if CTOR2_OZHIDANIYA[т][1].startswith("RISK_ARG")
+    }
+    assert len(точки_ряда) >= 12, sorted(точки_ряда)
+    assert len(точки_аргумента) >= 4, sorted(точки_аргумента)
 
 
 def test_отказы_реестра_правил_названы_точным_текстом() -> None:
@@ -3580,11 +3733,19 @@ def test_находка_строка_результата_правила_не_о
     ),
     "момент ряда строкой": (
         "RiskDataError",
-        "RISK_ROW_MOMENT_NOT_DATETIME: тест (str)",
+        "RISK_ROW_MOMENT_AS_TEXT: тест",
+    ),
+    "момент ряда датой": (
+        "RiskDataError",
+        "RISK_ROW_MOMENT_NOT_DATETIME: тест (date)",
     ),
     "момент аргумента строкой": (
         "RiskSetupError",
-        "RISK_ARG_MOMENT_NOT_AWARE: тест (str)",
+        "RISK_ARG_MOMENT_AS_TEXT: тест",
+    ),
+    "момент аргумента датой": (
+        "RiskSetupError",
+        "RISK_ARG_MOMENT_NOT_DATETIME: тест (date)",
     ),
     "код правила None": ("RiskSetupError", "RISK_CODE_NOT_IN_REGISTRY: None"),
     "вердикт исхода вне домена": ("RiskSetupError", "RISK_ARG_VALUES_EMPTY: вердикт вне"),
@@ -3832,8 +3993,14 @@ def test_тексты_отказов_второй_волны_заперты_по
             values={"contour_strategy": 5}
         ),
         "момент ряда строкой": lambda: gate_model.require_row_moment("строка", where="тест"),
+        "момент ряда датой": lambda: gate_model.require_row_moment(
+            ПЛОХОЙ_МОМЕНТ_ДАТОЙ, where="тест"
+        ),
         "момент аргумента строкой": lambda: gate_model.require_argument_moment(
             "строка", where="тест"
+        ),
+        "момент аргумента датой": lambda: gate_model.require_argument_moment(
+            ПЛОХОЙ_МОМЕНТ_ДАТОЙ, where="тест"
         ),
         "код правила None": lambda: gate_codes.rule_by_code(пустой_код),
         "вердикт исхода вне домена": lambda: gate.RuleOutcome(verdict="вне", reason="р"),

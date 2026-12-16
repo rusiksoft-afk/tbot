@@ -53,25 +53,27 @@ ADR_101_PATH = (
 
 MIN_LAYER_FILES = 4
 MIN_SLICE_TEST_FILES = 4
-MIN_SLICE_UNIT_TESTS = 192
-MIN_GATE_CHECKS = 26
+MIN_SLICE_UNIT_TESTS = 193
+MIN_GATE_CHECKS = 39
 MIN_RULE_CODES = 35
 MIN_TZ_RULE_ITEMS = 35
 MIN_TZ_LIMIT_ROWS = 15
 MIN_LIMIT_KEYS = 19
 MIN_METRIC_SPECS = 50
-MIN_REFUSAL_WORDS = 54
-MIN_LAYER_RAISES = 100
+MIN_REFUSAL_WORDS = 57
+MIN_LAYER_RAISES = 107
 MIN_TZ_NUMBER_CLAIMS = 3
 MIN_DOC_CLAIMS = 8
 MIN_ADR_101_MARKERS = 18
-MIN_GUARD_MARKS = 27
+MIN_GUARD_MARKS = 31
+MIN_MOMENT_WORDS = 6
+MIN_MOMENT_GUARD_CALLS = 7
 
 SLICE_FILE_TEST_FLOORS: dict[str, int] = {
     "tests/unit/test_risk_gate_frame.py": 41,
     "tests/unit/test_risk_gate_rules.py": 81,
     "tests/unit/test_risk_gate_limits.py": 34,
-    "tests/unit/test_risk_gate_locks.py": 36,
+    "tests/unit/test_risk_gate_locks.py": 37,
 }
 
 #: Отметки оформления: индивидуальный пол на каждую (`ADR-089` приём).
@@ -124,7 +126,36 @@ GUARD_MARKS: tuple[tuple[str, str], ...] = (
     ("model", "self.kind not in METRIC_KINDS"),
     ("model", "spec.domain and value not in spec.domain"),
     ("model", "value.tzinfo is None or value.tzinfo.utcoffset(value) is None"),
+    ("model", "isinstance(value, str)"),
+    ("model", "not isinstance(value, datetime)"),
+    ("model", "self.engaged_at is None"),
 )
+
+#: Моментные слова слоя: три на конце ряда и три на конце вызова. Седьмого нет —
+#: отсутствие момента называется прозой под словом «не момент» (`ADR-110`).
+MOMENT_WORDS: tuple[tuple[str, str], ...] = (
+    ("model", "RISK_ROW_MOMENT_AS_TEXT"),
+    ("model", "RISK_ROW_MOMENT_NOT_DATETIME"),
+    ("model", "RISK_ROW_MOMENT_NOT_AWARE"),
+    ("model", "RISK_ARG_MOMENT_AS_TEXT"),
+    ("model", "RISK_ARG_MOMENT_NOT_DATETIME"),
+    ("model", "RISK_ARG_MOMENT_NOT_AWARE"),
+)
+
+#: Порядок ветвей обеих точек — часть правила: текстовая ветвь стоит **до** проверки рода,
+#: иначе форма дефекта прячется под словом «не момент» (находка `49563505228`, `ADR-110`).
+MOMENT_GUARD_ORDER: tuple[str, ...] = (
+    "isinstance(value, str)",
+    "not isinstance(value, datetime)",
+    "value.tzinfo is None or value.tzinfo.utcoffset(value) is None",
+)
+
+#: Точки, где слой требует момент: имя функции → число вызовов по всем четырём модулям.
+#: Снятый вызов отличается числом, а молчание точки — отсутствием имени.
+MOMENT_GUARD_CALLS: dict[str, int] = {
+    "require_row_moment": 5,
+    "require_argument_moment": 2,
+}
 MIN_GUARD_MARKS_LIMITS = 8
 
 #: Слова отказа, которые обязан произносить код: `(модуль, имя константы)`.
@@ -132,6 +163,10 @@ SPOKEN_WORDS: tuple[tuple[str, str], ...] = (
     ("model", "RISK_CODE_NOT_IN_REGISTRY"),
     ("codes", "RISK_CODE_NOT_APPENDED"),
     ("model", "RISK_ROW_MOMENT_NOT_AWARE"),
+    ("model", "RISK_ROW_MOMENT_AS_TEXT"),
+    ("model", "RISK_ROW_MOMENT_NOT_DATETIME"),
+    ("model", "RISK_ARG_MOMENT_AS_TEXT"),
+    ("model", "RISK_ARG_MOMENT_NOT_DATETIME"),
     ("model", "RISK_ROW_EVENT_CODE_SHAPE"),
     ("checks", "RISK_ROW_EVENT_CODE_UNKNOWN"),
     ("checks", "RISK_RELAX_NOT_HEURISTIC"),
@@ -152,6 +187,10 @@ SPOKEN_WORDS: tuple[tuple[str, str], ...] = (
 RAISED_WORDS: tuple[tuple[str, str], ...] = (
     ("model", "RISK_CODE_NOT_IN_REGISTRY"),
     ("model", "RISK_ROW_MOMENT_NOT_AWARE"),
+    ("model", "RISK_ROW_MOMENT_AS_TEXT"),
+    ("model", "RISK_ROW_MOMENT_NOT_DATETIME"),
+    ("model", "RISK_ARG_MOMENT_AS_TEXT"),
+    ("model", "RISK_ARG_MOMENT_NOT_DATETIME"),
     ("model", "RISK_ROW_EVENT_CODE_SHAPE"),
     ("codes", "RISK_CODE_NOT_APPENDED"),
     ("checks", "RISK_ROW_EVENT_CODE_UNKNOWN"),
@@ -963,6 +1002,63 @@ def test_контролирующие_ветви_названы_реестром
     assert not missing, missing
     assert len(GUARD_MARKS) >= MIN_GUARD_MARKS
     assert sum(1 for module, _ in GUARD_MARKS if module == "limits") >= MIN_GUARD_MARKS_LIMITS
+
+
+def test_момент_текстом_называется_своим_словем_а_порядок_ветвей_не_съезжает() -> None:
+    """Форма дефекта «момент текстом» называется словом слоя, а не словом рода и не словом пояса.
+
+    Основание — находка живого прогона `49563505228` (`ADR-105` п. 15.4): строка вида
+    `moment(text)` долетала до базы, и отказ давала база (`23514`, `ck_risk_events_ts_not_null`),
+    а не слой; оффлайн-проба называла форму общим словом «не момент» с хвостом `(str)`, то есть
+    текстовый момент, `None` и `date` были неразличимы. Срез `ADR-110` перевёл границу:
+    слой отсекает текст **до** носителя и до базы своим словом, и держит три слова на каждом
+    конце — текст, не момент, без пояса.
+
+    Что проверяет гейт: (1) моментных слов в слое ровно шесть и они совпадают с закрытым
+    перечнем; (2) каждое слово лежит в закрытом перечне своего конца (`RISK_ROW_REFUSALS` /
+    `RISK_ARG_REFUSALS`) и выставлено `raise`-ветвью; (3) порядок ветвей обеих точек — текст,
+    род, пояс (перестановка прячет форму); (4) точки вызываются, и снятие вызова отличается
+    числом.
+    """
+    моментные = {
+        слово
+        for module in LAYER_MODULES
+        for слово in set(_constants(module).values())
+        if "MOMENT" in слово
+    }
+    эталон = {слово for _module, слово in MOMENT_WORDS}
+    assert моментные == эталон, sorted(моментные ^ эталон)
+    assert len(MOMENT_WORDS) >= MIN_MOMENT_WORDS, len(MOMENT_WORDS)
+    рядовые = set(model.RISK_ROW_REFUSALS)
+    аргументные = set(model.RISK_ARG_REFUSALS)
+    for module, слово in MOMENT_WORDS:
+        assert module == "model", слово
+        перечень = рядовые if слово.startswith("RISK_ROW_") else аргументные
+        assert слово in перечень, слово
+        assert getattr(model, слово) == слово, слово
+    arms = _raise_arms("model")
+    for _module, слово in MOMENT_WORDS:
+        assert any(слово in arm for arm in arms), f"{слово}: слово ни одной ветвью не выставлено"
+    ветви: dict[str, list[str]] = {}
+    for node in ast.walk(_layer_tree("model")):
+        if isinstance(node, ast.FunctionDef) and node.name in MOMENT_GUARD_CALLS:
+            ветви[node.name] = [
+                ast.unparse(item.test) for item in node.body if isinstance(item, ast.If)
+            ]
+    assert set(ветви) == set(MOMENT_GUARD_CALLS), sorted(ветви)
+    for имя, список in ветви.items():
+        assert список == list(MOMENT_GUARD_ORDER), (имя, список)
+    вызовы: dict[str, int] = dict.fromkeys(MOMENT_GUARD_CALLS, 0)
+    for module in LAYER_MODULES:
+        for node in ast.walk(_layer_tree(module)):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in вызовы
+            ):
+                вызовы[node.func.id] += 1
+    assert вызовы == MOMENT_GUARD_CALLS, вызовы
+    assert sum(вызовы.values()) >= MIN_MOMENT_GUARD_CALLS, вызовы
 
 
 def test_у_слоя_нет_метрологии_базы_клиента_брокера_часов_и_процессов() -> None:
