@@ -106,7 +106,7 @@ MIN_POSTINIT_PROBLEMS: Final = 16
 MIN_MEASURE_CALLS: Final = 4
 MIN_REPORT_CALLS: Final = 5
 MIN_CARRIER_ATTRS: Final = 10
-MIN_ADR_108_MARKERS: Final = 19
+MIN_ADR_108_MARKERS: Final = 20
 MIN_DOC_TABLE_ROWS: Final = 12
 MIN_WORD_USES_EACH: Final = 2
 
@@ -122,6 +122,8 @@ LIVE_WINDOW_MARKS_108: Final = (
     "sql.Literal",
     "has_schema_privilege",
     "pg_roles",
+    "rolcreaterole",
+    "::name",
 )
 MIN_WORD_CONSTANT_NAMES: Final = 31
 
@@ -1111,6 +1113,7 @@ def test_оформление_обязано_называть_решение_и_
         "49716107381",
         "окно=4",
         "49720515966",
+        "49723291104",
     )
     найденные = [отметка for отметка in отметки if отметка in текст]
     assert (

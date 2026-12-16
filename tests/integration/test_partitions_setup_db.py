@@ -497,7 +497,7 @@ def test_отказ_привилегий_называется_словом_пе�
     его нет у `tbot_app` (`roles.sql` п. 3.2 и отзыв `CREATE ON SCHEMA public` по `ADR-006`).
     Окно берётся несытое (`_ORPHAN_AT`), чтобы пропуск до оператора и пропуск после него были
     названы одним и тем же числом: отказ привилегий ничего не меняет. То, что дело в привилегиях,
-    доказывает **каталог прав** (`pg_roles.rolcreate`, `has_schema_privilege`), а не текст отказа:
+    доказывает **каталог прав** (`pg_roles.rolcreaterole`, `has_schema_privilege`), а не текст отказа:
     слой перепечатывает слово переносчика, а не сообщение драйвера (`ADR-019`; `ADR-108` п. 12,
     находка 3).
     """
@@ -555,19 +555,23 @@ def test_отказ_привилегий_называется_словом_пе�
         # вывод дочернего процесса попадает в артефакт публичного прогона). Каталог прав читается
         # напрямую, иначе «привилегии» остались бы только словом в докладе.
         строка = admin_connection.execute(
-            "select r.rolcanlogin::text, r.rolcreate::text,"
-            " pg_catalog.has_schema_privilege(%s, 'public', 'CREATE')::text,"
-            " pg_catalog.has_schema_privilege(%s, 'public', 'CREATE')::text"
+            # каталожное имя — `rolcreaterole`: колонки `rolcreate` у `pg_roles` нет, база сказала
+            # `UndefinedColumn` (третий живой прогон, `ADR-108` п. 12, находка 4). Параметр
+            # приведён к `::name`: функция привилегий обязана читать имя ролью, а не типом
+            # параметра (тот же предикат под `SET ROLE` измеряет `test_postgres_roles.py`).
+            "select r.rolcanlogin::text, r.rolcreaterole::text,"
+            " pg_catalog.has_schema_privilege(%s::name, 'public', 'create')::text,"
+            " pg_catalog.has_schema_privilege(%s::name, 'public', 'create')::text"
             " from pg_catalog.pg_roles r where r.rolname = %s",
             (_PROBE_ROLE, _APP_ROLE, _PROBE_ROLE),
         ).fetchone()
         assert строка is not None, f"роли пробы нет в каталоге прав: {строка!r}"
-        вход, создаёт_роли, создаёт_схему_пробы, создаёт_схему_приложения = (
+        вход, создаёт_чужие_роли, создаёт_схему_пробы, создаёт_схему_приложения = (
             str(значение) for значение in строка
         )
-        assert (вход, создаёт_роли) == ("true", "false"), (
-            f"роль пробы не соответствует предпосылке «вход есть, права создавать роли нет»: "
-            f"{вход}/{создаёт_роли}"
+        assert (вход, создаёт_чужие_роли) == ("true", "false"), (
+            "роль пробы не соответствует предпосылке «вход есть, права создавать роли нет»: "
+            f"{вход}/{создаёт_чужие_роли}"
         )
         assert (
             создаёт_схему_пробы == "false"
