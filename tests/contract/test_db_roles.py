@@ -589,10 +589,17 @@ def test_роль_мигратора_выделена_только_процес�
         )
 
 
-# Файлы, которым разрешено знать про роль-мигратора: описание поля, разбор адреса и Alembic.
-# Рантайм-процессы (`apps/`, `packages/storage`, остальные `packages/*`) знать о ней не должны.
+# Файлы, которым разрешено знать про роль-мигратора: описание поля, разбор адреса и хозяйский
+# вызов переносчика партиций. Рантайм-процессы (`apps/`, `packages/storage`, остальные
+# `packages/*`) знать о ней не должны. `scripts/partitions_setup.py` добавлен срезом `T-204` `R2`
+# (`ADR-108`): у него нет права на DDL без роли-владельца, а compose выдаёт переменную только
+# сервису `migrate`.
 _MIGRATION_ROLE_FILES: Final[frozenset[str]] = frozenset(
-    {"packages/common/config.py", "packages/common/db.py"}
+    {
+        "packages/common/config.py",
+        "packages/common/db.py",
+        "scripts/partitions_setup.py",
+    }
 )
 
 
@@ -609,7 +616,11 @@ def test_роль_мигратора_читает_только_alembic() -> None
     """
     needles = ("migration_db_user", "migration_url", "TBOT_MIGRATION_DB_USER")
     offenders: list[str] = []
-    for path in [*(ROOT / "apps").rglob("*.py"), *(ROOT / "packages").rglob("*.py")]:
+    for path in [
+        *(ROOT / "apps").rglob("*.py"),
+        *(ROOT / "packages").rglob("*.py"),
+        *(ROOT / "scripts").rglob("*.py"),
+    ]:
         rel = path.relative_to(ROOT).as_posix()
         if rel in _MIGRATION_ROLE_FILES:
             continue

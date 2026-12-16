@@ -585,6 +585,42 @@ jobs:
       # намеренно: разрешения и решения гейта не влияют на проверки свечей, ленты и заданий.
       - name: ряды разрешений и журнал решений риск-гейта на живой базе (TZ §4.8, ADR-105, T-303 R4)
         run: python -m pytest tests/integration/test_risk_gate_db.py -q -rs
+      # Окно партиций свечей вперёд становится вызываемой операцией (`TZ` §4.12, `ADR-098` п. 8,
+      # `ADR-108`, срез `R2` задачи `T-204`). Оффлайн измеряет сопряжение вердикта с тремя счётами,
+      # замкнутые перечни инструментов, вердиктов и слов, вымышленный каталог и отказ привилегий
+      # (`tests/unit/test_partitions_setup.py`), состав перечней, отсутствие у слоя права менять
+      # схему и текст этого шага (`tests/contract/test_partitions_setup_contract.py`). Здесь
+      # проверяется то, что без шага оставалось бы невыверенным: роль-владелица схемы из
+      # `TBOT_MIGRATION_DB_USER` (`ADR-018`) действительно подключается и наводит месяцы, повтор
+      # вызова ничего не добавляет, а `check` остаётся чтением. Границы (опережение, потолок,
+      # пол момента) шаг печатает **из переносчика**, а не держит литералами — приём `ADR-081`:
+      # число, уехавшее из единственного источника, красит CI, а не шагает молча.
+      - name: 'границы переносчика партиций прочитаны, а не переписаны (TZ §4.12, ADR-098, ADR-108, T-204 R2)'
+        run: python scripts/partitions_setup.py --print-bounds
+      - name: 'окно партиций свечей вперёд на живой базе: навести, повторить, проверить (TZ §4.12, ADR-098 п. 8, ADR-108, T-204 R2)'
+        env:
+          # Роль-владелица схемы: DDL партиций под ролью приложения отказывает `42501` (замер
+          # `ADR-098` п. 7). Имя роли — не секрет (`ADR-018`); в тестовой базе CI владелец схемы
+          # и пользователь адреса совпадают, поэтому значение здесь то же, что у сервиса
+          # `migrate` в `deploy/compose.yaml`.
+          TBOT_MIGRATION_DB_USER: tbot
+        run: |
+          set -euo pipefail
+          # Час снимается один раз и передаётся всем трём вызовам: иначе переход месяца между
+          # вызовами сделал бы шаг прерывистым (одно и то же окно обязано измеряться трижды).
+          # Литералов месяцев в шаге нет — значение даёт часы раннера (`ADR-108` п. 5).
+          at="$(date -u +%Y-%m-%dT%H:%M:%S+00:00)"
+          python scripts/partitions_setup.py --tool ensure --at "$at" | tee partitions-ensure.txt
+          python scripts/partitions_setup.py --tool ensure --at "$at" | tee partitions-ensure-2.txt
+          python scripts/partitions_setup.py --tool check --at "$at" | tee partitions-check.txt
+          # Созданное первым вызовом обязано исчезнуть вторым счётом: «оператор не упал» и
+          # «месяцы накрыты» — разные утверждения (`ADR-098` п. 8).
+          grep -q 'PARTITIONS_AHEAD_CREATED' partitions-ensure.txt
+          grep -q 'PARTITIONS_AHEAD_KEPT' partitions-ensure-2.txt
+          grep -q 'PARTITIONS_AHEAD_COVERED' partitions-check.txt
+          grep -q 'создано=0' partitions-ensure-2.txt
+      - name: 'вызов переносчика партиций на живой базе: проба привилегий и три счёта (TZ §4.12, ADR-098, ADR-108, T-204 R2)'
+        run: python -m pytest tests/integration/test_partitions_setup_db.py -q -rs
 
   secret-scan:
     name: поиск секретов (gitleaks)
@@ -700,6 +736,24 @@ jobs:
         run: |
           docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml \
             run --rm migrate
+      # Тот же вызов, что сделает окно партиций в бою, но в боевом образе и с секретом из
+      # `/run/secrets/db_url`: job `миграции` запускает скрипт с исходников раннера, а здесь у
+      # процесса тот же образ, тот же `USER 10001` и тот же способ прочитать адрес (`ADR-004`).
+      # `scripts/` в образ не кладётся (`deploy/Dockerfile` несёт `apps`, `packages`, `migrations`,
+      # `configs`), поэтому скрипт монтируется read-only — ровно как на площадке (`ADR-033`:
+      # хозяйские скрипты читаются с места, а не копируются в образ). Роль-владельца подаёт сервис
+      # `migrate` (`TBOT_MIGRATION_DB_USER`, `ADR-018`): без неё вызов `ensure` обязан отказывать,
+      # и это держит оффлайн-половинка. Месяц берётся из часов процесса — литералов дат в шаге нет.
+      - name: 'окно партиций свечей вперёд в боевом образе стенда: ensure затем check (TZ §4.12, ADR-098 п. 8, ADR-108, T-204 R2)'
+        run: |
+          set -euo pipefail
+          compose="docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml"
+          at="$(date -u +%Y-%m-%dT%H:%M:%S+00:00)"
+          $compose run --rm -v "$GITHUB_WORKSPACE/scripts:/srv/tbot/scripts:ro" migrate \
+            python /srv/tbot/scripts/partitions_setup.py --tool ensure --at "$at"
+          $compose run --rm -v "$GITHUB_WORKSPACE/scripts:/srv/tbot/scripts:ro" migrate \
+            python /srv/tbot/scripts/partitions_setup.py --tool check --at "$at" | tee stand-partitions-check.txt
+          grep -q 'PARTITIONS_AHEAD_COVERED' stand-partitions-check.txt
       - name: web готов
         run: |
           docker compose -f deploy/compose.yaml -f deploy/compose.override.yaml \
