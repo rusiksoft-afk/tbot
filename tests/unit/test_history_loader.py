@@ -48,6 +48,7 @@ from packages.market_data.history import (
     LOAD_STOPPED_ANSWER,
     LOAD_STOPPED_SOURCE,
     LOAD_STOPPED_STATE,
+    LOAD_STOPPED_STATE_CONCURRENT,
     LOAD_STOPPED_WRITE,
     AnswerVerdict,
     CandleWindowSource,
@@ -179,6 +180,8 @@ class Harness:
         self.events: list[str] = []
         self.force_begin_error: str | None = None
         self.force_finish_error: str | None = None
+        self.force_advance_error: str | None = None
+        self.drop_after_begin = False
         self.external_checkpoint: datetime | None = None
         self.external_at_call = 0
         self.advance_calls = 0
@@ -234,6 +237,10 @@ class Harness:
     def begin_history_job(self, session: object, key: HistoryJobKey) -> HistoryJobResult:
         self.events.append("begin")
         if self.force_begin_error is not None:
+            if self.drop_after_begin:
+                # Находка `R821`: строка исчезла между переходом и перечиткой —
+                # перечитка обязана увидеть отсутствие строки, а не прежнее состояние.
+                self.rows.pop((key.uid, key.interval, key.from_ts, key.to_ts), None)
             raise HistoryJobError(self.force_begin_error, "проверка: нас опередил другой держатель")
         state = self.rows[(key.uid, key.interval, key.from_ts, key.to_ts)]
         if state.state == HISTORY_JOB_IN_PROGRESS_STATE:
@@ -258,6 +265,12 @@ class Harness:
     ) -> HistoryJobResult:
         self.events.append("advance")
         state = self.rows[(key.uid, key.interval, key.from_ts, key.to_ts)]
+        if self.force_advance_error is not None:
+            # Находка `P2003`: отказ шага чекпойпта ролью-владельцем/носителем —
+            # ветвь остановки рода «состояние» посреди прогона.
+            raise HistoryJobError(
+                self.force_advance_error, "проверка: шаг чекпойнта не принят носителем"
+            )
         if self.external_checkpoint is not None and self.advance_calls == self.external_at_call:
             state.checkpoint_ts = self.external_checkpoint
         self.advance_calls += 1
@@ -1094,6 +1107,38 @@ def test_отказ_завершения_называется_остановко
     assert built.verdict == LOAD_STOPPED_STATE
     assert built.refusal_reason == HISTORY_JOB_FINISH_WITHOUT_PROGRESS
     assert built.state_after == HISTORY_JOB_IN_PROGRESS_STATE
+
+
+def test_отказ_шага_чекпойнта_останавливает_родом_состояния_а_не_ведёт_окна_дальше(
+    harness: Harness,
+) -> None:
+    """Находка матрицы `P2003`: снятый `return _state_stop` в ветви отказа шага
+    чекпойнта продолжал прогон по следующим окнам — ветвь не исполнялась ни одной пробой."""
+    plan = full_plan()
+    harness.force_advance_error = HISTORY_JOB_PROGRESS_NOT_ALLOWED
+    port = ScriptPort([grid(w.start, 1) for w in plan])
+    built = run_loader(harness, port)
+    assert built.verdict == LOAD_STOPPED_STATE
+    assert built.reason == LOAD_STOPPED_STATE_CONCURRENT
+    assert built.refusal_kind == LOAD_REFUSAL_STATE
+    assert built.refusal_reason == HISTORY_JOB_PROGRESS_NOT_ALLOWED
+    assert built.state_after == HISTORY_JOB_IN_PROGRESS_STATE
+    assert len(port.calls) == 1  # остановка до второго окна
+    assert "fail" not in harness.events  # чужую строку правит не загрузчик
+    stored = harness.rows[(KEY.uid, KEY.interval, KEY.from_ts, KEY.to_ts)]
+    assert stored.state == HISTORY_JOB_IN_PROGRESS_STATE
+
+
+def test_исчезнувшая_строка_не_прячется_за_отчётом_об_остановке(harness: Harness) -> None:
+    """Находка матрицы `R821`: если строка задания исчезла между отказом перехода
+    и перечиткой, наружу идёт исходный отказ носителя, а не выдуманный отчёт."""
+    harness.force_begin_error = HISTORY_JOB_STATE_TRANSITION_REFUSED
+    harness.drop_after_begin = True
+    with pytest.raises(HistoryJobError) as caught:
+        run_loader(harness, ScriptPort([]))
+    assert caught.value.reason == HISTORY_JOB_STATE_TRANSITION_REFUSED
+    assert harness.events[-2:] == ["rollback", "find"]
+    assert harness.rows == {}  # «строки нет» неотлично от «мы остановились»
 
 
 def test_пустые_ответы_двигают_чекпойнт_и_завершают_диапазон(harness: Harness) -> None:

@@ -59,7 +59,7 @@ MIN_INTERVAL_TOKENS_109: int = 16
 MIN_TZ_LIMIT_GROUPS_109: int = 9
 MIN_TZ_AGE_DEPTH_TOKENS_109: int = 5
 MIN_SURFACE_NAMES_109: int = 61
-MIN_OFFLINE_TEST_DEFS_109: int = 76
+MIN_OFFLINE_TEST_DEFS_109: int = 80
 MIN_LIVE_TEST_DEFS_109: int = 9
 MIN_LIVE_STEP_RUNS_109: int = 1
 MIN_LIVE_MARKS_109: int = 8
@@ -76,7 +76,7 @@ FLOOR_FORMS_109: dict[str, int] = {
     "MIN_TZ_LIMIT_GROUPS_109": 9,
     "MIN_TZ_AGE_DEPTH_TOKENS_109": 5,
     "MIN_SURFACE_NAMES_109": 61,
-    "MIN_OFFLINE_TEST_DEFS_109": 76,
+    "MIN_OFFLINE_TEST_DEFS_109": 80,
     "MIN_LIVE_TEST_DEFS_109": 9,
     "MIN_LIVE_STEP_RUNS_109": 1,
     "MIN_LIVE_MARKS_109": 8,
@@ -495,6 +495,10 @@ SLICE_TEST_NAMES_109: tuple[str, ...] = (
     "test_состояние_берётся_в_работу_коммитом_до_первого_обращения_к_порту",
     "test_продолжение_после_остановки_стартует_с_чекпойнта_а_не_с_начала",
     "test_отвергнутый_ответ_не_пишет_ни_одного_ряда_и_называет_слово_ответа",
+    # находки матрицы подмен (`ADR-109` раздел 11): закрыты своими пробами —
+    # `P2003` снятый return остановки чекпойнта и `R821` исчезнувшая строка задания
+    "test_отказ_шага_чекпойнта_останавливает_родом_состояния_а_не_ведёт_окна_дальше",
+    "test_исчезнувшая_строка_не_прячется_за_отчётом_об_остановке",
 )
 
 SLICE_TEST_FILES_109: tuple[str, ...] = (
