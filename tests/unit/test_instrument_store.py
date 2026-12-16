@@ -38,7 +38,7 @@
 from __future__ import annotations
 
 import ast
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -155,6 +155,24 @@ def record_of(card: InstrumentCard, **changes: object) -> SimpleNamespace:
     }
     values.update(changes)
     return SimpleNamespace(**values)
+
+
+class _OffsetlessZone(tzinfo):
+    """Пояс, у которого смещения нет: `tzinfo` задан, а `utcoffset()` отвечает `None`.
+
+    Наивный момент (`tzinfo is None`) носитель отвергает и без этой пробы; различие между
+    «пояса нет вовсе» и «пояс есть, а смещения у него нет» даёт только такой пояс, а охрана
+    знающего пояса обязана накрывать оба случая (`ADR-111`).
+    """
+
+    def utcoffset(self, dt: datetime | None) -> timedelta | None:
+        return None
+
+    def dst(self, dt: datetime | None) -> timedelta | None:
+        return None
+
+    def tzname(self, dt: datetime | None) -> str | None:
+        return "БЕЗ_СМЕЩЕНИЯ"
 
 
 class _OrigError(Exception):
@@ -526,6 +544,47 @@ def test_наивный_момент_называется_словом_и_пол
     text = str(поймано.value)
     assert text.startswith(carrier.INSTRUMENT_MOMENT_NOT_AWARE)
     assert field in text
+
+
+def test_пояс_без_смещения_в_моментной_колонке_называется_наивным() -> None:
+    """Охрана пояса обязана видеть и «пояса нет», и «пояс есть, смещения нет».
+
+    Ряд `LCARD005` матрицы подмен связок: `value.tzinfo is None or value.utcoffset() is None`
+    во `_require_moment`, перевёрнутая в `and`, перестаёт отвергать момент с `tzinfo`, у
+    которого `utcoffset()` отвечает `None`. Прежний набор подавал наивный момент, который
+    отвергали обе формы связки, поэтому юнит-половина ряда оставалась зелёной (`ADR-111`).
+    """
+    for поле in ("confirmed_at", "deleted_at", "first_one_min_trading"):
+        with pytest.raises(InstrumentDataError) as поймано:
+            carrier.check_card(
+                card_bypass(**{поле: datetime(2026, 12, 16, 12, 0, tzinfo=_OffsetlessZone())})
+            )
+        assert str(поймано.value).startswith(carrier.INSTRUMENT_MOMENT_NOT_AWARE), поле
+        assert поле in str(поймано.value), поле
+
+
+def test_незнакомое_имя_охраны_из_диагноза_печатают_в_отказе() -> None:
+    """Имя ограничения из `diag.constraint_name` обязано дойти до текста отказа.
+
+        Два ряда матрицы связок: `LCARD002` — `str(getattr(diag, "constraint_name", "") or "")`
+        (переворот в `and` оставляет имя пустым, а запасный поиск по тексту его не находит, ибо
+        имя свежей охраны схемы вне `INSTRUMENT_CONSTRAINT_WORDS`), и `LCARD003а` —
+    `{constraint or 'не названа'}` внутри f-строки (переворот в `and` печатает «не названа»
+        вместо названного имени). Прежняя проба подавала имя, которое стояло и в сообщении
+        драйвера, поэтому второй счёт (поиск по тексту) её прикрывал (`ADR-111`).
+    """
+    session = _FakeSession(
+        [
+            record_of(card_of()),
+            db_error("23514", "нарушение свежей охраны схемы", "ck_instrument_probe_later"),
+        ]
+    )
+    with pytest.raises(InstrumentDataError) as поймано:
+        carrier.write_instrument_card(as_session(session), card_of())
+    текст = str(поймано.value)
+    assert текст.startswith(carrier.INSTRUMENT_CONSTRAINT_UNRECOGNIZED)
+    assert "ck_instrument_probe_later" in текст
+    assert "не названа" not in текст
 
 
 @pytest.mark.parametrize("field", ["confirmed_at", "deleted_at", "first_one_min_trading"])

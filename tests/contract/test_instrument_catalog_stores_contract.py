@@ -80,8 +80,8 @@ CONTROL_VALUES: Final[dict[str, str]] = {
 
 # Числа замера оффлайн-половины: снятая проба красит гейт, а не остаётся незамеченной
 # (приём `MIN_SLICE_UNIT_TESTS` из `ADR-102`).
-MIN_CARD_TESTS: Final = 67
-MIN_SNAPSHOT_TESTS: Final = 73
+MIN_CARD_TESTS: Final = 69
+MIN_SNAPSHOT_TESTS: Final = 79
 MIN_LIVE_TESTS: Final = 19
 
 # Отметки оформления: оформление обязано называть закрытые слова и числа, иначе читатель
@@ -120,7 +120,7 @@ ADR_107_MARKERS: Final = (
 MIN_ADR_107_MARKERS: Final = 26
 
 # число проверок самого гейта — сверяется с таблицей границ оформления
-MIN_GATE_CHECKS: Final = 29
+MIN_GATE_CHECKS: Final = 33
 
 
 # Охраны **самого гейта**: каждая проверка закрытых составов озвучивает сравнение вызовом
@@ -221,6 +221,145 @@ DOC_CELLS_OTHER_107: Final = (
 )
 
 
+# ─── связки условий: второй независимый счётчик (`ADR-111`) ──────────────────────────
+
+ADR_111: Final = (
+    ROOT
+    / "docs"
+    / "adr"
+    / ("ADR-111-instrument-carrier-link-second-count-probe-and-boundary-gate.md")
+)
+
+# Число связок (`ast.BoolOp`) у каждого носителя — замер головы. Состав держат **два**
+# счётца: помощник `carrier_code.знаки_связок` (обход `ast.walk`, только начертания) и обход
+# гейта с контекстом функции (пары «функция ↔ связка»). Число заперто equality по обоим
+# счётцам, поэтому снятая охрана, перенос условия в другую функцию и переворот
+# `or` ↔ `and` красят CI, а расхождение счётцев называется словом, а не молчанием.
+LINK_COUNTS_111: Final[dict[str, int]] = {"CARD": 13, "SNAPSHOT": 18}
+
+# Какие функции держат связки: `функция xN` в порядке сортировки. Общее число связок не
+# меняется при переносе охраны между функциями — поэтому состав заперт отдельно.
+LINK_FUNCTIONS_111: Final[dict[str, tuple[str, ...]]] = {
+    "CARD": (
+        "__post_init__ x2",
+        "_db_error_words x2",
+        "_kept_reason x2",
+        "_require_length x1",
+        "_require_moment x1",
+        "_require_uid x1",
+        "_write_refusal x1",
+        "check_card x1",
+        "count_instrument_cards x1",
+        "read_instrument_cards x1",
+    ),
+    "SNAPSHOT": (
+        "_db_error_words x2",
+        "_moment_from_text x2",
+        "_moment_text x1",
+        "_require_uid x1",
+        "_snapshot_row x1",
+        "_write_refusal x1",
+        "append_instrument_snapshot x2",
+        "check_document x3",
+        "count_instrument_snapshots x1",
+        "count_instrument_snapshots_at x2",
+        "read_instrument_snapshot_rows x2",
+    ),
+}
+
+# Начертания связок (знак плюс операнды, со свёрткой `xN`) — эталон заголовка.
+# Переворот `and` ↔ `or` не меняет ни числа связок, ни их распределения по функциям:
+# он меняет только **текст**. Поэтому тексты заперты отдельно (приём `IF`/`ARGS`/
+# `RECORDS`: ветвь и её условие называются текстом целиком), а поведение — пробами.
+LINK_TEXTS_111: Final[dict[str, tuple[str, ...]]] = {
+    "CARD": (
+        "and (delivered is None | stored_confirmation is not None) x1",
+        "and (isinstance(value, Decimal) | not value.is_finite()) x1",
+        "and (isinstance(value, str) | len(value) > NAME_MAX_CHARS) x1",
+        "and (self.verdict != INSTRUMENT_KEPT | self.reason) x1",
+        "and (self.verdict == INSTRUMENT_KEPT | self.reason not in INSTRUMENT_KEPT_REASONS) x1",
+        "and (stored_confirmation is not None | delivered is not None | stored_confirmation > delivered) x1",
+        "or (constraint | 'не названа') x1",
+        "or (getattr(diag, 'constraint_name', '') | '') x1",
+        "or (getattr(orig, 'sqlstate', '') | getattr(diag, 'sqlstate', '') | '') x1",
+        "or (not isinstance(uid, str) | not uid.strip()) x1",
+        "or (session.scalar(select(func.count()).select_from(InstrumentRecord)) | 0) x1",
+        "or (session.scalar(select(func.count()).select_from(InstrumentRecord).where(InstrumentRecord.uid.in_(wanted))) | 0) x1",
+        "or (value.tzinfo is None | value.utcoffset() is None) x1",
+    ),
+    "SNAPSHOT": (
+        "and (value is not None | isinstance(value, bool) or not isinstance(value, int)) x1",
+        "or (captured.tzinfo is None | captured.utcoffset() is None) x1",
+        "or (captured_at.tzinfo is None | captured_at.utcoffset() is None) x1",
+        "or (constraint | 'не названа') x1",
+        "or (getattr(diag, 'constraint_name', '') | '') x1",
+        "or (getattr(orig, 'sqlstate', '') | getattr(diag, 'sqlstate', '') | '') x1",
+        "or (isinstance(value, bool) | not isinstance(value, int)) x1",
+        "or (moment.tzinfo is None | moment.utcoffset() is None) x1",
+        "or (not isinstance(body, Mapping) | set(body.keys()) != set(CARD_FIELDS)) x1",
+        "or (not isinstance(uid, str) | not uid.strip()) x1",
+        "or (not isinstance(value, str) | not value) x1",
+        "or (parsed.tzinfo is None | parsed.utcoffset() is None) x1",
+        "or (returned[0][1] != uid | returned[0][2] != captured_at | returned[0][3] != payload) x1",
+        "or (session.scalar(select(func.count()).select_from(InstrumentSnapshotRecord)) | 0) x1",
+        "or (session.scalar(select(func.count()).select_from(InstrumentSnapshotRecord).where(*condition)) | 0) x1",
+        "or (session.scalar(select(func.count()).select_from(InstrumentSnapshotRecord).where(InstrumentSnapshotRecord.uid == wanted, InstrumentSnapshotRecord.captured_at == captured_at)) | 0) x1",
+        "or (stored.uid != uid | stored.captured_at != captured_at | dict(_as_mapping(stored.payload)) != payload) x1",
+        "or (value.tzinfo is None | value.utcoffset() is None) x1",
+    ),
+}
+
+
+# Проба по находке матрицы связок обязана быть названа и исполняться: закрытые пары
+# «файл проверок ↔ имя пробы». Семь рядов матрицы оставались зелёными в юнит-половине —
+# переворот связки не менял наблюдаемого поведения на поданном входе (наивный момент
+# отвергали обе формы связки, а имя охраны прикрывал запасный поиск по тексту). Восьмая
+# проба запирает **названную эквивалентность**: у `datetime.fromisoformat` `utcoffset()`
+# не отвечает `None`, когда `tzinfo` задан, поэтому второй член связки в `_moment_from_text`
+# недостижим (ряд `LSNAPSHOT006`, приём `ADR-102` — эквивалентность держится посылкой).
+LINK_PROBE_SITES_111: Final[tuple[tuple[str, str], ...]] = (
+    (UNIT_FILES[0], "test_пояс_без_смещения_в_моментной_колонке_называется_наивным"),
+    (UNIT_FILES[0], "test_незнакомое_имя_охраны_из_диагноза_печатают_в_отказе"),
+    (UNIT_FILES[1], "test_час_снимка_с_поясом_без_смещения_не_кодируют"),
+    (UNIT_FILES[1], "test_границы_окна_с_поясом_без_смещения_отвергают"),
+    (UNIT_FILES[1], "test_ряд_с_поясом_без_смещения_в_колонке_часа_отвергают"),
+    (UNIT_FILES[1], "test_подсчёт_снимков_часа_с_поясом_без_смещения_отвергают"),
+    (UNIT_FILES[1], "test_незнакомое_имя_охраны_из_диагноза_печатают_в_отказе"),
+    (UNIT_FILES[1], "test_почасовой_текст_не_порождает_пояс_без_смещения"),
+)
+MIN_LINK_PROBE_SITES_111: Final = 8
+
+# Состав ряда матрицы подмен связок: один `BoolOp` — один ряд, переворот `and` ↔ `or`.
+# Число закрывает и перечень проб, и перечни гейта; клетка таблицы границ `ADR-111` обязана
+# назвать то же число (водитель съёмки — вне дерева, `ADR-089`).
+LINK_MATRIX_ROWS_111: Final = 31
+
+# Отметки оформления `ADR-111`: срез обязан называть основание очереди, оба идентификатора
+# названных границ и то, что матрица подмен **текста** файлов проверок не снималась.
+ADR_111_MARKERS: Final[tuple[str, ...]] = (
+    "второй независимый счётчик связок",
+    "`ADR-107` п. 14.3",
+    "LSNAPSHOT006",
+    "матрица подмен **текста**",
+    "`_OffsetlessZone`",
+)
+MIN_ADR_111_MARKERS: Final = 5
+
+# Клетки таблицы границ `ADR-111` и их держатели в коде (приём `DOC_CELLS_107`): клетка
+# обязана называть то же число, что держит код, а состав таблицы закрыт перечнем.
+DOC_CELLS_111: Final[dict[str, str]] = {
+    "связок в носителе ряда": "LINK_COUNTS_111[`CARD`]",
+    "связок в носителе истории": "LINK_COUNTS_111[`SNAPSHOT`]",
+    "функций со связками": "len(LINK_FUNCTIONS_111[носитель]) в сумме по носителям",
+    "проб по находкам матрицы связок": "MIN_LINK_PROBE_SITES_111",
+    "рядов матрицы подмен связок": "LINK_MATRIX_ROWS_111",
+    "оффлайн-проб": "MIN_CARD_TESTS + MIN_SNAPSHOT_TESTS",
+    "проверок гейта": "фактическое число `def test_` в файле гейта",
+    "отметок оформления": "MIN_ADR_111_MARKERS",
+}
+MIN_DOC_TABLE_ROWS_111: Final = 8
+
+
 def _text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
@@ -276,6 +415,60 @@ def _doc_table_rows() -> dict[str, tuple[int, ...]]:
             int(число) for число in re.findall(r"\*\*([0-9]{1,4})\*\*", клетки[1])
         )
     return строки
+
+
+def _doc_table_rows_at(документ: Path, раздел: str) -> dict[str, tuple[int, ...]]:
+    """Строки таблицы границ указанного раздела того же формата, что и п. 11 `ADR-107`.
+
+    Второй документ (`ADR-111`) читается той же грамматикой, чтобы не плодить второй разбор
+    (`ADR-064`…`ADR-082` держат один разбор зоны документов): выделенным считается ровно одно
+    целое число в клетке.
+    """
+    текст = _text(документ)
+    начало = текст.find(раздел)
+    assert начало >= 0, f"в оформлении {документ.name} нет раздела «{раздел}»"
+    конец = текст.find("\n## ", начало + 5)
+    участок = текст[начало : конец if конец > 0 else len(текст)]
+    строки: dict[str, tuple[int, ...]] = {}
+    for строка in участок.splitlines():
+        if not строка.startswith("| "):
+            continue
+        клетки = [клетка.strip() for клетка in строка.strip().strip("|").split("|")]
+        if len(клетки) < 3 or not клетки[0] or set(клетки[0]) <= {"-", " "}:
+            continue
+        if not re.search(r"\d", клетки[1]):
+            continue
+        строки[клетки[0]] = tuple(
+            int(число) for число in re.findall(r"\*\*([0-9]{1,4})\*\*", клетки[1])
+        )
+    return строки
+
+
+def _связки_с_функциями(модуль: ModuleType) -> tuple[tuple[str, str], ...]:
+    """Второй независимый счётчик связок: обход с контекстом функции, без `ast.walk`.
+
+    Отличие от помощника `carrier_code.знаки_связок`: элемент — пара «имя функции ↔
+    начертание связки», обход идёт `ast.iter_child_nodes` с рекурсией в сами связки, а знак
+    и операнды собираются здесь же. Свёртка (`знак xN`) общая — это формат записи, а не
+    способ найти связку (`ADR-111`).
+    """
+    _, дерево, _ = _module_code(модуль)
+    связи: list[tuple[str, str]] = []
+
+    def обход(узел: ast.AST, функция: str) -> None:
+        for дитя in ast.iter_child_nodes(узел):
+            if isinstance(дитя, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                обход(дитя, дитя.name)
+            elif isinstance(дитя, ast.BoolOp):
+                знак = "and" if isinstance(дитя.op, ast.And) else "or"
+                части = " | ".join(ast.unparse(значение) for значение in дитя.values)
+                связи.append((функция, f"{знак} ({части})"))
+                обход(дитя, функция)
+            else:
+                обход(дитя, функция)
+
+    обход(дерево, "<модуль>")
+    return tuple(связи)
 
 
 # ─── носители: поверхность, которой у них быть не может ────────────────────────────────
@@ -1578,6 +1771,101 @@ def test_носители_не_подменяют_живую_половину_з
             assert запрет not in импорты, f"{модуль.__name__} обращается к сети: {запрет}"
         for запрет in ("def stub", "fake_source", "заглушк"):
             assert запрет not in код, f"{модуль.__name__} содержит подмену источника: {запрет}"
+
+
+def test_связки_условий_пересчитываются_вторым_независимым_счётом() -> None:
+    """У состава связок носителя два держателя: помощник и обход самого гейта.
+
+    Основание — `ADR-107` п. 14.3 п. 6 (очередь `docs/HANDOFF.md §2`): состав связок
+    (`ast.BoolOp`) держался одним счётцем. Сверяются три вещи: мультимножества начертаний
+    двух счётцев, число по носителю (`LINK_COUNTS_111`) и состав по функциям
+    (`LINK_FUNCTIONS_111`). Расхождение называется словом: «связки разошлись».
+    """
+    for группа, модуль in (("CARD", card_carrier), ("SNAPSHOT", snapshot_carrier)):
+        _, дерево, _ = _module_code(модуль)
+        первый = carrier_code.знаки_связок(дерево)
+        пары = _связки_с_функциями(модуль)
+        второй = carrier_code.свёртка_знаков([начертание for _, начертание in пары])
+        assert первый == второй, (
+            f"{группа}: два счётца связок разошлись: {len(первый)} у помощника, "
+            f"{len(второй)} у гейта; различие: {sorted(set(первый) ^ set(второй))[:3]}"
+        )
+        assert len(второй) == LINK_COUNTS_111[группа], (
+            f"{группа}: связок {len(второй)}, а пол `LINK_COUNTS_111` — "
+            f"{LINK_COUNTS_111[группа]}: охрана снята или перенесена"
+        )
+        состав = tuple(carrier_code.свёртка_знаков([функция for функция, _ in пары]))
+        assert состав == LINK_FUNCTIONS_111[группа], (
+            f"{группа}: функции со связками разошлись: {состав} против эталона "
+            f"{LINK_FUNCTIONS_111[группа]}"
+        )
+        assert первый == list(LINK_TEXTS_111[группа]), (
+            f"{группа}: начертания связок разошлись с эталоном заголовка — изменён знак или"
+            "операнды (переворот `and` ↔ `or` меняет только текст)"
+        )
+
+
+def test_пробы_по_находкам_матрицы_связок_названы_и_исполняются() -> None:
+    """Закрытый перечень проб, закрывающих зелёные ряды матрицы связок.
+
+    Юнит-половина ряда краснеет только если проба различает обе формы связки: семь рядов
+    матрицы (`ADR-111` п. 6) держались зелёными, потому что на поданном входе наивный момент
+    отвергали обе формы, а имя охраны из диагностики прикрывал запасный поиск по тексту.
+    Реестр пар «файл ↔ имя» красит CI, если проба снята или переименована: ряд матрицы
+    снова остался бы без второго держателя.
+    """
+    пары = list(LINK_PROBE_SITES_111)
+    assert len(пары) == MIN_LINK_PROBE_SITES_111, (
+        f"реестр проб связок насчитывает {len(пары)} при полом "
+        f"{MIN_LINK_PROBE_SITES_111}: состав реестра переснят без пересъёмки матрицы"
+    )
+    assert len(set(пары)) == len(пары), "в реестре проб связок дубль пары"
+    имена = {файл: set(_test_names(ROOT / файл)) for файл in UNIT_FILES}
+    for файл, имя in пары:
+        assert (
+            имя in имена[файл]
+        ), f"{файл}: проба «{имя}» исчезла (ряд матрицы связок без второго держателя)"
+
+
+def test_оформление_111_называет_слова_среза() -> None:
+    """`ADR-111` обязан существовать и называть закрытые слова и идентификаторы границ."""
+    assert ADR_111.exists(), f"нет файла оформления: {ADR_111.relative_to(ROOT)}"
+    текст = _text(ADR_111)
+    найденные = [отметка for отметка in ADR_111_MARKERS if отметка in текст]
+    assert len(найденные) >= MIN_ADR_111_MARKERS, (
+        f"оформление перестало называть слова среза: не хватает "
+        f"{MIN_ADR_111_MARKERS - len(найденные)} из {len(ADR_111_MARKERS)} отметок"
+    )
+
+
+def test_таблица_границ_оформления_111_сверяется_с_константами_носителя() -> None:
+    """Клетки таблицы границ `ADR-111` обязаны называть числа гейта, а состав — быть закрытым."""
+    строки = _doc_table_rows_at(ADR_111, "## 5. Границы среза")
+    assert (
+        len(строки) >= MIN_DOC_TABLE_ROWS_111
+    ), f"в таблице границ {len(строки)} строк при поле {MIN_DOC_TABLE_ROWS_111}: строка снята"
+    ожидаемые = {
+        "связок в носителе ряда": LINK_COUNTS_111["CARD"],
+        "связок в носителе истории": LINK_COUNTS_111["SNAPSHOT"],
+        "функций со связками": sum(map(len, LINK_FUNCTIONS_111.values())),
+        "проб по находкам матрицы связок": MIN_LINK_PROBE_SITES_111,
+        "рядов матрицы подмен связок": LINK_MATRIX_ROWS_111,
+        "оффлайн-проб": MIN_CARD_TESTS + MIN_SNAPSHOT_TESTS,
+        "проверок гейта": len(_gate_checks()),
+        "отметок оформления": MIN_ADR_111_MARKERS,
+    }
+    assert sorted(ожидаемые) == sorted(
+        DOC_CELLS_111
+    ), f"перечень сверяемых клеток разошёлся: {sorted(set(ожидаемые) ^ set(DOC_CELLS_111))}"
+    for имя, значение in sorted(ожидаемые.items()):
+        числа = строки.get(имя)
+        assert числа is not None, f"в таблице границ нет строки «{имя}»"
+        assert (
+            len(числа) == 1
+        ), f"клетка «{имя}» обязана называть ровно одно выделенное число, получено {числа}"
+        assert числа[0] == значение, f"клетка «{имя}» называет {числа[0]}, а код держит {значение}"
+    лишние = sorted(set(строки) - set(ожидаемые))
+    assert not лишние, f"в таблице границ появились клетки вне закрытого перечня: {лишние}"
 
 
 if __name__ == "__main__":

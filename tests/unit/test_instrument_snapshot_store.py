@@ -29,7 +29,7 @@
 from __future__ import annotations
 
 import ast
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -125,6 +125,24 @@ def doc_with(**changes: object) -> dict[str, Any]:
     документ = document_of()
     документ[history.SNAPSHOT_ENVELOPE_CARD_KEY].update(changes)
     return документ
+
+
+class _OffsetlessZone(tzinfo):
+    """Пояс, у которого смещения нет: `tzinfo` задан, а `utcoffset()` отвечает `None`.
+
+    Наивный момент (`tzinfo is None`) носитель отвергает и без этой пробы; различие между
+    «пояса нет вовсе» и «пояс есть, а смещения у него нет» даёт только такой пояс, а охрана
+    знающего пояса обязана накрывать оба случая (`ADR-111`).
+    """
+
+    def utcoffset(self, dt: datetime | None) -> timedelta | None:
+        return None
+
+    def dst(self, dt: datetime | None) -> timedelta | None:
+        return None
+
+    def tzname(self, dt: datetime | None) -> str | None:
+        return "БЕЗ_СМЕЩЕНИЯ"
 
 
 class _OrigError(Exception):
@@ -899,6 +917,106 @@ def test_пустой_аргумент_uid_окна_отказывается() -
                 as_session(_FakeSession([])), пустой, since=MOMENT, until=LATER
             )
         assert str(отклик.value).startswith(history.SNAPSHOT_ARG_UID_BLANK)
+
+
+def test_час_снимка_с_поясом_без_смещения_не_кодируют() -> None:
+    """Ряд `LSNAPSHOT004`: `_moment_text` обязан отвергнуть и пояс без смещения.
+
+    Переворот `value.tzinfo is None or value.utcoffset() is None` в `and` пропускал такой
+    момент в `astimezone(UTC).isoformat()`, где смещение печатается пустым — час снимка
+    терял пояс молча (`ADR-111`).
+    """
+    with pytest.raises(InstrumentSnapshotDataError) as отклик:
+        history.snapshot_document(
+            card_of(), captured_at=datetime(2026, 12, 16, 12, 0, tzinfo=_OffsetlessZone())
+        )
+    assert str(отклик.value).startswith(history.SNAPSHOT_MOMENT_NOT_AWARE)
+
+
+def test_границы_окна_с_поясом_без_смещения_отвергают() -> None:
+    """Ряд `LSNAPSHOT013`: связка охраны `since`/`until` накрывает оба случая незнакомости."""
+    пограничный = datetime(2026, 12, 16, 12, 0, tzinfo=_OffsetlessZone())
+    вызовы: tuple[tuple[str, datetime, datetime], ...] = (
+        ("since", пограничный, LATER),
+        ("until", MOMENT, пограничный),
+    )
+    for поле, срез_начала, срез_конца in вызовы:
+        with pytest.raises(InstrumentSnapshotSetupError) as отклик:
+            history.read_instrument_snapshot_rows(
+                as_session(_FakeSession([])), card_of().uid, since=срез_начала, until=срез_конца
+            )
+        assert str(отклик.value).startswith(history.SNAPSHOT_MOMENT_NOT_AWARE), поле
+        assert поле in str(отклик.value), поле
+
+
+def test_ряд_с_поясом_без_смещения_в_колонке_часа_отвергают() -> None:
+    """Ряд `LSNAPSHOT015`: половина чтения обязана назвать такой `captured_at` наивным.
+
+    С перевёрнутой связкой строка проходила дальше и отказывалась другим словом —
+    `SNAPSHOT_ROW_DIVERGED` (сравнение колонки с ISO-текстом документа), то есть дефект
+    природы ряда терялся (`ADR-111`, приём `ADR-105` п. 10 о половине чтения).
+    """
+    session = _window_session(
+        (row_of(captured_at=datetime(2026, 12, 16, 12, 0, tzinfo=_OffsetlessZone())),), 1
+    )
+    with pytest.raises(InstrumentSnapshotDataError) as отклик:
+        history.read_instrument_snapshot_rows(
+            as_session(session), card_of().uid, since=MOMENT, until=LATER
+        )
+    assert str(отклик.value).startswith(history.SNAPSHOT_MOMENT_NOT_AWARE)
+
+
+def test_подсчёт_снимков_часа_с_поясом_без_смещения_отвергают() -> None:
+    """Ряд `LSNAPSHOT017`: связка охраны аргумента `captured_at` обязана быть `or`."""
+    with pytest.raises(InstrumentSnapshotSetupError) as отклик:
+        history.count_instrument_snapshots_at(
+            as_session(_FakeSession([])),
+            card_of().uid,
+            datetime(2026, 12, 16, 12, 0, tzinfo=_OffsetlessZone()),
+        )
+    assert str(отклик.value).startswith(history.SNAPSHOT_MOMENT_NOT_AWARE)
+
+
+def test_незнакомое_имя_охраны_из_диагноза_печатают_в_отказе() -> None:
+    """Ряд `LSNAPSHOT003а`: `{constraint or 'не названа'}` в f-строке обязан называть имя.
+
+    Переворот в `and` печатает «не названа» там, где диагностика назвала ограничение, — и
+    читатель отказа теряет, какая именно охрана схемы не пустила ряд (`ADR-111`).
+    """
+    session = _FakeSession(
+        [db_error("23514", "нарушение свежей охраны схемы", "ck_snapshot_probe_later")]
+    )
+    with pytest.raises(InstrumentSnapshotDataError) as отклик:
+        history.append_instrument_snapshot(as_session(session), card_of(), captured_at=MOMENT)
+    текст = str(отклик.value)
+    assert текст.startswith(history.SNAPSHOT_CONSTRAINT_UNRECOGNIZED)
+    assert "ck_snapshot_probe_later" in текст
+    assert "не названа" not in текст
+
+
+def test_почасовой_текст_не_порождает_пояс_без_смещения() -> None:
+    """Ряд `LSNAPSHOT006` назван эквивалентностью: второй член связки недостижим.
+
+    У `datetime.fromisoformat` `utcoffset()` не отвечает `None`, когда `tzinfo` задан, —
+    поэтому переворот `parsed.tzinfo is None or parsed.utcoffset() is None` в `and` не меняет
+    поведение ни на одном разобираемом тексте. Высказывание заперто этой пробой, а не
+    молчанием (приём `ADR-102`: названная эквивалентность держится запертой посылкой).
+    """
+    for текст in (
+        "2026-12-16T12:00:00+00:00",
+        "2026-12-16T12:00:00Z",
+        "2026-12-16T15:00:00+03:00",
+        "2026-12-16T07:00:00-05:00",
+        "2026-12-16 12:00:00.000123+02:00",
+        "2026-12-16T12:00:00",
+        "2026-12-16",
+    ):
+        разбор = datetime.fromisoformat(текст)
+        assert (разбор.utcoffset() is None) == (разбор.tzinfo is None), текст
+    for текст in ("2026-12-16T12:00:00", "2026-12-16 12:00:00.000123", "2026-12-16"):
+        with pytest.raises(InstrumentSnapshotDataError) as отклик:
+            history.check_document(doc_with(confirmed_at=текст))
+        assert str(отклик.value).startswith(history.SNAPSHOT_MOMENT_NOT_AWARE), текст
 
 
 def test_разбор_строки_истории_называет_слова_чтения() -> None:
