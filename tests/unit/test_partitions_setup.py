@@ -69,6 +69,16 @@ setup = load_script("partitions_setup")
 _MOMENT = datetime(2017, 9, 15, 12, 0, tzinfo=UTC)
 _PERIODS = setup.expected_periods(_MOMENT)
 
+#: Моменты, на которых сверяется арифметика окна: переход года, конец месяца с последними секундами,
+#:Leap-день и пол момента переносчика — на каждом из них край обязан оставаться внутри месяца.
+_МОМЕНТЫ_ОКНА: Final[tuple[datetime, ...]] = (
+    _MOMENT,
+    datetime(2017, 12, 20, 23, 59, 59, 999999, tzinfo=UTC),
+    datetime(2020, 2, 29, 12, 0, tzinfo=UTC),
+    datetime(2026, 12, 16, 7, 30, tzinfo=UTC),
+    carrier.MIN_PARTITION_MOMENT,
+)
+
 #: Адрес с паролем-канарейкой: значение обязано исчезнуть из печатного разбора (`ADR-019`).
 _CANARY = "kanariya-t204-r2"
 _DSN = f"postgresql+psycopg://tbot_app:{_CANARY}@db.example:5432/tbot"
@@ -276,13 +286,70 @@ def test_слой_зовёт_оператора_с_переносчиковым_
 
 
 def test_границы_окна_выводятся_из_первой_и_последней_метки() -> None:
-    """`coverage_window` — начало первого месяца и конец последнего: второй грамматики нет."""
+    """`coverage_window` — начало первого месяца и **последний миг** последнего.
+
+    Правый край обязан лежать внутри последнего месяца: `periods_between` переносчика берёт в
+    окно месяц, в котором стоит `until`, а край «первый момент следующего месяца» расширял бы
+    исполняемое окно на месяц (`ADR-108` п. 12, находка 1).
+    """
     начало, конец = setup.coverage_window(_PERIODS)
     assert начало == carrier.month_bounds("201709")[0]
-    assert конец == carrier.month_bounds("201712")[1]
+    assert конец == carrier.month_bounds("201712")[1] - setup.WINDOW_EDGE_STEP
+    assert carrier.period_of(конец) == "201712", (
+        "правый край окна уехал в следующий месяц: переносчик добавил бы в окно месяц, которого "
+        "объявленный перечень не просит"
+    )
     with pytest.raises(setup.SetupError) as поймано:
         setup.coverage_window(())
     assert поймано.value.reason == setup.PARTITIONS_SETUP_REPORT_SHAPE
+
+
+def test_окно_переносчика_накрывает_объявленный_перечень_месяц_в_месяц() -> None:
+    """Три пути окна сходятся арифметикой переносчика: перечень, счёт пропусков, наводка.
+
+    Первый счёт — `expected_periods`; второй — `periods_between` по границам счёта пропусков;
+    третий — `periods_between` по границам вызова `ensure_partitions` плюс переносчиковое
+    опережение, посчитанное тем же шагом месяцев. Расхождение означает, что срез мерит не то окно,
+    которое наводит: оффлайн-половина первого прогона этого не видела (`ADR-108` п. 12, находка 1).
+    """
+    for момент in _МОМЕНТЫ_ОКНА:
+        объявлено = setup.expected_periods(момент)
+
+        счёт = carrier.periods_between(*setup.coverage_window(объявлено))
+        assert счёт == объявлено, f"{момент.isoformat()}: счёт пропусков мерит другое окно: {счёт}"
+
+        наводка = list(
+            carrier.periods_between(*setup.coverage_window((carrier.period_of(момент),)))
+        )
+        край = carrier.month_bounds(наводка[-1])[1]
+        for _ in range(carrier.DEFAULT_LOOKAHEAD_MONTHS):
+            наводка.append(carrier.period_of(край))
+            край = carrier.month_bounds(carrier.period_of(край))[1]
+        assert (
+            tuple(наводка) == объявлено
+        ), f"{момент.isoformat()}: `ensure_partitions` заведёт {наводка}, а объявлено {объявлено}"
+
+
+def test_наводка_за_пределами_объявленного_окна_отказывает_своим_словом(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Оператор создал месяц, которого окно не просило: отказ своим словом, а не зелёный вердикт.
+
+    Созданные партиции остаются в базе: срез не заводит `DETACH`/`DROP` (`ADR-003`), поэтому
+    подтвердить окно этим вызовом нельзя — `PARTITIONS_SETUP_NOT_VERIFIED` и код «замер не
+        состоялся» (`ADR-108` п. 12, находка 1).
+    """
+    метки = (*_PERIODS, "201801")
+    вердикты = tuple([carrier.PARTITION_CREATED] * len(метки))
+    носитель = _Носитель(покрыто_до=_PERIODS, покрыто_после=_PERIODS, исход=(метки, вердикты))
+    носитель.install(monkeypatch)
+    сеанс = _Session()
+    with pytest.raises(setup.SetupError) as поймано:
+        setup.run_coverage(сеанс, setup.TOOL_ENSURE, _MOMENT, setup.MOMENT_FROM_ARG, "tbot")
+    assert поймано.value.reason == setup.PARTITIONS_SETUP_NOT_VERIFIED
+    assert "201801" in поймано.value.detail, поймано.value.detail
+    assert "окне" in поймано.value.detail, поймано.value.detail
+    assert сеанс.rollbacks == 1, "отказ обязан закрыть транзакт перечитки"
 
 
 def test_оба_счёта_каталога_задаются_одним_окном(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -301,7 +368,7 @@ def test_оба_счёта_каталога_задаются_одним_окно
     setup.run_coverage(_Session(), setup.TOOL_CHECK, _MOMENT, setup.MOMENT_FROM_ARG, "tbot_app")
     assert len(вызовы) == 1, f"у проверки один счёт каталога, а не {len(вызовы)}: {вызовы}"
     assert вызовы[0]["since"] == carrier.month_bounds("201709")[0], вызовы
-    assert вызовы[0]["until"] == carrier.month_bounds("201712")[1], вызовы
+    assert вызовы[0]["until"] == carrier.month_bounds("201712")[1] - setup.WINDOW_EDGE_STEP, вызовы
 
     создан = tuple([carrier.PARTITION_CREATED] * len(_PERIODS))
     счёт_наводки: list[dict[str, object]] = []

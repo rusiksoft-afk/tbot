@@ -97,18 +97,29 @@ LIVE_TEST_NAMES: Final = (
 
 #: Границы гейта стоят ровно на замере этого среза; понижение — осознанная правка таблицы границ
 #: оформления (`ADR-108` раздел 10), а не молчаливое ослабление (приём `ADR-089`).
-MIN_UNIT_TESTS: Final = 51
+MIN_UNIT_TESTS: Final = 53
 MIN_LIVE_TESTS: Final = 8
-MIN_GATE_CHECKS: Final = 28
-MIN_WORD_NAME_USES: Final = 143
-MIN_MODULE_RAISES: Final = 11
-MIN_POSTINIT_PROBLEMS: Final = 15
+MIN_GATE_CHECKS: Final = 30
+MIN_WORD_NAME_USES: Final = 144
+MIN_MODULE_RAISES: Final = 12
+MIN_POSTINIT_PROBLEMS: Final = 16
 MIN_MEASURE_CALLS: Final = 4
 MIN_REPORT_CALLS: Final = 5
 MIN_CARRIER_ATTRS: Final = 10
-MIN_ADR_108_MARKERS: Final = 14
+MIN_ADR_108_MARKERS: Final = 18
 MIN_DOC_TABLE_ROWS: Final = 12
 MIN_WORD_USES_EACH: Final = 2
+
+#: Знаки живой половины, введённые по находкам первого живого прогона (`ADR-108` п. 12): сверка
+#: каталога с объявленным окном, вывод следующего месяца арифметикой переносчика и создание роли
+#: пробы средствами `psycopg.sql`, а не параметром.
+LIVE_WINDOW_MARKS_108: Final = (
+    "_following",
+    "expected_periods",
+    "вне объявленного окна",
+    "sql.Identifier",
+    "sql.Literal",
+)
 MIN_WORD_CONSTANT_NAMES: Final = 31
 
 #: Единственное имя, которое законно встречается один раз: перечень кодов возврата нужен только
@@ -912,6 +923,130 @@ def test_три_счёта_окна_видны_в_дереве_носителя(
     )
 
 
+def test_правый_край_окна_лежит_внутри_последнего_месяца() -> None:
+    """Край окна выводится одной функцией и обязан лежать **внутри** последнего месяца.
+
+    Находка первого живого прогона (`ADR-108` п. 12, находка 1): `periods_between` переносчика
+    добавляет в окно месяц, в котором стоит `until`, а край `month_bounds(...)[1]` — это первый
+    момент следующего месяца. Исполняемое окно оказывалось шире объявленного ровно на месяц, и
+    три счёта доклада сходились между собой (`окно=4`, `до=5`, `создано=5`), расходясь с
+    `expected_periods`. Проверка держит форму края, шаг отступления и запрет подставлять в `until`
+    что-либо, кроме выведенного значения.
+    """
+    дерево = _tree(MODULE_FILE)
+    функции = {узел.name: узел for узел in ast.walk(дерево) if isinstance(узел, ast.FunctionDef)}
+    край = функции.get("window_right_edge")
+    assert (
+        край is not None
+    ), "функция правого края окна исчезла: окно снова считается напрямую и край уезжает за месяц"
+    возврат = next(узел for узел in ast.walk(край) if isinstance(узел, ast.Return))
+    форма = возврат.value
+    assert isinstance(
+        форма, ast.BinOp
+    ), "у функции края нет возвращаемого высказывания формы `конец месяца минус шаг`"
+    assert isinstance(
+        форма, ast.BinOp
+    ), f"правый край окна больше не «конец месяца минус шаг»: {ast.unparse(форма)}"
+    assert isinstance(форма.op, ast.Sub), (
+        f"правый край окна перестал отступать от конца месяца: {ast.unparse(форма)} — прежний край "
+        "это первый момент следующего месяца, и окно расширяется на месяц (`ADR-108` п. 12)"
+    )
+    assert isinstance(
+        форма.right, ast.Name
+    ), f"шаг отступления края перестал быть именованной границей: {ast.unparse(форма.right)}"
+    assert (
+        форма.right.id == "WINDOW_EDGE_STEP"
+    ), "шаг отступления края переименован: число поехало бы молча"
+    assert isinstance(
+        форма.left, ast.Subscript
+    ), f"край больше не выводится из `month_bounds(...)[1]`: {ast.unparse(форма.left)}"
+    цели: list[tuple[ast.expr, ast.expr]] = []
+    for узел in ast.walk(дерево):
+        if isinstance(узел, ast.AnnAssign) and узел.value is not None:
+            цели.append((узел.target, узел.value))
+        elif isinstance(узел, ast.Assign):
+            for цель_узла in узел.targets:
+                цели.append((цель_узла, узел.value))
+    объявления = [
+        (цель, значение)
+        for цель, значение in цели
+        if isinstance(цель, ast.Name) and цель.id == "WINDOW_EDGE_STEP"
+    ]
+    assert (
+        len(объявления) == 1
+    ), f"объявлений шага края {len(объявления)}: второй источник числа появился в носителе"
+    вызов_шага = объявления[0][1]
+    assert isinstance(
+        вызов_шага, ast.Call
+    ), "шаг края перестал быть вызовом: это число, а не календарный шаг (`ADR-098` п. 6)"
+    assert isinstance(
+        вызов_шага.func, ast.Name
+    ), "шаг края больше не выводится из календарной арифметики переносчика"
+    assert (
+        вызов_шага.func.id == "timedelta"
+    ), "шаг края перестал быть шагом календарной арифметики (`ADR-098` п. 6)"
+    микросекунды = [ключ for ключ in вызов_шага.keywords if ключ.arg == "microseconds"]
+    assert микросекунды, "шаг края перестал измеряться микросекундами: шаг месяца съел бы окно"
+    замер_шага = микросекунды[0].value
+    assert isinstance(замер_шага, ast.Constant), "шаг края больше не число: сравнить с ним нельзя"
+    assert isinstance(
+        замер_шага.value, int
+    ), f"шаг края обязан быть целым числом микросекунд, а не {замер_шага.value!r}"
+    assert (
+        замер_шага.value > 0
+    ), "шаг края равен нулю: прежний край вернулся бы молча, вместе с находкой 1"
+
+    for узел in ast.walk(дерево):
+        if isinstance(узел, ast.Call):
+            for ключ in узел.keywords:
+                if ключ.arg == "until":
+                    assert isinstance(ключ.value, ast.Name), (
+                        f"в `until` подставлено не выведенное значение края: {ast.unparse(ключ.value)}"
+                        " — прямой конец месяца расширяет окно на месяц (`ADR-108` п. 12)"
+                    )
+    окно = функции.get("coverage_window")
+    assert окно is not None, "функция окна исчезла: счёт и наводка получили бы разные границы"
+    assert any(
+        isinstance(узел, ast.Call)
+        and isinstance(узел.func, ast.Name)
+        and узел.func.id == "window_right_edge"
+        for узел in ast.walk(окно)
+    ), "`coverage_window` больше не зовёт вывод края: появился бы второй источник границы"
+
+
+def test_живая_половина_называет_окно_и_способ_завести_роль() -> None:
+    """Живой файл сверяет каталог с объявленным окном и заводит роль утилитой, а не параметром.
+
+    Две находки первого живого прогона (`ADR-108` п. 12): месяц вне окна (проверка каталога по
+    объявленному перечню плюс месяцы сразу за ним) и попытка параметризовать `CREATE ROLE`,
+    которая упирается в `syntax error at or near "$1"`. Знаки держатся закрытым перечнем: снятая
+    половина живой проверки или прежняя форма DDL красят CI, а не тихо выпадают из прогона.
+    """
+    дерево = _tree(LIVE_FILE)
+    имена_вызовов = {
+        узел.func.id
+        for узел in ast.walk(дерево)
+        if isinstance(узел, ast.Call) and isinstance(узел.func, ast.Name)
+    }
+    атрибуты = {узел.attr for узел in ast.walk(дерево) if isinstance(узел, ast.Attribute)}
+    строки = " ".join(
+        узел.value
+        for узел in ast.walk(дерево)
+        if isinstance(узел, ast.Constant) and isinstance(узел.value, str)
+    )
+    for знак in LIVE_WINDOW_MARKS_108:
+        if знак.startswith("sql."):
+            assert знак.split(".")[1] in атрибуты, f"живая половина больше не использует {знак}"
+        elif знак in имена_вызовов:
+            continue
+        else:
+            assert знак in строки, f"живая половина перестала называть {знак!r}"
+    assert "login password %s" not in строки, (
+        "в живой половине снова `create role ... password %s`: база отвечает `syntax error at or "
+        'near "$1"` — у `CREATE ROLE` параметров нет (`ADR-108` п. 12, находка 2)'
+    )
+
+
 def test_имена_слов_носителя_используются_и_не_менее_двух_раз() -> None:
     """Ни одно имя вердикта/кода/слова не живёт только объявлением."""
     счётчик = _word_name_counts(_tree(MODULE_FILE))
@@ -965,6 +1100,10 @@ def test_оформление_обязано_называть_решение_и_
         "планировщика",
         "матрица подмен",
         "`T-204`",
+        "находка 1",
+        "находка 2",
+        "49716107381",
+        "окно=4",
     )
     найденные = [отметка for отметка in отметки if отметка in текст]
     assert (

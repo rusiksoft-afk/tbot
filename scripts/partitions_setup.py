@@ -50,7 +50,7 @@ import argparse
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import IO, Final
 
 from _bootstrap import ensure_repo_root_on_path
@@ -320,8 +320,27 @@ def expected_periods(
     return tuple(periods)
 
 
+#: Шаг, на который правый край окна отступает от начала следующего месяца: переносчик берёт в
+#: окно месяц, в котором стоит `until`, поэтому край обязан лежать внутри последнего месяца.
+WINDOW_EDGE_STEP: Final = timedelta(microseconds=1)
+
+
+def window_right_edge(period: str) -> datetime:
+    """Правый край окна для переносчика: **последняя микросекунда** месяца, а не его конец.
+
+    `periods_between` переносчика добавляет месяц, в котором стоит `until`
+    (`packages/storage/partitions.py`, `ADR-098` п. 6). Первый момент следующего месяца в качестве
+    края делал бы исполняемое окно шире объявленного ровно на месяц: первый живой прогон вскрыл
+    доклад `окно=4`, `до=5`, `создано=5`, где пятым месяцем оказался следующий за окном
+    (`ADR-108` п. 12, находка 1). Три счёта сходились **между собой** и расходились с объявленным
+    перечнем `expected_periods`, то есть расхождение пряталось в одном месте. Поэтому край
+    выводится одной функцией и всегда лежит внутри последнего месяца окна.
+    """
+    return carrier.month_bounds(period)[1] - WINDOW_EDGE_STEP
+
+
 def coverage_window(periods: Sequence[str]) -> tuple[datetime, datetime]:
-    """Границы окна для счёта пропусков: от начала первого месяца до конца последнего.
+    """Границы окна для счёта пропусков: от начала первого месяца до последнего мига последнего.
 
     `missing_periods` идёт по месяцам сам (`periods_between`), поэтому окно задаётся границами, а
     не перечнем: второй грамматики окна в срезе нет.
@@ -329,8 +348,7 @@ def coverage_window(periods: Sequence[str]) -> tuple[datetime, datetime]:
     if not periods:
         raise SetupError(PARTITIONS_SETUP_REPORT_SHAPE, "окно пустое: границ считать нечего")
     since = carrier.month_bounds(str(periods[0]))[0]
-    until = carrier.month_bounds(str(periods[-1]))[1]
-    return since, until
+    return since, window_right_edge(str(periods[-1]))
 
 
 def parse_moment(raw: str) -> datetime:
@@ -513,10 +531,11 @@ def run_coverage(
 
     created: tuple[str, ...] = ()
     try:
+        месяц_момента, край = coverage_window((carrier.period_of(moment),))
         outcome = carrier.ensure_partitions(
             session,
-            since=moment,
-            until=carrier.month_bounds(carrier.period_of(moment))[1],
+            since=месяц_момента,
+            until=край,
             look_ahead_months=carrier.DEFAULT_LOOKAHEAD_MONTHS,
         )
     except PartitionError as error:
@@ -551,6 +570,20 @@ def run_coverage(
 
     session.commit()
     created = tuple(item.period for item in outcome if item.verdict == carrier.PARTITION_CREATED)
+    лишние = tuple(период for период in created if период not in periods)
+    if лишние:
+        # Оператор завёл месяц, которого объявленное окно не просило: «навели ровно окно» иначе
+        # неотлично от «навели что-то другое» (`ADR-098` п. 8). Отказ, а не вердикт доклада:
+        # закрытая инвариантность отчёта требует у `UNVERIFIED` непустого счёта после оператора,
+        # а здесь как раз счёт пуст — состояния сверяются, но не тем признаком (`ADR-108` п. 12).
+        session.rollback()
+        raise SetupError(
+            PARTITIONS_SETUP_NOT_VERIFIED,
+            f"оператор создал месяцы вне объявленного окна: {', '.join(лишние)} при окне "
+            f"{', '.join(periods)}: уже созданные партиции остаются в базе (срез не снимает "
+            "партиций и не удаляет их — эти глаголы не связаны с расписанием, `ADR-003`), но "
+            "подтвердить окно этим вызовом нельзя",
+        )
     missing_after = measure_missing(session, periods)
     if missing_after:
         return report_of(

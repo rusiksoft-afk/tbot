@@ -62,6 +62,7 @@ from pathlib import Path
 from typing import Any, Final
 
 import psycopg
+import psycopg.sql as sql
 import pytest
 from sqlalchemy.engine import make_url
 
@@ -257,6 +258,20 @@ def _assert_month_bounds(
         )
 
 
+def _following(метка: str, сколько: int) -> tuple[str, ...]:
+    """Сколько месяцев идёт **после** метки — арифметикой переносчика, не собственным шагом.
+
+    Нужно, чтобы проба видела месяц сразу за окном: именно его добавлял `periods_between`, когда
+    правый край окна ставился первым моментом следующего месяца (`ADR-108` п. 12, находка 1).
+    """
+    периоды: list[str] = []
+    край = carrier.month_bounds(метка)[1]
+    for _ in range(сколько):
+        периоды.append(carrier.period_of(край))
+        край = carrier.month_bounds(carrier.period_of(край))[1]
+    return tuple(периоды)
+
+
 def _owner_user() -> str:
     пользователь = make_url(_DB_URL).username
     assert пользователь, "в адресе job'а нет имени роли: замер не состоялся"
@@ -302,6 +317,23 @@ def test_наводка_создаёт_месяцы_окна_и_подтверж
     ), f"зелёный вердикт называет причину отказа: {вызов.stdout!r}"
 
     _assert_month_bounds(admin_connection, _PERIODS)
+
+    # Исполняемое окно обязано совпасть с объявленным месяц в месяц: у первого прогона
+    # `ensure_partitions` заводил и месяц после окна, потому что правый край окна ставился первым
+    # моментом следующего месяца, а `periods_between` переносчика берёт его в окно
+    # (`ADR-108` п. 12, находка 1). Каталог читается вторым счётом — не функцией переносчика.
+    проверяемые = {*_PERIODS, *_following(_PERIODS[-1], 2)}
+    объявленные = {carrier.partition_name(метка) for метка in _PERIODS}
+    лишние = sorted(
+        имя
+        for имя in _catalog(admin_connection)
+        if имя not in объявленные
+        and any(имя == carrier.partition_name(метка) for метка in проверяемые)
+    )
+    assert not лишние, (
+        f"наводка завела месяцы вне объявленного окна {list(_PERIODS)}: {лишние}; "
+        "правый край окна обязан лежать внутри последнего месяца"
+    )
 
 
 def test_повтор_наводки_не_создаёт_ничего_и_докладывает_окно_закрытым(
@@ -473,7 +505,14 @@ def test_отказ_привилегий_называется_словом_пе�
         ), "предпосылка не выполнена: окно пробы уже накрыто"
 
     пароль = f"t204-r2-{uuid.uuid4().hex}"
-    admin_connection.execute(f"create role {_PROBE_ROLE} login password %s", (пароль,))
+    # `CREATE ROLE` — утилита уровня кластера: параметров (`$1`) она не принимает и выдала бы
+    # `syntax error at or near "$1"` (первый живой прогон, `ADR-108` п. 12, находка 2). Значение
+    # подаётся `sql.Literal` — экранирует сама библиотека, имя роли — `sql.Identifier`.
+    admin_connection.execute(
+        sql.SQL("create role {} login password {}").format(
+            sql.Identifier(_PROBE_ROLE), sql.Literal(пароль)
+        )
+    )
     try:
         адрес = (
             make_url(_DB_URL)
