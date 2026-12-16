@@ -309,21 +309,21 @@ def test_полный_диапазон_завершается_а_ряды_пок
     admin_connection: psycopg.Connection[tuple[Any, ...]],
 ) -> None:
     uid = _uid()
-    key = _key(uid, _LOADED_START, _LOADED_START + timedelta(days=9), "1DAY")
+    key = _key(uid, _LOADED_START, _LOADED_START + timedelta(days=9), "DAY")
     source = ScriptSource()
-    source.default = candle_rows(key.from_ts, 9, timedelta(days=1), uid, "1DAY")
+    source.default = candle_rows(key.from_ts, 9, timedelta(days=1), uid, "DAY")
     report: LoadReport = load_history_range(app_session, key, source, "EXCHANGE")
     assert report.verdict == "LOAD_COMPLETED"
     assert report.state_after == HISTORY_JOB_FINISHED_STATE
     assert report.delivered_rows == 9
     assert report.written_rows == 9
-    assert source.calls == [(uid, "1DAY", "EXCHANGE", key.from_ts, key.to_ts, 2400)]
+    assert source.calls == [(uid, "DAY", "EXCHANGE", key.from_ts, key.to_ts, 2400)]
     state, checkpoint, error = _job_row(admin_connection, key)
     assert state == HISTORY_JOB_FINISHED_STATE
     assert error is None
     assert checkpoint == key.to_ts
     assert _candle_count(admin_connection, uid) == 9
-    assert _beyond_checkpoint(admin_connection, uid, "1DAY", checkpoint) == 0
+    assert _beyond_checkpoint(admin_connection, uid, "DAY", checkpoint) == 0
 
 
 def test_завершённая_строка_терминальна_второй_прогон_не_дёргает_порт(
@@ -331,12 +331,12 @@ def test_завершённая_строка_терминальна_второй
     admin_connection: psycopg.Connection[tuple[Any, ...]],
 ) -> None:
     uid = _uid()
-    key = _key(uid, _LOADED_START, _LOADED_START + timedelta(days=3), "1DAY")
+    key = _key(uid, _LOADED_START, _LOADED_START + timedelta(days=3), "DAY")
     first = ScriptSource()
-    first.default = candle_rows(key.from_ts, 3, timedelta(days=1), uid, "1DAY")
+    first.default = candle_rows(key.from_ts, 3, timedelta(days=1), uid, "DAY")
     assert load_history_range(app_session, key, first, "EXCHANGE").verdict == "LOAD_COMPLETED"
     second = ScriptSource()
-    second.default = candle_rows(key.from_ts, 3, timedelta(days=1), uid, "1DAY")
+    second.default = candle_rows(key.from_ts, 3, timedelta(days=1), uid, "DAY")
     report = load_history_range(app_session, key, second, "EXCHANGE")
     assert report.verdict == "LOAD_ALREADY_FINISHED"
     assert second.calls == [], "терминальность строки держит не порт, а носитель"
@@ -405,11 +405,9 @@ def test_отвергнутый_ответ_не_пишет_ни_одного_р�
     admin_connection: psycopg.Connection[tuple[Any, ...]],
 ) -> None:
     uid = _uid()
-    key = _key(uid, _LOADED_START, _LOADED_START + timedelta(days=2), "1DAY")
+    key = _key(uid, _LOADED_START, _LOADED_START + timedelta(days=2), "DAY")
     source = ScriptSource()
-    wrong = candle_rows(
-        key.from_ts, 2, timedelta(days=1), f"{_UID_PREFIX}не-тот-инструмент", "1DAY"
-    )
+    wrong = candle_rows(key.from_ts, 2, timedelta(days=1), f"{_UID_PREFIX}не-тот-инструмент", "DAY")
     source.default = wrong
     report = load_history_range(app_session, key, source, "EXCHANGE")
     assert report.verdict == "LOAD_STOPPED_ANSWER"
@@ -428,9 +426,9 @@ def test_ряд_вне_наведённого_месяца_останавлив�
     admin_connection: psycopg.Connection[tuple[Any, ...]],
 ) -> None:
     uid = _uid()
-    key = _key(uid, _NO_PARTITION_MOMENT, _NO_PARTITION_MOMENT + timedelta(days=2), "1DAY")
+    key = _key(uid, _NO_PARTITION_MOMENT, _NO_PARTITION_MOMENT + timedelta(days=2), "DAY")
     source = ScriptSource()
-    source.default = candle_rows(key.from_ts, 2, timedelta(days=1), uid, "1DAY")
+    source.default = candle_rows(key.from_ts, 2, timedelta(days=1), uid, "DAY")
     report = load_history_range(app_session, key, source, "EXCHANGE")
     assert report.verdict == "LOAD_STOPPED_WRITE"
     assert report.refusal_reason == CANDLE_WRITE_NO_PARTITION
@@ -448,7 +446,7 @@ def test_отказ_записи_в_середине_окна_откатывае
 ) -> None:
     """Одно окно поперёк месячной границы: мая коснулись, а коммита окна нет вовсе.
 
-    Диапазон 2017-05-20 … 2017-06-05 для `1DAY` — **одно** окно (глубина запроса `DAY` —
+    Диапазон 2017-05-20 … 2017-06-05 для `DAY` — **одно** окно (глубина запроса `DAY` —
     2400 рядов), а месяц `201706` этим файлом не наводится: это эталонное состояние «окно
     партиций под диапазон не наведено» (`ADR-108` наводит окно, а не каждый будущий месяц),
     а не подделка ряда. Ряды мая записываются **в том же окне**, что и июньские, значит
@@ -457,9 +455,9 @@ def test_отказ_записи_в_середине_окна_откатывае
     uid = _uid()
     start = datetime(2017, 5, 20, tzinfo=UTC)
     end = datetime(2017, 6, 5, tzinfo=UTC)
-    key = _key(uid, start, end, "1DAY")
+    key = _key(uid, start, end, "DAY")
     source = ScriptSource()
-    source.default = candle_rows(start, 16, timedelta(days=1), uid, "1DAY")
+    source.default = candle_rows(start, 16, timedelta(days=1), uid, "DAY")
     report = load_history_range(app_session, key, source, "EXCHANGE")
     assert report.verdict == "LOAD_STOPPED_WRITE"
     assert report.refusal_reason == CANDLE_WRITE_NO_PARTITION
