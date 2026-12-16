@@ -120,7 +120,7 @@ ADR_107_MARKERS: Final = (
 MIN_ADR_107_MARKERS: Final = 26
 
 # число проверок самого гейта — сверяется с таблицей границ оформления
-MIN_GATE_CHECKS: Final = 33
+MIN_GATE_CHECKS: Final = 38
 
 
 # Охраны **самого гейта**: каждая проверка закрытых составов озвучивает сравнение вызовом
@@ -360,6 +360,119 @@ DOC_CELLS_111: Final[dict[str, str]] = {
 MIN_DOC_TABLE_ROWS_111: Final = 8
 
 
+# ─── закрытые перечни запретов подмены источника (`ADR-112`) ────────────────────────────
+#
+# Матрица подмен **текста** вскрыла молчание: восемь запретов живали литералами внутри тела
+# проверки, и снятие любого из них оставляло оффлайн зелёным — у списка не было второго
+# держателя (ряды `W005`…`W012`). Перечни живут закрытыми константами гейта, а тело проверки
+# обязано их читать: снятие элемента красит граница числа, выпадение перечня из тела — состав
+# имён, снятие высказывания — число высказываний (приём закрытых реестров `ADR-105`, `ADR-110`).
+NETWORK_IMPORT_BANS_107: Final[tuple[str, ...]] = (
+    "broker_gateway",
+    "httpx",
+    "requests",
+    "socket",
+    "grpc",
+)
+SOURCE_STUB_BANS_107: Final[tuple[str, ...]] = (
+    "def stub",
+    "fake_source",
+    "заглушк",
+)
+MIN_NETWORK_IMPORT_BANS_107: Final = 5
+MIN_SOURCE_STUB_BANS_107: Final = 3
+MIN_STUB_CHECK_ASSERTS_107: Final = 2
+MIN_REVISION_COLUMN_COMMENTS: Final = 25
+
+# Названные эквивалентности двух рядов матрицы (`X025`, `X026`, `ADR-112`): рекурсия
+# помощника `carrier_code._элементы` (значение снова обёрнуто в вызов с именем из четырёх)
+# на домене этих двух носителей не достижима — посылка заперта счётцем, а не прозой
+# (приём `ADR-102` п. 3: «посылки названных эквивалентностей каталогом»). Четыре имени
+# помощника читаются этим же множеством, второго перечня в гейте нет.
+_VALUE_WRAPPER_NAMES: Final[frozenset[str]] = frozenset({"tuple", "frozenset", "set", "list"})
+MAX_NESTED_VALUE_WRAPPERS_112: Final = 0
+
+# Границы, переведённые с «не меньше» на «ровно на замере» (`ADR-112`). Находка матрицы
+# подмен **текста** файлов проверок: при `>=` снятие элемента из закрытого перечня, строки
+# таблицы границ или живой пробы оставляло оффлайн зелёным (ряды `F006`, `F010`, `F014`,
+# `F016`, `F024`, `W002`). Реестр имён держит сам приём: проверка перечитывает дерево гейта
+# и требует, чтобы у каждой названной границы сравнение было `==`, а имя оставалось целой
+# константой файла.
+EQUALITY_FLOORS_112: Final[tuple[str, ...]] = (
+    "MIN_LIVE_TESTS",
+    "MIN_GATE_CHECKS",
+    "MIN_SELF_HELPER_ASSERTS",
+    "MIN_DOC_TABLE_ROWS_107",
+    "MIN_DOC_TABLE_ROWS_111",
+    "MIN_REVISION_COLUMN_COMMENTS",
+    "MIN_NETWORK_IMPORT_BANS_107",
+    "MIN_SOURCE_STUB_BANS_107",
+    "MIN_STUB_CHECK_ASSERTS_107",
+    "MIN_ADR_112_MARKERS",
+    "MIN_DOC_TABLE_ROWS_112",
+    "MAX_NESTED_VALUE_WRAPPERS_112",
+)
+MIN_EQUALITY_FLOORS_112: Final = 12
+
+# Оформление `ADR-112`: срез обязан называть закрытые реестры, пять рядов-находок пола,
+# ряд подмены источника, все четыре новые проверки и приём «пол стоит ровно на замере».
+ADR_112: Final = (
+    ROOT
+    / "docs"
+    / "adr"
+    / ("ADR-112-instrument-check-text-substitution-matrix-and-equality-floor-gate.md")
+)
+ADR_112_MARKERS: Final[tuple[str, ...]] = (
+    "NETWORK_IMPORT_BANS_107",
+    "SOURCE_STUB_BANS_107",
+    "MIN_NETWORK_IMPORT_BANS_107",
+    "MIN_SOURCE_STUB_BANS_107",
+    "MIN_STUB_CHECK_ASSERTS_107",
+    "MIN_REVISION_COLUMN_COMMENTS",
+    "EQUALITY_FLOORS_112",
+    "MIN_EQUALITY_FLOORS_112",
+    "MIN_DOC_TABLE_ROWS_112",
+    "MIN_ADR_112_MARKERS",
+    "DOC_CELLS_112",
+    "MIN_GATE_CHECKS",
+    "MIN_LIVE_TESTS",
+    "MIN_SELF_HELPER_ASSERTS",
+    "MIN_DOC_TABLE_ROWS_107",
+    "MIN_DOC_TABLE_ROWS_111",
+    "F006",
+    "F010",
+    "F014",
+    "F016",
+    "F024",
+    "W002",
+    "W005",
+    "W012",
+    "test_запреты_подмены_источника_держатся_закрытыми_реестрами",
+    "test_границы_замеров_держатся_равенством_и_перечислены",
+    "test_оформление_112_называет_слова_среза",
+    "test_таблица_границ_оформления_112_сверяется_с_константами_носителя",
+    "test_значения_носителей_не_обёрнуты_во_второй_вызов_с_именем_из_четырёх",
+    "MAX_NESTED_VALUE_WRAPPERS_112",
+)
+MIN_ADR_112_MARKERS: Final = 30
+
+# Клетки таблицы границ `ADR-112` и их держатели в коде (приём `DOC_CELLS_107` и
+# `DOC_CELLS_111`). Числа самой съёмки матрицы в таблицу **не** вынесены: их держит
+# прогоновый водитель вне дерева (`ADR-089`), они названы отдельным разделом оформления —
+# иначе клетка выглядела бы сверяемой, хотя сверить её нечем.
+DOC_CELLS_112: Final[dict[str, str]] = {
+    "сетевых запретов импорта": "len(NETWORK_IMPORT_BANS_107)",
+    "текстовых запретов подмены": "len(SOURCE_STUB_BANS_107)",
+    "высказываний в проверке подмены источника": "MIN_STUB_CHECK_ASSERTS_107",
+    "подписей колонок ревизии": "MIN_REVISION_COLUMN_COMMENTS",
+    "границ, переведённых на равенство": "len(EQUALITY_FLOORS_112)",
+    "вложенных обёрток значений у носителей": "MAX_NESTED_VALUE_WRAPPERS_112",
+    "отметок оформления": "MIN_ADR_112_MARKERS",
+    "проверок гейта": "фактическое число `def test_` в файле гейта",
+}
+MIN_DOC_TABLE_ROWS_112: Final = 8
+
+
 def _text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
@@ -388,6 +501,32 @@ def _test_names(path: Path) -> list[str]:
 def _gate_checks() -> list[str]:
     """Имена проверок самого гейта (тот же счёт, что у `MIN_GATE_CHECKS`)."""
     return _test_names(Path(__file__))
+
+
+def _int_floors(дерево: ast.Module) -> set[str]:
+    """Имена целочисленных аннотированных констант верхнего уровня файла."""
+    имена: set[str] = set()
+    for узел in дерево.body:
+        if (
+            isinstance(узел, ast.AnnAssign)
+            and isinstance(узел.target, ast.Name)
+            and isinstance(узел.value, ast.Constant)
+            and isinstance(узел.value.value, int)
+            and not isinstance(узел.value.value, bool)
+        ):
+            имена.add(узел.target.id)
+    return имена
+
+
+def _equality_compared(дерево: ast.Module) -> set[str]:
+    """Имена, которые файл сверяет **равенством** (`==`), а не «не меньше»."""
+    имена: set[str] = set()
+    for узел in ast.walk(дерево):
+        if isinstance(узел, ast.Compare) and len(узел.ops) == 1 and isinstance(узел.ops[0], ast.Eq):
+            for компаратор in узел.comparators:
+                if isinstance(компаратор, ast.Name):
+                    имена.add(компаратор.id)
+    return имена
 
 
 def _doc_table_rows() -> dict[str, tuple[int, ...]]:
@@ -689,7 +828,10 @@ def test_ревизия_только_добавляющая_с_родителе�
     } <= глаголы, f"`upgrade()` перестал создавать отношения среза: {sorted(глаголы)}"
     assert '"instruments"' in текст
     assert '"instrument_snapshots"' in текст
-    assert текст.count("comment=") >= 20, "ревизия перестала подписывать колонки"
+    assert текст.count("comment=") == MIN_REVISION_COLUMN_COMMENTS, (
+        f"ревизия подписала {текст.count('comment=')} колонок при замере "
+        f"{MIN_REVISION_COLUMN_COMMENTS}: граница стоит ровно на замере (`ADR-112`)"
+    )
 
 
 def test_копия_доказывает_форму_обоих_отношений_и_не_читает_секреты() -> None:
@@ -785,7 +927,10 @@ def test_оффлайн_и_живая_половины_не_усыхают() -> 
         len(_test_names(ROOT / UNIT_FILES[1])) >= MIN_SNAPSHOT_TESTS
     ), f"оффлайн-набор носителя истории усых ниже замера {MIN_SNAPSHOT_TESTS}"
     live = len(_test_names(ROOT / LIVE_FILE))
-    assert live >= MIN_LIVE_TESTS, f"живая половина усыха ниже замера {MIN_LIVE_TESTS}: {live}"
+    assert live == MIN_LIVE_TESTS, (
+        f"живая половина насчитывает {live} при замере {MIN_LIVE_TESTS}: пол стоит ровно на "
+        f"замере (`ADR-112`), поэтому снятая или лишняя живая проба обязана красить CI"
+    )
 
 
 # ─── закрытые реестры двух носителей: слова, перечни, места отказа, знаки ветвей ─────────
@@ -1636,9 +1781,10 @@ def test_гейт_знает_число_своих_проверок() -> None:
         for узл in ast.parse(_text(Path(__file__))).body
         if isinstance(узл, ast.FunctionDef) and узл.name.startswith("test_")
     ]
-    assert len(проверки) >= MIN_GATE_CHECKS, (
-        f"в файле гейта {len(проверки)} проверок, а пол — {MIN_GATE_CHECKS}: "
-        "снят контроль среза (или оформление называет другое число)"
+    assert len(проверки) == MIN_GATE_CHECKS, (
+        f"в файле гейта {len(проверки)} проверок, а граница — {MIN_GATE_CHECKS}: "
+        "граница стоит ровно на замере (`ADR-112`), поэтому снятая, лишняя или "
+        "переименованная проверка, а также оформление с другим числом красят CI"
     )
     assert len(проверки) == len(set(проверки)), "в гейте дубль имени проверки"
 
@@ -1690,9 +1836,10 @@ def test_охраны_самого_гейта_перечислены_текст�
         for у in ast.walk(helper)
         if isinstance(у, ast.Assert)
     ]
-    assert (
-        len(утверждения) >= MIN_SELF_HELPER_ASSERTS
-    ), f"в помощнике `_сверить` {len(утверждения)} высказывания при поле {MIN_SELF_HELPER_ASSERTS}"
+    assert len(утверждения) == MIN_SELF_HELPER_ASSERTS, (
+        f"в помощнике `_сверить` {len(утверждения)} высказывания при замере "
+        f"{MIN_SELF_HELPER_ASSERTS}: пол стоит ровно на замере (`ADR-112`)"
+    )
     assert sorted(утверждения) == sorted(SELF_HELPER_ASSERTS_107), (
         "высказывания помощника `_сверить` разошлись с реестром: "
         f"{sorted(set(SELF_HELPER_ASSERTS_107) ^ set(утверждения))}"
@@ -1718,9 +1865,11 @@ def test_таблица_границ_оформления_сверяется_с_
     лишняя строка и переименованная строка красят проверку.
     """
     строки = _doc_table_rows()
-    assert (
-        len(строки) >= MIN_DOC_TABLE_ROWS_107
-    ), f"в таблице границ {len(строки)} строк при поле {MIN_DOC_TABLE_ROWS_107}: строка снята"
+    assert len(строки) == MIN_DOC_TABLE_ROWS_107, (
+        f"в таблице границ {len(строки)} строк при замере {MIN_DOC_TABLE_ROWS_107}: пол стоит "
+        "ровно на замере (`ADR-112`), поэтому снятая, лишняя или переименованная строка "
+        "красит CI"
+    )
     ожидаемые = {
         "оффлайн-проб": MIN_CARD_TESTS + MIN_SNAPSHOT_TESTS,
         "проверок гейта": len(_gate_checks()),
@@ -1767,10 +1916,45 @@ def test_носители_не_подменяют_живую_половину_з
             if isinstance(узл, ast.Import)
             for имя in узл.names
         }
-        for запрет in ("broker_gateway", "httpx", "requests", "socket", "grpc"):
+        for запрет in NETWORK_IMPORT_BANS_107:
             assert запрет not in импорты, f"{модуль.__name__} обращается к сети: {запрет}"
-        for запрет in ("def stub", "fake_source", "заглушк"):
+        for запрет in SOURCE_STUB_BANS_107:
             assert запрет not in код, f"{модуль.__name__} содержит подмену источника: {запрет}"
+
+
+def test_запреты_подмены_источника_держатся_закрытыми_реестрами() -> None:
+    """Восемь запретов подмены источника — закрытые перечни, а не литералы в теле проверки.
+
+    Находка матрицы подмен текста (`ADR-112`, ряды `W005`…`W012`): вычеркнутый запрет не
+    отвергал будущую заглушку, а делал её невидимой, и оффлайн оставался зелёным. Приём —
+    тот же, что `ADR-067` с `LINE_REF_SUFFIXES`: перечень живёт константой, а проверка
+    обязана на неё ссылаться.
+    """
+    assert len(NETWORK_IMPORT_BANS_107) == MIN_NETWORK_IMPORT_BANS_107, (
+        f"запретов сетевого импорта {len(NETWORK_IMPORT_BANS_107)} при замере "
+        f"{MIN_NETWORK_IMPORT_BANS_107}: пол стоит ровно на замере"
+    )
+    assert len(SOURCE_STUB_BANS_107) == MIN_SOURCE_STUB_BANS_107, (
+        f"запретов текста подмены {len(SOURCE_STUB_BANS_107)} при замере "
+        f"{MIN_SOURCE_STUB_BANS_107}: пол стоит ровно на замере"
+    )
+    дерево = ast.parse(_text(Path(__file__)))
+    тело = next(
+        узл
+        for узл in дерево.body
+        if isinstance(узл, ast.FunctionDef)
+        and узл.name == "test_носители_не_подменяют_живую_половину_заглушкой"
+    )
+    имена = {узл.id for узл in ast.walk(тело) if isinstance(узл, ast.Name)}
+    assert {
+        "NETWORK_IMPORT_BANS_107",
+        "SOURCE_STUB_BANS_107",
+    } <= имена, "проверка подмены источника перестала читать закрытые перечни запретов"
+    высказывания = [узл for узл in ast.walk(тело) if isinstance(узл, ast.Assert)]
+    assert len(высказывания) == MIN_STUB_CHECK_ASSERTS_107, (
+        f"в проверке подмены источника {len(высказывания)} высказывания при замере "
+        f"{MIN_STUB_CHECK_ASSERTS_107}: снятый контроль красит CI"
+    )
 
 
 def test_связки_условий_пересчитываются_вторым_независимым_счётом() -> None:
@@ -1841,9 +2025,11 @@ def test_оформление_111_называет_слова_среза() -> No
 def test_таблица_границ_оформления_111_сверяется_с_константами_носителя() -> None:
     """Клетки таблицы границ `ADR-111` обязаны называть числа гейта, а состав — быть закрытым."""
     строки = _doc_table_rows_at(ADR_111, "## 5. Границы среза")
-    assert (
-        len(строки) >= MIN_DOC_TABLE_ROWS_111
-    ), f"в таблице границ {len(строки)} строк при поле {MIN_DOC_TABLE_ROWS_111}: строка снята"
+    assert len(строки) == MIN_DOC_TABLE_ROWS_111, (
+        f"в таблице границ {len(строки)} строк при замере {MIN_DOC_TABLE_ROWS_111}: пол стоит "
+        "ровно на замере (`ADR-112`), поэтому снятая, лишняя или переименованная строка "
+        "красит CI"
+    )
     ожидаемые = {
         "связок в носителе ряда": LINK_COUNTS_111["CARD"],
         "связок в носителе истории": LINK_COUNTS_111["SNAPSHOT"],
@@ -1857,6 +2043,103 @@ def test_таблица_границ_оформления_111_сверяется
     assert sorted(ожидаемые) == sorted(
         DOC_CELLS_111
     ), f"перечень сверяемых клеток разошёлся: {sorted(set(ожидаемые) ^ set(DOC_CELLS_111))}"
+    for имя, значение in sorted(ожидаемые.items()):
+        числа = строки.get(имя)
+        assert числа is not None, f"в таблице границ нет строки «{имя}»"
+        assert (
+            len(числа) == 1
+        ), f"клетка «{имя}» обязана называть ровно одно выделенное число, получено {числа}"
+        assert числа[0] == значение, f"клетка «{имя}» называет {числа[0]}, а код держит {значение}"
+    лишние = sorted(set(строки) - set(ожидаемые))
+    assert not лишние, f"в таблице границ появились клетки вне закрытого перечня: {лишние}"
+
+
+def test_значения_носителей_не_обёрнуты_во_второй_вызов_с_именем_из_четырёх() -> None:
+    """Ни одно значение двух носителей не обёрнуто в вызов с именем из четырёх второй раз.
+
+    Ряды `X025` и `X026` матрицы подмен (`ADR-112`) зелёные по измеряемой причине: ветвь
+    рекурсии помощника `carrier_code._элементы` на этом домене не достижима. Разрыв посылки
+    обязан покраснеть CI, а не остаться прозой в оформлении (приём `ADR-102`).
+    """
+    обёртки: dict[str, int] = {}
+    for модуль in (card_carrier, snapshot_carrier):
+        _, дерево, _ = _module_code(модуль)
+        найденные = 0
+        for узел in ast.walk(дерево):
+            if (
+                isinstance(узел, ast.Call)
+                and isinstance(узел.func, ast.Name)
+                and узел.func.id in _VALUE_WRAPPER_NAMES
+                and len(узел.args) == 1
+                and isinstance(узел.args[0], ast.Call)
+                and isinstance(узел.args[0].func, ast.Name)
+                and узел.args[0].func.id in _VALUE_WRAPPER_NAMES
+            ):
+                найденные += 1
+        обёртки[модуль.__name__] = найденные
+    assert all(
+        значение == MAX_NESTED_VALUE_WRAPPERS_112 for значение in обёртки.values()
+    ), f"у носителей появились вложенные обёртки значений: {обёртки}"
+
+
+def test_границы_замеров_держатся_равенством_и_перечислены() -> None:
+    """Границы из `EQUALITY_FLOORS_112` обязаны сверяться равенством замера, а не «≥».
+
+    Находка матрицы подмен текста (`ADR-112`): у границы, объявленной как «не меньше»,
+    понижение пола и снятая строка таблицы не имели держателя — ряды `F006`, `F010`, `F014`,
+    `F016`, `F024`, `W002` оставались зелёными. Приём «пол стоит ровно на замере» теперь
+    держится реестром имён и разбором дерева гейта: снятое равенство или переименованная
+    константа красят CI.
+    """
+    дерево = ast.parse(_text(Path(__file__)))
+    assert len(EQUALITY_FLOORS_112) == MIN_EQUALITY_FLOORS_112, (
+        f"в реестре равенственных границ {len(EQUALITY_FLOORS_112)} при замере "
+        f"{MIN_EQUALITY_FLOORS_112}: пол стоит ровно на замере"
+    )
+    границы = _int_floors(дерево)
+    вне_констант = sorted(set(EQUALITY_FLOORS_112) - границы)
+    assert (
+        not вне_констант
+    ), f"реестр называет границу, которой нет среди целых констант гейта: {вне_констант}"
+    сравнены = _equality_compared(дерево)
+    мягкие = sorted(set(EQUALITY_FLOORS_112) - сравнены)
+    assert not мягкие, (
+        "граница перестала сверяться равенством замера (сравнение снято или заменено на "
+        f"«не меньше»): {мягкие}"
+    )
+
+
+def test_оформление_112_называет_слова_среза() -> None:
+    """`ADR-112` обязан существовать и называть реестры, ряды-находки и новые проверки."""
+    assert ADR_112.exists(), f"нет файла оформления: {ADR_112.relative_to(ROOT)}"
+    текст = _text(ADR_112)
+    найденные = [отметка for отметка in ADR_112_MARKERS if отметка in текст]
+    assert len(найденные) == MIN_ADR_112_MARKERS, (
+        f"оформление называет {len(найденные)} отметок при замере {MIN_ADR_112_MARKERS}: "
+        f"не хватает {sorted(set(ADR_112_MARKERS) - set(найденные))}"
+    )
+
+
+def test_таблица_границ_оформления_112_сверяется_с_константами_носителя() -> None:
+    """Клетки таблицы границ `ADR-112` обязаны называть числа гейта, а состав — быть закрытым."""
+    строки = _doc_table_rows_at(ADR_112, "## 6. Границы среза")
+    assert len(строки) == MIN_DOC_TABLE_ROWS_112, (
+        f"в таблице границ {len(строки)} строк при замере {MIN_DOC_TABLE_ROWS_112}: пол стоит "
+        "ровно на замере, поэтому снятая, лишняя или переименованная строка красит CI"
+    )
+    ожидаемые = {
+        "сетевых запретов импорта": len(NETWORK_IMPORT_BANS_107),
+        "текстовых запретов подмены": len(SOURCE_STUB_BANS_107),
+        "высказываний в проверке подмены источника": MIN_STUB_CHECK_ASSERTS_107,
+        "подписей колонок ревизии": MIN_REVISION_COLUMN_COMMENTS,
+        "границ, переведённых на равенство": len(EQUALITY_FLOORS_112),
+        "вложенных обёрток значений у носителей": MAX_NESTED_VALUE_WRAPPERS_112,
+        "отметок оформления": MIN_ADR_112_MARKERS,
+        "проверок гейта": len(_gate_checks()),
+    }
+    assert sorted(ожидаемые) == sorted(
+        DOC_CELLS_112
+    ), f"перечень сверяемых клеток разошёлся: {sorted(set(ожидаемые) ^ set(DOC_CELLS_112))}"
     for имя, значение in sorted(ожидаемые.items()):
         числа = строки.get(имя)
         assert числа is not None, f"в таблице границ нет строки «{имя}»"
