@@ -97,9 +97,9 @@ LIVE_TEST_NAMES: Final = (
 
 #: Границы гейта стоят ровно на замере этого среза; понижение — осознанная правка таблицы границ
 #: оформления (`ADR-108` раздел 10), а не молчаливое ослабление (приём `ADR-089`).
-MIN_UNIT_TESTS: Final = 53
+MIN_UNIT_TESTS: Final = 57
 MIN_LIVE_TESTS: Final = 8
-MIN_GATE_CHECKS: Final = 30
+MIN_GATE_CHECKS: Final = 32
 MIN_WORD_NAME_USES: Final = 144
 MIN_MODULE_RAISES: Final = 12
 MIN_POSTINIT_PROBLEMS: Final = 16
@@ -107,7 +107,7 @@ MIN_MEASURE_CALLS: Final = 4
 MIN_REPORT_CALLS: Final = 5
 MIN_CARRIER_ATTRS: Final = 10
 MIN_ADR_108_MARKERS: Final = 25
-MIN_DOC_TABLE_ROWS: Final = 12
+MIN_DOC_TABLE_ROWS: Final = 14
 MIN_WORD_USES_EACH: Final = 2
 
 #: Знаки живой половины, введённые по находкам живых прогонов (`ADR-108` п. 12): сверка каталога с
@@ -126,6 +126,27 @@ LIVE_WINDOW_MARKS_108: Final = (
     "::name",
 )
 MIN_WORD_CONSTANT_NAMES: Final = 31
+MIN_PRINTED_WORD_CLAIMS: Final = 3
+MIN_FINDING_PROBE_NAMES: Final = 4
+
+#: Написания, которые читает человек, а не машина: маска вырезанного секрета и два источника
+#: момента. Значения обязаны различаться по смыслу, а не переставляться местами: подмена слов
+#: местами оставляла пробы зелёными, потому что прежние пробы сверяли константу с константой
+#: (`ADR-108` п. 14, находки `S051`, `S052`, `S055`).
+PRINTED_WORD_CLAIMS_108: Final = (
+    ("MASKED_VALUE", "сокрыт"),
+    ("MOMENT_FROM_ARG", "--at"),
+    ("MOMENT_FROM_CLOCK", "часы"),
+)
+
+#: Имена проб, заведённых по находкам матрицы подмен. Состав держится именами, а не числом:
+#: снятая проба обязана покраснеть отсутствием (приём `ADR-099`).
+FINDING_PROBE_NAMES_108: Final = (
+    "test_опережение_ноль_законно_и_означает_один_месяц_момента",
+    "test_процесс_печатает_человекочитаемые_строки_а_не_одну_служебную",
+    "test_отказ_чтения_каталога_до_оператора_печатает_отказ_полностью",
+    "test_сеанс_базы_закрывается_даже_когда_переносчик_отказал",
+)
 
 #: Единственное имя, которое законно встречается один раз: перечень кодов возврата нужен только
 #: чтобы сверить отображение «вердикт → код». Если имя станет использоваться чаще, исключение
@@ -149,6 +170,8 @@ REGISTRY_MIN_108: Final = {
     "MIN_ADR_108_MARKERS": MIN_ADR_108_MARKERS,
     "MIN_DOC_TABLE_ROWS": MIN_DOC_TABLE_ROWS,
     "MIN_WORD_CONSTANT_NAMES": MIN_WORD_CONSTANT_NAMES,
+    "MIN_PRINTED_WORD_CLAIMS": MIN_PRINTED_WORD_CLAIMS,
+    "MIN_FINDING_PROBE_NAMES": MIN_FINDING_PROBE_NAMES,
 }
 
 #: Что слой читает/зовёт у переносчика. Любое имя вне перечня — отказ: срез начал бы читать
@@ -1190,6 +1213,8 @@ def test_реестр_границ_гейта_согласован_с_имено
         "MIN_ADR_108_MARKERS",
         "MIN_DOC_TABLE_ROWS",
         "MIN_WORD_CONSTANT_NAMES",
+        "MIN_PRINTED_WORD_CLAIMS",
+        "MIN_FINDING_PROBE_NAMES",
     }
     согласование = {
         "MIN_UNIT_TESTS": MIN_UNIT_TESTS,
@@ -1204,11 +1229,53 @@ def test_реестр_границ_гейта_согласован_с_имено
         "MIN_ADR_108_MARKERS": MIN_ADR_108_MARKERS,
         "MIN_DOC_TABLE_ROWS": MIN_DOC_TABLE_ROWS,
         "MIN_WORD_CONSTANT_NAMES": MIN_WORD_CONSTANT_NAMES,
+        "MIN_PRINTED_WORD_CLAIMS": MIN_PRINTED_WORD_CLAIMS,
+        "MIN_FINDING_PROBE_NAMES": MIN_FINDING_PROBE_NAMES,
     }
     assert согласование == REGISTRY_MIN_108, "реестр и именованные константы границ разошлись"
     assert len(CI_STEPS) == 4, "состав шагов CI этого среза замкнут числом четыре"
     assert len(LIVE_TEST_NAMES) == MIN_LIVE_TESTS
     assert len(CARRIER_ATTRS_ALLOWED) == MIN_CARRIER_ATTRS
+
+
+def test_написания_маски_и_источников_момента_отвечают_за_смысл_а_не_за_константу() -> None:
+    """Маска обязана называть сокрытие, а источник момента — способ его получения.
+
+    Закрытый реестр пар «имя константы → обязательный признак» держит pairing: перенести значение
+    из одной константы в другую — отказ, а не эквивалентность. Отдельно проверяется, что признак
+    стоит ровно у своей константы: иначе реестр пережил бы собственный переезд.
+    """
+    assert (
+        len(PRINTED_WORD_CLAIMS_108) == MIN_PRINTED_WORD_CLAIMS
+    ), "состав реестра печатных написаний размылся"
+    имена = tuple(имя for имя, _ in PRINTED_WORD_CLAIMS_108)
+    assert len(set(имена)) == len(имена), "одна константа не может отвечать дважды"
+    значения = {имя: str(getattr(setup, имя)) for имя in имена}
+    разошлось: dict[str, tuple[str, str]] = {}
+    for имя, признак in PRINTED_WORD_CLAIMS_108:
+        if признак not in значения[имя]:
+            разошлось[имя] = (признак, значения[имя])
+    assert not разошлось, (
+        f"написание потеряло свой смысл: {разошлось} — маска называет сокрытие, а источник "
+        "момента — способ его получить (`ADR-108` п. 14)"
+    )
+    чужие = {
+        имя: признак
+        for имя, признак in PRINTED_WORD_CLAIMS_108
+        for прочее in имена
+        if прочее != имя and признак in значения[прочее]
+    }
+    assert not чужие, f"признак переехал в чужое написание: {чужие}"
+
+
+def test_пробы_по_находкам_матрицы_держатся_именами() -> None:
+    """Снятая проба находки обязана красить отсутствием имени, а не только числом проб."""
+    имена = _test_names(UNIT_FILE)
+    assert len(FINDING_PROBE_NAMES_108) == MIN_FINDING_PROBE_NAMES
+    потерянные = [имя for имя in FINDING_PROBE_NAMES_108 if имя not in имена]
+    assert (
+        not потерянные
+    ), f"оффлайн потерял пробы, закрывающие находки матрицы подмен: {потерянные}"
 
 
 def test_атрибуты_переносчика_не_превращаются_во_второй_интерфейс() -> None:

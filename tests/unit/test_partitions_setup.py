@@ -106,6 +106,17 @@ class _Session:
         self.rollbacks += 1
 
 
+class _ЗаписывающийСеанс(_Session):
+    """Та же подставка, что `_Session`, но считает ещё и `close` — этим мерится `finally` в `run`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.close_вызовов = 0
+
+    def close(self) -> None:
+        self.close_вызовов += 1
+
+
 def _создание(метка: str, вердикт: str) -> PartitionCreation:
     начало, конец = carrier.month_bounds(метка)
     return PartitionCreation(
@@ -132,18 +143,22 @@ class _Носитель:
         покрыто_до: Sequence[str],
         покрыто_после: Sequence[str] | None = None,
         исход: tuple[Sequence[str], Sequence[str]] | Exception | None = None,
+        отказ_каталога: Exception | None = None,
         журнал: list[dict[str, object]] | None = None,
     ) -> None:
         self.журнал = журнал if журнал is not None else []
         self.покрыто_до = tuple(покрыто_до)
         self.покрыто_после = self.покрыто_до if покрыто_после is None else tuple(покрыто_после)
         self.исход = исход
+        self.отказ_каталога = отказ_каталога
         self.счёта_каталога = 0
         self.вызовы_оператора = 0
         self.опережения: list[object] = []
 
     def missing_periods(self, _session: object, **kwargs: object) -> tuple[str, ...]:
         self.журнал.append(dict(kwargs))
+        if self.отказ_каталога is not None:
+            raise self.отказ_каталога
         накрыто = self.покрыто_до if self.счёта_каталога == 0 else self.покрыто_после
         self.счёта_каталога += 1
         return tuple(метка for метка in _PERIODS if метка not in накрыто)
@@ -268,6 +283,19 @@ def test_опережение_нельзя_укоротить_переданны
     with pytest.raises(setup.SetupError) as поймано:
         setup.expected_periods(_MOMENT, -1)
     assert поймано.value.reason == setup.PARTITIONS_SETUP_AT_FORM
+    assert "-1" in поймано.value.detail
+
+
+def test_опережение_ноль_законно_и_означает_один_месяц_момента() -> None:
+    """Граница «ноль опережения» измерена: окно из одной метки, а не отказ.
+
+    Подмена `look_ahead < 0` на `<=` и сдвиг нуля до `< 1` не красили ничего: ни один вызов не
+    спрашивал про ноль, поэтому «выбросить месяц момента из окна» было невидимо
+    (`ADR-108` п. 13, находки `K585`, `N1005`).
+    """
+    assert setup.expected_periods(_MOMENT, 0) == ("201709",)
+    with pytest.raises(setup.SetupError) as поймано:
+        setup.expected_periods(_MOMENT, -1)
     assert "-1" in поймано.value.detail
 
 
@@ -679,6 +707,32 @@ def test_человекочитаемая_часть_называет_кажды
     assert f"{_MOMENT.isoformat()}" in текст, текст
 
 
+def test_процесс_печатает_человекочитаемые_строки_а_не_одну_служебную(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ответ за строки разбора в выводе процесса держит `print_report`, а не только `report_lines`.
+
+    Снятие `print(line, file=out)` оставляло в stdout одну машину-читаемую строку
+    `partitions_ahead`: пробы разбирали `report_lines` напрямую и этого не видели (`ADR-108` п. 13,
+    находка `X748`).
+    """
+    носитель = _Носитель(покрыто_до=_PERIODS, покрыто_после=_PERIODS)
+    носитель.install(monkeypatch)
+    monkeypatch.setattr(setup, "create_engine", lambda *_args, **_kwargs: _Движок())
+    _окружение(monkeypatch, роль="tbot_app")
+    код, выход, ошибка = _запуск("--tool", "check", "--at", _НАПИСАНИЕ_АРГУМЕНТА)
+    assert код == setup.EXIT_OK, (выход, ошибка)
+    for признак in (
+        "инструмент: check",
+        "роль: tbot_app",
+        f"окно ({len(_PERIODS)} мес.)",
+        "не накрыто до оператора: нет",
+        "не накрыто после оператора: нет",
+    ):
+        assert признак in выход, (признак, выход)
+    assert _поля(_строка_доклада(выход))["код"] == str(setup.EXIT_OK)
+
+
 def test_роль_из_доклада_печатается_а_адрес_нет() -> None:
     """Доклад называет роль, под которой шли: оператор обязан видеть, чьим DDL наводили окно."""
     доклад = _доклад(setup.PARTITIONS_AHEAD_KEPT, роль="tbot")
@@ -972,6 +1026,69 @@ def test_отказ_оператора_выдаёт_строку_доклада_
     строка = _строка_доклада(выход)
     assert setup.PARTITIONS_AHEAD_UNMEASURED in строка, строка
     assert int(_поля(строка)["окно"]) == len(_PERIODS), "окно обязано переживать отказ оператора"
+
+
+def test_отказ_чтения_каталога_до_оператора_печатает_отказ_полностью(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Первый счёт отказал сам (не оператор): ветвь `run` обязана назвать слово, причину и счёт.
+
+    Отказ оператора `run_coverage` перехватывает сам, поэтому прежние пробы не исполняли
+    `except PartitionError` в `run`, и снятие любого из трёх `print` этой ветви оставлял вывод
+    зелёным: оператор получал код `4` без единой строки объяснения (`ADR-108` п. 13, находки
+    `X1346`, `X1347`, `X1348`).
+    """
+    носитель = _Носитель(
+        покрыто_до=_PERIODS,
+        отказ_каталога=PartitionError(carrier.PARTITION_PARENT_NOT_PARTITIONED, "relkind = r"),
+    )
+    monkeypatch.setattr(setup, "create_engine", lambda *_args, **_kwargs: _Движок())
+    _окружение(monkeypatch, роль="tbot")
+    носитель.install(monkeypatch)
+    код, выход, ошибка = _запуск("--tool", "ensure", "--at", _НАПИСАНИЕ_АРГУМЕНТА)
+    assert код == setup.EXIT_UNMEASURED, (выход, ошибка)
+    assert носитель.вызовы_оператора == 0, "при отказе каталога оператора звать нельзя"
+    assert f"отказ: {carrier.PARTITION_PARENT_NOT_PARTITIONED}" in ошибка, ошибка
+    assert "причина: relkind = r" in ошибка, ошибка
+    строка = _строка_доклада(выход)
+    поля = _поля(строка)
+    assert setup.PARTITIONS_AHEAD_UNMEASURED in строка, строка
+    assert поля["слово"] == carrier.PARTITION_PARENT_NOT_PARTITIONED, строка
+    assert int(поля["окно"]) == len(_PERIODS), "окно обязано переживать отказ каталога"
+    assert (поля["до"], поля["создано"], поля["после"]) == (
+        "0",
+        "0",
+        "0",
+    ), "пустые счётчики при отказе обязаны читаться как «не измерено», а не как «покрытие есть»"
+
+
+def test_сеанс_базы_закрывается_даже_когда_переносчик_отказал(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`finally` закрывает сеанс при любом исходе: снятие `session.close()` было невидимо.
+
+    Разбор отказа и строка доклада от закрытия сеанса не зависят, поэтому ряд матрицы остался
+    зелёным и закрывается этой пробой (`ADR-108` п. 13, находка `X1963`).
+    """
+    сеансы: list[_ЗаписывающийСеанс] = []
+
+    def _фабрика(*_args: object, **_kwargs: object) -> _ЗаписывающийСеанс:
+        сеанс = _ЗаписывающийСеанс()
+        сеансы.append(сеанс)
+        return сеанс
+
+    monkeypatch.setattr(setup, "Session", _фабрика)
+    носитель = _Носитель(
+        покрыто_до=(), исход=PartitionError(carrier.PARTITION_PRIVILEGE_DENIED, "42501")
+    )
+    monkeypatch.setattr(setup, "create_engine", lambda *_args, **_kwargs: _Движок())
+    _окружение(monkeypatch, роль="tbot")
+    носитель.install(monkeypatch)
+    код, выход, ошибка = _запуск("--tool", "ensure", "--at", _НАПИСАНИЕ_АРГУМЕНТА)
+    assert код == setup.EXIT_STATE, (выход, ошибка)
+    assert len(сеансы) == 1, сеансы
+    assert сеансы[0].close_вызовов == 1, "сеанс обязан закрываться и при отказе оператора"
+    assert сеансы[0].rollbacks == 1, "откат транзакта обязан предшествовать перечитке каталога"
 
 
 # ─── печать границ и коды возврата ─────────────────────────────────────────────────────────
