@@ -7,6 +7,10 @@
 имена проб живой половины и шаг job'а `миграции`). Здесь проверяется ровно то, что держит **база**, а не код приложения:
 
 * **форма отношения**: девять колонок, `timestamptz` у двух моментов, `bigint` у ссылки на журнал,
+  состав пары читается **двумя** каталожными счётами (`pg_constraint.conkey` и `pg_index.indkey`):
+  номера столбцов переводит в имена `pg_attribute`, и счёта сверяются друг с другом — вычитание
+  единицы из `indkey` красит пробу (замер первого живого прогона: база назвала ключ `2 3`,
+  `ADR-114` п. 5.1);
   `uuid` у двух идентификаторов; **вещественных колонок нет** (`REQ-storage-02`); пустых колонок
   нет; заводское значение есть ровно у `created_at` — у `confirmed_at` его нет намеренно, иначе
   «снова закрытым» держалось бы временем, а не подтверждением (`§11.4` в редакции `ADR-113`,
@@ -107,6 +111,7 @@ from packages.storage.models import (
 )
 from packages.storage.warning_closure_store import (
     CLOSURE_JOURNAL_ACTION,
+    CLOSURE_READ_ARG_UID,
     CLOSURE_ROW_ALREADY_CLOSED_OTHER_BODY,
     CLOSURE_ROW_ALREADY_CLOSED_SAME_BODY,
     CLOSURE_ROW_PUBLISHED,
@@ -610,8 +615,14 @@ def test_имена_охран_лежат_в_каталоге_а_пара_наз
     }
     assert got == expected, f"набор охран разошёлся: {got!r} против {expected!r}"
 
-    attnums = {
-        name: position for position, (name, _typ) in enumerate(_columns_of(admin_connection), 1)
+    attnum_of = {
+        int(number): str(name)
+        for number, name in admin_connection.execute(
+            "select a.attnum, a.attname from pg_attribute a"
+            " join pg_class c on c.oid = a.attrelid"
+            " where c.relname = %s and a.attnum > 0 and not a.attisdropped",
+            (_RELATION,),
+        )
     }
     key_numbers = admin_connection.execute(
         "select con.conkey from pg_constraint con join pg_class c on c.oid = con.conrelid"
@@ -619,9 +630,13 @@ def test_имена_охран_лежат_в_каталоге_а_пара_наз
         (_RELATION, CLOSURE_UNIQUE_KEY_NAME),
     ).fetchone()
     assert key_numbers is not None, "охрана уникальности пары не найдена — второй счёт не состоялся"
-    assert list(key_numbers[0]) == [attnums["run_uid"], attnums["warning_code"]], (
-        f"ключ пары назван номерами столбцов {list(key_numbers[0])!r}, а порядок колонок отношения"
-        f" даёт [{attnums['run_uid']}, {attnums['warning_code']}]: порядок в напечатанном"
+    key_columns = [
+        attnum_of.get(int(number), f"<столбца {number} нет>") for number in key_numbers[0]
+    ]
+    assert key_columns == ["run_uid", "warning_code"], (
+        f"ключ пары назван номерами столбцов {list(key_numbers[0])!r}, каталог `pg_attribute`"
+        " переводит их в "
+        f"{key_columns!r}, а ожидание — `run_uid` + `warning_code`: порядок в напечатанном"
         " определении — проза"
     )
 
@@ -636,9 +651,22 @@ def test_имена_охран_лежат_в_каталоге_а_пара_наз
         f"у отношения {len(index_rows)} индексов, а ожидание — два: первичный ключ и уникальный"
         " индекс пары (`ADR-114` п. 6)"
     )
-    assert str(index_rows[1][1]) == f"{attnums['run_uid'] - 1} {attnums['warning_code'] - 1}", (
-        f"уникальный индекс пары назван ключом {str(index_rows[1][1])!r}: `pg_index.indkey`"
-        " печатает номера столбцов с нулевого отсчёта"
+    pair_index = [row for row in index_rows if str(row[0]) != "pk_backtest_warning_closures"]
+    assert len(pair_index) == 1, (
+        f"среди индексов {[str(row[0]) for row in index_rows]!r} уникального индекса пары"
+        f" {CLOSURE_UNIQUE_KEY_NAME!r} нет — второй счёт не состоялся"
+    )
+    index_numbers = [int(number) for number in str(pair_index[0][1]).split()]
+    index_columns = [attnum_of.get(number, f"<столбца {number} нет>") for number in index_numbers]
+    assert index_columns == ["run_uid", "warning_code"], (
+        f"уникальный индекс пары назван ключом {str(pair_index[0][1])!r}, каталог `pg_attribute`"
+        " переводит его в "
+        f"{index_columns!r}: `pg_index.indkey` печатает номера столбцов того же отсчёта, что"
+        " `pg_constraint.conkey`, и ответ держат номера, а не печать определения"
+    )
+    assert index_numbers == list(key_numbers[0]), (
+        f"два независимых счёта пары разошлись: `pg_constraint.conkey` даёт {list(key_numbers[0])!r},"
+        f" `pg_index.indkey` — {index_numbers!r}"
     )
 
     fk_rows = admin_connection.execute(
@@ -1110,8 +1138,19 @@ def test_состояние_читается_по_содержимому_про�
         " входят"
     )
 
-    named = warning_closure_rows(app_session, base.run_uid, inputs_sha256=base.digest_inputs())
-    assert len(named) == 1, f"перечень по названной половине входа отвечает {len(named)} рядами"
+    with pytest.raises(WarningClosureDataError) as half:
+        warning_closure_rows(app_session, base.run_uid, inputs_sha256=base.digest_inputs())
+    assert CLOSURE_READ_ARG_UID in str(half.value), (
+        "половина пары отпечатков принята фильтром: носитель требует обе половины или ни одной, а"
+        f" отказ назван {str(half.value)!r}"
+    )
+    named = warning_closure_rows(
+        app_session,
+        base.run_uid,
+        inputs_sha256=base.digest_inputs(),
+        outcome_sha256=base.digest_outcome(),
+    )
+    assert len(named) == 1, f"перечень по названной паре отпечатков отвечает {len(named)} рядами"
     assert (
         warning_closure_rows(
             app_session,
@@ -1193,16 +1232,19 @@ def test_приложение_не_правит_и_не_стирает_подт�
     assert before == 1, "закрытие не написано — замер прав теряет предмет"
 
     statements = (
-        sql.SQL("update {} set warning_code = %s where run_uid = %s").format(_relation()),
-        sql.SQL("delete from {} where run_uid = %s").format(_relation()),
-        sql.SQL("truncate {}").format(_relation()),
+        (
+            sql.SQL("update {} set warning_code = %s where run_uid = %s").format(_relation()),
+            (WARNING_LOOKAHEAD_DISABLED, record.run_uid),
+        ),
+        (sql.SQL("delete from {} where run_uid = %s").format(_relation()), (record.run_uid,)),
+        (sql.SQL("truncate {}").format(_relation()), ()),
     )
-    for statement in statements:
+    for statement, params in statements:
         _rejected_under_app(
             app_connection,
             f"под ролью приложения: {str(statement).split(maxsplit=1)[0]}",
             statement,
-            (WARNING_LOOKAHEAD_DISABLED, record.run_uid),
+            params,
         )
     assert (
         _row_count(admin_connection, record.run_uid) == before
@@ -1230,8 +1272,8 @@ def test_приложение_пишет_но_не_создаёт_отношен
     _rejected_under_app(
         app_connection,
         "правка строки журнала ролью приложения",
-        "update audit_log set message = %s",
-        ("правка",),
+        "update audit_log set action = %s",
+        (CLOSURE_JOURNAL_ACTION,),
     )
     assert (
         _scalar(admin_connection, "select count(*) from audit_log") == journal_before
