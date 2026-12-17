@@ -51,6 +51,7 @@ from types import MappingProxyType
 from typing import Any, Final
 
 import pytest
+import yaml
 
 import packages.backtest as backtest
 import packages.backtest.datasets as datasets
@@ -5608,12 +5609,44 @@ WARNING_CLOSE_STATE_CLAIMS: Final[tuple[str, ...]] = (
 )
 MIN_WARNING_CLOSE_STATE_CLAIMS: Final[int] = 4
 
-#: Имена группы `backtest.` закрытого реестра, у которых производителя ещё нет, — с причиной.
-#: Перечень обязан разойтись, когда срез носителя подтверждения заведёт писателя: имя переезжает
-#: в `WARNING_CLOSE_PRODUCED_NAMES`, а не исчезает из реестра молча. Тот же приём, что
-#: `IDENTITY_EVENTS_WITHOUT_PRODUCER` контракта `ADR-025` и `AUDIT_MISSING_NAMES` `ADR-094`.
-WARNING_CLOSE_UNPRODUCED_NAMES: Final[frozenset[str]] = frozenset({WARNING_CLOSE_EVENT})
-WARNING_CLOSE_PRODUCED_NAMES: Final[frozenset[str]] = frozenset()
+#: Имена группы `backtest.` закрытого реестра — без писателя и с писателем. Пустота перечня
+#: «без писателя» названа именованной константой, а не литералом `frozenset()`/`set()`: пустой
+#: перечень, записанный литералом, прятал находку «писателя нет» (запрет держит AST-проба в
+#: проверке ниже). Срез носителя подтверждения (`ADR-114`) завёл писателя: перечень без писателя
+#: опустел **названным значением** (приём `IDENTITY_EVENTS_WITHOUT_PRODUCER` `ADR-025` и
+#: `AUDIT_MISSING_NAMES` `ADR-094` — снятие имени или перечня на красноту не меняет).
+CLOSE_EVENT_NAMES_WITHOUT_WRITER: Final[tuple[str, ...]] = ()
+WARNING_CLOSE_UNPRODUCED_NAMES: Final[frozenset[str]] = frozenset(CLOSE_EVENT_NAMES_WITHOUT_WRITER)
+
+#: Имена группы `backtest.`, у которых производитель есть: парное перечисление к перечню имён без
+#: писателя. Срез `ADR-114` перенёс имя из одного перечня в другое — имя не удалялось и не
+#: заводилось заново, и группа закрытого реестра обязана сходиться с объединением двух перечней.
+WARNING_CLOSE_PRODUCED_NAMES: Final[frozenset[str]] = frozenset({WARNING_CLOSE_EVENT})
+
+#: Роль первая: файл объявляет имя **строковой константой в коде** (не в комментарии и не в
+#: docstring-е). Путь в форме POSIX, чтобы перечень не зависел от машины разработчика: прежняя
+#: текстовая мера печатала обратные слэши Windows и называла писателем файл с одним упоминанием —
+#: под неё попадал `packages/storage/models.py`, где имя события стоит только в комментарии к
+#: колонке-ссылке `audit_id` и никаким значением в коде не является.
+WARNING_CLOSE_DECLARING_SOURCES: Final[frozenset[str]] = frozenset(
+    {"packages/storage/warning_closure_store.py"}
+)
+
+#: Роль вторая: файл вызывает писателя журнала (`insert_audit_line`) и держит имя значением в коде —
+#: то есть действительно производит строку `backtest.warning_closed`. Объявить имя мало: строку
+#: пишет только вызов.
+WARNING_CLOSE_WRITING_SOURCES: Final[frozenset[str]] = frozenset(
+    {"packages/storage/warning_closure_store.py"}
+)
+
+#: Файл закрытого реестра: он перечисляет имя и производителем не считается (иначе реестр
+#: доказывал бы сам себя).
+WARNING_CLOSE_REGISTRY_SOURCE: Final = "packages/identity/audit.py"
+
+#: Границы по замеру этой головы: снятие объявления или снятие вызова красит CI, а не оставляет
+#: зелёный ответ «имя кем-то порождается».
+MIN_WARNING_CLOSE_DECLARING_SOURCES: Final[int] = 1
+MIN_WARNING_CLOSE_WRITING_SOURCES: Final[int] = 1
 MIN_WARNING_CLOSE_GROUP: Final[int] = 1
 
 #: Число имён закрытого реестра по замеру этой головы: перечень не имеет права усохать молча
@@ -5638,10 +5671,23 @@ FLOOR_FORMS_113: Final[tuple[str, ...]] = (
     "MIN_WARNING_CLOSE_STATE_LABELS",
     "MIN_WARNING_CLOSE_STATE_CLAIMS",
     "MIN_WARNING_CLOSE_GROUP",
+    "MIN_WARNING_CLOSE_DECLARING_SOURCES",
+    "MIN_WARNING_CLOSE_WRITING_SOURCES",
     "MIN_AUDIT_ACTIONS_NAMES",
     "MIN_ADR_113_FLOOR_ROWS",
 )
-MIN_ADR_113_FLOOR_ROWS: Final[int] = 6
+MIN_ADR_113_FLOOR_ROWS: Final[int] = 8
+
+#: Оформление среза носителя подтверждения: поправка 1 к `ADR-113` обязана называть срез, который
+#: закрыл пробел «имя без производителя» (приём `ADR-082` поправка 1: поправка сверяется
+#: заголовком и ссылкой на файл, а не прозой).
+ADR_114: Final = (
+    ROOT
+    / "docs"
+    / "adr"
+    / "ADR-114-backtest-warning-confirmation-row-carrier-and-journal-link-gate.md"
+)
+ADR_114_AMENDMENT_HEADING: Final = "Поправка 1"
 
 
 def _warning_close_paragraph(text: str) -> str:
@@ -5667,6 +5713,101 @@ def _full_token_re(token: str) -> re.Pattern[str]:
 def _flat(text: str) -> str:
     """Текст без переносов и подъёмов: правка ТЗ набрана перенесёнными строками."""
     return re.sub(r"\s+", " ", text)
+
+
+#: Закрытое перечисление имён, которые добавляют строку `audit_log`: единственный писатель
+#: `packages/storage/audit_store.py` (`append_audit_record`, приём `ADR-025`/`ADR-026`). Расширять
+#: перечень можно только названным здесь именем: второго способа сказать «строка журнала записана»
+#: у репозитория нет, и без перечня «писателем» считался бы любой вызов с именем события в аргументах.
+WARNING_CLOSE_JOURNAL_CALLS: Final[frozenset[str]] = frozenset({"append_audit_record"})
+
+
+def _code_string_mentions(source: str) -> tuple[str, ...]:
+    """Строковые константы исходника, не являющиеся docstring-ами.
+
+    Текстовый поиск подстрокой («имя встречается в файле») называет производителем файл, где имя
+    стоит в комментарии или в docstring-е: `packages/storage/models.py` до среза `R5` упоминал
+    событие только в комментариях, и писателем не являлся. Поэтому разбор — по дереву: значением в
+    коде считается `ast.Constant` типа `str`, снятый с docstring-ов модуля, класса и функции
+    (приём `ADR-105` п. 15: разбор держит и половину чтения)."""
+    tree = ast.parse(source)
+    doc_nodes: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
+            body = getattr(node, "body", [])
+            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+                doc_nodes.add(id(body[0].value))
+    return tuple(
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and id(node) not in doc_nodes
+    )
+
+
+def _string_assignments(source: str) -> dict[str, str]:
+    """Пара «имя константы → значение строки» по объявлениям и присваиваниям исходника."""
+    values: dict[str, str] = {}
+    for node in ast.walk(ast.parse(source)):
+        targets: list[ast.expr]
+        value: ast.expr | None
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign):
+            targets, value = [node.target], node.value
+        else:
+            continue
+        if value is None or not isinstance(value, ast.Constant) or not isinstance(value.value, str):
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name):
+                values[target.id] = value.value
+    return values
+
+
+def _journal_call_names(source: str) -> tuple[str, ...]:
+    """Имена добавляющих журнал вызовов, встречающихся в исходнике (разбор дерева).
+
+    Вызов читается и как голое имя (`append_audit_record(...)`), и как обращение через модуль
+    (`audit_store.append_audit_record(...)`): срез мог импортировать модуль целиком, и мера не
+    имеет права промахнуться из-за формы импорта. Аргументы разбор не читает: имя события рядом
+    со скобкой записью журнала не считается — писателем считается вызов из закрытого перечня.
+    """
+    names: list[str] = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call):
+            continue
+        function = node.func
+        if isinstance(function, ast.Name):
+            called = function.id
+        elif isinstance(function, ast.Attribute):
+            called = function.attr
+        else:
+            continue
+        if called in WARNING_CLOSE_JOURNAL_CALLS:
+            names.append(called)
+    return tuple(names)
+
+
+def _warning_close_role_paths() -> tuple[set[str], set[str]]:
+    """Два роли одного вопроса: где имя объявлено значением в коде и где строка журнала пишется."""
+    declared: set[str] = set()
+    written: set[str] = set()
+    for root in PRODUCER_SCAN_ROOTS:
+        for path in sorted(root.rglob("*.py")):
+            if "__pycache__" in path.parts or path.relative_to(ROOT).as_posix() == (
+                WARNING_CLOSE_REGISTRY_SOURCE
+            ):
+                continue
+            source = path.read_text(encoding="utf-8")
+            if WARNING_CLOSE_EVENT not in _code_string_mentions(source):
+                continue
+            relative = path.relative_to(ROOT).as_posix()
+            declared.add(relative)
+            if set(_journal_call_names(source)) & set(WARNING_CLOSE_JOURNAL_CALLS):
+                written.add(relative)
+    return declared, written
 
 
 def test_имя_закрытия_предупреждения_в_реестре_и_в_тексте_8_7_в_обе_стороны() -> None:
@@ -5788,45 +5929,133 @@ def test_состояние_закрытия_названо_в_тексте_11_4
     ), "слово закрытия вошло в перечень кодов в другой форме"
 
 
-def test_имя_закрытия_не_имеет_производителя_и_это_названо_закрытым_перечнем() -> None:
-    """Имя есть в реестре, писателя нет — и это названо перечнем, а не молчанием.
+def test_имя_закрытия_порождается_носителем_подтверждения_и_перечни_пересняты() -> None:
+    """У имени появился писатель ряда подтверждения — и оба перечня названы, а не смолчали.
 
-    Производителя заводит только срез носителя подтверждения (состояние карточки и отношение
-    базы на следующем свободном слоте ревизий после `0015`). Пока его нет, закрытый перечень
-    `WARNING_CLOSE_UNPRODUCED_NAMES` держит находку: когда срез заведёт писателя, перечень
-    обязан разойтись и красить CI, пока писатель не назван, — снятие имени или перечня на
-    красноту не меняет (приём `IDENTITY_EVENTS_WITHOUT_PRODUCER`).
+    `ADR-113` застал пробел («имя названо, производителя нет») закрытым перечнем имён без писателя.
+    Срез `ADR-114` (`packages/storage/warning_closure_store.py`) объявил константу
+    `CLOSURE_JOURNAL_ACTION` и вызывает писателя журнала: перечень имён без писателя опустел
+    **названным значением**, а перечень с писателем разведён на две роли — где имя объявлено
+    значением в коде и где строка журнала действительно пишется. Проверка обязана покраснеть:
+
+    1. писатель исчез (носитель удалён или вызов `append_audit_record` убран из него);
+    2. появился второй объявитель или второй писатель, которого перечень не называет;
+    3. пустоту перечня снова записали литералом `frozenset()`/`set()` — находка `ADR-113`, из-за
+       которой пробел можно было спрятать молча;
+    4. производителем стал бы файл, где имя стоит только в комментарии или docstring-е, — отсюда
+       разбор деревом и две синтетические пробы на саму меру.
     """
-    produced: set[str] = set()
-    for root in PRODUCER_SCAN_ROOTS:
-        for path in sorted(root.rglob("*.py")):
-            if "__pycache__" in path.parts or path == AUDIT_REGISTRY_SOURCE:
-                continue
-            if WARNING_CLOSE_EVENT in path.read_text(encoding="utf-8"):
-                produced.add(str(path.relative_to(ROOT)))
-    assert produced == set(WARNING_CLOSE_PRODUCED_NAMES), (
-        f"у имени {WARNING_CLOSE_EVENT!r} появился писатель {sorted(produced)}, а закрытый"
-        f" перечень производителей его не называет: срез носителя подтверждения обязан"
-        " перенести имя из перечня без производителя в `WARNING_CLOSE_PRODUCED_NAMES`"
+    declared, written = _warning_close_role_paths()
+    assert declared == set(WARNING_CLOSE_DECLARING_SOURCES), (
+        f"объявители {WARNING_CLOSE_EVENT!r} в коде: {sorted(declared)}, а закрытый перечень называет"
+        f" {sorted(WARNING_CLOSE_DECLARING_SOURCES)}: срез носителя подтверждения обязан переснять"
+        " перечень, а не молча принять новое состояние"
+    )
+    assert written == set(WARNING_CLOSE_WRITING_SOURCES), (
+        f"писатели строки {WARNING_CLOSE_EVENT!r}: {sorted(written)}, а закрытый перечень называет"
+        f" {sorted(WARNING_CLOSE_WRITING_SOURCES)}: у объявления имени нет права называться"
+        " производителем строки журнала"
+    )
+    assert written <= declared, (
+        "писатель строки журнала не объявляет имя значением в коде: связь «вызов и константа»"
+        " порвалась"
+    )
+    assert (
+        len(declared) >= MIN_WARNING_CLOSE_DECLARING_SOURCES
+    ), f"объявителей имени {len(declared)}, а граница {MIN_WARNING_CLOSE_DECLARING_SOURCES}"
+    assert len(written) >= MIN_WARNING_CLOSE_WRITING_SOURCES, (
+        f"писателей имени {len(written)}, а граница {MIN_WARNING_CLOSE_WRITING_SOURCES}: снятие"
+        " вызова писателя журнала не имеет права оставлять CI зелёным"
+    )
+
+    carrier = ROOT / sorted(WARNING_CLOSE_WRITING_SOURCES)[0]
+    assert carrier.is_file(), f"перечень называет писателем отсутствующий файл {carrier}"
+    assignments = _string_assignments(carrier.read_text(encoding="utf-8"))
+    assert assignments.get("CLOSURE_JOURNAL_ACTION") == WARNING_CLOSE_EVENT, (
+        "носитель держит действие строки журнала другим значением: имя журнала и закрытый реестр"
+        " `AUDIT_ACTIONS` разошлись"
     )
 
     group = {name for name in AUDIT_ACTIONS if name.startswith("backtest.")}
     assert group == set(WARNING_CLOSE_UNPRODUCED_NAMES) | set(WARNING_CLOSE_PRODUCED_NAMES), (
-        f"группа `backtest.` реестра {sorted(group)} не совпала с закрытыми перечнями"
-        f" производителей: имена без писателя"
-        f" {sorted(WARNING_CLOSE_UNPRODUCED_NAMES)}, имена с писателем"
+        f"группа `backtest.` реестра {sorted(group)} не совпала с закрытыми перечнями имён:"
+        f" без писателя {sorted(WARNING_CLOSE_UNPRODUCED_NAMES)}, с писателем"
         f" {sorted(WARNING_CLOSE_PRODUCED_NAMES)}"
     )
+    assert (
+        len(group) >= MIN_WARNING_CLOSE_GROUP
+    ), f"имён группы `backtest.` в реестре {len(group)}, а граница {MIN_WARNING_CLOSE_GROUP}"
     assert not (
         set(WARNING_CLOSE_UNPRODUCED_NAMES) & set(WARNING_CLOSE_PRODUCED_NAMES)
     ), "одно имя стоит и с производителем, и без него"
+    assert (
+        WARNING_CLOSE_REGISTRY_SOURCE not in declared
+    ), "файл закрытого реестра называет себя производителем собственных имён"
+
+    # Пустота перечня обязана оставаться названным значением: литерал `frozenset()`/`set()`
+    # прячет находку (приём `ADR-113`, находка среза `R4`).
+    empty_literals: list[str] = []
+    own_source = Path(__file__).read_text(encoding="utf-8")
+    for node in ast.walk(ast.parse(own_source)):
+        if not isinstance(node, ast.Assign):
+            continue
+        names = {target.id for target in node.targets if isinstance(target, ast.Name)}
+        if not names & {
+            "WARNING_CLOSE_UNPRODUCED_NAMES",
+            "WARNING_CLOSE_PRODUCED_NAMES",
+            "WARNING_CLOSE_DECLARING_SOURCES",
+            "WARNING_CLOSE_WRITING_SOURCES",
+            "CLOSE_EVENT_NAMES_WITHOUT_WRITER",
+        }:
+            continue
+        value = node.value
+        if (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Name)
+            and value.func.id in {"frozenset", "set"}
+            and not value.args
+            and not value.keywords
+        ):
+            empty_literals.append(ast.unparse(value))
+    assert not empty_literals, (
+        f"пустота перечня записана литералом {empty_literals}: находка «писателя нет» не имеет"
+        " права прятаться за `frozenset()`/`set()`"
+    )
+
+    # Мера обязана оставаться чувствительной: файл, где имя стоит только в docstring-е,
+    # писателем не является (иначе перечень расплылся бы до «всех, кто упоминает»).
+    docstring_only = '"""про то, что существует backtest.warning_closed"""\nx = 1\n'
+    assert WARNING_CLOSE_EVENT not in _code_string_mentions(
+        docstring_only
+    ), "docstring называет файл производителем события: мера разъехалась с правилом"
+    assert WARNING_CLOSE_EVENT in _code_string_mentions(
+        'ACTION = "backtest.warning_closed"\n'
+    ), "строковая константа перестала считаться значением в коде: писателя не найти мерой"
+    assert not _journal_call_names('x = describe("backtest.warning_closed")\n'), (
+        "любой вызов с именем события в аргументе стал считаться записью строки журнала:"
+        " писатель определяется закрытым перечнем, а не наличием имени рядом со скобкой"
+    )
+    assert _journal_call_names("append_audit_record(session, record)\n") == (
+        "append_audit_record",
+    ), "писатель журнала перестал читаться мерой: второе направление замера не сходится"
+    assert _journal_call_names("audit_store.append_audit_record(session, record)\n") == (
+        "append_audit_record",
+    ), "вызов писателя через модуль не читается мерой: форма импорта ломает перечень"
 
     adr = ADR_113.read_text(encoding="utf-8")
     assert WARNING_CLOSE_EVENT in adr, "оформление среза не называет имя журнала"
     assert "0015" in adr, (
-        "оформление не называет следующий свободный слот ревизий: граница носителя подтверждения"
-        " не должна читаться домыслом"
+        "оформление не называет следующий свободный слот ревизий по состоянию своего замера:"
+        " граница носителя подтверждения не должна читаться домыслом"
     )
+    assert ADR_114.is_file(), f"оформление среза носителя подтверждения не существует: {ADR_114}"
+    assert ADR_114.name in adr, (
+        "`ADR-113` не называет оформление среза, закрывшего пробел «имя без производителя»:"
+        " поправка обязана быть сверяемой ссылкой на файл"
+    )
+    assert (
+        ADR_114_AMENDMENT_HEADING in adr
+    ), "в `ADR-113` нет заголовка поправки, переснимающей состояние «производителя нет»"
     for mark in WARNING_CLOSE_MARKS:
         assert mark in adr, f"оформление среза не называет основание правки {mark!r}"
 
@@ -7070,3 +7299,373 @@ def test_докстринги_слоя_раздела_называют_осно�
             if claim not in doc:
                 missing.append(f"{name}: {claim!r}")
     assert not missing, f"докстринги слоя потеряли названные основания: {missing}"
+
+
+# ---------------------------------------------------------------------------
+# Срез носителя подтверждений оператора (`ADR-114`, `T-506` срез `R5`):
+# закрытые перечни носителя, размер оффлайн-половины, живая половина и её шаг
+# ---------------------------------------------------------------------------
+
+#: Носитель и его оффлайн-половина. Живая половина исполняется **только** шагом job'а
+#: `миграции` на живой базе и оффлайном не подменяется (приём `ADR-105` п. 12 п. 2,
+#: `ADR-107` п. 13).
+STORE_FILE_114: Final = ROOT / "packages" / "storage" / "warning_closure_store.py"
+STORE_UNIT_FILE_114: Final = ROOT / "tests" / "unit" / "test_warning_closure_store.py"
+LIVE_FILE_114: Final = ROOT / "tests" / "integration" / "test_warning_closure_db.py"
+
+#: Шаг job'а `миграции`: имя держится целиком, а не фрагментом — в job'е много похожих шагов,
+#: и фрагмент проверял бы не тот шаг (приём `ADR-108` про `CI_STEPS`).
+CI_JOB_MIGRATIONS: Final = "migrations"
+CI_STEP_LIVE_114: Final = (
+    "подтверждения оператора закрывают предупреждения на живой базе "
+    "(TZ §11.4, ADR-113, ADR-114, T-506 R5)"
+)
+CI_RUN_LIVE_114: Final = "python -m pytest tests/integration/test_warning_closure_db.py -q -rs"
+
+#: Соседи шага по job'у: порядок — часть правила. Шаг обязан идти **после** применённой схемы
+#: и живых проверок журнал-содержащих носителей, и **до** наводки партиций (закрытие
+#: предупреждений не влияет на разрешения, решения гейта, свечи, ленту, карточки и задания).
+CI_STEP_MIGRATE_114: Final = "upgrade head"
+CI_STEP_PREDECESSOR_114: Final = (
+    "ряды разрешений и журнал решений риск-гейта на живой базе (TZ §4.8, ADR-105, T-303 R4)"
+)
+CI_STEP_SUCCESSOR_114: Final = (
+    "границы переносчика партиций прочитаны, а не переписаны "
+    "(TZ §4.12, ADR-098, ADR-108, T-204 R2)"
+)
+
+#: Проба живой половины названа перечнем, а держится **равенством** числа и состава: снятая или
+#: переименованная проба красит CI, а не тихо снижает границу (приём `ADR-099` про реестры
+#: `LIVE_*`, `ADR-105` п. 15, `ADR-109` про `SLICE_TEST_NAMES_109`).
+LIVE_PROBE_NAMES_114: Final[tuple[str, ...]] = (
+    "test_форма_отношения_колонок_типов_и_заводских_значений",
+    "test_имена_охран_лежат_в_каталоге_а_пара_названа_вторым_счетом",
+    "test_домен_кода_предупреждения_кушается_названным_именем",
+    "test_окно_длины_имени_прогона_держит_границы",
+    "test_форма_отпечатков_половин_держит_оба_поля",
+    "test_ссылки_на_несуществующие_журнал_и_учетную_запись_отказывают",
+    "test_второго_подтверждения_той_же_пары_не_бывает",
+    "test_носитель_пишет_ряд_и_событие_одним_вызовом_тремя_счетами",
+    "test_перечитанный_ряд_совпадает_с_идентификаторами_оператора",
+    "test_повтор_доставки_не_плодит_ряда_и_не_пишет_события",
+    "test_иное_содержимое_прогона_называется_расхождением_а_не_вторым_рядом",
+    "test_иной_автор_подтверждения_тоже_называется_расхождением",
+    "test_разные_коды_одного_прогона_закрываются_раздельно",
+    "test_состояние_читается_по_содержимому_прогона_а_не_по_его_имени",
+    "test_подтверждение_не_держится_временем",
+    "test_цепочка_журнала_продолжается_после_подтверждения",
+    "test_приложение_не_правит_и_не_стирает_подтверждения",
+    "test_приложение_пишет_но_не_создаёт_отношений_и_не_правит_журнал",
+    "test_повторный_прогон_файла_прав_не_теряет_ни_раздачи_ни_отзыва",
+    "test_доказательство_нельзя_удалить_оставив_состояние",
+    "test_отказ_не_оставляет_ни_ряда_ни_события",
+    "test_ряд_вне_домена_слоя_называется_при_чтении_а_не_уезжает_в_карточку",
+    "test_номера_строк_выдаёт_база_а_счётчиков_у_носителя_нет",
+)
+
+#: Знаки того, что живая половина мерит именно базу: имя писателя журнала (ряд и событие пишутся
+#: одним вызовом), имя ограничения пары (его отказ держит носитель), **второй счёт** состава
+#: ключа по каталогу (находка живого прогона `ADR-105` п. 14 п. 3: печать определения — проза),
+#: файл прав (повторный идемпотентный прогон ролью-владельцем), продолжение цепочки журнала
+#: (`ADR-025`) и запрет `TRUNCATE` ролью приложения (append-only, `ADR-025` п. 4).
+LIVE_MARKS_114: Final[tuple[str, ...]] = (
+    "CLOSURE_JOURNAL_ACTION",
+    "uq_backtest_warning_closures_run_uid_warning_code",
+    "pg_constraint.conkey",
+    "pg_index",
+    "roles.sql",
+    "hash_prev",
+    "TRUNCATE",
+)
+
+#: Живая половина не имеет права подменяться заглушкой: ни пропуска, ни подставного носителя
+#: (приём `ADR-107`: `SOURCE_STUB_BANS_107`).
+LIVE_STUB_BANS_114: Final[tuple[str, ...]] = (
+    "pytest.skip(",
+    "@pytest.mark.skip",
+    "monkeypatch",
+    "Mock(",
+)
+
+#: Границы по замеру этой головы. Живая половина — **равенством** (состав перечня и число проб):
+#: снятая проба обязана красить голову. Перечни носителя — полом, равным замеру: снятое слово,
+#: вердикт или имя охраны красит CI, а не размывает перечень (приём `ADR-089`
+#: `MIN_DATASET_GUARD_MARKS`, `ADR-110` про переснятые полы).
+MIN_LIVE_TESTS_114: Final[int] = 23
+MIN_LIVE_PROBE_NAMES_114: Final[int] = 23
+MIN_LIVE_MARKS_114: Final[int] = 7
+MIN_LIVE_STUB_BANS_114: Final[int] = 4
+MIN_LIVE_STUB_HITS_114: Final[int] = 0
+MIN_STORE_PUBLIC_NAMES_114: Final[int] = 50
+MIN_STORE_REFUSAL_WORDS_114: Final[int] = 21
+MIN_STORE_WRITE_REFUSALS_114: Final[int] = 18
+MIN_STORE_READ_REFUSALS_114: Final[int] = 3
+MIN_STORE_WRITE_VERDICTS_114: Final[int] = 3
+MIN_STORE_CONSTRAINT_WORDS_114: Final[int] = 6
+MIN_STORE_GUARD_NAMES_114: Final[int] = 7
+MIN_STORE_RAISES_114: Final[int] = 16
+MIN_STORE_UNIT_TESTS_114: Final[int] = 65
+
+#: Таблица границ оформления `ADR-114`: имя строки обязано совпасть с именем константы, а число —
+#: со значением константы (приём `FLOOR_FORMS_113` / `FLOOR_FORMS_094`).
+ADR_114_FLOOR_SECTION: Final = "Границы среза (`ADR-114`)"
+FLOOR_FORMS_114: Final[tuple[str, ...]] = (
+    "MIN_LIVE_TESTS_114",
+    "MIN_LIVE_PROBE_NAMES_114",
+    "MIN_LIVE_MARKS_114",
+    "MIN_LIVE_STUB_BANS_114",
+    "MIN_STORE_PUBLIC_NAMES_114",
+    "MIN_STORE_REFUSAL_WORDS_114",
+    "MIN_STORE_WRITE_REFUSALS_114",
+    "MIN_STORE_READ_REFUSALS_114",
+    "MIN_STORE_WRITE_VERDICTS_114",
+    "MIN_STORE_CONSTRAINT_WORDS_114",
+    "MIN_STORE_GUARD_NAMES_114",
+    "MIN_STORE_RAISES_114",
+    "MIN_STORE_UNIT_TESTS_114",
+)
+MIN_ADR_114_FLOOR_ROWS: Final[int] = 13
+
+
+def _slice_module_tree_114(path: Path) -> ast.Module:
+    """Разбор файла среза; снятый файл красит голову, а не снимает проверку."""
+    assert path.is_file(), f"файл среза исчез из дерева: {path}"
+    return ast.parse(path.read_text(encoding="utf-8"))
+
+
+def _slice_test_names_114(path: Path) -> list[str]:
+    """Имена проб модуля файла, по порядку дерева (без обхода вложенных функций)."""
+    return [
+        node.name
+        for node in _slice_module_tree_114(path).body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+    ]
+
+
+def _ci_job_steps_114(job: str) -> list[dict[str, Any]]:
+    """Шаги job'а `миграции`: разбор yaml, а не поиск по тексту файла (приём `ADR-108`)."""
+    payload = yaml.safe_load(
+        (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    )
+    assert isinstance(payload, dict), "ci.yml не разбирается как отображение"
+    jobs = payload.get("jobs")
+    assert isinstance(jobs, dict), "в ci.yml нет перечня job'ов"
+    assert job in jobs, f"в ci.yml нет job'а {job!r}"
+    шаги = jobs[job]["steps"]
+    assert isinstance(шаги, list), f"шаги job'а {job!r} разобраны не перечнем"
+    return [шаг for шаг in шаги if isinstance(шаг, dict)]
+
+
+def _ci_step_index_114(шаги: list[dict[str, Any]], имя: str) -> int:
+    """Индекс шага по полному имени: ровно один, иначе имя держится не целиком."""
+    позиции = [индекс for индекс, шаг in enumerate(шаги) if шаг.get("name") == имя]
+    assert len(позиции) == 1, (
+        f"шагов с полным именем {имя!r}: {len(позиции)} — ровно одно (имена держатся целиком,"
+        " фрагмент проверял бы не тот шаг)"
+    )
+    return позиции[0]
+
+
+def test_носитель_подтверждений_114_держит_закрытые_перечни_числом() -> None:
+    """Составы перечней носителя подтверждений держатся числом по замеру этой головы.
+
+    Снятое слово отказа, снятый вердикт, снятое имя охраны или снятая константа публичного
+    перечня красят голову, а не размывают перечень: проверка читает **значения модуля**, а не
+    пересобирает второй перечень (приём `ADR-107`: состав выводится из носителя). Число `raise`
+    в носителе — третья мера: снятая ветвь отказа оставляет перечни целыми, но лишает их
+    производителя (приём `ADR-089` `MIN_DATASET_RAISES`).
+    """
+    from packages.storage import warning_closure_store as store
+
+    assert store.CLOSURE_JOURNAL_ACTION == WARNING_CLOSE_EVENT, (
+        "носитель подтверждений называет другое имя журнала, чем дополнение `§8.7` и закрытый"
+        " реестр `AUDIT_ACTIONS`: строка `backtest.warning_closed` обязана порождаться именно"
+        " этим именем"
+    )
+    assert len(store.__all__) >= MIN_STORE_PUBLIC_NAMES_114, (
+        f"публичных имён носителя {len(store.__all__)}, а граница {MIN_STORE_PUBLIC_NAMES_114}:"
+        " снятое имя отказа или вердикта из `__all__` — это снятый контроль, а не косметика"
+    )
+    assert len(store.CLOSURE_ALL_REFUSALS) >= MIN_STORE_REFUSAL_WORDS_114, (
+        f"слов отказа носителя {len(store.CLOSURE_ALL_REFUSALS)},"
+        f" а граница {MIN_STORE_REFUSAL_WORDS_114}: усохший перечень красен, а не смягчён"
+    )
+    assert len(store.CLOSURE_WRITE_REFUSALS) >= MIN_STORE_WRITE_REFUSALS_114, (
+        f"слов отказа записи {len(store.CLOSURE_WRITE_REFUSALS)},"
+        f" а граница {MIN_STORE_WRITE_REFUSALS_114}"
+    )
+    assert len(store.CLOSURE_READ_REFUSALS) >= MIN_STORE_READ_REFUSALS_114, (
+        f"слов отказа чтения {len(store.CLOSURE_READ_REFUSALS)}, а граница"
+        f" {MIN_STORE_READ_REFUSALS_114}: половина «ряд есть» неотличима от «ряд применим»"
+        " без слов разбора (приём `ADR-105` п. 15)"
+    )
+    assert len(store.CLOSURE_ALL_REFUSALS) == len(store.CLOSURE_WRITE_REFUSALS) + len(
+        store.CLOSURE_READ_REFUSALS
+    ), (
+        "склейка двух перечней не сходится с общим: третье множество слов появляется молча"
+        " (приём `ADR-085` про склейки сводки)"
+    )
+    assert len(store.CLOSURE_WRITE_VERDICTS) >= MIN_STORE_WRITE_VERDICTS_114, (
+        f"вердиктов записи {len(store.CLOSURE_WRITE_VERDICTS)},"
+        f" а граница {MIN_STORE_WRITE_VERDICTS_114}: исход «уже закрыто» свёрнут в два"
+        " вердикта — повтор доставки и чужое подтверждение неразличимы"
+    )
+    assert len(store.CLOSURE_CONSTRAINT_WORDS) >= MIN_STORE_CONSTRAINT_WORDS_114, (
+        f"охран, названных словом, {len(store.CLOSURE_CONSTRAINT_WORDS)},"
+        f" а граница {MIN_STORE_CONSTRAINT_WORDS_114}: отказ базы без имени ограничения"
+        " лечится правкой носителя там, где кривой ряд (приём `ADR-098` про"
+        " `CANDLE_WRITE_NO_PARTITION`)"
+    )
+    assert len(store.CLOSURE_GUARD_NAMES) >= MIN_STORE_GUARD_NAMES_114, (
+        f"имён охран из каталога {len(store.CLOSURE_GUARD_NAMES)},"
+        f" а граница {MIN_STORE_GUARD_NAMES_114}: снятое имя охраны меняет разбор отказа"
+    )
+    tree = _slice_module_tree_114(STORE_FILE_114)
+    raises = sum(isinstance(node, ast.Raise) for node in ast.walk(tree))
+    assert raises >= MIN_STORE_RAISES_114, (
+        f"точек отказа в носителе {raises}, а граница {MIN_STORE_RAISES_114}: снятая ветвь"
+        " отказа оставляет перечни слов целыми (приём `ADR-089`, `ADR-100`)"
+    )
+
+
+def test_оффлайн_половина_114_названа_числом_проб_этой_головы() -> None:
+    """Батарея оффлайн-половины не имеет права усохнуть: число проб держится полом по замеру."""
+    names = _slice_test_names_114(STORE_UNIT_FILE_114)
+    assert len(names) >= MIN_STORE_UNIT_TESTS_114, (
+        f"проб в файле оффлайн-половины {len(names)}, а граница {MIN_STORE_UNIT_TESTS_114}:"
+        " снятая проба красит CI, а не уменьшает батарею молча (приём `ADR-102`"
+        " `MIN_SLICE_UNIT_TESTS`, `ADR-109` `MIN_OFFLINE_TEST_DEFS_109`)"
+    )
+
+
+def test_живая_половина_114_названа_пробами_и_держится_равенством() -> None:
+    """Каждая проба живой половины названа перечнем; число и состав — равенством.
+
+    Равенство, а не пол: живая половина этого среза исполняется только в job'е `миграции`,
+    и её батарея — единственная половина, измеряющая базу. Снятие пробы (или переименование)
+    обязано красить оффлайн-гейт, иначе база остаётся без доказательств незаметно (приём
+    `ADR-099` `LIVE_ROLE_MARKS`, `ADR-108` `LIVE_WINDOW_MARKS_108`).
+    """
+    names = _slice_test_names_114(LIVE_FILE_114)
+    assert len(LIVE_PROBE_NAMES_114) == MIN_LIVE_PROBE_NAMES_114, (
+        f"перечень названных проб живой половины усох до {len(LIVE_PROBE_NAMES_114)}:"
+        f" граница {MIN_LIVE_PROBE_NAMES_114}"
+    )
+    assert len(names) == MIN_LIVE_TESTS_114 == len(LIVE_PROBE_NAMES_114), (
+        f"проб в живом файле {len(names)}, перечне {len(LIVE_PROBE_NAMES_114)},"
+        f" граница {MIN_LIVE_TESTS_114} — все три числа обязаны совпасть"
+    )
+    assert tuple(names) == LIVE_PROBE_NAMES_114, (
+        "состав или порядок проб живой половины разъехались с перечнем\n"
+        f"в файле: {names}\nв перечне: {list(LIVE_PROBE_NAMES_114)}"
+    )
+
+
+def test_живая_половина_114_мерит_базу_и_не_подменяется_заглушкой() -> None:
+    """Живой файл держит знаки базы и не содержит заглушек.
+
+    Первый счёт — имена писателя журнала и ограничения пары; второй счёт — каталог
+    (`pg_constraint.conkey`, `pg_index`): порядок колонок уникальной пары по печати
+    определения — проза (находка живого прогона `ADR-105` п. 14 п. 3). Третий знак —
+    `roles.sql`: набор прав проверяется до и после повторного идемпотентного прогона файла
+    ролью-владельцем (`ADR-018`, `ADR-051` п. 12). Заглушка запрещена: живой файл не может
+    пропускать пробы или подставлять носителя (приём `ADR-107` `SOURCE_STUB_BANS_107`).
+    """
+    assert len(LIVE_MARKS_114) == MIN_LIVE_MARKS_114, (
+        f"перечень знаков живой половины усох до {len(LIVE_MARKS_114)}:"
+        f" граница {MIN_LIVE_MARKS_114}"
+    )
+    assert len(LIVE_STUB_BANS_114) == MIN_LIVE_STUB_BANS_114, (
+        f"перечень запрещённых заглушек усох до {len(LIVE_STUB_BANS_114)}:"
+        f" граница {MIN_LIVE_STUB_BANS_114}"
+    )
+    text = LIVE_FILE_114.read_text(encoding="utf-8")
+    missing = [mark for mark in LIVE_MARKS_114 if mark not in text]
+    assert not missing, f"живая половина перестала называть знаки базы: {missing}"
+    hits = [ban for ban in LIVE_STUB_BANS_114 if ban in text]
+    assert len(hits) == MIN_LIVE_STUB_HITS_114, (
+        f"в живой половине есть запрещённые написания: {hits} — пропуск пробы или подставной"
+        " носитель выдаёт «проверено» за «не проверяли»"
+    )
+
+
+def test_шаг_живой_половины_114_назван_и_стоит_между_правильными_шагами() -> None:
+    """Шаг job'а `миграции` держится полным именем, точной командой и порядком.
+
+    Порядок — часть правила: шаг обязан идти после применённой схемы `0016` и после живых
+    проверок носителей, пишущих в журнал, и до наводки партиций (закрытия предупреждений не
+    влияют на партиции месяцев). Флаг `-rs` обязателен: пропуск живой пробы обязан быть
+    напечатан, а не съеден зелёным исходом (приём `ADR-108`, `ADR-105`).
+    """
+    шаги = _ci_job_steps_114(CI_JOB_MIGRATIONS)
+    индекс = _ci_step_index_114(шаги, CI_STEP_LIVE_114)
+    запуск = str(шаги[индекс].get("run", "")).strip()
+    assert (
+        запуск == CI_RUN_LIVE_114
+    ), f"шаг живой половины запускает не то: {запуск!r}\nожидалось: {CI_RUN_LIVE_114!r}"
+    assert "-rs" in запуск, "шаг живой половины потерял `-rs`: пропуск пробы не напечатан"
+    assert (
+        LIVE_FILE_114.relative_to(ROOT).as_posix() in запуск
+    ), "шаг job'а запускает не тот живой файл: имя файла обязано совпасть с LIVE_FILE_114"
+    for имя, направление in ((CI_STEP_MIGRATE_114, "после"), (CI_STEP_PREDECESSOR_114, "после")):
+        чужой = _ci_step_index_114(шаги, имя)
+        assert (индекс > чужой) if направление == "после" else (индекс < чужой), (
+            f"шаг {CI_STEP_LIVE_114!r} обязан идти {направление} шага {имя!r}:"
+            f" {индекс} против {чужой}"
+        )
+    следующий = _ci_step_index_114(шаги, CI_STEP_SUCCESSOR_114)
+    assert индекс < следующий, (
+        f"шаг {CI_STEP_LIVE_114!r} обязан идти до наводки партиций ({индекс} против"
+        f" {следующий}): закрытия предупреждений не имеют отношения к партициям месяцев,"
+        " и перестановка меняла бы состав измеряемого"
+    )
+
+
+def test_оформление_114_называет_живую_половину_и_границы_своего_замера() -> None:
+    """Оформление среза обязано называть живую половину, её шаг и таблицу границ.
+
+    Приём `ADR-094`/`ADR-113`: без машинной сверки таблица границ — проза, а снятая строка или
+    опущенное число оставляли бы CI зелёным при усохшем правиле.
+    """
+    assert ADR_114.is_file(), f"оформление среза носителя подтверждения не существует: {ADR_114}"
+    text = ADR_114.read_text(encoding="utf-8")
+    assert LIVE_FILE_114.name in text, (
+        "оформление не называет файл живой половины: остаток «живой половины нет» читался бы"
+        " исполненным (приём `ADR-105` п. 12)"
+    )
+    for mark in (
+        CI_STEP_LIVE_114,
+        "0016",
+        "backtest_warning_closures",
+        "uq_backtest_warning_closures_run_uid_warning_code",
+        "backtest.warning_closed",
+    ):
+        assert mark in text, f"оформление среза не называет названную границу {mark!r}"
+    section = text.split(ADR_114_FLOOR_SECTION, 1)
+    assert len(section) > 1, f"в оформлении нет раздела границ {ADR_114_FLOOR_SECTION!r}"
+    rows = re.findall(
+        r"^\|\s*`([A-Z_0-9]+)`\s*\|\s*(\d+)\s*\|", section[1].split("\n## ", 1)[0], re.MULTILINE
+    )
+    assert rows, "в разделе границ нет таблицы вида ``| `ИМЯ` | число |``"
+    declared = dict(rows)
+    assert len(rows) >= MIN_ADR_114_FLOOR_ROWS, (
+        f"строк таблицы границ {len(rows)}, а граница {MIN_ADR_114_FLOOR_ROWS}: опущенная строка"
+        " снимает держатель молча (приём `FLOOR_FORMS_113`)"
+    )
+    namespace = globals()
+    расхождения: list[str] = []
+    for имя in FLOOR_FORMS_114:
+        if имя not in declared:
+            расхождения.append(f"{имя}: строки таблицы нет")
+            continue
+        значение = namespace.get(имя)
+        if not isinstance(значение, int):
+            расхождения.append(f"{имя}: константы проверки нет или она не число")
+        elif int(declared[имя]) != значение:
+            расхождения.append(f"{имя}: в таблице {declared[имя]}, в коде {значение}")
+    assert not расхождения, "таблица границ разошлась с константами:\n" + "\n".join(расхождения)
+    лишние = sorted(set(declared) - set(FLOOR_FORMS_114))
+    assert not лишние, (
+        f"таблица границ называет константы вне закрытого перечня: {лишние} — второй источник"
+        " границ запрещён (приём `ADR-105` про реестры текста)"
+    )

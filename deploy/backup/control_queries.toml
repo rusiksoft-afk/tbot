@@ -353,3 +353,49 @@ tier = "advisory"
 # сверяется только позиция, а содержание строк остаётся в самом дампе (приём
 # `risk_events_last_moment`).
 sql = "select coalesce(max(captured_at)::text, '-') from instrument_snapshots"
+
+# Подтверждения оператора, закрывающие предупреждения карточки прогона (`T-506` срез `R5`,
+# ревизия `0016`, `ADR-114`; состояние — `TZ` §11.4 в редакции `ADR-113`).
+# Жёсткий ярус — форма отношения: рядов подтверждения мало (их число ограничено числом прогонов),
+# а потеря уникальной пары означает, что «закрыто» начало бы зависеть от порядка строк, и копия
+# обязана это заметить отказом, а не расхождением счётчика.
+[[query]]
+name = "warning_closures_unique_key"
+tier = "hard"
+# Натуральный ключ пары «прогон + код» (`ADR-114` п. 3): без него второй клик оператора создавал
+# бы второй ряд, и карточка отвечала бы по первому прочитанному.
+sql = "select count(*) from pg_constraint where contype = 'u' and conname = 'uq_backtest_warning_closures_run_uid_warning_code'"
+
+[[query]]
+name = "warning_closures_checks"
+tier = "hard"
+# Форма ряда: первичный ключ, ссылка на строку журнала, ссылка на подтверждающего и все четыре
+# `CHECK` (домен кода, окно длины имени прогона, форма обоих отпечатков). Права на отзыв
+# `UPDATE`/`DELETE` в дамп копии не попадают (`ADR-025` п. 6 — тот же приём, что у
+# `risk_events_checks` и `instrument_snapshots_checks`), поэтому форма — то, что копия обязана
+# доказать сама.
+sql = "select count(*) from pg_constraint where conname in ('pk_backtest_warning_closures', 'fk_backtest_warning_closures_audit_id_audit_log', 'fk_backtest_warning_closures_confirmed_by_users', 'ck_backtest_warning_closures_run_uid_length', 'ck_backtest_warning_closures_warning_code_domain', 'ck_backtest_warning_closures_inputs_sha256_format', 'ck_backtest_warning_closures_outcome_sha256_format')"
+
+# Счётчики — `advisory`: между снятием значений и дампом оператор мог законно закрыть ещё одно
+# предупреждение (та же причина, что у `candles_count`, `history_jobs_count` и `instruments_count`).
+[[query]]
+name = "warning_closures_count"
+tier = "advisory"
+sql = "select count(*) from backtest_warning_closures"
+
+[[query]]
+name = "warning_closures_codes"
+tier = "advisory"
+# Набор закрытых кодов, прочитанный **из строк**, а не из перечня в этом файле: второго списка
+# домена здесь заводить нельзя — домен держит слой `packages/backtest/warnings.WARNING_CODES`
+# (`ADR-062`, `ADR-114` п. 6), а охрана `ck_backtest_warning_closures_warning_code_domain`
+# повторяет его написания в DDL. Значение `-` — таблицы нет или она пуста.
+sql = "select coalesce(string_agg(distinct warning_code, ',' order by warning_code), '-') from backtest_warning_closures"
+
+[[query]]
+name = "warning_closures_last_moment"
+tier = "advisory"
+# Час самого свежего подтверждения (`-` когда строк нет): ряд подтверждения — не цепочка хэшей,
+# поэтому сверяется только позиция, а содержание строк остаётся в самом дампе (приём
+# `instrument_snapshots_last_moment`, `risk_events_last_moment`).
+sql = "select coalesce(max(confirmed_at)::text, '-') from backtest_warning_closures"

@@ -33,6 +33,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Final
 from uuid import UUID
 
@@ -41,11 +42,15 @@ from packages.backtest import (
     BacktestRun,
     ExecutionPort,
     ExecutionRequest,
+    FillModelConfig,
     ForcedExit,
     OrderFill,
     StrategyPort,
     run_bars,
 )
+from packages.backtest.metrics import run_metrics
+from packages.backtest.run_catalog import DatasetReference, RunRecord
+from packages.backtest.warnings import evaluate_warnings
 from packages.indicators import Candle
 from packages.strategy_engine import (
     Explanation,
@@ -498,4 +503,74 @@ def run_of(
         initial_cash=initial_cash,
         look_ahead_mode=look_ahead_mode,
         last_trading_bar_ts=last_trading_bar_ts,
+    )
+
+
+# --- эталонная запись прогона -------------------------------------------------------------
+
+#: Имена параметров того же вида, что у записей каталога (`ADR-080`): проверка требует
+#: `MappingProxyType`, а имена — грамматики имён параметров (секреты именами быть не могут).
+RECORD_PARAMETERS: Final[MappingProxyType[str, object]] = MappingProxyType(
+    {
+        "ema_fast": 9,
+        "ema_slow": 21,
+        "entry_fraction": Decimal("0.05"),
+        "signal": "пересечение",
+        "allow_short": False,
+    }
+)
+
+
+def record_of(
+    *,
+    run_uid: str = "run-2026-12-17-a1",
+    label: str = "ряд для носителя подтверждений",
+    closes: tuple[Decimal, ...] = (Decimal("10"), Decimal("10"), Decimal("11"), Decimal("12")),
+    equity: Decimal = Decimal("10"),
+    annual: Decimal = Decimal("365"),
+    recorded_at: datetime = T0,
+    parameters: MappingProxyType[str, object] = RECORD_PARAMETERS,
+) -> RunRecord:
+    """Законная запись прогона целиком, собранная из готовых отчётов.
+
+    Один общий строитель на все проверки, которые читают `RunRecord` (приём
+    `tests/unit/risk_gate_rows.py`: второго набора значений быть не может). Запись собирается
+    прогоном движка и отчётами метрик и предупреждений по тому же ряду, а не подменой полей
+    готовой записи: согласованность капиталов, числа баров и геометрии ряда предупреждений —
+    часть значения (`ADR-080` п. 4), и половинка «поменяем капитал» отказывала бы не на смысле,
+    а на сборке.
+    """
+    rows = rows_of(specs_by_close(closes), start=T0, step=DAY)
+    run = run_of(
+        rows,
+        ScriptStrategy(plan=long_plan(lots=1, entry=closes[0])),
+        OpenTouchModel(commission=Decimal("0")),
+        initial_cash=equity,
+        interval_length=DAY,
+    )
+    return RunRecord(
+        run_uid=run_uid,
+        recorded_at=recorded_at,
+        strategy_id=STRATEGY_ID,
+        dataset=DatasetReference(
+            label=label,
+            instrument_uid=UID,
+            interval_length=DAY,
+            rows=len(rows),
+            first_bar_ts=rows[0].ts,
+            last_bar_ts=rows[-1].ts,
+            declared_rows_sha256=None,
+        ),
+        look_ahead_mode=CLOSED_BARS_ONLY,
+        initial_equity=equity,
+        annual_observations=annual,
+        parameters=parameters,
+        fill_model=FillModelConfig(
+            commission_flat_bps=10,
+            commission_min_fee=Decimal("0"),
+            spread_source="constant_bps",
+            spread_constant_bps=2,
+        ),
+        metrics=run_metrics(run, rows, initial_equity=equity, annual_observations=annual),
+        warnings=evaluate_warnings(rows, interval_length=DAY, runs=(run,)),
     )

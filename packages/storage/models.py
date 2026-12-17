@@ -70,6 +70,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Identity,
     Index,
     Integer,
@@ -83,6 +84,8 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import CITEXT, INET, JSONB, NUMERIC
 from sqlalchemy.orm import Mapped, mapped_column, validates
 
+from packages.backtest.run_catalog import RUN_UID_MAX_CHARS, RUN_UID_MIN_CHARS
+from packages.backtest.warnings import WARNING_CODES
 from packages.common.crypto import describe_envelope, ensure_envelope
 from packages.common.ids import uuid7
 from packages.risk_gate.model import EVENT_SEVERITIES, LIMIT_SCOPES
@@ -2122,4 +2125,197 @@ class InstrumentSnapshotRecord(Base):
             f"<InstrumentSnapshotRecord id={self.id!r} uid={self.uid!r} "
             f"captured_at={self.captured_at!r} payload=<содержимое не печатается> "
             f"keys={len(self.payload) if self.payload is not None else 0}>"
+        )
+
+
+# --- подтверждение оператора, закрывающее предупреждение (§11.4, `ADR-114`, ревизия `0016`) ----
+
+BACKTEST_WARNING_CLOSURES_RELATION_NAME: Final = "backtest_warning_closures"
+
+# Имена охран ряда подтверждения (`ADR-114`). Одно место: ревизия `0016`, модель, носитель
+# строк `packages/storage/warning_closure_store.py` (разбор отказа базы по имени) и живая проба
+# каталога ограничений сверяются с этими строками. `CheckConstraint` в модели назван коротким
+# именем — полную форму раскрывает `NAMING_CONVENTION` (тот же приём, что `ck_risk_events_*`,
+# `ADR-105` п. 6, и `ck_strategy_events_*`, `ADR-095` п. 4).
+CLOSURE_UNIQUE_KEY_NAME: Final = "uq_backtest_warning_closures_run_uid_warning_code"
+CLOSURE_ACTOR_FK_NAME: Final = "fk_backtest_warning_closures_confirmed_by_users"
+CLOSURE_AUDIT_FK_NAME: Final = "fk_backtest_warning_closures_audit_id_audit_log"
+CLOSURE_ACTOR_FK_TARGET: Final = "users.id"
+CLOSURE_AUDIT_FK_TARGET: Final = "audit_log.id"
+CLOSURE_RUN_UID_LENGTH_CHECK_NAME: Final = "ck_backtest_warning_closures_run_uid_length"
+CLOSURE_CODE_DOMAIN_CHECK_NAME: Final = "ck_backtest_warning_closures_warning_code_domain"
+CLOSURE_INPUTS_FORMAT_CHECK_NAME: Final = "ck_backtest_warning_closures_inputs_sha256_format"
+CLOSURE_OUTCOME_FORMAT_CHECK_NAME: Final = "ck_backtest_warning_closures_outcome_sha256_format"
+
+
+class BacktestWarningClosure(Base):
+    """Подтверждение оператора, закрывающее один код предупреждения одного прогона
+    (`§11.4` в редакции `ADR-113`, `ADR-114`, задача `T-506` срез `R5`).
+
+    Шестой таблицей реестра append-only (`packages/storage/base.py:APPEND_ONLY_TABLES`) это
+    отношение становится потому, что смысл строки — согласие оператора: §11.4 держит «снова
+    закрытым» носителем подтверждений, а не временем и не повторным расчётом тех же кодов.
+    Правка или удаление ряда стёрли бы согласие, на которое смотрит карточка прогона и за которым
+    стоит выпуск стратегии, поэтому `deploy/postgres/roles.sql` п. 2.1/4.5 держат владельца схемы
+    и полный отзыв `UPDATE`/`DELETE`/`TRUNCATE` (тот же приём, что `ADR-025` п. 6, `ADR-095` п. 6,
+    `ADR-105` п. 8, `ADR-107` п. 8).
+
+    - **двух подтверждений одного кода не бывает** —
+      `uq_backtest_warning_closures_run_uid_warning_code`: пара `run_uid` + `warning_code`
+      уникальна, и повторное подтверждение читается исходом «ряд уже есть с тем же телом», а не
+      вторым рядом (`ADR-114` п. 3).
+    - **`run_uid` — без внешнего ключа**: строки прогонов живут файловым носителем (`ADR-080`),
+      отношения с ними в схеме нет. Компенсируется тремя вещами: ряд создаётся только из
+      разобранной записи (носитель не принимает голое имя параметром), длина ограничена окном
+      грамматики имени записи (`ck_backtest_warning_closures_run_uid_length`), а половины
+      содержимого сверяются отпечатками — подменённый файл прогона не делает «закрыто» валидным
+      для другого содержимого (`ADR-114` п. 5, п. 7 п. 4).
+    - **`inputs_sha256`/`outcome_sha256` — отпечатки половин записи** (`ADR-092`): охранами формата
+      они заперты как 64 шестнадцатеричных знака, и третий «итоговый» отпечаток не заведён
+      намеренно — половины уже являются теми двумя значениями, которыми носитель сверяет
+      воспроизводимость.
+    - **`confirmed_at` — без заводского `now()`**: момент подтверждения приносит вызывающий слой;
+      заводское значение сделало бы час подтверждения часом записи, то есть держало бы состояние
+      временем — прямо против `§11.4` (тот же разбор, что `ADR-105` п. 14 п. 10 про `risk_events.ts`
+      и `ADR-107` п. 4 про `captured_at`). `created_at` при этом держит `now()`: это час появления
+      ряда, а не час согласия, и эти два момента лежат в разных колонках.
+    - **`audit_id` ссылается на строку журнала** (`backtest.warning_closed`, `§8.7` с пометкой к
+      редакции 1.0, `ADR-113`): журнал остаётся носителем события (`ADR-025`), а ряд — состоянием,
+      которое этим событием порождено; `ON DELETE RESTRICT` не даёт удалить доказательство, оставив
+      состояние (`ADR-114` п. 4).
+    """
+
+    __tablename__ = BACKTEST_WARNING_CLOSURES_RELATION_NAME
+    __table_args__ = (
+        UniqueConstraint(
+            "run_uid",
+            "warning_code",
+            name=CLOSURE_UNIQUE_KEY_NAME,
+        ),
+        ForeignKeyConstraint(
+            ["confirmed_by"],
+            ["users.id"],
+            name=CLOSURE_ACTOR_FK_NAME,
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["audit_id"],
+            ["audit_log.id"],
+            name=CLOSURE_AUDIT_FK_NAME,
+            ondelete="RESTRICT",
+        ),
+        # Окно длины и домен кода собираются из констант слоя `packages/backtest` (`ADR-080`
+        # `RUN_UID_MIN_CHARS`/`RUN_UID_MAX_CHARS` и `ADR-062` `WARNING_CODES`): второй перечень
+        # в схеме разошёлся бы со слоем, а снятый код или сдвинутое окно красят и модель, и
+        # контракт (приём `scope IN {LIMIT_SCOPES!r}` `ADR-105`). Ревизия `0016` держит свой
+        # текст литералом — опубликованная ревизия не пересобирается (`ADR-022`), и сверку
+        # литерала с доменом слоя держит контракт.
+        CheckConstraint(
+            f"char_length(run_uid) BETWEEN {RUN_UID_MIN_CHARS} AND {RUN_UID_MAX_CHARS}",
+            name="run_uid_length",
+        ),
+        CheckConstraint(f"warning_code IN {WARNING_CODES!r}", name="warning_code_domain"),
+        CheckConstraint(f"inputs_sha256 ~ '{_SHA256_HEX}'", name="inputs_sha256_format"),
+        CheckConstraint(f"outcome_sha256 ~ '{_SHA256_HEX}'", name="outcome_sha256_format"),
+        {
+            "comment": (
+                "Подтверждения оператора, закрывающие предупреждения §11.4 (REQ-backtest-03, "
+                "T-506 срез R5, ADR-114). Append-only: права приложения — SELECT и INSERT, "
+                "UPDATE/DELETE/TRUNCATE/REFERENCES/TRIGGER отозваны "
+                "(deploy/postgres/roles.sql п. 4.5). Пара (run_uid, warning_code) уникальна, "
+                "половины прогона записаны отпечатками ADR-092, доказательство — строка журнала "
+                "backtest.warning_closed, на которую ряд ссылается."
+            )
+        },
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        primary_key=True,
+        default=_new_uuid,
+        comment=(
+            "Идентификатор ряда (`id` новых отношений выдаёт приложение, `uuid7`, `§2.7`; "
+            "прецеденты `credentials.id`, `history_jobs.id`, `risk_limits.id`, "
+            "`instrument_snapshots.id`). Пара «прогон + код» держится отдельным `UNIQUE`, а не "
+            "первичным ключом (`ADR-114` п. 7 п. 1)."
+        ),
+    )
+    run_uid: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        comment=(
+            "Идентификатор прогона из файлового носителя (`ADR-080`). Внешнего ключа нет: отношения "
+            "со строками прогонов в схеме нет, а имя приходит только из разобранной записи; окно "
+            "длины совпадает с грамматикой имени записи (`ADR-114` п. 7 п. 4)."
+        ),
+    )
+    warning_code: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        comment=(
+            "Код предупреждения `§11.4`, закрытый подтверждением. Домен держит охрана "
+            "`ck_backtest_warning_closures_warning_code_domain`; написания и порядок перечня "
+            "называет слой `packages/backtest/warnings.py`, второго перечня в схеме нет."
+        ),
+    )
+    inputs_sha256: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        comment=(
+            "Отпечаток половины входа записи (`RunRecord.digest_inputs()`, `ADR-092`) — ряд "
+            "привязан к содержимому прогона, а не только к его имени (`ADR-114` п. 5)."
+        ),
+    )
+    outcome_sha256: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        comment=(
+            "Отпечаток половины результата записи (`RunRecord.digest_outcome()`, `ADR-092`). "
+            "Третьего «итогового» отпечатка нет: половины — те же два значения, которыми носитель "
+            "сверяет воспроизводимость (`ADR-080`, `ADR-092`)."
+        ),
+    )
+    confirmed_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        ForeignKey(CLOSURE_ACTOR_FK_TARGET, ondelete="RESTRICT"),
+        nullable=False,
+        comment=(
+            "Учётная запись администратора, подтвердившего закрытие (§9.3 п. 19; допуск раздела — "
+            "роль `admin`, `ADR-097`). Подтверждение без автора не было бы явным (`ADR-114` п. 4)."
+        ),
+    )
+    confirmed_at: Mapped[datetime] = mapped_column(
+        TIMESTAMPTZ,
+        nullable=False,
+        comment=(
+            "Момент подтверждения оператора. Заводского `now()` нет: §11.4 в редакции `ADR-113` "
+            "держит состояние носителем подтверждений, а не временем (`ADR-114` п. 7 п. 2)."
+        ),
+    )
+    audit_id: Mapped[int] = mapped_column(
+        BigInteger(),
+        ForeignKey(CLOSURE_AUDIT_FK_TARGET, ondelete="RESTRICT"),
+        nullable=False,
+        comment=(
+            "Строка журнала `audit_log` с событием `backtest.warning_closed`, породившая ряд "
+            "(`§8.7` с пометкой к редакции 1.0, `ADR-113`, `ADR-114` п. 4). Тип — тот же, что у "
+            "`web_audit_outbox.audit_id` (`ADR-028`): номер строки журнала выдаёт база (`§4.1`), "
+            "своего идентификатора у неё нет."
+        ),
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMPTZ,
+        nullable=False,
+        server_default=text("now()"),
+        comment=(
+            "Час появления ряда (конвенция `users`/`credentials`/`history_jobs`); момент "
+            "подтверждения лежит отдельно в `confirmed_at`."
+        ),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<BacktestWarningClosure id={self.id!r} run_uid={self.run_uid!r} "
+            f"warning_code={self.warning_code!r} confirmed_at={self.confirmed_at!r} "
+            f"confirmed_by={self.confirmed_by!r} audit_id={self.audit_id!r}>"
         )
