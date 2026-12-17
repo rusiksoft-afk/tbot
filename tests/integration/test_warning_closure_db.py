@@ -595,7 +595,11 @@ def test_имена_охран_лежат_в_каталоге_а_пара_наз
 
     Индексов ровно два: первичный ключ и уникальный индекс пары. Отдельного индекса по `audit_id`
     нет намеренно (`ADR-114` п. 6), а исключение индекса первичного ключа из разбора прячут бы
-    пропажу окна перечня (находка живого прогона `ADR-105` п. 14 п. 4).
+    пропажу окна перечня (находка живого прогона `ADR-105` п. 14 п. 4). Тип удаления ссылок
+    читается каталожным `pg_constraint.confdeltype`: написания `condeltype` в каталоге нет, и
+    запрос разбора падал `UndefinedColumn` ещё до сравнения `RESTRICT` (находка второго живого
+    прогона, `ADR-114` п. 5.1 — тот же род, что `partstrat` у `ADR-098` и `rolcreaterole`
+    у `ADR-108`).
     """
     rows = admin_connection.execute(
         "select con.conname, con.contype from pg_constraint con"
@@ -670,7 +674,7 @@ def test_имена_охран_лежат_в_каталоге_а_пара_наз
     )
 
     fk_rows = admin_connection.execute(
-        "select con.conname, con.confrelid::regclass::text, con.condeltype from pg_constraint con"
+        "select con.conname, con.confrelid::regclass::text, con.confdeltype from pg_constraint con"
         " join pg_class c on c.oid = con.conrelid"
         " where c.relname = %s and con.contype = 'f' order by con.conname",
         (_RELATION,),
