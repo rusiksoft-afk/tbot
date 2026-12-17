@@ -42,7 +42,6 @@ from apps.web.routes.backtests import (
     WARNING_CLOSE_ACTION,
     WARNING_CLOSE_PATH,
     WARNING_CLOSE_SEGMENT,
-    WARNING_CODES,
 )
 from apps.web.security.csrf import csrf_token_for
 from apps.web.store import StoreUnavailableError
@@ -54,11 +53,18 @@ from apps.web.ui_labels import (
     WARNING_CLOSE_STATES,
 )
 from packages.backtest.run_catalog import RunRecord, record_path, write_record
-from packages.backtest.warnings import WARNING_CLEAR, WARNING_RAISED, WARNING_UNMEASURED
+from packages.backtest.warnings import (
+    WARNING_CLEAR,
+    WARNING_CODES,
+    WARNING_RAISED,
+    WARNING_UNMEASURED,
+)
 from packages.common.config import Settings
+from packages.storage.audit_store import JournalRow
 from packages.storage.warning_closure_store import (
     CLOSURE_JOURNAL_ACTION,
     ClosureRow,
+    ClosureWrite,
     WarningClosureDataError,
 )
 from tests.integration.web_support import (
@@ -183,7 +189,7 @@ def _код_поднятый() -> str:
     )
 
 
-def _журнал_подтверждений(store: MemoryStore, moment: datetime) -> tuple[object, ...]:
+def _журнал_подтверждений(store: MemoryStore, moment: datetime) -> tuple[JournalRow, ...]:
     """Строки журнала подтверждения вокруг момента: интервал полуоткрытый, поэтому он шире момента."""
     return store.audit_journal_page(
         since=moment - timedelta(days=1),
@@ -253,8 +259,8 @@ def test_числа_окна_причины_в_форме_те_же_что_у_н
         int(нижн) == CLOSE_REASON_MIN_CHARS and int(верх) == CLOSE_REASON_MAX_CHARS
         for нижн, верх in окна
     ), f"окно формы {окна} не равно окну носителя {CLOSE_REASON_MIN_CHARS}…{CLOSE_REASON_MAX_CHARS}"
-    # Числа носителя отличаются: форма обязана держать нижнюю границу, а не только верхнюю.
-    assert CLOSE_REASON_MIN_CHARS != CLOSE_REASON_MAX_CHARS
+    # Числа носителя различаются: форма обязана держать нижнюю границу, а не только верхнюю.
+    assert CLOSE_REASON_MIN_CHARS < CLOSE_REASON_MAX_CHARS
 
 
 def test_до_подтверждения_каждый_код_назван_незакрытым(
@@ -443,7 +449,15 @@ def test_отказ_носителя_назван_отметкой_а_не_мо�
     """
 
     class _ОтказывающийсяМагазин(MemoryStore):
-        def record_warning_closure(self, *args: object, **kwargs: object) -> object:
+        def record_warning_closure(
+            self,
+            record: RunRecord,
+            warning_code: str,
+            *,
+            confirmed_by: uuid.UUID,
+            confirmed_at: datetime,
+            reason: str,
+        ) -> ClosureWrite:
             raise WarningClosureDataError(
                 "CLOSURE_JOURNAL_NOT_LINKED: строка журнала не приложена к ряду"
             )
