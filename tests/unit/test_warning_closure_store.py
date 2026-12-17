@@ -14,7 +14,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from dataclasses import fields
+from datetime import UTC, datetime, tzinfo
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Final, cast
@@ -25,7 +26,7 @@ from sqlalchemy.exc import DatabaseError, IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ClauseElement
 
-from packages.backtest.run_catalog import RunRecord
+from packages.backtest.run_catalog import RUN_UID_MAX_CHARS, RUN_UID_MIN_CHARS, RunRecord
 from packages.backtest.warnings import (
     WARNING_FORCED_EXITS,
     WARNING_FRAGILE,
@@ -66,6 +67,7 @@ from packages.storage.warning_closure_store import (
     CLOSURE_READ_ARG_UID,
     CLOSURE_READ_COUNT_DIVERGED,
     CLOSURE_REASON_MAX_CHARS,
+    CLOSURE_REASON_MIN_CHARS,
     CLOSURE_ROW_ACTOR_UNKNOWN,
     CLOSURE_ROW_ALREADY_CLOSED_OTHER_BODY,
     CLOSURE_ROW_ALREADY_CLOSED_SAME_BODY,
@@ -78,6 +80,8 @@ from packages.storage.warning_closure_store import (
     CLOSURE_ROW_UNREADABLE,
     CLOSURE_ROW_VANISHED,
     CLOSURE_ROWS_MAX,
+    CLOSURE_RUN_UID_MAX_CHARS,
+    CLOSURE_RUN_UID_MIN_CHARS,
     CLOSURE_WRITE_COUNT_DIVERGED,
     CLOSURE_WRITE_FAILED,
     ClosureRow,
@@ -139,6 +143,48 @@ def other_record() -> RunRecord:
     привязан к содержимому, а не к имени прогона (`ADR-114` п. 3).
     """
     return record_of(equity=Decimal("11"))
+
+
+class _OffsetlessZone(tzinfo):
+    """Пояс, у которого `utcoffset()` отвечает `None` (приём `ADR-111`):
+
+    наивный момент отвергает первая половина охраны (`tzinfo is None`), и только этот
+    пояс делает различимой вторую половину (`utcoffset() is None`) — перевод знака в
+    связке краснеет пробой, а не остаётся зелёной эквивалентностью.
+    """
+
+    def utcoffset(self, dt: datetime | None) -> None:
+        return None
+
+    def tzname(self, dt: datetime | None) -> str:
+        return "offsetless"
+
+    def dst(self, dt: datetime | None) -> None:
+        return None
+
+
+OFFSETLESS_MOMENT: Final = MOMENT.replace(tzinfo=_OffsetlessZone())
+
+
+def forged_record(run_uid: str) -> RunRecord:
+    """Запись, испорченная на уровне своего носителя: имя вне грамматики имени прогона.
+
+    Поля копируются из эталонной записи мимо `__init__` (`ADR-080` отвергает такое имя
+    на входе в каталог, а носитель подтверждений обязан отсечь его до базы — проба
+    подаёт ровно тот дефект, который охрана описывает).
+    """
+    record = object.__new__(RunRecord)
+    for field in fields(RECORD):
+        object.__setattr__(record, field.name, getattr(RECORD, field.name))
+    object.__setattr__(record, "run_uid", run_uid)
+    return record
+
+
+class _TamperedRecord(RunRecord):
+    """Запись, чей отпечаток половины не по грамматике: носитель обязан отсечь до базы."""
+
+    def digest_inputs(self) -> str:
+        return "не-отпечаток"
 
 
 # --- подставная база ---------------------------------------------------------------------------
@@ -398,7 +444,15 @@ def test_носитель_требует_разобранную_запись_а_
 def test_код_вне_домена_предупреждений_отказывается() -> None:
     for code in ("SUSPECT_MISMATCH", "fragile", ""):
         session = _ForbiddenSession()
-        assert CLOSURE_ARG_CODE_UNKNOWN in refused(session, RECORD, code=code)
+        message = refused(session, RECORD, code=code)
+        assert CLOSURE_ARG_CODE_UNKNOWN in message
+        # ветвь писателя отличается от ветви предиката текстом ссылки на слой домена
+        # (закрытие ряда `R101` матрицы подмен `ADR-115`): снятый отказ писателя иначе
+        # прикрывается тем же словом из предиката пары
+        assert "packages/backtest/warnings.py" not in message, (
+            "отказ назвал ветвь предиката пары, а не писателя: снятая охрана писателя"
+            "прикрыта чужой ветвью"
+        )
         assert session.calls == 0
 
 
@@ -410,7 +464,12 @@ def test_подтверждение_без_автора_не_является_п
 
 def test_момент_подтверждения_обязан_быть_предъявлен() -> None:
     session = _ForbiddenSession()
-    assert CLOSURE_ARG_MOMENT_MISSING in refused(session, RECORD, confirmed_at=None)
+    message = refused(session, RECORD, confirmed_at=None)
+    assert CLOSURE_ARG_MOMENT_MISSING in message
+    # три ветви охраны момента различаются текстом, иначе снятая первая ветвь
+    # прикрывается второй ветвью того же слова (закрытие `R084`, `ADR-115`)
+    assert "предъявлен" in message, "отказ не назвал ветвь «момента нет»"
+    assert "не разбирается" not in message
 
 
 def test_текстовый_момент_отсекается_до_писателя() -> None:
@@ -418,6 +477,8 @@ def test_текстовый_момент_отсекается_до_писате�
     session = _ForbiddenSession()
     message = refused(session, RECORD, confirmed_at=MOMENT.isoformat())
     assert CLOSURE_ARG_MOMENT_MISSING in message
+    assert "не разбирается" in message, "отказ не назвал ветвь «момент не datetime`»"
+    assert "предъявлен" not in message
 
 
 def test_момент_без_пояса_отказывается_своим_словом() -> None:
@@ -1155,3 +1216,248 @@ def test_перечни_слов_не_пересекаются_с_носител
         | set(SNAPSHOT_ALL_REFUSALS)
     )
     assert set(CLOSURE_ALL_REFUSALS) & foreign == set()
+
+
+# --- закрытия дыр, найденных матрицей подмен (`ADR-115`) ---------------------------------------
+
+#: Начертания операторов, сверяемые **текстом целиком** (приём `ADR-098` п. 15 и `ADR-107`:
+#: «оффлайн и исполнитель видят один текст»). Подмена знака в предикате или порядка колонок
+#: меняет начертание, и ряд матрицы краснеет здесь, а не остаётся зелёным потому, что
+#: оффлайн-нога никогда не исполняла SQL.
+_PAIR_SQL_115: Final = (
+    "SELECT backtest_warning_closures.id, backtest_warning_closures.run_uid, "
+    "backtest_warning_closures.warning_code, backtest_warning_closures.inputs_sha256, "
+    "backtest_warning_closures.outcome_sha256, backtest_warning_closures.confirmed_by, "
+    "backtest_warning_closures.confirmed_at, backtest_warning_closures.audit_id, "
+    "backtest_warning_closures.created_at FROM backtest_warning_closures "
+    "WHERE backtest_warning_closures.run_uid = :run_uid_1 AND "
+    "backtest_warning_closures.warning_code = :warning_code_1"
+)
+_ROWS_SQL_115: Final = (
+    "SELECT backtest_warning_closures.id, backtest_warning_closures.run_uid, "
+    "backtest_warning_closures.warning_code, backtest_warning_closures.inputs_sha256, "
+    "backtest_warning_closures.outcome_sha256, backtest_warning_closures.confirmed_by, "
+    "backtest_warning_closures.confirmed_at, backtest_warning_closures.audit_id, "
+    "backtest_warning_closures.created_at FROM backtest_warning_closures "
+    "WHERE backtest_warning_closures.run_uid = :run_uid_1 AND "
+    "backtest_warning_closures.inputs_sha256 = :inputs_sha256_1 AND "
+    "backtest_warning_closures.outcome_sha256 = :outcome_sha256_1 "
+    "ORDER BY backtest_warning_closures.warning_code LIMIT :param_1"
+)
+_COUNT_SQL_115: Final = (
+    "SELECT count(*) AS count_1 FROM backtest_warning_closures "
+    "WHERE backtest_warning_closures.run_uid = :run_uid_1 AND "
+    "backtest_warning_closures.inputs_sha256 = :inputs_sha256_1 AND "
+    "backtest_warning_closures.outcome_sha256 = :outcome_sha256_1"
+)
+_INSERT_SQL_115: Final = (
+    "INSERT INTO backtest_warning_closures (id, run_uid, warning_code, inputs_sha256, "
+    "outcome_sha256, confirmed_by, confirmed_at, audit_id) VALUES (%(id)s::UUID, "
+    "%(run_uid)s, %(warning_code)s, %(inputs_sha256)s, %(outcome_sha256)s, "
+    "%(confirmed_by)s::UUID, %(confirmed_at)s, %(audit_id)s)"
+)
+
+
+def mapped_row(*, run_uid: str = RECORD.run_uid, confirmed_at: datetime = MOMENT) -> ClosureRow:
+    """Прочитанный ряд (`ClosureRow`) с охраныами `__post_init__` — то, что строит `_row_of`."""
+    return ClosureRow(
+        id=uuid4(),
+        run_uid=run_uid,
+        warning_code=WARNING_FRAGILE,
+        inputs_sha256=RECORD.digest_inputs(),
+        outcome_sha256=RECORD.digest_outcome(),
+        confirmed_by=ACTOR,
+        confirmed_at=confirmed_at,
+        audit_id=JOURNAL_ROW_ID,
+        created_at=MOMENT,
+    )
+
+
+def test_тексты_предиката_пары_выборки_и_вставки_сверяются_полностью() -> None:
+    """Знаки `=` и порядок колонок в операторах держатся текстом, а не парной.self-сверкой.
+
+    Прежде пробы сравнивали обращения друг с другом (`texts()[-1] == texts()[0]`) — подмена
+    `==` на `!=` или перестановка колонок в обоих местах проходила молча (ряды `K031`/`K032`/
+    `K055`/`K057`/`K059`/`K065` матрицы `ADR-115`). Теперь начертание заперто литералом,
+    а потолок перечня — значением привязки.
+    """
+    pair = " ".join(str(closure_pair_statement(RECORD.run_uid, WARNING_FRAGILE)).split())
+    assert pair == _PAIR_SQL_115
+    session = _ScriptedSession((_RowsResult([]), _Result(count=0)))
+    rows = warning_closure_rows(
+        as_session(session),
+        RECORD.run_uid,
+        inputs_sha256=RECORD.digest_inputs(),
+        outcome_sha256=RECORD.digest_outcome(),
+    )
+    assert rows == ()
+    assert session.texts()[0] == _ROWS_SQL_115, session.texts()[0]
+    assert session.texts()[1] == _COUNT_SQL_115, session.texts()[1]
+    assert (
+        session.params_of("LIMIT :param_1")["param_1"] == CLOSURE_ROWS_MAX
+    ), "потолок перечня читается не из константы: сдвиг лимита не назван"
+    insert = closure_insert_statement(
+        run_uid=RECORD.run_uid,
+        warning_code=WARNING_FRAGILE,
+        inputs_sha256=RECORD.digest_inputs(),
+        outcome_sha256=RECORD.digest_outcome(),
+        confirmed_by=ACTOR,
+        confirmed_at=MOMENT,
+        audit_id=JOURNAL_ROW_ID,
+    )
+    assert " ".join(str(insert).split()) == _INSERT_SQL_115
+
+
+@pytest.mark.parametrize(
+    ("run_uid", "position"),
+    [
+        ("a" * CLOSURE_RUN_UID_MIN_CHARS, "внутри окна"),
+        ("a" * CLOSURE_RUN_UID_MAX_CHARS, "на верхнем краю окна"),
+    ],
+)
+def test_окно_длины_имени_принимает_оба_своих_края(run_uid: str, position: str) -> None:
+    """`<=` у краёв окна — часть правила: строгое сравнение отсекло бы законный край.
+
+    Прежние пробы подавали только заведомо внеоконные имена (`"run"`), и подмена `<=` на `<`
+    в окнах носителя оставалась зелёной (ряды `K013`/`K014`/`K028`/`K029`/`K060`/`K061`/
+    `K063`/`K064` матрицы `ADR-115`). Здесь тот же приём, что `ADR-109` про границы
+    полуинтервала месяца: граница меряется на самой границе.
+    """
+    assert position
+    statement = closure_pair_statement(run_uid, WARNING_FRAGILE)
+    assert "run_uid = :run_uid_1" in " ".join(str(statement).split())
+    session = _ScriptedSession((_RowsResult([]), _Result(count=0)))
+    assert warning_closure_rows(as_session(session), run_uid) == ()
+    assert count_warning_closures(as_session(_ScriptedSession((_Result(count=0),))), run_uid) == 0
+    row = mapped_row(run_uid=run_uid)
+    assert row.run_uid == run_uid
+
+
+@pytest.mark.parametrize(
+    "run_uid", ["a" * (CLOSURE_RUN_UID_MIN_CHARS - 1), "a" * (CLOSURE_RUN_UID_MAX_CHARS + 1)]
+)
+def test_окно_длины_имени_отвергает_оба_чужих_края(run_uid: str) -> None:
+    """Снимок с обоих краёв: снятая нижняя или верхняя половина окна красна пробой."""
+    with pytest.raises(WarningClosureDataError) as caught:
+        closure_pair_statement(run_uid, WARNING_FRAGILE)
+    assert CLOSURE_READ_ARG_UID in str(caught.value)
+    with pytest.raises(WarningClosureDataError) as caught:
+        mapped_row(run_uid=run_uid)
+    assert CLOSURE_ROW_UNREADABLE in str(caught.value)
+
+
+@pytest.mark.parametrize("reason", ["о" * CLOSURE_REASON_MIN_CHARS, "о" * CLOSURE_REASON_MAX_CHARS])
+def test_окно_длины_пояснения_принимает_оба_своих_края(reason: str) -> None:
+    """Та же граница у окна пояснения: на краю оно законно (ряды `K038`/`K039`)."""
+    session = write_session()
+    assert call(session, reason=reason).verdict == CLOSURE_ROW_PUBLISHED
+
+
+def test_окна_носителя_и_грамматики_записи_это_одни_и_те_же_числа() -> None:
+    """Запертая посылка названной границы: имя, законное для каталога, законно носителю.
+
+    Если константы разъедутся, ветвь `CLOSURE_ROW_NAME_WINDOW` станет достижимой на законной
+    записи — и тогда её обязан закрывать поведенческий пробой, а не молчание (ряд `R105`).
+    """
+    assert CLOSURE_RUN_UID_MIN_CHARS == RUN_UID_MIN_CHARS
+    assert CLOSURE_RUN_UID_MAX_CHARS == RUN_UID_MAX_CHARS
+
+
+@pytest.mark.parametrize(
+    "run_uid", ["run", "a" * (CLOSURE_RUN_UID_MAX_CHARS + 1)], ids=["ниже окна", "выше окна"]
+)
+def test_повреждённое_имя_записи_отсекается_писателем_до_базы(run_uid: str) -> None:
+    """Запись, испорченная на уровне своего носителя: ветвь имени названа своим словом.
+
+    Прежние пробы не доходили до этой ветви (ряды `R105`/`S141` матрицы `ADR-115`), и снятый
+    отказ краснел только в живой половине — чего оффлайн обязано доказывать и без базы.
+    """
+    session = _ForbiddenSession()
+    message = refused(session, forged_record(run_uid))
+    assert CLOSURE_ROW_NAME_WINDOW in message
+    assert session.calls == 0
+
+
+def test_кривая_половина_отпечатка_отсекается_писателем_до_базы() -> None:
+    """Отпечаток половины обязан читаться формой до всякого обращения (ряды `R106`/`S142`)."""
+    session = _ForbiddenSession()
+    tampered = _TamperedRecord(**{f.name: getattr(RECORD, f.name) for f in fields(RECORD)})
+    message = refused(session, cast(RunRecord, tampered))
+    assert CLOSURE_ROW_DIGEST_FORM in message
+    assert "inputs" in message, "отказ обязан назвать, какая половина не по форме"
+    assert session.calls == 0
+
+
+def test_пояс_без_смещения_не_есть_момент_с_поясом() -> None:
+    """Вторая половина охраны пояса достижима только таким поясом (приём `ADR-111`).
+
+    Наивный момент отвергает `tzinfo is None`, и перевод `or` в `and` на одном лишь наивном
+    моменте не виден: различие даёт пояс, у которого `utcoffset()` отвечает `None` — ряды
+    `B068`/`B071` матрицы `ADR-115`.
+    """
+    session = _ForbiddenSession()
+    message = refused(session, RECORD, confirmed_at=OFFSETLESS_MOMENT)
+    assert CLOSURE_ARG_MOMENT_NOT_AWARE in message
+    assert session.calls == 0
+    with pytest.raises(WarningClosureDataError) as caught:
+        mapped_row(confirmed_at=OFFSETLESS_MOMENT)
+    assert CLOSURE_ROW_UNREADABLE in str(caught.value)
+    assert "часового пояса" in str(caught.value)
+
+
+def test_отказ_примитива_строки_события_назван_стадией_журнала() -> None:
+    """Ветвь `AuditRecordError` названа своим текстом, а не общей ссылкой на базу.
+
+    Прежняя проба подавала отказ стража цепочки (`AuditAppendError`), и ветвь примитива
+    записи оставалась без производителя (ряды `R111`/`S146` матрицы `ADR-115`).
+    """
+    session = _ScriptedSession(
+        (
+            _Result(),
+            _Result(),
+            _Result(),
+            AuditRecordError("строка события не разобрана примитивом"),
+        )
+    )
+    message = refused(session)
+    assert CLOSURE_JOURNAL_NOT_LINKED in message
+    assert "примитив журнала отверг" in message
+    assert session.rollbacks == 1
+    assert len(session.statements) == 4, session.texts()
+
+
+def test_диагностика_базы_читается_из_первопричины_а_не_из_обёртки() -> None:
+    """`str(orig)` обязано выставляться в разбор: иначе текст отказа берётся из посредника.
+
+    Драйвер и посредник названы разными сообщениями; снятая половина тернарника даёт в
+    отказе прозу обёртки (ряд `K009` матрицы `ADR-115` — тот же приём, что `ADR-098` п. 6).
+    """
+    failure = IntegrityError(
+        "обёртка посредника", {}, _OrigFailure("42501", "первопричина: отказа права", "")
+    )
+    session = write_session()
+    session.arm(4, failure)
+    message = refused(session)
+    assert CLOSURE_WRITE_FAILED in message
+    assert "первопричина" in message, "разбор прочитал прозу обёртки вместо диагностики драйвера"
+    assert "обёртка посредника" not in message
+
+
+def test_разошёлся_только_номер_события_при_том_же_номере_ряда() -> None:
+    """Вторая половина сверки перечитки достижима отдельно (ряд `B080` матрицы `ADR-115`).
+
+    Прежняя проба расхождения меняла и номер ряда, и номер события сразу — перевод `or` в
+    `and` оставался зелёным, потому что первая половина и так отвечала «разошёлся».
+    """
+    written = uuid4()
+    session = write_session(
+        inserted=(written,),
+        rereread=closure_row(row_id=written, audit_id=JOURNAL_ROW_ID + 1),
+    )
+    message = refused(session)
+    assert CLOSURE_ROW_DIVERGED in message
+    assert f"audit_id {JOURNAL_ROW_ID + 1!r}" in message, (
+        "отказ обязан назвать обе половины сверки числом: иначе проба не отличает расхождение"
+        " ссылки от расхождения номера ряда"
+    )
+    assert session.rollbacks == 1
