@@ -43,6 +43,7 @@ import ast
 import inspect
 import operator
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import fields, is_dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -5908,9 +5909,10 @@ def test_состояние_закрытия_названо_в_тексте_11_4
             f"правка `§11.4` не называет притязание {claim!r}: состояния есть, а чем именно"
             " закрывается предупреждение — не сказано"
         )
-    assert (
-        len(WARNING_CLOSE_STATE_CLAIMS) >= MIN_WARNING_CLOSE_STATE_CLAIMS
-    ), "перечень притязаний усох ниже границы среза"
+    assert len(WARNING_CLOSE_STATE_CLAIMS) == MIN_WARNING_CLOSE_STATE_CLAIMS, (
+        f"притязаний `§11.4` о закрытии {len(WARNING_CLOSE_STATE_CLAIMS)}, а граница"
+        f" {MIN_WARNING_CLOSE_STATE_CLAIMS}: снятое притязание обязано красить CI"
+    )
     assert (
         "audit_log" in flat_paragraph
     ), "закрытие не называет журнал: строка `audit_log` — то, что требует `REQ-backtest-03`"
@@ -5932,8 +5934,15 @@ def test_состояние_закрытия_названо_в_тексте_11_4
         f" {list(WARNING_TZ_ORDER_EXPECTED)}"
     )
     assert WARNING_CLOSE_EVENT not in codes, "имя журнала стало кодом предупреждения"
+    assert WARNING_CLOSE_EVENT.rsplit(".", 1) == [
+        CLOSE_EVENT_GROUP_117,
+        CLOSE_EVENT_LOCAL_NAME_117,
+    ], (
+        f"имя журнала {WARNING_CLOSE_EVENT!r} перестало читаться парой «{CLOSE_EVENT_GROUP_117}.…»:"
+        f" форма имени — часть правила `§8.7`"
+    )
     assert (
-        WARNING_CLOSE_EVENT.rsplit(".", 1)[-1] not in codes
+        CLOSE_EVENT_LOCAL_NAME_117 not in codes
     ), "слово закрытия вошло в перечень кодов в другой форме"
 
 
@@ -6016,15 +6025,9 @@ def test_имя_закрытия_порождается_носителем_по�
             "CLOSE_EVENT_NAMES_WITHOUT_WRITER",
         }:
             continue
-        value = node.value
-        if (
-            isinstance(value, ast.Call)
-            and isinstance(value.func, ast.Name)
-            and value.func.id in {"frozenset", "set"}
-            and not value.args
-            and not value.keywords
-        ):
-            empty_literals.append(ast.unparse(value))
+        метка = _empty_registry_literal_117(node.value)
+        if метка is not None:
+            empty_literals.append(метка)
     assert not empty_literals, (
         f"пустота перечня записана литералом {empty_literals}: находка «писателя нет» не имеет"
         " права прятаться за `frozenset()`/`set()`"
@@ -6075,22 +6078,34 @@ def test_границы_оформления_ADR_113_читаются_из_но�
     опущенная строка оставили бы CI зелёным при усохшем правиле.
     """
     text = ADR_113.read_text(encoding="utf-8")
-    section = text.split(ADR_113_FLOOR_SECTION, 1)[1].split("\n## ", 1)[0]
+    части = text.split(ADR_113_FLOOR_SECTION)
+    assert len(части) == 2, (
+        f"раздел границ {ADR_113_FLOOR_SECTION!r} встречается в оформлении"
+        f" {len(части) - 1} раз: строки таблицы читались бы из чужого раздела"
+    )
+    section = части[1].split("\n## ")[0]
     rows = re.findall(r"^\|\s*`([A-Z_0-9]+)`\s*\|\s*(\d+)\s*\|", section, re.MULTILINE)
     assert rows, f"в оформлении нет таблицы границ раздела {ADR_113_FLOOR_SECTION!r}"
     declared = {name: int(value) for name, value in rows}
-    assert (
-        len(rows) >= MIN_ADR_113_FLOOR_ROWS
-    ), f"строк таблицы границ {len(rows)}, а граница {MIN_ADR_113_FLOOR_ROWS}"
+    assert len(rows) == MIN_ADR_113_FLOOR_ROWS, (
+        f"строк таблицы границ {len(rows)}, а граница {MIN_ADR_113_FLOOR_ROWS}: пол"
+        " стоит ровно на замере, поэтому снятая, лишняя или пропущенная строка красит CI"
+    )
     missing = sorted(set(FLOOR_FORMS_113) - set(declared))
     assert not missing, f"граница не названа в таблице оформления: {missing}"
     extra = sorted(set(declared) - set(FLOOR_FORMS_113))
     assert not extra, f"таблица называет границу вне закрытого перечня проверки: {extra}"
     wrong = []
+    сверено = 0
     for name in FLOOR_FORMS_113:
-        holder = globals().get(name)
-        if holder != declared[name]:
-            wrong.append(f"{name}: оформление пишет {declared[name]}, носитель — {holder!r}")
+        сверено += 1
+        отказ = _floor_row_mismatch_117(name, globals().get(name), declared[name])
+        if отказ is not None:
+            wrong.append(отказ)
+    assert сверено == len(FLOOR_FORMS_113) == MIN_ADR_113_FLOOR_ROWS, (
+        f"строк сверено {сверено}, перечня {len(FLOOR_FORMS_113)}, а граница"
+        f" {MIN_ADR_113_FLOOR_ROWS}"
+    )
     assert not wrong, "число оформления разъехалось с числом носителя: " + "; ".join(wrong)
 
 
@@ -6876,15 +6891,17 @@ def test_слова_страниц_раздела_заперты_значени�
         assert isinstance(value, ast.Constant), f"{name}: значение обязано быть литералом"
         text = value.value
         assert isinstance(text, str), f"{name}: значение обязано быть строковым литералом"
-        if name in PAGE_PATH_NAMES_097:
-            assert text == mark, f"{name}: значение обязано совпадать с контрактом: {text!r}"
-        else:
-            assert text.count(mark) == 1, f"{name}: отметка встречается не один раз: {mark!r}"
+        дефект = _mark_occurrence_defect_117(
+            name, mark, text, точное_совпадение=name in PAGE_PATH_NAMES_097
+        )
+        assert дефект is None, дефект
         marks[name] = mark
         texts[name] = text
-    pairs = [(a, b) for a in marks for b in marks if a < b]
-    clash = [(a, b) for a, b in pairs if marks[a] in texts[b] or marks[b] in texts[a]]
-    assert not clash, f"отметки двух констант совпали — подмена одной стала бы невидимой: {clash}"
+    clash = _mark_clashes_117(marks, texts)
+    assert len(clash) == MAX_PAGE_MARK_CLASHES_117, (
+        f"отметки двух констант совпали ({len(clash)} при замере"
+        f" {MAX_PAGE_MARK_CLASHES_117}) — подмена одной стала бы невидимой: {clash}"
+    )
 
 
 def test_числа_границ_и_кодов_ответов_раздела_сверяются_литералами() -> None:
@@ -6944,13 +6961,13 @@ def test_пары_границ_раздела_замкнуты_реестром_
     assert pairs == list(
         PAGE_REMAINDER_PAIRS_097
     ), f"пары границ разъехались\nожидались: {PAGE_REMAINDER_PAIRS_097}\nв слое: {pairs}"
-    assert len(pairs) >= MIN_PAGE_REMAINDER_PAIRS_097, "границ раздела стало меньше"
+    assert len(pairs) == MIN_PAGE_REMAINDER_PAIRS_097, (
+        f"границ раздела {len(pairs)}, а закрытый перечень называет"
+        f" {MIN_PAGE_REMAINDER_PAIRS_097}: пол стоит ровно на замере"
+    )
     for метка, основание in pairs:
-        if len(основание) != PAGE_REMAINDER_PREFIX_CHARS:
-            raise AssertionError(
-                f"мера основания границы {метка!r} = {len(основание)} знаков, "
-                f"ожидалось {PAGE_REMAINDER_PREFIX_CHARS}"
-            )
+        дефект = _remainder_measure_defect_117(метка, основание, PAGE_REMAINDER_PREFIX_CHARS)
+        assert дефект is None, дефект
 
 
 #: Классы отказа читателя каталога манифестов, которые карточка обязана ловить и печатать клеткой
@@ -7013,7 +7030,14 @@ def test_подписи_функций_слоя_замкнуты_реестро�
         f"лишние: {sorted(names - set(PAGE_SIGNATURES_097))}\n"
         f"пропавшие: {sorted(set(PAGE_SIGNATURES_097) - names)}"
     )
-    assert len(functions) >= MIN_PAGE_SIGNATURES_097, "функций слоя стало меньше"
+    assert len(names) == len(PAGE_SIGNATURES_097) == MIN_PAGE_SIGNATURES_097, (
+        f"имён функций слоя {len(names)}, реестра {len(PAGE_SIGNATURES_097)}, а граница"
+        f" {MIN_PAGE_SIGNATURES_097}: пол стоит ровно на замере"
+    )
+    assert len(functions) == MIN_PAGE_LAYER_DEFS_117, (
+        f"определений `def` в слое {len(functions)}, а запертый замер"
+        f" {MIN_PAGE_LAYER_DEFS_117}: вложенное определение появилось молча"
+    )
     for node in functions:
         params = tuple(
             "" if arg.annotation is None else ast.unparse(arg.annotation) for arg in node.args.args
@@ -7047,7 +7071,10 @@ def test_аннотации_констант_слоя_замкнуты_реес�
         f"лишние: {sorted(set(got) - set(PAGE_ANNOTATIONS_097))}\n"
         f"пропавшие: {sorted(set(PAGE_ANNOTATIONS_097) - set(got))}"
     )
-    assert len(got) >= MIN_PAGE_ANNOTATIONS_097, "констант слоя стало меньше"
+    assert len(got) == MIN_PAGE_ANNOTATIONS_097, (
+        f"констант слоя {len(got)}, а закрытый перечень называет"
+        f" {MIN_PAGE_ANNOTATIONS_097}: пол стоит ровно на замере"
+    )
     разъезд = {
         name: (got[name], PAGE_ANNOTATIONS_097[name])
         for name in got
@@ -7235,7 +7262,7 @@ PAGE_SIGNATURES_097: Final = MappingProxyType(
     }
 )
 
-MIN_PAGE_SIGNATURES_097: Final = 25
+MIN_PAGE_SIGNATURES_097: Final = 26
 
 #: Аннотации модульных констант слоя: аннотация `Final[tuple[tuple[str, str], ...]]` у
 #: перечня границ — тоже носитель правила, и её укорочение красит контракт.
@@ -7301,9 +7328,10 @@ def test_подписи_строк_карточки_замкнуты_реест�
             tuple(labels) == expected
         ), f"{name}: подписи разъехались\nожидались: {expected}\nв слое: {tuple(labels)}"
         total += len(labels)
-    assert (
-        total >= MIN_PAGE_ROW_LABELS_097
-    ), f"подписей карточки стало меньше {MIN_PAGE_ROW_LABELS_097}: {total}"
+    assert total == MIN_PAGE_ROW_LABELS_097, (
+        f"подписей карточки {total}, а закрытый перечень называет"
+        f" {MIN_PAGE_ROW_LABELS_097}: пол стоит ровно на замере"
+    )
     plain = [label for labels in PAGE_ROW_LABELS_097.values() for label in labels]
     duplicates = sorted({label for label in plain if plain.count(label) > 1})
     assert duplicates == [
@@ -7329,13 +7357,9 @@ def test_поля_строк_вывода_и_их_аннотации_сверя�
                 if node.value is not None:
                     defaults[node.target.id] = node.value
         assert tuple(got) == expected, f"{name}: поля разъехались: {tuple(got)}"
-        if name == "CardRow":
-            assert "note" in defaults, "у CardRow.note обязан остаться пустой литерал по умолчанию"
-            note_default = defaults["note"]
-            assert isinstance(note_default, ast.Constant), "пояснение — литерал"
-            assert (
-                note_default.value == ""
-            ), "пояснение карточки обязано быть пустым по умолчанию, а не значением-меткой"
+        for поле in PAGE_EMPTY_DEFAULT_FIELDS_117.get(name, ()):
+            дефект = _field_default_defect_117(defaults, поле)
+            assert дефект is None, дефект
 
 
 def test_ключи_контекста_страниц_замкнуты_реестром_и_полны() -> None:
@@ -7347,13 +7371,30 @@ def test_ключи_контекста_страниц_замкнуты_реес�
             tuple(key.value for key in node.keys if isinstance(key, ast.Constant))
             for node in ast.walk(func)
             if isinstance(node, ast.Dict)
-            and len(node.keys) >= 4
+            and len(node.keys) == len(expected)
             and all(
                 isinstance(key, ast.Constant) and isinstance(key.value, str) for key in node.keys
             )
         ]
-        assert dicts, f"{name}: в слое не осталось словарного литерала контекста"
-        wrong = [keys for keys in dicts if set(keys) != set(expected) or keys != expected]
+        assert len(dicts) == MIN_PAGE_CONTEXT_DICTS_117, (
+            f"{name}: словарных литералов контекста {len(dicts)}, а закрытый перечень"
+            f" называет {MIN_PAGE_CONTEXT_DICTS_117}"
+        )
+        глухие = [
+            узел
+            for узел in ast.walk(func)
+            if isinstance(узел, ast.Dict)
+            and len(узел.keys) == len(expected)
+            and not all(
+                isinstance(ключ, ast.Constant) and isinstance(ключ.value, str) for ключ in узел.keys
+            )
+        ]
+        assert len(глухие) == MAX_PAGE_NON_CONSTANT_KEYS_117, (
+            f"{name}: словарей с неключевыми литералами {len(глухие)} при замере"
+            f" {MAX_PAGE_NON_CONSTANT_KEYS_117}: посылка названной эквивалентности"
+            " рядом с проверкой состава держится отдельно"
+        )
+        wrong = [отказ for ключи in dicts for отказ in _context_key_defects_117(ключи, expected)]
         assert (
             not wrong
         ), f"{name}: ключи контекста разъехались\nожидались: {expected}\nв слое: {wrong}"
@@ -7367,12 +7408,21 @@ def test_докстринги_слоя_раздела_называют_осно�
         if isinstance(node, ast.ClassDef | ast.FunctionDef):
             docs[node.name] = ast.get_docstring(node) or ""
     missing: list[str] = []
+    сверено = 0
     for name, claims in PAGE_DOCSTRINGS_097.items():
         doc = docs.get(name)
         assert doc, f"докстринг {name} пропал из слоя"
-        for claim in claims:
-            if claim not in doc:
-                missing.append(f"{name}: {claim!r}")
+        сверено += len(claims)
+        for отказ in _docstring_absences_117(doc, claims):
+            missing.append(f"{name}: {отказ!r}")
+    assert (
+        сверено
+        == MIN_PAGE_DOCSTRING_CLAIMS_117
+        == sum(len(claims) for claims in PAGE_DOCSTRINGS_097.values())
+    ), (
+        f"притязаний докстрингов сверяется {сверено}, а закрытый перечень называет"
+        f" {MIN_PAGE_DOCSTRING_CLAIMS_117}: снятый притязание обязан красить CI"
+    )
     assert not missing, f"докстринги слоя потеряли названные основания: {missing}"
 
 
@@ -7833,4 +7883,411 @@ def test_ветвь_публикации_ряда_подтверждения_з�
     assert commits <= MAX_CLOSE_COMMIT_CALLS_117, (
         f"вызовов завершения транзакции в обработчике {commits}, а потолок"
         f" {MAX_CLOSE_COMMIT_CALLS_117}: второй коммит означает запись в отказанной ветви"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Срез матрицы подмен исходного кода слоя страницы и текста оффлайн-половины
+# (`ADR-117`, `T-506` срез `R6`). Общий род находок: правило держалось телом самой
+# проверки, и снятая ветвь `if` оставалась зелёной, пока прогон сам не вносил дефект
+# состояния. Такие правила переезжают в помощников: меру обязан предъявить вызов с
+# синтетической пробой в обе стороны, а не молчание дерева.
+# ---------------------------------------------------------------------------
+
+#: Отметку закрытия поднимает слоем эта функция: её литералы обязан породить каждый ключ.
+CLOSE_NOTE_PRODUCER_117: Final = "_close_redirect"
+MIN_CLOSE_NOTE_CODES_117: Final = 9
+MIN_CLOSE_NOTE_PRODUCED_117: Final = 11
+MIN_CLOSE_NOTE_DISTINCT_VALUES_117: Final = 9
+CLOSE_NOTE_VALUE_MIN_CHARS_117: Final = 100
+MIN_CLOSE_NOTE_LONG_VALUES_117: Final = 9
+MAX_CLOSE_NOTE_TRUNCATED_117: Final = 0
+
+#: Форма имени журнала закрытия «группа.имя» — часть правила `§8.7`.
+CLOSE_EVENT_GROUP_117: Final = "backtest"
+CLOSE_EVENT_LOCAL_NAME_117: Final = "warning_closed"
+
+#: Поля датаклассов вывода с заведомо пустым литералом по умолчанию (`ADR-116`).
+PAGE_EMPTY_DEFAULT_FIELDS_117: Final = MappingProxyType({"CardRow": ("note",)})
+MIN_PAGE_EMPTY_DEFAULT_CLASSES_117: Final = 1
+MIN_PAGE_EMPTY_DEFAULT_FIELDS_117: Final = 1
+
+#: Посылки оффлайн-половины: по одному словарю контекста на функцию раздела и ноль
+#: словарей с неключевыми литералами (ряд `B789` назван эквивалентностью, посылка — здесь).
+MIN_PAGE_CONTEXT_DICTS_117: Final = 1
+MAX_PAGE_NON_CONSTANT_KEYS_117: Final = 0
+MAX_PAGE_MARK_CLASHES_117: Final = 0
+
+#: Всего притязаний в закрытом перечне докстрингов слоя (сумма по всем именам).
+MIN_PAGE_DOCSTRING_CLAIMS_117: Final = 108
+
+#: Определений `def` в слое страницы (включая вложенное) — запертый замер.
+MIN_PAGE_LAYER_DEFS_117: Final = 26
+
+#: Длина меры основания границы раздела: «заперта проверкой» теперь машинно.
+MIN_PAGE_REMAINDER_PREFIX_CHARS_117: Final = 80
+
+#: Границы среза, обязанные сверяться равенством замера, а не «не меньше» (приём `ADR-112`:
+#: находки того среза `F006`, `F010`, `F014`, `F016`, `F024`, `W002` оставались зелёными).
+EQUALITY_FLOORS_117: Final[tuple[str, ...]] = (
+    "MIN_PAGE_SIGNATURES_097",
+    "MIN_PAGE_ANNOTATIONS_097",
+    "MIN_PAGE_ROW_LABELS_097",
+    "MIN_PAGE_REMAINDER_PAIRS_097",
+    "MIN_PAGE_CONTEXT_DICTS_117",
+    "MIN_PAGE_DOCSTRING_CLAIMS_117",
+    "MIN_PAGE_EMPTY_DEFAULT_CLASSES_117",
+    "MIN_PAGE_EMPTY_DEFAULT_FIELDS_117",
+    "MIN_CLOSE_NOTE_CODES_117",
+    "MIN_CLOSE_NOTE_PRODUCED_117",
+    "MIN_CLOSE_NOTE_DISTINCT_VALUES_117",
+    "MIN_CLOSE_NOTE_LONG_VALUES_117",
+    "MAX_CLOSE_NOTE_TRUNCATED_117",
+    "MIN_WARNING_CLOSE_STATE_CLAIMS",
+    "MIN_ADR_113_FLOOR_ROWS",
+    "MIN_PAGE_REMAINDER_PREFIX_CHARS_117",
+    "MIN_PAGE_LAYER_DEFS_117",
+    "MAX_PAGE_NON_CONSTANT_KEYS_117",
+    "MAX_PAGE_MARK_CLASHES_117",
+)
+MIN_EQUALITY_FLOORS_117: Final = 19
+
+#: Помощники правила, которым обязаны существовать синтетические пробы.
+PROBED_HELPERS_117: Final[tuple[str, ...]] = (
+    "_empty_registry_literal_117",
+    "_mark_occurrence_defect_117",
+    "_mark_clashes_117",
+    "_field_default_defect_117",
+    "_context_key_defects_117",
+    "_docstring_absences_117",
+    "_floor_row_mismatch_117",
+    "_remainder_measure_defect_117",
+    "_close_note_pairs_117",
+    "_close_redirect_codes_117",
+)
+MIN_PROBED_HELPERS_117: Final = 10
+
+
+def _int_floors_117(дерево: ast.Module) -> set[str]:
+    """Целочисленные константы модуля гейта (тот же счёт, что у `ADR-112`)."""
+    имена: set[str] = set()
+    for узел in дерево.body:
+        if isinstance(узел, ast.AnnAssign) and isinstance(узел.target, ast.Name):
+            имя, значение = узел.target.id, узел.value
+        elif (
+            isinstance(узел, ast.Assign)
+            and len(узел.targets) == 1
+            and isinstance(узел.targets[0], ast.Name)
+        ):
+            имя, значение = узел.targets[0].id, узел.value
+        else:
+            continue
+        if isinstance(значение, ast.Constant) and isinstance(значение.value, int):
+            имена.add(имя)
+    return имена
+
+
+def _equality_compared_117(дерево: ast.Module) -> set[str]:
+    """Имена границ, которые сверяются `==`/`!=`; снятое равенство красит реестр."""
+    сравнены: set[str] = set()
+    for узел in ast.walk(дерево):
+        if not isinstance(узел, ast.Compare):
+            continue
+        if not any(isinstance(оператор, ast.Eq | ast.NotEq) for оператор in узел.ops):
+            continue
+        for операнд in (узел.left, *узел.comparators):
+            if isinstance(операнд, ast.Name):
+                сравнены.add(операнд.id)
+    return сравнены
+
+
+def _expr_of_117(текст: str) -> ast.expr:
+    """Выражение из строки-пробы: синтетическое дерево помощника, а не слой репозитория."""
+    узел = ast.parse(текст).body[0]
+    if not isinstance(узел, ast.Assign):
+        raise TypeError(f"проба обязана быть присваиванием: {текст!r}")
+    return узел.value
+
+
+def _empty_registry_literal_117(значение: ast.expr | None) -> str | None:
+    """Пустота закрытого перечня, записанная литералом, — находка, а не значение."""
+    if not isinstance(значение, ast.Call) or not isinstance(значение.func, ast.Name):
+        return None
+    if значение.func.id not in {"frozenset", "set"}:
+        return None
+    if значение.args or значение.keywords:
+        return None
+    return ast.unparse(значение)
+
+
+def _mark_occurrence_defect_117(
+    имя: str, отметка: str, текст: str, *, точное_совпадение: bool
+) -> str | None:
+    """Два правила чтения значения константы: адрес совпадает целиком, отметка — один раз."""
+    if точное_совпадение:
+        return None if текст == отметка else f"{имя}: значение {текст!r} не совпало с {отметка!r}"
+    повтор = текст.count(отметка)
+    if повтор != 1:
+        return f"{имя}: отметка {отметка!r} встречается {повтор} раз(а), а не один"
+    return None
+
+
+def _mark_clashes_117(
+    отметки: Mapping[str, str], тексты: Mapping[str, str]
+) -> tuple[tuple[str, str], ...]:
+    """Упорядоченные пары: «отметка одной константы внутри значения другой» проверяется
+    каждое направление отдельно, иначе одностороннее совпадение пряталось за связкой `or`."""
+    return tuple(
+        (имя, чужое)
+        for имя in отметки
+        for чужое in тексты
+        if имя != чужое and отметки[имя] in тексты[чужое]
+    )
+
+
+def _field_default_defect_117(значения: Mapping[str, ast.expr], поле: str) -> str | None:
+    """Пояснение карточки обязано быть пустым литералом: значение-метка печаталось бы всегда."""
+    if поле not in значения:
+        return f"у поля {поле!r} нет литерала по умолчанию"
+    узел = значения[поле]
+    if not isinstance(узел, ast.Constant):
+        return f"пояснение {поле!r} — не литерал: {ast.unparse(узел)}"
+    if узел.value != "":
+        return f"пояснение {поле!r} обязано быть пустым по умолчанию, а не {узел.value!r}"
+    return None
+
+
+def _context_key_defects_117(ключи: Sequence[str], ожидание: Sequence[str]) -> tuple[str, ...]:
+    """Состав ключей и их порядок — два отдельных дефекта, а не одна связка."""
+    if set(ключи) != set(ожидание):
+        return ("состав: " + ", ".join(sorted(set(ожидание) ^ set(ключи))),)
+    if tuple(ключи) != tuple(ожидание):
+        return ("порядок: " + ", ".join(ключи),)
+    return ()
+
+
+def _docstring_absences_117(докс: str, притязания: Sequence[str]) -> tuple[str, ...]:
+    """Притязание основания, которое докстринг перестал называть."""
+    return tuple(притязание for притязание in притязания if притязание not in докс)
+
+
+def _floor_row_mismatch_117(имя: str, носитель: object, оформление: int) -> str | None:
+    """Число оформления обязано совпасть с числом носителя правила."""
+    if носитель == оформление:
+        return None
+    return f"{имя}: оформление пишет {оформление}, носитель — {носитель!r}"
+
+
+def _remainder_measure_defect_117(метка: str, основание: str, знаков: int) -> str | None:
+    """Мера основания сравнивает ровно названное число знаков начала строки."""
+    if len(основание) == знаков:
+        return None
+    return f"мера основания границы {метка!r} = {len(основание)} знаков, ожидалось {знаков}"
+
+
+def _close_note_pairs_117(слой: ast.Module) -> tuple[tuple[str, str], ...]:
+    """Пары «отметка → пояснение» закрытого реестра слоя страницы."""
+    for узел in слой.body:
+        if not isinstance(узел, ast.AnnAssign) or not isinstance(узел.target, ast.Name):
+            continue
+        if узел.target.id != "CLOSE_NOTES":
+            continue
+        значение = узел.value
+        if isinstance(значение, ast.Call) and значение.args:
+            значение = значение.args[0]
+        if not isinstance(значение, ast.Dict):
+            raise TypeError("CLOSE_NOTES заведён не словарным литералом")
+        пары: list[tuple[str, str]] = []
+        for ключ, клетка in zip(значение.keys, значение.values, strict=True):
+            if not isinstance(ключ, ast.Constant) or not isinstance(ключ.value, str):
+                raise TypeError("ключ отметки закрытия — не строковый литерал")
+            if not isinstance(клетка, ast.Constant) or not isinstance(клетка.value, str):
+                raise TypeError("пояснение отметки закрытия — не строковый литерал")
+            пары.append((ключ.value, клетка.value))
+        return tuple(пары)
+    raise AssertionError("реестр отметок закрытия не найден среди констант слоя")
+
+
+def _close_redirect_codes_117(слой: ast.Module) -> tuple[str, ...]:
+    """Коды отметок, которые слой действительно порождает вызовом `CLOSE_NOTE_PRODUCER_117`."""
+    коды: list[str] = []
+    for узел in ast.walk(слой):
+        if (
+            not isinstance(узел, ast.Call)
+            or not isinstance(узел.func, ast.Name)
+            or узел.func.id != CLOSE_NOTE_PRODUCER_117
+            or len(узел.args) != 2
+        ):
+            continue
+        for аргумент in ast.walk(узел.args[1]):
+            if isinstance(аргумент, ast.Constant) and isinstance(аргумент.value, str):
+                коды.append(аргумент.value)
+    return tuple(коды)
+
+
+def test_отметки_закрытия_замкнуты_числом_производителями_и_значениями() -> None:
+    """Ключ `CLOSE_NOTES` без порождённого кода и код без ключа красят CI.
+
+    Находка матрицы подмен исходного кода слоя (`ADR-117`, семейство `N`): снятие пары
+    «ключ → пояснение» из реестра не меняло ни одной пробы — веб-слой отвечал тем же кодом
+    состояния, а пояснение переставало печататься. Ни один держатель не сверял реестр слоя с
+    ним самим. Теперь реестр связывают независимые счёта: число ключей, число литералов,
+    порождённых `CLOSE_NOTE_PRODUCER_117`, совпадение наборов в обе стороны и длина пояснений.
+    """
+    слой = _page_layer_tree()
+    пары = _close_note_pairs_117(слой)
+    assert len(пары) == MIN_CLOSE_NOTE_CODES_117, (
+        f"отметок закрытия в реестре слоя {len(пары)}, а граница {MIN_CLOSE_NOTE_CODES_117}: "
+        "снятая пара красит CI, а не молчит"
+    )
+    assert len({ключ for ключ, _ in пары}) == MIN_CLOSE_NOTE_CODES_117, "ключ отметки повторяется"
+    assert (
+        len({значение for _, значение in пары}) == MIN_CLOSE_NOTE_DISTINCT_VALUES_117
+    ), "пояснения двух отметок совпали — подмена одной другой стала бы невидимой"
+    усечённые = [ключ for ключ, значение in пары if len(значение) < CLOSE_NOTE_VALUE_MIN_CHARS_117]
+    assert (
+        len(усечённые) == MAX_CLOSE_NOTE_TRUNCATED_117
+    ), f"пояснения усечены ниже меры: {усечённые}"
+    длинных = sum(1 for _, значение in пары if len(значение) >= CLOSE_NOTE_VALUE_MIN_CHARS_117)
+    assert длинных == MIN_CLOSE_NOTE_LONG_VALUES_117, (
+        f"пояснений длиной не меньше {CLOSE_NOTE_VALUE_MIN_CHARS_117} знаков — {длинных}, а "
+        f"граница {MIN_CLOSE_NOTE_LONG_VALUES_117}"
+    )
+    коды = _close_redirect_codes_117(слой)
+    assert len(коды) == MIN_CLOSE_NOTE_PRODUCED_117, (
+        f"литералов отметок в вызовах {CLOSE_NOTE_PRODUCER_117} — {len(коды)}, а граница "
+        f"{MIN_CLOSE_NOTE_PRODUCED_117}: снятый отказ мутации красит CI"
+    )
+    assert (
+        len(set(коды)) == MIN_CLOSE_NOTE_CODES_117
+    ), f"порождаемых отметок {len(set(коды))}, а ключей реестра {MIN_CLOSE_NOTE_CODES_117}"
+    вне_реестра = sorted(set(коды) - {ключ for ключ, _ in пары})
+    assert not вне_реестра, (
+        f"слой порождает отметку без пояснения: {вне_реестра} — ответ браузеру не обязан "
+        "называть то, чего нет в закрытом реестре"
+    )
+    без_производителя = sorted({ключ for ключ, _ in пары} - set(коды))
+    assert not без_производителя, (
+        f"пояснение есть, а породить его слой нечем: {без_производителя} — ключ без кода "
+        "прятал находку матрицы"
+    )
+    assert CLOSE_EVENT_LOCAL_NAME_117 not in {
+        ключ for ключ, _ in пары
+    }, "имя журнала закрытия стало отметкой: два разных носителя правила смешались"
+
+
+def test_помощники_правила_предъявляются_синтетическими_пробами() -> None:
+    """Каждый помощник обязан назвать внесённый дефект и промолчать на чистом дереве.
+
+    Приём `ADR-105` (поведенческие пробы на снятые отказы) и `ADR-108` (печатаемые написания):
+    снятая ветвь внутри помощника красит CI именно здесь, а не там, где прогон случайно
+    вносит дефект состояния. Ряды матрицы `P703`, `P704`, `P717`, `P722`, `P738`, `P783`,
+    `P796`, `K706`, `K748`, `K788`, `B705`, `B727`, `B789`, `W1236` держались телом проверки.
+    """
+    assert len(PROBED_HELPERS_117) == MIN_PROBED_HELPERS_117, (
+        f"помощников с пробами {len(PROBED_HELPERS_117)}, а перечислено "
+        f"{MIN_PROBED_HELPERS_117}: снятый помощник обязан красить CI"
+    )
+    for имя in PROBED_HELPERS_117:
+        assert callable(globals().get(имя)), f"помощник {имя} не найден в модуле гейта"
+
+    пусто = _expr_of_117("x = frozenset()")
+    наполнено = _expr_of_117("x = frozenset({1})")
+    assert (
+        _empty_registry_literal_117(пусто) == "frozenset()"
+    ), "пустота перечня перестала называться: находку можно спрятать литералом"
+    assert (
+        _empty_registry_literal_117(наполнено) is None
+    ), "непустой перечень назван пустотой: мера даёт ложную находку"
+    assert _empty_registry_literal_117(None) is None, "отсутствующее значение названо пустотой"
+
+    assert _mark_occurrence_defect_117("A", "алфа", "алфа", точное_совпадение=True) is None
+    дефект_адреса = _mark_occurrence_defect_117("A", "алфа", "алфа-бета", точное_совпадение=True)
+    assert дефект_адреса, "адрес консоли перестал сверяться целиком: подмена пути прошла бы зелёной"
+    assert _mark_occurrence_defect_117("B", "алфа", "алфа", точное_совпадение=False) is None
+    assert _mark_occurrence_defect_117(
+        "B", "алфа", "алфа алфа", точное_совпадение=False
+    ), "повтор отметки в значении перестал называться: отметка одной константы съела бы другую"
+
+    чистое = _mark_clashes_117({"A": "алфа", "B": "бета"}, {"A": "алфа", "B": "бета"})
+    assert чистое == (), f"чистое дерево названо совпадением: {чистое}"
+    односторонее = _mark_clashes_117(
+        {"A": "алфа", "B": "внутри алфа"}, {"A": "алфа", "B": "внутри алфа"}
+    )
+    assert односторонее == (("A", "B"),), (
+        f"односторонее совпадение отметок названо иначе: {односторонее} — ряд матрицы связки"
+        " держался тем, что направление не проверялось"
+    )
+    assert (
+        len(_mark_clashes_117({"A": "x", "B": "yx"}, {"A": "x", "B": "yx"})) == 1
+    ), "мера считает обратное направление там, где совпадение односторонее"
+
+    note = _expr_of_117("x = ''")
+    меткой = _expr_of_117("x = 'уже закрыто'")
+    assert _field_default_defect_117({"note": note}, "note") is None
+    нет_литерала = _field_default_defect_117({}, "note")
+    assert нет_литерала, "у поля карточки не осталось литерала по умолчанию, а проверка молчит"
+    не_пусто = _field_default_defect_117({"note": меткой}, "note")
+    assert не_пусто, "пояснение карточки стало значением-меткой, а проверка молчит"
+
+    assert _context_key_defects_117(("a", "b"), ("a", "b")) == ()
+    состав = _context_key_defects_117(("a", "c"), ("a", "b"))
+    assert len(состав) == 1, f"пропавший ключ контекста назван иначе: {состав}"
+    assert состав[0].startswith("состав:"), f"пропавший ключ контекста назван иначе: {состав}"
+    порядок = _context_key_defects_117(("b", "a"), ("a", "b"))
+    assert len(порядок) == 1, f"перестановка ключей контекста названа иначе: {порядок}"
+    assert порядок[0].startswith(
+        "порядок:"
+    ), f"перестановка ключей контекста названа иначе: {порядок} — шаблон читает порядок"
+
+    assert _docstring_absences_117("абзац про носитель", ("носитель",)) == ()
+    assert _docstring_absences_117("абзац без основания", ("основание",)) == (
+        "основание",
+    ), "снятая фраза основания докстринга перестала называться"
+
+    assert _floor_row_mismatch_117("X", 7, 7) is None
+    разъезд = _floor_row_mismatch_117("X", 6, 7)
+    assert разъезд, "число носителя и число оформления разошлись, а проверка молчит"
+
+    assert _remainder_measure_defect_117("граница", "а" * 80, 80) is None
+    усечение = _remainder_measure_defect_117("граница", "а" * 79, 80)
+    assert усечение, "мера основания перестала требовать ровно названное число знаков"
+    assert PAGE_REMAINDER_PREFIX_CHARS == MIN_PAGE_REMAINDER_PREFIX_CHARS_117, (
+        f"мера основания — {PAGE_REMAINDER_PREFIX_CHARS} знаков, а запертая граница "
+        f"{MIN_PAGE_REMAINDER_PREFIX_CHARS_117}"
+    )
+
+    assert len(PAGE_EMPTY_DEFAULT_FIELDS_117) == MIN_PAGE_EMPTY_DEFAULT_CLASSES_117, (
+        f"датаклассов с пустым пояснением {len(PAGE_EMPTY_DEFAULT_FIELDS_117)}, а граница "
+        f"{MIN_PAGE_EMPTY_DEFAULT_CLASSES_117}"
+    )
+    assert (
+        sum(len(поля) for поля in PAGE_EMPTY_DEFAULT_FIELDS_117.values())
+        == MIN_PAGE_EMPTY_DEFAULT_FIELDS_117
+    ), "полей с пустым литералом по умолчанию должно быть ровно одно: реестр закрыт"
+
+
+def test_границы_замеров_среза_держатся_равенством_и_перечислены() -> None:
+    """Границы из `EQUALITY_FLOORS_117` сверяются равенством замера, а не «не меньше».
+
+    Находка матрицы подмен текста оффлайн-половины (`ADR-117`): у пола, объявленного
+    «не меньше», понижение пола и снятая строка таблицы границ не имели держателя — ряды
+    семейств `K`/`F`/`J`/`W` оставались зелёными. Приём `ADR-112`: закрытый реестр имён и
+    разбор дерева гейта красят CI, если сравнение снято или заменено на «не меньше».
+    """
+    дерево = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    assert len(EQUALITY_FLOORS_117) == MIN_EQUALITY_FLOORS_117, (
+        f"в реестре равенственных границ {len(EQUALITY_FLOORS_117)} при замере "
+        f"{MIN_EQUALITY_FLOORS_117}: пол стоит ровно на замере"
+    )
+    границы = _int_floors_117(дерево)
+    вне_констант = sorted(set(EQUALITY_FLOORS_117) - границы)
+    assert (
+        not вне_констант
+    ), f"реестр называет границу, которой нет среди целых констант гейта: {вне_констант}"
+    сравнены = _equality_compared_117(дерево)
+    мягкие = sorted(set(EQUALITY_FLOORS_117) - сравнены)
+    assert not мягкие, (
+        "граница перестала сверяться равенством замера (сравнение снято или заменено на "
+        f"«не меньше»): {мягкие}"
     )
