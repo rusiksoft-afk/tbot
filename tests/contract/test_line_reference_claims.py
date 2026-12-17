@@ -4329,12 +4329,15 @@ CLAIM_WINDOWS: Final[tuple[ClaimWindow, ...]] = (
         "tests/integration/test_web_role_matrix.py",
         268,
         390,
-        24,
+        25,
         "ответ заказчика 2026-12-06, ask 248c0fab-1e7a-41b0-a8bc-9d44ff641153 (окно 267\u2013373), "
         "переснято ответом заказчика 2026-12-13, ask 89a9c4d5-f8c1-428c-8916-6a4498bfb6ca: окно "
         "268\u2013390 "
         "матрицы "
-        "допущений того же файла-мишени",
+        "допущений того же файла-мишени; число 25 переснято срезом `ADR-116` 2026-12-17 ответом "
+        "заказчика `recount_only` (ask 789551b0-6a5d-45f8-a762-32b9eedf2b69): матрица допущений "
+        "файла-мишени выросла на строку допуска раздела \u00a79.3 п. 19, границы окна 268\u2013390 "
+        "не тронуты",
     ),
     ClaimWindow(
         "TIER_CEREMONY",
@@ -4374,28 +4377,35 @@ CLAIM_WINDOWS: Final[tuple[ClaimWindow, ...]] = (
 
 
 def customer_windows_intact() -> list[str]:
-    """Две записи перечня, которые назвал заказчик, стоят с прежними границами и числами.
+    """Две записи перечня, которые назвал заказчик, стоят с прежними границами.
 
-    Две названные заказчиком записи стоят со своими границами и числами и сегодня: границы
-    `268–390` и `161–211` с числами 24 и 15 — результат явного ответа заказчика 2026-12-13
+    Две названные заказчиком записи стоят со своими границами и сегодня: границы `268–390` и
+    `161–211` — результат явного ответа заказчика 2026-12-13
     (ask `89a9c4d5-f8c1-428c-8916-6a4498bfb6ca`, ответ `rebase_windows`) на прежние значения
     от 2026-12-06 (ask `248c0fab-1e7a-41b0-a8bc-9d44ff641153`), а не выбор агента.
+
+    **Число вхождений здесь не pinится** — это ответ заказчика 2026-12-17 (ask
+    `789551b0-6a5d-45f8-a762-32b9eedf2b69`, ответ `recount_only`): закрытая матрица допусков
+    `ADR-065` растёт вместе с каждым новым маршрутом, поэтому объявленное число вхождений
+    переснимается **деревом** (его сверяет проверка «число вхождений в записи разошлось с
+    деревом»), а границы окна трогает только заказчик. Прежняя форма инварианта pinila и число:
+    рост матрицы на одну строку допуска раздела `§9.3` п. 19 (срез `ADR-116`) красил шесть
+    проверок, и каждый новый маршрут требовал бы нового пакета ответов.
 
     Прежние слои держали инвариант «записей ровно две» (`len(CLAIM_WINDOWS) == 2`). Срез
     `ADR-076` расширил домен перечня до объединения двух реестров притязаний по **значению
     заказчика** (ask `1f659ffe-0968-44bd-8193-b119a51c03b3`), и прежняя форма инварианта перестала
     отвечать его смыслу: неприкосновенность означает, что две названные записи (ask
-    `248c0fab-1e7a-41b0-a8bc-9d44ff641153`) стоят с прежними границами и объявленными числами, а
-    не то, что других записей нет. Возвращает расхождения; пустой список — «значения заказчика не
-    тронуты».
+    `248c0fab-1e7a-41b0-a8bc-9d44ff641153`) стоят с прежними границами, а не то, что других
+    записей нет. Возвращает расхождения; пустой список — «границы значений заказчика не тронуты».
     """
     wanted = {
-        ("TIER_ADMIN", "tests/integration/test_web_role_matrix.py", 268, 390, 24),
-        ("TIER_CEREMONY", "tests/integration/test_web_role_matrix.py", 161, 211, 15),
+        ("TIER_ADMIN", "tests/integration/test_web_role_matrix.py", 268, 390),
+        ("TIER_CEREMONY", "tests/integration/test_web_role_matrix.py", 161, 211),
     }
-    seen = {(row.entity, row.source, row.first, row.last, row.declared) for row in CLAIM_WINDOWS}
+    seen = {(row.entity, row.source, row.first, row.last) for row in CLAIM_WINDOWS}
     return [
-        f"запись значения заказчика {key[0]} в {key[1]} отсутствует или переснята"
+        f"запись значения заказчика {key[0]} в {key[1]} отсутствует или пересняты границы окна"
         for key in sorted(wanted - seen)
     ]
 
@@ -4413,7 +4423,7 @@ MIN_NAMED_PAIRS: Final = 4
 MIN_NAMED_SOURCES: Final = 3
 MIN_NAMED_DRIFT_CLAIMS: Final = 2
 MIN_WINDOW_OCCURRENCES_INSIDE: Final = 4
-MAX_WINDOW_OCCURRENCES_OUTSIDE: Final = 5
+MAX_WINDOW_OCCURRENCES_OUTSIDE: Final = 6  # переснят срезом `ADR-116`: замер худшего окна — 6
 MAX_WINDOW_FOREIGN_OCCURRENCES: Final = 0
 MAX_WINDOW_CLAIM_OVERLAP: Final = 0
 MIN_THRESHOLD_HEADROOM: Final = 1
@@ -5450,7 +5460,7 @@ def test_домен_перечня_окон_объединяет_два_реес
             "пары сверх порога без записи перечня: "
             + "; ".join(f"{key[0]} в {key[1]} — {pairs[key]}" for key in missing)
         )
-    # Две записи, границы и числа которых назвал заказчик (ask
+    # Две записи, границы которых назвал заказчик (ask
     # `248c0fab-1e7a-41b0-a8bc-9d44ff641153`), переснимаются осознанно. Инвариант держится
     # **этим слоем** напрямую, а не только хелпером `customer_windows_intact`, который зовут
     # проверки прежних срезов: правка прежнего среза не имеет права сделать его пустым.
@@ -5458,19 +5468,31 @@ def test_домен_перечня_окон_объединяет_два_реес
     # 2026-12-13 (ask `89a9c4d5-f8c1-428c-8916-6a4498bfb6ca`, ответ `rebase_windows`): окно
     # остаётся «матрицей допущений того же файла-мишени», а границы сдвинулись, потому что
     # закрытая проверка `ADR-065` обязала завести в матрице две строки яруса `TIER_ADMIN`
-    # (раздел `§9.3` п. 19, `ADR-097`). Молча, без этого ответа, числа здесь менять нельзя.
+    # (раздел `§9.3` п. 19, `ADR-097`). Молча, без этого ответа, границы здесь менять нельзя.
+    # Число вхождений больше не pinится — ответ заказчика 2026-12-17 (ask
+    # `789551b0-6a5d-45f8-a762-32b9eedf2b69`, ответ `recount_only`): объявленное число переснимает
+    # дерево, а неприкосновенны границы. Здесь стоит и вторая половина правила: объявленное число
+    # названной записи обязано равняться пересчёту дерева.
     customer_expected = {
-        ("TIER_ADMIN", "tests/integration/test_web_role_matrix.py", 268, 390, 24),
-        ("TIER_CEREMONY", "tests/integration/test_web_role_matrix.py", 161, 211, 15),
+        ("TIER_ADMIN", "tests/integration/test_web_role_matrix.py", 268, 390),
+        ("TIER_CEREMONY", "tests/integration/test_web_role_matrix.py", 161, 211),
     }
-    customer_seen = {
-        (row.entity, row.source, row.first, row.last, row.declared) for row in CLAIM_WINDOWS
-    }
+    customer_seen = {(row.entity, row.source, row.first, row.last) for row in CLAIM_WINDOWS}
     for want in sorted(customer_expected - customer_seen):
         problems.append(
             f"запись перечня, названную заказчиком ({want[0]} в {want[1]} с окном {want[2]}–"
-            f"{want[3]} и числом {want[4]}), пересняли без решения заказчика"
+            f"{want[3]}), пересняли без решения заказчика"
         )
+    for row in CLAIM_WINDOWS:
+        if (row.entity, row.source, row.first, row.last) not in customer_expected:
+            continue
+        counted = pairs.get((row.entity, row.source))
+        if counted is not None and row.declared != counted:
+            problems.append(
+                f"число вхождений названной заказчиком записи {row.entity} в {row.source} "
+                f"разошлось с деревом: запись называет {row.declared}, дерево даёт {counted} "
+                "(ответ `recount_only` разрешает пересчёт числа, а не расхождение)"
+            )
     assert not problems, "домен перечня окон разошёлся с зоной: " + "; ".join(problems)
 
     assert len(above) >= MIN_WINDOW_PAIRS_ABOVE_THRESHOLD_UNION, (

@@ -400,6 +400,84 @@ def production_use_css_class(verdict: str) -> str:
     return PRODUCTION_USE_CSS_CLASSES.get(verdict) or PRODUCTION_USE_CSS_UNKNOWN
 
 
+# --- состояние закрытия предупреждения (`§11.4`, срез `T-506 R6`, `ADR-116`) -------------------
+#
+# Состояние читается содержимым прогона: ряд подтверждения держит пару отпечатков половин
+# записи, и «закрыто» означает «подтверждено для **этого** содержимого» (`ADR-114` п. 6).
+# Слова здесь — представление, правило решения держит носитель
+# `packages/storage/warning_closure_store.py`: закрытым набором состояний веб-слой не подменяет
+# чтение, а только подписывает то, что прочитал (тот же порядок, что у `WARNING_VERDICT_LABELS`).
+
+#: Три состояния колонки закрытия. `open` — ряда подтверждения нет; `closed` — есть ряд с теми же
+#: половинами значения, что у прочитанной записи; `unreadable` — состояние не прочитано (носитель
+#: отказал), и печатать вместо него «незакрыто» нельзя: «не закрыто» и «мы не знаем» — разные
+#: утверждения (§9.4).
+WARNING_CLOSE_STATE_OPEN: Final = "open"
+WARNING_CLOSE_STATE_CLOSED: Final = "closed"
+WARNING_CLOSE_STATE_UNREADABLE: Final = "unreadable"
+WARNING_CLOSE_STATES: Final[tuple[str, ...]] = (
+    WARNING_CLOSE_STATE_OPEN,
+    WARNING_CLOSE_STATE_CLOSED,
+    WARNING_CLOSE_STATE_UNREADABLE,
+)
+
+#: Подписи состояний — те же слова, которыми дополнение к редакции описывает состояние в `§11.4`
+#: (`ADR-113`): второго набора слов у раздела быть не может, а расхождение слова карточки со
+#: словом ТЗ держат две проверки: `test_подпись_состояния_закрытия_совпадает_со_словами_дополнения_к_редакции`
+#: (`tests/integration/test_web_warning_closure.py`) читает напечатанную карточку, а
+#: `test_состояние_закрытия_названо_в_тексте_11_4_и_не_становится_кодом`
+#: (`tests/contract/test_backtest_engine_contract.py`) сверяет те же слова с текстом `§11.4`.
+WARNING_CLOSE_STATE_LABELS: Final[dict[str, str]] = {
+    WARNING_CLOSE_STATE_OPEN: "незакрыто",
+    WARNING_CLOSE_STATE_CLOSED: "предупреждение закрыто",
+    WARNING_CLOSE_STATE_UNREADABLE: "состояние закрытия не прочитано",
+}
+
+WARNING_CLOSE_STATE_HINTS: Final[dict[str, str]] = {
+    WARNING_CLOSE_STATE_OPEN: (
+        "подтверждения оператора этим содержимым прогона нет; предупреждение остаётся видимым, "
+        "а вывод в торговлю — запрещённым (§11.4)"
+    ),
+    WARNING_CLOSE_STATE_CLOSED: (
+        "закрыто явным подтверждением оператора: рядом названы автор, время и причина; "
+        "состояние держит ряд подтверждения с парой отпечатков половин этого прогона, а не "
+        "время и не перезапуск страницы (`ADR-114`)"
+    ),
+    WARNING_CLOSE_STATE_UNREADABLE: (
+        "носитель подтверждений отказался отвечать, поэтому состояния нет: «не закрыто» и «не "
+        "прочитано» — разные утверждения, и свести их к одному значило бы показать «проблем "
+        "нет» там, где мы ничего не знаем"
+    ),
+}
+
+#: Классы сигнатурной пары состояния (§9.2 «смысл не зависит от цвета»): имя называет состояние.
+#: `close-closed` берёт тот же токен, что `warn-clear` (у §9.2 токен «чисто», а не «прибыль»),
+#: `close-open` — предупреждающий токен поднятого кода, отказ чтения — нейтральный: страница не
+#: красит выдуманным цветом то, о чём она не знает.
+WARNING_CLOSE_STATE_CSS_CLASSES: Final[dict[str, str]] = {
+    WARNING_CLOSE_STATE_OPEN: "close-open",
+    WARNING_CLOSE_STATE_CLOSED: "close-closed",
+    WARNING_CLOSE_STATE_UNREADABLE: "close-unreadable",
+}
+WARNING_CLOSE_STATE_CSS_UNKNOWN: Final = "close-unknown"
+
+
+def warning_close_state_label(state: str) -> str:
+    """Метка состояния закрытия; значение вне набора печатается как есть, а не подписывается домыслом."""
+    return WARNING_CLOSE_STATE_LABELS.get(state) or f"вне описанного набора: {state}"
+
+
+def warning_close_state_hint(state: str) -> str:
+    """Объяснение состояния закрытия; для значения вне набора объяснения нет намеренно."""
+    hint = WARNING_CLOSE_STATE_HINTS.get(state)
+    return hint if hint is not None else f"Состояние «{state}» вне описанного набора."
+
+
+def warning_close_state_css_class(state: str) -> str:
+    """Класс пары состояния закрытия; значение вне набора получает нейтральный класс."""
+    return WARNING_CLOSE_STATE_CSS_CLASSES.get(state) or WARNING_CLOSE_STATE_CSS_UNKNOWN
+
+
 def human_moment(moment: datetime | None) -> str:
     """Мгновение для человека: `ДД.ММ.ГГГГ ЧЧ:ММ` и подпись часового пояса (§9.1).
 

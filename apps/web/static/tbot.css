@@ -527,7 +527,11 @@ code {
 .gate-blocked,
 .gate-unmeasured,
 .gate-clean,
-.gate-unknown {
+.gate-unknown,
+.close-open,
+.close-closed,
+.close-unreadable,
+.close-unknown {
   border: var(--tbot-border-width) solid currentColor;
   border-radius: var(--tbot-radius);
   padding: 0 var(--tbot-space-sm);
@@ -535,20 +539,39 @@ code {
 }
 
 .warn-clear,
-.gate-clean {
+.gate-clean,
+.close-closed {
   color: var(--tbot-profit);
 }
 
 .warn-raised,
+.warn-unmeasured,
 .gate-blocked,
-.gate-unmeasured {
+.gate-unmeasured,
+.close-open {
   color: var(--tbot-warning);
 }
 
 .warn-unmeasured,
 .warn-unknown,
-.gate-unknown {
+.gate-unknown,
+.close-unreadable,
+.close-unknown {
   color: var(--tbot-neutral);
+}
+
+/* Состояние закрытия предупреждения (`§11.4` в редакции `ADR-113`, срез `T-506` `R6`,
+   `ADR-116`). Префикс `close-`, а не `state-`: `state-` держит доступ учётной записи (§8.1,
+   §9.2), и прочитать «доступ закрыт» там, где оператор подтвердил предупреждение, — значит
+   смешать два домена одной подстрокой. Имена классов называют состояние, а не цвет, и выбирает
+   их код по закрытому отображению `apps/web/ui_labels.WARNING_CLOSE_STATE_CSS_CLASSES`;
+   `close-open` — тот же предупреждающий токен, что у поднятого кода (незакрытое предупреждение
+   и есть поднятое), `close-closed` — токен «чисто», а не `--tbot-loss`: §9.2 держит убыток за
+   торговлей. `close-unreadable` и `close-unknown` нейтральные: страница не красит выдуманным
+   цветом то, о чём она не знает (§9.4). Толстая рамка у незакрытого состояния — тот же приём,
+   что у `gate-blocked`: незакрытый код обязан отличаться от закрытого не только словами. */
+.close-open {
+  border-width: 2px;
 }
 
 /* ─── хуки разметки страниц (§9.1: подписи и группы, не «шаблонизатор») ──────────────────────

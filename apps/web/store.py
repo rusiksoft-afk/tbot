@@ -75,6 +75,7 @@ from sqlalchemy.engine import CursorResult, Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from apps.web.security.clients import client_address
+from packages.backtest.run_catalog import RunRecord
 from packages.common.config import Settings
 from packages.common.db import sqlalchemy_url
 from packages.identity.audit import make_record
@@ -106,6 +107,12 @@ from packages.storage.models import (
     TotpFailure,
     User,
     UserSession,
+)
+from packages.storage.warning_closure_store import (
+    ClosureRow,
+    ClosureWrite,
+    record_warning_closure,
+    warning_closure_rows,
 )
 
 #: Верхняя граница длины `user_agent`: значение приходит из заголовка, которое контролирует клиент,
@@ -776,6 +783,59 @@ class Store(Protocol):
         общий знак «данных нет» с объяснением границы (§9.4).
         """
 
+    def warning_closure_rows(
+        self,
+        *,
+        run_uid: str,
+        inputs_sha256: str,
+        outcome_sha256: str,
+    ) -> tuple[ClosureRow, ...]:
+        """Ряды подтверждения оператора для **этого содержимого** прогона (`§11.4`, `ADR-116`).
+
+        Реализация обязана делегировать носителю
+        (`packages.storage.warning_closure_store:warning_closure_rows`), а не строить `SELECT`
+        здесь: у подтверждения уже есть одна точка чтения и одна точка записи, и второй путь
+        чтения в веб-слое означал бы «карточка показала одно, а носитель думает другое» (тот же
+        довод, что у `audit_journal_page` и `last_login_moments`).
+
+        Обе половины отпечатков передаются аргументами: состояние закрытия выводится из
+        содержимого записи, а не из её имени (`ADR-114` п. 6). Половина пары параметрами не
+        принимается — носитель отказывает словом `CLOSURE_READ_ARG_UID`/`CLOSURE_ARG_*`, и этот
+        отказ страница печатает состоянием «состояние закрытия не прочитано», а не «не закрыто».
+
+        Отказ носителя (`WarningClosureDataError`, `WarningClosureSetupError`) вызывающий слой
+        обязан назвать, а не превратить в пустой перечень: пустой ответ выглядел бы как «ни один
+        код не закрыт», и это была бы неправда о прогоне (`§9.4`).
+        """
+
+    def record_warning_closure(
+        self,
+        record: RunRecord,
+        warning_code: str,
+        *,
+        confirmed_by: UUID,
+        confirmed_at: datetime,
+        reason: str,
+    ) -> ClosureWrite:
+        """Закрыть код предупреждения подтверждением оператора: ряд plus строка журнала одним вызовом.
+
+        Делегирование полное: `packages.storage.warning_closure_store:record_warning_closure`
+        читает пару, пишет `backtest_warning_closures` и строку `backtest.warning_closed`
+        (`ADR-113`, `ADR-114`) **одним** вызовом. Веб-слой не имеет права ни добавлять свой
+        `append_audit` рядом с этим (вторая строка журнала о том же решении — расхождение,
+        которое `make audit-verify` назовёт развилкой), ни писать ряд напрямую (отношение
+        append-only, а ряд без строки журнала носитель отвергает словом
+        `CLOSURE_JOURNAL_NOT_LINKED`).
+
+        Исход — вердикт, а не исключение: «уже закрыто тем же телом» и «уже закрыто другим
+        телом» (`ADR-114` п. 4) — состояние прогона, и страница обязана показать его словами
+        закрытого перечня, а не ошибкой. Отказ носителя — исключение, и он тоже называется, а не
+        проглатывается.
+
+        `commit()` обязан следовать за вердиктом «ряд опубликован» той же транзакцией, что и
+        запись (`ADR-025` п. 6): изменение и событие о нём не бывают разделены.
+        """
+
     def flush(self) -> None:
         """Отправить накопленное в базу, не фиксируя транзакцию.
 
@@ -1216,6 +1276,38 @@ class SqlStore:
 
     def last_login_moments(self, user_ids: Sequence[UUID]) -> dict[UUID, datetime]:
         return read_last_login_moments(self._session, user_ids=user_ids)
+
+    def warning_closure_rows(
+        self,
+        *,
+        run_uid: str,
+        inputs_sha256: str,
+        outcome_sha256: str,
+    ) -> tuple[ClosureRow, ...]:
+        return warning_closure_rows(
+            self._session,
+            run_uid,
+            inputs_sha256=inputs_sha256,
+            outcome_sha256=outcome_sha256,
+        )
+
+    def record_warning_closure(
+        self,
+        record: RunRecord,
+        warning_code: str,
+        *,
+        confirmed_by: UUID,
+        confirmed_at: datetime,
+        reason: str,
+    ) -> ClosureWrite:
+        return record_warning_closure(
+            self._session,
+            record,
+            warning_code,
+            confirmed_by=confirmed_by,
+            confirmed_at=confirmed_at,
+            reason=reason,
+        )
 
     def flush(self) -> None:
         self._session.flush()

@@ -45,6 +45,8 @@ from apps.web.store import (
     Store,
     get_store,
 )
+from packages.backtest.run_catalog import RunRecord
+from packages.backtest.warnings import WARNING_CODES
 from packages.common.clock import utc_now
 from packages.common.config import Settings
 from packages.common.ids import uuid7
@@ -71,6 +73,25 @@ from packages.storage.models import (
     TotpFailure,
     User,
     UserSession,
+)
+from packages.storage.warning_closure_store import (
+    CLOSURE_ARG_ACTOR_MISSING,
+    CLOSURE_ARG_CODE_UNKNOWN,
+    CLOSURE_ARG_MOMENT_NOT_AWARE,
+    CLOSURE_ARG_REASON_BLANK,
+    CLOSURE_ARG_REASON_RANGE,
+    CLOSURE_ARG_RECORD_TYPE,
+    CLOSURE_JOURNAL_ACTION,
+    CLOSURE_REASON_MAX_CHARS,
+    CLOSURE_REASON_MIN_CHARS,
+    CLOSURE_ROW_ACTOR_UNKNOWN,
+    CLOSURE_ROW_ALREADY_CLOSED_OTHER_BODY,
+    CLOSURE_ROW_ALREADY_CLOSED_SAME_BODY,
+    CLOSURE_ROW_PUBLISHED,
+    ClosureRow,
+    ClosureWrite,
+    WarningClosureDataError,
+    WarningClosureSetupError,
 )
 
 #: Пароль тестовой учётной записи: проходит §8.1 (длина, словарь, «пароль = логин/домен»), иначе
@@ -100,6 +121,7 @@ class MemoryStore:
         self._totp_failures: list[TotpFailure] = []
         self._backup_codes: list[BackupCode] = []
         self._invitations: list[Invitation] = []
+        self._closures: list[ClosureRow] = []
         self.audit_rows: list[AuditLogEntry] = []
         self.notify_rows: list[NotifyDecisionRow] = []
         # Ключи деидентификации решений держатся отдельным списком: `NotifyDecisionRow` —
@@ -623,6 +645,169 @@ class MemoryStore:
             if previous is None or entry.at > previous:
                 moments[actor] = entry.at
         return moments
+
+    # ─── подтверждения оператора закрывают предупреждения (§9.3 п. 19, §11.4, `ADR-116`) ───
+    #
+    # Зеркало `SqlStore`: тот же порядок ветвей (проверки аргументов → чтение пары «прогон + код»
+    # → строка журнала → ряд), те же слова отказа носителя, то же имя события (импорт
+    # `CLOSURE_JOURNAL_ACTION`, а не второй литерал: собственное написание разошлось бы с реестром
+    # §8.7) и исход-вердикт, а не исключение. Строка журнала пишется общим примитивом памяти
+    # (`append_audit`), поэтому «ряд плюс событие одним вызовом» воспроизводится и здесь, а
+    # отдельного `append_audit` у раздела в веб-слое нет (`ADR-114` п. 2).
+    #
+    # Что память доказать не может и переносить сюда нельзя: ограничение
+    # `uq_backtest_warning_closures_run_uid_warning_code` (повтор доставки здесь воспроизведён
+    # предикатом, а не отказом `23505` с откатом строки журнала), внешние ключи на `audit_log` и на
+    # `users` с `ON DELETE RESTRICT` и их `23503`, append-only права роли приложения
+    # (`UPDATE`/`DELETE` отозваны), второй независимый счёт `count(*)` у чтения и страж цепочки
+    # хэшей `audit_log`. Это держит живой файл `tests/integration/test_warning_closure_db.py`
+    # (job `миграции`).
+
+    def warning_closure_rows(
+        self,
+        *,
+        run_uid: str,
+        inputs_sha256: str,
+        outcome_sha256: str,
+    ) -> tuple[ClosureRow, ...]:
+        """Ряды подтверждения **этого содержимого** прогона: пары отпечатков, а не имени.
+
+        Совпадение пары здесь — предикат, а не доказательство: того, что предикат попал в `WHERE`
+        запроса, что ряды ограничены потолком `CLOSURE_ROWS_MAX` запросом и что сверка перечня с
+        `count(*)` (§11.4, `ADR-114` п. 6) не расходится, память не видит.
+        """
+        return tuple(
+            sorted(
+                (
+                    row
+                    for row in self._closures
+                    if row.run_uid == run_uid
+                    and row.inputs_sha256 == inputs_sha256
+                    and row.outcome_sha256 == outcome_sha256
+                ),
+                key=lambda row: str(row.warning_code),
+            )
+        )
+
+    def record_warning_closure(
+        self,
+        record: RunRecord,
+        warning_code: str,
+        *,
+        confirmed_by: UUID,
+        confirmed_at: datetime,
+        reason: str,
+    ) -> ClosureWrite:
+        """Ряд подтверждения плюс строка журнала одним вызовом; отказ — вердикт, не исключение.
+
+        Половины отпечатков берутся из разобранной записи (`record.digest_inputs()` и
+        `record.digest_outcome()`), а не из параметров запроса: голое `run_uid` с двумя отпечатками
+        носитель не принимает (`ADR-114` п. 2), и память повторяет этот отказ тем же словом.
+        """
+        if not isinstance(record, RunRecord):
+            raise WarningClosureSetupError(
+                f"{CLOSURE_ARG_RECORD_TYPE}: ряд подтверждения выводится из разобранной записи "
+                f"прогона, получено {type(record).__name__}"
+            )
+        if warning_code not in WARNING_CODES:
+            raise WarningClosureSetupError(
+                f"{CLOSURE_ARG_CODE_UNKNOWN}: код {warning_code!r} вне домена `WARNING_CODES`"
+            )
+        if not isinstance(confirmed_by, UUID):
+            raise WarningClosureSetupError(
+                f"{CLOSURE_ARG_ACTOR_MISSING}: `confirmed_by` обязан быть UUID учётной записи, "
+                f"получено {type(confirmed_by).__name__}"
+            )
+        if confirmed_at.tzinfo is None or confirmed_at.utcoffset() is None:
+            raise WarningClosureSetupError(
+                f"{CLOSURE_ARG_MOMENT_NOT_AWARE}: `confirmed_at` без часового пояса — момент "
+                "подтверждения и момент строки журнала обязаны читаться одними часами"
+            )
+        if not reason.strip():
+            raise WarningClosureSetupError(
+                f"{CLOSURE_ARG_REASON_BLANK}: §11.4 требует явного подтверждения, а пустое "
+                "пояснение явным не является"
+            )
+        if not CLOSURE_REASON_MIN_CHARS <= len(reason.strip()) <= CLOSURE_REASON_MAX_CHARS:
+            raise WarningClosureSetupError(
+                f"{CLOSURE_ARG_REASON_RANGE}: причина подтверждения вне окна "
+                f"{CLOSURE_REASON_MIN_CHARS}…{CLOSURE_REASON_MAX_CHARS} знаков"
+            )
+        if self.user_of_id(confirmed_by) is None:
+            raise WarningClosureDataError(
+                f"{CLOSURE_ROW_ACTOR_UNKNOWN}: учётной записи {confirmed_by} нет — в бою это "
+                "внешний ключ `fk_backtest_warning_closures_confirmed_by_users`, а не проверка слоя"
+            )
+
+        run_uid = record.run_uid
+        inputs_sha256 = record.digest_inputs()
+        outcome_sha256 = record.digest_outcome()
+        existing = next(
+            (
+                row
+                for row in self._closures
+                if row.run_uid == run_uid and row.warning_code == warning_code
+            ),
+            None,
+        )
+        if existing is not None:
+            same = (
+                existing.inputs_sha256 == inputs_sha256
+                and existing.outcome_sha256 == outcome_sha256
+                and existing.confirmed_by == confirmed_by
+            )
+            return ClosureWrite(
+                verdict=(
+                    CLOSURE_ROW_ALREADY_CLOSED_SAME_BODY
+                    if same
+                    else CLOSURE_ROW_ALREADY_CLOSED_OTHER_BODY
+                ),
+                run_uid=run_uid,
+                warning_code=warning_code,
+                closure_id=None,
+                audit_id=None,
+                existing=existing,
+            )
+
+        audit_id = self.append_audit(
+            action=CLOSURE_JOURNAL_ACTION,
+            at=confirmed_at,
+            actor=confirmed_by,
+            entity="backtest_run",
+            entity_id=run_uid,
+            details={
+                "run_uid": run_uid,
+                "warning_code": warning_code,
+                "inputs_sha256": inputs_sha256,
+                "outcome_sha256": outcome_sha256,
+                "confirmed_at": confirmed_at.isoformat(),
+                "reason": reason,
+            },
+        )
+        row = ClosureRow(
+            id=uuid7(),
+            run_uid=run_uid,
+            warning_code=warning_code,
+            inputs_sha256=inputs_sha256,
+            outcome_sha256=outcome_sha256,
+            confirmed_by=confirmed_by,
+            confirmed_at=confirmed_at,
+            audit_id=audit_id,
+            created_at=utc_now(),
+        )
+        self._closures.append(row)
+        return ClosureWrite(
+            verdict=CLOSURE_ROW_PUBLISHED,
+            run_uid=run_uid,
+            warning_code=warning_code,
+            closure_id=row.id,
+            audit_id=audit_id,
+            existing=None,
+        )
+
+    def closure_rows(self) -> tuple[ClosureRow, ...]:
+        """Прочитать ряды подтверждения памяти — для сверок проверок, не для слоя входа."""
+        return tuple(self._closures)
 
     def _dedup_key_seen(self, key: str) -> bool:
         return any(seen == key for seen in self.notify_keys)

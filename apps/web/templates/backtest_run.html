@@ -13,13 +13,22 @@
 
    Раздел «чего здесь нет» перечислен кодом (`CARD_REMAINDERS`), а не сочинён разметкой: каждая
    граница обязана называть основание, иначе она читается как недоделка, а не как половина среза.
-   Подтверждения оператора и состояния «предупреждение закрыто» в разделе нет: позиция заказчика
-   от 2026-12-07 относит признак носителю записи, а имени события журнала §8.7 под него не
-   заведено (`ADR-025` держит реестр закрытым). #}
+
+   Состояние закрытия кода и форма подтверждения оператора напечатаны теми же строками таблицы
+   кодов, что и сам код: вторая таблица с перечнем из четырёх кодов разошлась бы с первой при
+   первой правке одной из них (§11.4 в редакции `ADR-113`, `ADR-116`). Форма ведёт на `POST`-маршрут
+    с скрытым полем токена (`ADR-008`), у закрытого кода и у неподнятого кода формы нет: подтверждать
+   то, что сервер заведомо не примет, — тот же дефект, что у страницы смены роли у архивной
+   записи. Номер строки журнала вместо текста причины — намеренно: второй выборки к журналу
+   веб-слой завести не может (`ADR-048` п. 2). #}
 {% block content %}
 <h1>{{ page_title }}</h1>
 <p class="page-note">{{ placard }}</p>
 <p class="field-hint">Прогон {{ run_uid }}</p>
+
+{% if action_note %}
+<p class="page-note">{{ action_note }}</p>
+{% endif %}
 
 {% if state_note %}
 <p class="page-note">{{ state_note }}</p>
@@ -145,6 +154,8 @@
       <th scope="col">Измерено</th>
       <th scope="col">Причины</th>
       <th scope="col">Строка для карточки</th>
+      <th scope="col">Состояние закрытия</th>
+      <th scope="col">Подтверждение оператора</th>
     </tr>
   </thead>
   <tbody>
@@ -158,10 +169,37 @@
       <td>{{ row.measured }}</td>
       <td>{{ row.reasons | join(", ") }}</td>
       <td>{{ row.detail }}</td>
+      <td>
+        <span class="{{ row.close_class }}">{{ row.close_label }}</span>
+        <p class="field-hint">{{ row.close_hint }}</p>
+      </td>
+      <td>
+        {% if row.close_author %}
+        <p>Кем: {{ row.close_author }}</p>
+        <p>Момент подтверждения: {{ row.close_moment }}</p>
+        <p>Строка журнала §8.7: № {{ row.close_journal }}</p>
+        {% else %}
+        <p>подтверждения нет</p>
+        {% endif %}
+        {% if row.close_address %}
+        <form method="post" action="{{ row.close_address }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <label for="close_reason_{{ row.code }}">Причина подтверждения</label>
+          <input id="close_reason_{{ row.code }}" name="{{ close_reason_field }}" type="text"
+                 minlength="{{ close_reason_min }}" maxlength="{{ close_reason_max }}" required>
+          <button type="submit">Подтвердить закрытие</button>
+        </form>
+        {% endif %}
+      </td>
     </tr>
     {% endfor %}
   </tbody>
 </table>
+<p class="field-hint">{{ closure_note }}</p>
+<p class="field-hint">{{ close_not_raised_note }}</p>
+{% if closure_boundary %}
+<p role="alert">{{ closure_boundary }}</p>
+{% endif %}
 <p>Допуск в торговлю: <span class="{{ gate_class }}">{{ gate_label }}</span></p>
 <p class="field-hint">{{ gate_boundary }}</p>
 

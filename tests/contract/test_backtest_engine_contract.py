@@ -6575,7 +6575,22 @@ PAGE_MARKS_097: Final = MappingProxyType(
         "REMAINDER_LAUNCH_NOTE": "запуска с этой страницы нет",
         "REMAINDER_TRADES_NOTE": "разошёлся бы с движком прогона",
         "REMAINDER_EQUITY_NOTE": "график с заштрихованной просадкой",
-        "REMAINDER_COMPARE_NOTE": "страницы сравнения нет",
+        # Отметка переснята срезом `ADR-116`: основание границы дополнено фразой о том, что
+        # подтверждение оператора заведено, и прежняя отметка «страницы сравнения нет» из него
+        # выпала. Новая отметка держит ту же границу, но полной формулировкой слоя.
+        "REMAINDER_COMPARE_NOTE": "страницы сравнения двух прогонов нет",
+        # `ADR-116`: закрытие кода подтверждением оператора. Отметки выбираются так, чтобы ни
+        # одна не входила в текст другой: подмена одной фразы другой стала бы невидимой.
+        "CLOSURE_TABLE_NOTE": "не её имя и не время",
+        "CLOSE_NOT_RAISED_NOTE": "если код не поднят",
+        "CLOSE_REASON_FIELD": "reason",
+        "NOTE_QUERY": "note",
+        "WARNING_CLOSE_SEGMENT": "warnings",
+        "WARNING_CLOSE_ACTION": "close",
+        "WARNING_CODE_SEGMENT": "warning_code",
+        # `ADR-116`: отметка непонятой отметки итога. Отметка выбрана полной фразой основания,
+        # чтобы подмена текста границы не осталась зелёной.
+        "NOTE_UNPARSED_TEXT": "кода такой отметки нет в перечне итогов раздела",
     }
 )
 
@@ -6679,6 +6694,24 @@ PAGE_ROW_FIELDS_097: Final = MappingProxyType(
             ("measured", "str"),
             ("detail", "str"),
             ("reasons", "tuple[str, ...]"),
+            ("close_state", "str"),
+            ("close_label", "str"),
+            ("close_class", "str"),
+            ("close_hint", "str"),
+            ("close_author", "str"),
+            ("close_moment", "str"),
+            ("close_journal", "str"),
+            ("close_address", "str"),
+        ),
+        # `ADR-116`: состояние закрытия кода — отдельное отображение слоя, а не поле `WarningRow`:
+        # у него своя граница («не прочитано» ≠ «не закрыто») и свой адрес формы.
+        "ClosureState": (
+            ("code", "str"),
+            ("state", "str"),
+            ("author", "str"),
+            ("moment", "str"),
+            ("journal", "str"),
+            ("address", "str"),
         ),
         "ScalarRow": (("name", "str"), ("value", "str"), ("unit", "str"), ("absent_reason", "str")),
         "SeriesRow": (
@@ -6720,9 +6753,16 @@ PAGE_CONTEXT_KEYS_097: Final = MappingProxyType(
         ),
         "_card_base": (
             "state_note",
+            "action_note",
             "page_title",
             "placard",
             "run_uid",
+            "closure_boundary",
+            "closure_note",
+            "close_not_raised_note",
+            "close_reason_field",
+            "close_reason_min",
+            "close_reason_max",
             "identity_rows",
             "dataset_rows",
             "configuration_rows",
@@ -6735,6 +6775,9 @@ PAGE_CONTEXT_KEYS_097: Final = MappingProxyType(
             "remainders",
         ),
         "backtest_run_page": (
+            # `ADR-116`: карточка называется состояние закрытия кодов отдельной границей, когда
+            # носитель подтверждений отказал, — перечень ключей переснят этим срезом.
+            "closure_boundary",
             "identity_rows",
             "dataset_rows",
             "configuration_rows",
@@ -7131,7 +7174,7 @@ PAGE_REMAINDER_PAIRS_097: Final = (
         "Ряды `equity_curve`, `monthly_returns` и `daily_returns` в записи есть — ниже на",
     ),
     (
-        "Сравнение двух прогонов, подтверждение оператора",
+        "Сравнение двух прогонов",
         "Слой сверяет отпечатки записей (`reproducibility_verdict`), а страницы сравнения",
     ),
 )
@@ -7147,6 +7190,13 @@ MIN_PAGE_REMAINDER_PAIRS_097: Final = 4
 #: держит только `mypy`, а его ноги матрицы не читают.
 PAGE_SIGNATURES_097: Final = MappingProxyType(
     {
+        "_action_note": (("Request",), "str"),
+        "_unreadable_states": (("RunRecord",), "tuple[ClosureState, ...]"),
+        "_closure_state": (
+            ("Store", "RunRecord", "str", "str", "ClosureRow | None"),
+            "ClosureState",
+        ),
+        "_closure_states": (("Store", "RunRecord"), "tuple[tuple[ClosureState, ...], str]"),
         "_state_dir": (("Request", "str"), "Path | None"),
         "_carrier_records": (("Request",), "tuple[tuple[RunRecord, ...], str]"),
         "_interval_text": (("timedelta",), "str"),
@@ -7154,7 +7204,7 @@ PAGE_SIGNATURES_097: Final = MappingProxyType(
         "_raised_count": (("WarningReport",), "int"),
         "_list_row": (("RunRecord",), "ListRow"),
         "_measured_text": (("WarningItem",), "str"),
-        "_warning_rows": (("WarningReport",), "tuple[WarningRow, ...]"),
+        "_warning_rows": (("WarningReport", "dict[str, ClosureState]"), "tuple[WarningRow, ...]"),
         "_geometry_rows": (("RowGeometry",), "tuple[CardRow, ...]"),
         "_manifest_rows": (("DatasetReferenceVerdict",), "tuple[CardRow, ...]"),
         "_dataset_rows": (("RunRecord", "Path | None"), "tuple[CardRow, ...]"),
@@ -7168,12 +7218,16 @@ PAGE_SIGNATURES_097: Final = MappingProxyType(
             "HTMLResponse",
         ),
         "backtests_page": (("Request", "AdminSession"), "HTMLResponse"),
-        "_card_base": (("str", "str"), "dict[str, object]"),
-        "backtest_run_page": (("Request", "str", "AdminSession"), "HTMLResponse"),
+        "_card_base": (("str", "str", "str"), "dict[str, object]"),
+        "backtest_run_page": (("Request", "str", "AdminSession", "StoreDep"), "HTMLResponse"),
+        # `ADR-116`: мутация раздела — отдельная зависимость допуска и отдельный обработчик;
+        # подпись зависимости заперта, потому что порядок шагов цепочки — часть правила.
+        "require_admin_role_mutation": (("FullMutation", "StoreDep"), "Principal"),
+        "_close_redirect": (("str", "str"), "RedirectResponse"),
     }
 )
 
-MIN_PAGE_SIGNATURES_097: Final = 20
+MIN_PAGE_SIGNATURES_097: Final = 25
 
 #: Аннотации модульных констант слоя: аннотация `Final[tuple[tuple[str, str], ...]]` у
 #: перечня границ — тоже носитель правила, и её укорочение красит контракт.
@@ -7198,11 +7252,24 @@ PAGE_ANNOTATIONS_097: Final = MappingProxyType(
         "REMAINDER_TRADES_NOTE": "Final",
         "REMAINDER_EQUITY_NOTE": "Final",
         "REMAINDER_COMPARE_NOTE": "Final",
+        "WARNING_CLOSE_SEGMENT": "Final",
+        "WARNING_CLOSE_ACTION": "Final",
+        "WARNING_CODE_SEGMENT": "Final",
+        "WARNING_CLOSE_PATH": "Final",
+        "CLOSE_REASON_FIELD": "Final",
+        "NOTE_QUERY": "Final",
+        "CLOSE_REASON_MIN_CHARS": "Final",
+        "CLOSE_REASON_MAX_CHARS": "Final",
+        "CLOSE_NOTES": "Final[dict[str, str]]",
+        "CLOSURE_TABLE_NOTE": "Final",
+        "CLOSE_NOT_RAISED_NOTE": "Final",
+        "NOTE_UNPARSED_TEXT": "Final",
+        "_FALLBACK_STATE": "Final",
         "CARD_REMAINDERS": "Final[tuple[tuple[str, str], ...]]",
     }
 )
 
-MIN_PAGE_ANNOTATIONS_097: Final = 20
+MIN_PAGE_ANNOTATIONS_097: Final = 33
 
 
 def test_подписи_строк_карточки_замкнуты_реестром_по_таблицам_сборки() -> None:

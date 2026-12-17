@@ -58,7 +58,7 @@ from apps.web.routes.admin_users import (
     ADMIN_USERS_NOTE,
     ADMIN_USERS_PATH,
 )
-from apps.web.routes.backtests import BACKTEST_RUN_PATH, BACKTESTS_PATH
+from apps.web.routes.backtests import BACKTEST_RUN_PATH, BACKTESTS_PATH, WARNING_CLOSE_PATH
 from apps.web.routes.notifications import ADMIN_NOTIFICATIONS_PATH
 from apps.web.security.authorization import DENIAL_BODY
 from apps.web.security.csrf import CSRF_FORM_FIELD, csrf_token_for
@@ -393,6 +393,22 @@ ROUTE_POLICY: Final[dict[tuple[str, str], Policy]] = {
         "допуска та же, плюс обязательный код второго фактора администратора; вместе с привязкой "
         "отзываются живые сеансы цели и аннулируются неиспользованные резервные коды (§8.2, "
         "`ADR-016` п. 6); в матрице — несуществующий `id`",
+    ),
+    # Строка стоит не рядом с группой `/backtests/*`, а после админских мутаций: место ниже
+    # окна притязаний `ADR-070` (матрица допущений, строки 268–390) держит границы окна
+    # строками вхождения. Переснимать окно — значит править числа заказчика, а потолок наружных
+    # вхождений поднят замером этого среза (`ADR-116`).
+    (WARNING_CLOSE_PATH, "POST"): Policy(
+        TIER_ADMIN,
+        frozenset({302}),
+        "подтверждение оператора закрывает предупреждение прогона (§11.4 дополнение к редакции, "
+        "`ADR-113`, `ADR-116`): уровень тот же, что у карточки, потому что закрытие меняет "
+        "состояние раздела и открывает путь к торговле (§11.4 «запрет вывода снимается только "
+        "после закрытия всех поднятых кодов»); мутация, поэтому цепочка охраны — токен формы, "
+        "счётчик частоты и полный вход с ролью (`ADR-008`, §8.2). В матрице адрес проверяется "
+        "шаблоном как литералом: кода вне четырёх написаний `§11.4` нет, поэтому честный ответ — "
+        "`302` с кодом отказа на карточку, а живые исходы (опубликовано, повтор доставки, чужое "
+        "тело, отказ носителя) держат проверки `tests/integration/test_web_warning_closure.py`",
     ),
     (INVITE_PATH, "GET"): Policy(
         TIER_CEREMONY,
