@@ -64,6 +64,7 @@ from packages.storage.warning_closure_store import (
     CLOSURE_GUARD_NAMES,
     CLOSURE_JOURNAL_ACTION,
     CLOSURE_JOURNAL_NOT_LINKED,
+    CLOSURE_KEY_COLUMNS,
     CLOSURE_READ_ARG_UID,
     CLOSURE_READ_COUNT_DIVERGED,
     CLOSURE_REASON_MAX_CHARS,
@@ -1363,6 +1364,60 @@ def test_окна_носителя_и_грамматики_записи_это_�
     assert CLOSURE_RUN_UID_MAX_CHARS == RUN_UID_MAX_CHARS
 
 
+def test_числа_окон_и_потолка_перечня_заперты_значениями() -> None:
+    """Числа границ — часть правила: сдвиг константы красен числом, а не адаптацией пробы.
+
+    Поведенческие пробы подают длины **из констант**, поэтому сдвиг самой константы им не
+    виден (ряды `M240`/`M241` матрицы `ADR-115`: `CLOSURE_REASON_MAX_CHARS` 500→501 и
+    `CLOSURE_ROWS_MAX` 64→63 оставались зелёными). Тот же приём, что `MAX_INHERIT_GAP_CHARS`
+    у `ADR-067`: число стоит в оформлении и сверяется равенством.
+    """
+    assert CLOSURE_REASON_MIN_CHARS == 3
+    assert CLOSURE_REASON_MAX_CHARS == 500
+    assert CLOSURE_ROWS_MAX == 64
+    assert CLOSURE_RUN_UID_MIN_CHARS == 8
+    assert CLOSURE_RUN_UID_MAX_CHARS == 64
+
+
+def test_перечни_ключевых_и_телесных_колонок_сверяются_составом_и_порядком() -> None:
+    """Пара и тело — один описанный перечень: снятый элемент красен начертанием (N158…N164).
+
+    Повтор доставки и сравнение тела читают `CLOSURE_BODY_COLUMNS` — снятая колонка не меняет
+    текст SQL и не видна поведенческой пробой, но меняет **тело**: сверка пары пройдёт для
+    ряда с чужой `confirmed_at`. Перечни заперты кортежами целиком, вторым счётом — тот же
+    состав печатает `ClosureRow.body`.
+    """
+    assert CLOSURE_KEY_COLUMNS == ("run_uid", "warning_code")
+    assert CLOSURE_BODY_COLUMNS == (
+        "inputs_sha256",
+        "outcome_sha256",
+        "confirmed_by",
+        "confirmed_at",
+        "audit_id",
+    )
+    assert mapped_row().body() == (
+        RECORD.digest_inputs(),
+        RECORD.digest_outcome(),
+        ACTOR,
+        MOMENT,
+        JOURNAL_ROW_ID,
+    )
+
+
+@pytest.mark.parametrize(
+    "run_uid", ["a" * CLOSURE_RUN_UID_MIN_CHARS, "a" * CLOSURE_RUN_UID_MAX_CHARS]
+)
+def test_окно_имени_записи_проходит_на_обоих_своих_краях(run_uid: str) -> None:
+    """Запись с именем на краю окна обязана публиковаться (ряды `K013`/`K014`).
+
+    Окно носителя шире грамматики каталога: каталожное имя — 36 знаков, и на нём перевод
+    `<=` в `<` не виден. Пробой подаёт имя ровно на краю окна — законный пропуск обязан
+    быть измерен, а не прикрыт средним значением.
+    """
+    session = write_session()
+    assert call(session, record=forged_record(run_uid)).verdict == CLOSURE_ROW_PUBLISHED
+
+
 @pytest.mark.parametrize(
     "run_uid", ["run", "a" * (CLOSURE_RUN_UID_MAX_CHARS + 1)], ids=["ниже окна", "выше окна"]
 )
@@ -1403,6 +1458,19 @@ def test_пояс_без_смещения_не_есть_момент_с_пояс
         mapped_row(confirmed_at=OFFSETLESS_MOMENT)
     assert CLOSURE_ROW_UNREADABLE in str(caught.value)
     assert "часового пояса" in str(caught.value)
+
+
+def test_ряд_опубликован_и_не_перечитывается_своим_словом() -> None:
+    """Гонка «опубликован и исчез»: site `CLOSURE_ROW_VANISHED` у записи назван пробой.
+
+    Прежде слово предъявлялось только на читательских ветвях, и подмена слова у писательской
+    перечитки (`S150`) оставалась зелёной: ряд опубликован, перечитка пуста — это отдельная
+    ветвь, и она обязана называть то же слово.
+    """
+    session = write_session(inserted=(uuid4(),), rereread=_Absent())
+    message = refused(session)
+    assert CLOSURE_ROW_VANISHED in message
+    assert session.rollbacks == 1
 
 
 def test_отказ_примитива_строки_события_назван_стадией_журнала() -> None:
