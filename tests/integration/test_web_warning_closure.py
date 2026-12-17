@@ -42,17 +42,25 @@ from apps.web.routes.backtests import (
     WARNING_CLOSE_ACTION,
     WARNING_CLOSE_PATH,
     WARNING_CLOSE_SEGMENT,
+    ClosureState,
+    _warning_rows,
 )
 from apps.web.security.csrf import csrf_token_for
 from apps.web.store import StoreUnavailableError
 from apps.web.ui_labels import (
+    NO_DATA_LABEL,
     WARNING_CLOSE_STATE_CLOSED,
     WARNING_CLOSE_STATE_LABELS,
     WARNING_CLOSE_STATE_OPEN,
     WARNING_CLOSE_STATE_UNREADABLE,
     WARNING_CLOSE_STATES,
 )
-from packages.backtest.run_catalog import RunRecord, record_path, write_record
+from packages.backtest.run_catalog import (
+    RunCatalogSetupError,
+    RunRecord,
+    record_path,
+    write_record,
+)
 from packages.backtest.warnings import (
     WARNING_CLEAR,
     WARNING_CODES,
@@ -403,6 +411,36 @@ def test_короткая_и_пустая_причина_отвергнуты(
     assert store.closure_rows() == ()
 
 
+def test_границы_окна_причины_принимаются_ровно_на_краю(
+    client: TestClient, store: MemoryStore, tmp_path: Path
+) -> None:
+    """Ровно `CLOSE_REASON_MIN_CHARS` и ровно `CLOSE_REASON_MAX_CHARS` — принятые значения.
+
+    Прежняя проба знала только отказанные длины — на один знак за краем, — поэтому ужесточение
+    окна самим разделом (`<` вместо `<=` в охране) проходило молча: пояснение длиной ровно в
+    нижнюю границу носитель принимает, а раздел отвергал бы его, и оффлайн-половина этого не
+    замечала (находка матрицы подмен `ADR-117`). Границы обязаны измеряться на самом крае, а не
+    описываться словами про окно.
+    """
+    _каталог(client, tmp_path, base_record())
+    _войти_до_full(client, store, ADMIN_LOGIN)
+    закрымые = tuple(e.code for e in base_record().warnings.items if e.verdict in CLOSEABLE)
+    assert len(закрымые) >= 2, "нужны два закрытых кода: каждое подтверждение — свой код"
+    assert (
+        _код_отметки(
+            _подтвердить(client, store, FIRST_UID, закрымые[0], reason="е" * CLOSE_REASON_MIN_CHARS)
+        )
+        == "close_published"
+    ), f"пояснение длиной ровно {CLOSE_REASON_MIN_CHARS} знаков отвергнуто: окно ужесточено"
+    assert (
+        _код_отметки(
+            _подтвердить(client, store, FIRST_UID, закрымые[1], reason="д" * CLOSE_REASON_MAX_CHARS)
+        )
+        == "close_published"
+    ), f"пояснение длиной ровно {CLOSE_REASON_MAX_CHARS} знаков отвергнуто: окно ужесточено"
+    assert len(store.closure_rows()) == 2, "два подтверждения на двух кодах — два ряда"
+
+
 def test_записи_прогона_нет_подтверждение_не_принято(
     client: TestClient, store: MemoryStore, tmp_path: Path
 ) -> None:
@@ -414,6 +452,30 @@ def test_записи_прогона_нет_подтверждение_не_пр
         "close_record_absent"
     )
     assert store.closure_rows() == ()
+
+
+def test_каталога_записей_нет_носитель_отвергает_путь_до_открытия_файла() -> None:
+    """Посылка названной эквивалентности ряда `P053`: вторая половина прикрывает первую.
+
+    В обработчике закрытия ветвь «каталога прогонов нет» и сразу за ней
+    `except RunCatalogSetupError` дают одну и ту же отметку `close_record_absent`, поэтому
+    подмена «тело ветви → `pass`» не меняла наблюдаемого поведения, и оффлайн-половина этого
+    ряда матрицы подмен (`ADR-117`) осталась зелёной. Эквивалентность держится посылкой, а
+    посылку меряет эта проба: `record_path` обязан отказать и на значении, которое не является
+    путём, и на каталоге, которого нет, — и не создавать его. Снимется посылка — запасная ветвь
+    перестанет быть запасной.
+    """
+    with pytest.raises(RunCatalogSetupError) as не_путь:
+        record_path(None, FIRST_UID)
+    assert "обязан быть путём" in str(не_путь.value), (
+        "носитель перестал отказывать на значении, которое не является путём: ветвь"
+        " `catalog_dir is None` в обработчике осталась единственной охраной"
+    )
+    with pytest.raises(RunCatalogSetupError) as нет_каталога:
+        record_path(Path("каталога-прогонов-просто-нет"), FIRST_UID)
+    assert "каталога прогонов нет" in str(
+        нет_каталога.value
+    ), "носитель перестал отказывать на отсутствующем каталоге: второй половины охраны нет"
 
 
 def test_нечитаемой_записи_подтверждение_не_принято(
@@ -500,6 +562,47 @@ def test_состояние_не_прочитано_печатается_сос�
         ), "отказ чтения назван состоянием не каждой строки перечня"
         assert WARNING_CLOSE_STATE_LABELS[WARNING_CLOSE_STATE_OPEN] not in ответ.text
     assert set(WARNING_CLOSE_STATES) == set(WARNING_CLOSE_STATE_LABELS)
+
+
+def test_код_без_состояния_в_перечне_назван_не_прочитано() -> None:
+    """Запасное состояние держит слово «не прочитано», а не «не закрыто».
+
+    Перечень состояний и перечень кодов записи расходятся только там, где раздел о состоянии
+    кода ничего не знает, — на зелёном дереве этого случая нет. Поэтому проба обращается к
+    сборке строк напрямую: без неё подмена слова в `_FALLBACK_STATE` не красила ничего (находка
+    матрицы подмен `ADR-117`), а «не закрыто» приписало бы прогону отсутствие подтверждения там,
+    где подтверждения просто не читали (`§9.4`: отказ обязан называться).
+    """
+    report = base_record().warnings
+    коды = tuple(item.code for item in report.items)
+    assert коды == tuple(WARNING_CODES), "порядок перечня записи разошёлся с перечнем `§11.4`"
+    состояния = {
+        code: ClosureState(
+            code=code,
+            state=WARNING_CLOSE_STATE_OPEN,
+            author=NO_DATA_LABEL,
+            moment=NO_DATA_LABEL,
+            journal=NO_DATA_LABEL,
+            address="",
+        )
+        for code in коды[1:]
+    }
+    строки = {row.code: row for row in _warning_rows(report, состояния)}
+    потерян = коды[0]
+    ряд = строки[потерян]
+    assert ряд.close_state == WARNING_CLOSE_STATE_UNREADABLE, (
+        f"код {потерян!r} без прочитанного состояния получил {ряд.close_state!r}: запасное "
+        "состояние обязано называть «не прочитано»"
+    )
+    assert (
+        ряд.close_label == WARNING_CLOSE_STATE_LABELS[WARNING_CLOSE_STATE_UNREADABLE]
+    ), "подпись запасного состояния разошлась со словом «не прочитано»"
+    assert (
+        ряд.close_label != WARNING_CLOSE_STATE_LABELS[WARNING_CLOSE_STATE_OPEN]
+    ), "«не прочитано» свелось к «незакрыто»"
+    assert all(
+        строки[code].close_state == WARNING_CLOSE_STATE_OPEN for code in коды[1:]
+    ), "коды с прочитанным состоянием поехали за запасное значение"
 
 
 # ─── охрана: отказ допуска ничего не пишет ─────────────────────────────────────────────────────

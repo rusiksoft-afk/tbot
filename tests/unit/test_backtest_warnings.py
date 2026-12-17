@@ -553,6 +553,42 @@ def test_u_lookahead_net_izmerennogo_chisla() -> None:
         )
 
 
+def test_chislo_bez_edinicy_ne_sobiraetsya_ni_dlya_odnogo_koda() -> None:
+    """Число без единицы не собирается ни для одного кода — посылка запасной ветви веб-слоя.
+
+    `apps/web/routes/backtests.py: _measured_text` держит ветвь «число есть, единицы нет»
+    страховкой, которой носитель не производит: у кода без единицы (`LOOKAHEAD_DISABLED`) числа
+    нет вовсе, а у трёх кодов с закреплённой единицей `unit=None` рядом с числом отвергается
+    (`ADR-062`). Матрица подмен исходного кода слоя (срез `ADR-117`, ряд `P047`) показала, что
+    снятие тела этой ветви не красит ни одной пробы страницы: ветвь недостижима на законных
+    рядах. Проба держит именно посылку — иначе «недостижимая страховка» перестала бы быть
+    недостижимой молча, а страница начала бы печатать число с пустой единицей.
+    """
+    for код, число, исход in (
+        (WARNING_FRAGILE, Decimal(45), WARNING_RAISED),
+        (WARNING_GAPS_IN_DATA, ZERO, WARNING_CLEAR),
+        (WARNING_FORCED_EXITS, ZERO, WARNING_CLEAR),
+    ):
+        with pytest.raises(WarningSetupError, match="не равна закреплённой"):
+            WarningItem(
+                code=код,
+                verdict=исход,
+                measured=число,
+                unit=None,
+                reasons=(),
+                detail="проверка: единица снята рядом с числом",
+            )
+    with pytest.raises(WarningSetupError, match="нет измеренного числа"):
+        WarningItem(
+            code=WARNING_LOOKAHEAD_DISABLED,
+            verdict=WARNING_CLEAR,
+            measured=Decimal(1),
+            unit=None,
+            reasons=(),
+            detail="проверка: у этого кода числа нет ни с единицей, ни без",
+        )
+
+
 # --- допуск `REQ-backtest-03` ----------------------------------------------------------
 
 
