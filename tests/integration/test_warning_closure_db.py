@@ -599,7 +599,9 @@ def test_имена_охран_лежат_в_каталоге_а_пара_наз
     читается каталожным `pg_constraint.confdeltype`: написания `condeltype` в каталоге нет, и
     запрос разбора падал `UndefinedColumn` ещё до сравнения `RESTRICT` (находка второго живого
     прогона, `ADR-114` п. 5.1 — тот же род, что `partstrat` у `ADR-098` и `rolcreaterole`
-    у `ADR-108`).
+    у `ADR-108`), а порядок двух строк — алфавитный, потому что запрос упорядочен по имени охраны
+    (находка третьего живого прогона, `ADR-114` п. 5.1: ссылка на журнал идёт раньше ссылки
+    на автора).
     """
     rows = admin_connection.execute(
         "select con.conname, con.contype from pg_constraint con"
@@ -680,11 +682,12 @@ def test_имена_охран_лежат_в_каталоге_а_пара_наз
         (_RELATION,),
     ).fetchall()
     assert [(str(r[0]), str(r[1]), str(r[2])) for r in fk_rows] == [
-        (CLOSURE_ACTOR_FK_NAME, "users", "r"),
         (CLOSURE_AUDIT_FK_NAME, "audit_log", "r"),
+        (CLOSURE_ACTOR_FK_NAME, "users", "r"),
     ], (
         "внешние ключи разошлись: ссылка на журнал и ссылка на автора обязаны быть `RESTRICT`,"
-        " иначе доказательство удаляется, а состояние остаётся (`ADR-114` п. 4)"
+        " иначе доказательство удаляется, а состояние остаётся (`ADR-114` п. 4); порядок строк —"
+        " по имени охраны, как его печатает `order by con.conname`"
     )
 
     assert (
