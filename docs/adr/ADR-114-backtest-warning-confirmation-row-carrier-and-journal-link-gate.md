@@ -89,7 +89,7 @@
   `append_audit_record`, и срез **не** выдумал второго писателя. Если строка журнала не
   дошла, срез поднимает `CLOSURE_JOURNAL_NOT_LINKED` и ряда подтверждения не остаётся —
   «подтверждение без журнала» невозможно ни состоянием, ни словом.
-- Чтение: `warning_closure_row`, `warning_closure_rows`, `closed_warning_codes` (полovina, на
+- Чтение: `warning_closure_row`, `warning_closure_rows`, `closed_warning_codes` (половина, на
   которую смотрит карточка прогона: набор кодов этого прогона, прочитанный **из строк**),
   `count_warning_closures` — второй независимый счётчик (`CLOSURE_READ_COUNT_DIVERGED` красен,
   если счётцы разошлись), `CLOSURE_ROW_UNREADABLE` отделяет «ряда нет» от «ряда не прочитать».
