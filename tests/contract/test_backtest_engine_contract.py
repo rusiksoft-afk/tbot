@@ -7404,7 +7404,7 @@ MIN_STORE_WRITE_VERDICTS_114: Final[int] = 3
 MIN_STORE_CONSTRAINT_WORDS_114: Final[int] = 6
 MIN_STORE_GUARD_NAMES_114: Final[int] = 7
 MIN_STORE_RAISES_114: Final[int] = 16
-MIN_STORE_UNIT_TESTS_114: Final[int] = 80
+MIN_STORE_UNIT_TESTS_114: Final[int] = 82
 
 #: Таблица границ оформления `ADR-114`: имя строки обязано совпасть с именем константы, а число —
 #: со значением константы (приём `FLOOR_FORMS_113` / `FLOOR_FORMS_094`).

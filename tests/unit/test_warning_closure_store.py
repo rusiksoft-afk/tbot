@@ -1251,6 +1251,19 @@ _COUNT_SQL_115: Final = (
     "backtest_warning_closures.inputs_sha256 = :inputs_sha256_1 AND "
     "backtest_warning_closures.outcome_sha256 = :outcome_sha256_1"
 )
+_ROWS_UID_SQL_115: Final = (
+    "SELECT backtest_warning_closures.id, backtest_warning_closures.run_uid, "
+    "backtest_warning_closures.warning_code, backtest_warning_closures.inputs_sha256, "
+    "backtest_warning_closures.outcome_sha256, backtest_warning_closures.confirmed_by, "
+    "backtest_warning_closures.confirmed_at, backtest_warning_closures.audit_id, "
+    "backtest_warning_closures.created_at FROM backtest_warning_closures "
+    "WHERE backtest_warning_closures.run_uid = :run_uid_1 "
+    "ORDER BY backtest_warning_closures.warning_code LIMIT :param_1"
+)
+_COUNT_UID_SQL_115: Final = (
+    "SELECT count(*) AS count_1 FROM backtest_warning_closures "
+    "WHERE backtest_warning_closures.run_uid = :run_uid_1"
+)
 _INSERT_SQL_115: Final = (
     "INSERT INTO backtest_warning_closures (id, run_uid, warning_code, inputs_sha256, "
     "outcome_sha256, confirmed_by, confirmed_at, audit_id) VALUES (%(id)s::UUID, "
@@ -1307,6 +1320,21 @@ def test_тексты_предиката_пары_выборки_и_вставк
         audit_id=JOURNAL_ROW_ID,
     )
     assert " ".join(str(insert).split()) == _INSERT_SQL_115
+
+
+def test_тексты_запросов_без_половин_отпечатка_тоже_заперты() -> None:
+    """Пара без половин отпечатка — отдельное начертание: `==` в нём держится текстом (K065).
+
+    Прежняя проба сверяла только пару с половинами (оба счётчика с предикатами отпечатков),
+    и одиночный предикат `run_uid` в счётчике без половин инвертировался молча: счётчик
+    разошёлся бы с перечнем, не изменив ни одного проверяемого текста.
+    """
+    session = _ScriptedSession((_RowsResult([]), _Result(count=0)))
+    assert warning_closure_rows(as_session(session), RECORD.run_uid) == ()
+    assert session.texts()[0] == _ROWS_UID_SQL_115, session.texts()[0]
+    counter = _ScriptedSession((_Result(count=0),))
+    assert count_warning_closures(as_session(counter), RECORD.run_uid) == 0
+    assert counter.texts()[0] == _COUNT_UID_SQL_115, counter.texts()[0]
 
 
 @pytest.mark.parametrize(
@@ -1471,6 +1499,29 @@ def test_ряд_опубликован_и_не_перечитывается_св
     message = refused(session)
     assert CLOSURE_ROW_VANISHED in message
     assert session.rollbacks == 1
+
+
+def test_база_отвергла_строку_события_своим_словом_стадии() -> None:
+    """Отказ базы внутри журнального примитива: стадия названа, ряда подтверждения нет (R113/S148).
+
+    Ветвь `DBAPIError` с несостоявшейся журнальной строкой раньше не имела пробы: снятый
+    `_raise` проваливал записъ дальше и докладывал `опубликован`, а подмена слова ничего
+    не меняла в проверяемых текстах. Проба меряет и откат, и отсутствие вставки ряда.
+    """
+    failure = DatabaseError(
+        "посредник журнала", {}, _OrigFailure("23505", "страж цепочки отверг хвост", "")
+    )
+    session = write_session()
+    session.arm(3, failure)  # INSERT в журнал (пара, замок, хвост — до него)
+    message = refused(session)
+    assert CLOSURE_JOURNAL_NOT_LINKED in message
+    assert "база отвергла строку события" in message
+    assert "страж цепочки отверг хвост" in message, "разбор не предъявил диагностику драйвера"
+    assert session.rollbacks == 1
+    assert len(session.statements) == 4, session.texts()
+    assert not any(
+        "backtest_warning_closures" in t and t.startswith("INSERT") for t in session.texts()
+    )
 
 
 def test_отказ_примитива_строки_события_назван_стадией_журнала() -> None:
