@@ -317,6 +317,20 @@ def test_ряд_ниже_коридора_отказывает_а_не_прин�
     assert "5" in notes[0].detail
 
 
+def test_ряд_ровно_на_границах_коридора_принят_без_вердиктов() -> None:
+    """Срез `R61`, находка `K0132`: сравнения коридора строгие, значение ровно на границе —
+    не выход за коридор. Без этой пробы ослабление `>` в `>=` на верхней границе молчало."""
+    spec = gate.RISK_LIMIT_SPECS["max_position_pct"]
+    assert spec.operator_min is not None
+    assert spec.operator_max is not None
+    low = gate.resolve_limits((row("max_position_pct", str(spec.operator_min)),))
+    high = gate.resolve_limits((row("max_position_pct", str(spec.operator_max)),))
+    assert refusals(low) == ()
+    assert refusals(high) == ()
+    assert notes_of(low, gate.LIMIT_ROW_OUT_OF_RANGE) == ()
+    assert notes_of(high, gate.LIMIT_ROW_ABOVE_CEILING) == ()
+
+
 def test_ряд_выше_потолка_называет_основание_повышения() -> None:
     resolved = gate.resolve_limits((row("grid.levels_max", "9"),))
     notes = notes_of(resolved, gate.LIMIT_ROW_ABOVE_CEILING)

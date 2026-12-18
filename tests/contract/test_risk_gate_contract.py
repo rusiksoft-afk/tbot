@@ -53,14 +53,15 @@ ADR_101_PATH = (
 
 MIN_LAYER_FILES = 4
 MIN_SLICE_TEST_FILES = 4
-MIN_SLICE_UNIT_TESTS = 193
-MIN_GATE_CHECKS = 44
+MIN_SLICE_UNIT_TESTS = 194
+MIN_GATE_CHECKS = 47
 MIN_RULE_CODES = 35
 MIN_TZ_RULE_ITEMS = 35
 MIN_TZ_LIMIT_ROWS = 15
 MIN_LIMIT_KEYS = 19
 MIN_METRIC_SPECS = 50
 MIN_REFUSAL_WORDS = 57
+MIN_MODEL_ROW_REFUSALS_120 = 28
 MIN_LAYER_RAISES = 107
 MIN_TZ_NUMBER_CLAIMS = 3
 MIN_DOC_CLAIMS = 8
@@ -276,6 +277,40 @@ NOTED_WORDS: tuple[tuple[str, str, str], ...] = (
     ("limits", "RISK_ROW_LIMIT_DUPLICATE", "resolve_limits"),
     ("limits", "LIMIT_ROW_OUT_OF_RANGE", "resolve_limits"),
     ("limits", "LIMIT_ROW_ABOVE_CEILING", "resolve_limits"),
+)
+
+#: Закрытый состав перечня `model.RISK_ROW_REFUSALS` (срез `R61`, находки `T0022`/`T0029`):
+#: `RISK_ROW_LIMIT_DUPLICATE` и `RISK_ROW_LIMIT_KEY_UNKNOWN` выживают в объединении реестров
+#: через перечни `limits.py`, поэтому снятие их из перечня модели проходило молча.
+MODEL_ROW_REFUSAL_ENUM: tuple[str, ...] = (
+    model.RISK_ROW_TEXT_BLANK,
+    model.RISK_ROW_TEXT_TOO_LONG,
+    model.RISK_ROW_MOMENT_NOT_AWARE,
+    model.RISK_ROW_MOMENT_NOT_DATETIME,
+    model.RISK_ROW_MOMENT_AS_TEXT,
+    model.RISK_ROW_DAY_NOT_DATE,
+    model.RISK_ROW_FLAG_NOT_BOOL,
+    model.RISK_ROW_COUNT_NOT_NON_NEGATIVE,
+    model.RISK_ROW_AMOUNT_NOT_NON_NEGATIVE,
+    model.RISK_ROW_AMOUNT_NOT_POSITIVE,
+    model.RISK_ROW_DECIMAL_EXPECTED,
+    model.RISK_ROW_METRIC_KIND,
+    model.RISK_ROW_DOMAIN_VALUE,
+    model.RISK_ROW_LIMIT_RANGE_REVERSED,
+    model.RISK_ROW_LIMIT_UNIT_MISMATCH,
+    model.RISK_ROW_LIMIT_SCOPE_UNKNOWN,
+    model.RISK_ROW_LIMIT_DUPLICATE,
+    model.RISK_ROW_EVENT_SEVERITY_UNKNOWN,
+    model.RISK_ROW_EVENT_CODE_UNKNOWN,
+    model.RISK_ROW_EVENT_CODE_SHAPE,
+    model.RISK_ROW_EVENT_SCOPE_UNKNOWN,
+    model.RISK_ROW_KILL_SWITCH_ID,
+    model.RISK_ROW_KILL_SWITCH_RELEASE_INCOMPLETE,
+    model.RISK_ROW_LIMIT_KEY_UNKNOWN,
+    model.RISK_ROW_LIMIT_VALUE_NOT_DECIMAL,
+    model.RISK_ROW_LIMIT_UNIT_UNKNOWN,
+    model.RISK_METRIC_NAME_UNKNOWN,
+    model.RISK_METRIC_NAME_DUPLICATE,
 )
 
 #: Реестры перечней слов, держящие закрытость домена отказа.
@@ -1355,6 +1390,32 @@ def test_таблица_границ_оформления_сверяется_с_
         assert name in gate_values, name
         assert gate_values[name] == int(value), (name, gate_values[name], value)
     assert len(forms) >= 10
+
+
+def test_перечень_отказов_модели_заперт_закрытым_составом() -> None:
+    """Срез `R61`, находки `T0022`/`T0029`: снятие `RISK_ROW_LIMIT_DUPLICATE` и
+    `RISK_ROW_LIMIT_KEY_UNKNOWN` из перечня модели проходило молча, потому что объединение
+    реестров дедуплицирует слова, а эти два живут ещё и в перечнях `limits.py`.
+    Состав перечня модели сверяется закрытым составом гейта, а не только числом объединения."""
+    assert tuple(model.RISK_ROW_REFUSALS) == MODEL_ROW_REFUSAL_ENUM
+    assert len(MODEL_ROW_REFUSAL_ENUM) == MIN_MODEL_ROW_REFUSALS_120
+
+
+def test_спеки_держат_обе_границы_коридора_или_ни_одной() -> None:
+    """Срез `R61`, эквивалентность находки `B0080` заперта посылкой: перевод `or` в охране
+    коридора наблюдаем только на одностороннем коридоре, а односторонних коридоров в
+    `RISK_LIMIT_SPECS` нет. Посылка заперта этой проверкой, а не прозой."""
+    for key, spec in limits.RISK_LIMIT_SPECS.items():
+        assert (spec.operator_min is None) == (spec.operator_max is None), key
+
+
+def test_оконные_пары_охраны_размером_в_два_поля() -> None:
+    """Срез `R61`, эквивалентность находки `B0065` заперта посылкой: перевод `or` в охране
+    длины пары наблюдаем только на паре неверной длины, а все пары
+    `RISK_SESSION_WINDOW_PAIRS` — длиной ровно `GUARD_FIELD_PAIR_SIZE`. Посылка заперта
+    этой проверкой; снятие обоих сравнений охраны остаётся названной эквивалентностью."""
+    for window, pair in checks.RISK_SESSION_WINDOW_PAIRS.items():
+        assert len(pair) == checks.GUARD_FIELD_PAIR_SIZE, window
 
 
 def test_документация_слоя_называет_основания_и_границы() -> None:
