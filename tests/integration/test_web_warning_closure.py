@@ -240,9 +240,14 @@ def test_форма_напечатана_у_поднятого_кода_и_не_
     assert (
         sorted(адреса) == ожидаемо
     ), f"набор форм закрытия разошёлся: в странице {sorted(адреса)}, ожидалось {ожидаемо}"
+    # Ряд `B295` матрицы `ADR-117`: в связке с обеими истинными половинами перевод `and` → `or`
+    # ненаблюдаем, а снятый сегмент скрылся бы концом действия. Половины разделены.
     assert all(
-        WARNING_CLOSE_SEGMENT in адрес and адрес.endswith(WARNING_CLOSE_ACTION) for адрес in адреса
-    ), "адрес формы собран не сегментами маршрута"
+        WARNING_CLOSE_SEGMENT in адрес for адрес in адреса
+    ), f"сегмент {WARNING_CLOSE_SEGMENT!r} есть не в каждом адресе форм: {sorted(адреса)}"
+    assert all(
+        адрес.endswith(WARNING_CLOSE_ACTION) for адрес in адреса
+    ), f"действие {WARNING_CLOSE_ACTION!r} не в конце каждого адреса форм: {sorted(адреса)}"
     снятый = next(entry.code for entry in запись.warnings.items if entry.verdict == WARNING_CLEAR)
     assert f"{WARNING_CLOSE_SEGMENT}/{снятый}/" not in ответ.text
 
@@ -263,10 +268,14 @@ def test_числа_окна_причины_в_форме_те_же_что_у_н
         f'name="{CLOSE_REASON_FIELD}"[^>]*minlength="(\\d+)" maxlength="(\\d+)"', ответ.text
     )
     assert окна, "поля причины подтверждения в форме нет"
+    # Ряд `B296` матрицы `ADR-117`: связка внутри `all()` скрывала отказ только верхней
+    # границы — при совпадении нижней высказывание оставалось зелёным. Половины разделены.
     assert all(
-        int(нижн) == CLOSE_REASON_MIN_CHARS and int(верх) == CLOSE_REASON_MAX_CHARS
-        for нижн, верх in окна
-    ), f"окно формы {окна} не равно окну носителя {CLOSE_REASON_MIN_CHARS}…{CLOSE_REASON_MAX_CHARS}"
+        int(нижн) == CLOSE_REASON_MIN_CHARS for нижн, верх in окна
+    ), f"нижняя граница окна формы {окна} не равна {CLOSE_REASON_MIN_CHARS} носителя"
+    assert all(
+        int(верх) == CLOSE_REASON_MAX_CHARS for нижн, верх in окна
+    ), f"верхняя граница окна формы {окна} не равна {CLOSE_REASON_MAX_CHARS} носителя"
     # Числа носителя различаются: форма обязана держать нижнюю границу, а не только верхнюю.
     assert CLOSE_REASON_MIN_CHARS < CLOSE_REASON_MAX_CHARS
 
@@ -425,7 +434,11 @@ def test_границы_окна_причины_принимаются_ровн�
     _каталог(client, tmp_path, base_record())
     _войти_до_full(client, store, ADMIN_LOGIN)
     закрымые = tuple(e.code for e in base_record().warnings.items if e.verdict in CLOSEABLE)
-    assert len(закрымые) >= 2, "нужны два закрытых кода: каждое подтверждение — свой код"
+    # Ряд `K248` матрицы `ADR-117`: нижняя стража «не меньше двух» на наборе из трёх кодов
+    # не держала ничего — перевод `>=` → `>` оставался зелёным. Число держится равенством.
+    assert (
+        len(закрымые) == 3
+    ), f"закрытых кодов {len(закрымые)}, а проба подает три подтверждения: каждое — свой код"
     assert (
         _код_отметки(
             _подтвердить(client, store, FIRST_UID, закрымые[0], reason="е" * CLOSE_REASON_MIN_CHARS)

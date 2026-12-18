@@ -8542,11 +8542,11 @@ WEB_OFFLINE_PAGES_FILE_118: Final = ROOT / "tests" / "integration" / "test_web_b
 
 #: Числа оффлайн-половин — замеры этой головы, сверяемые равенством (ряды `Y`/`Q` `ADR-117`).
 MIN_WEB_OFFLINE_CLOSURE_CHECKS_118: Final = 21
-MIN_WEB_OFFLINE_CLOSURE_ASSERTS_118: Final = 94
-MIN_WEB_OFFLINE_PAGES_CHECKS_118: Final = 34
-MIN_WEB_OFFLINE_PAGES_ASSERTS_118: Final = 219
-MIN_OFFLINE_HALF_TOTAL_CHECKS_118: Final = 55
-MIN_OFFLINE_HALF_TOTAL_ASSERTS_118: Final = 313
+MIN_WEB_OFFLINE_CLOSURE_ASSERTS_118: Final = 96
+MIN_WEB_OFFLINE_PAGES_CHECKS_118: Final = 35
+MIN_WEB_OFFLINE_PAGES_ASSERTS_118: Final = 222
+MIN_OFFLINE_HALF_TOTAL_CHECKS_118: Final = 56
+MIN_OFFLINE_HALF_TOTAL_ASSERTS_118: Final = 318
 
 #: Разделяющая точка имени журнала `§8.7` и её ожидаемое число (ряд `W994` `ADR-117`).
 CLOSE_EVENT_DOT_118: Final = "."
