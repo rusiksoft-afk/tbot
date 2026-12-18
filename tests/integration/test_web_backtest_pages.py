@@ -64,6 +64,7 @@ from apps.web.routes.backtests import (
     RUNS_PAGE_ROWS,
     TRUNCATION_NOTE,
     UNREADABLE_STATUS,
+    _measured_text,
 )
 from apps.web.security.authorization import DENIAL_BODY
 from apps.web.ui_labels import (
@@ -103,7 +104,12 @@ from packages.backtest.warnings import (
     PRODUCTION_USE_UNMEASURED,
     WARNING_CODES,
     WARNING_DISCLAIMER,
+    WARNING_MEASURED_UNITS,
     WARNING_RAISED,
+    WARNING_REASON_MODE_NOT_REPORTED,
+    WARNING_UNMEASURED,
+    WarningItem,
+    WarningSetupError,
 )
 from packages.common.config import Settings
 from packages.indicators import Candle
@@ -1575,3 +1581,73 @@ def test_правило_модели_без_числа_носитель_запи
         NO_DATA_LABEL
         not in _клетка(_таблицы(ответ.text), "Правила модели", "Постоянный спред, б.п.")[0]
     )
+
+
+def test_клетка_номера_кода_не_имеет_права_напечатать_пустую_единицу(
+    client: TestClient, store: MemoryStore, tmp_path: Path
+) -> None:
+    """Ветка «единицы нет» в слое недосяжна за `WarningItem.__post_init__` (ряд `P047`).
+
+    Матрица подмен `ADR-117` показала зелёным снятие предиката `item.unit is None` в
+    `_measured_text`: оффлайн-набор не строит ни одного законного предмета кода с числом и без
+    единицы, поэтому у ветви не было производителя. Держатель — предпосылка, запертая здесь же:
+    конструктор кода отказывает и на паре «число без единицы» для кода без закреплённой единицы,
+    и на паре «число с чужой единицей» (в том числе с пустой) для трёх кодов с закреплённой
+    единицей. Значит у напечатанной клетки достижимы ровно две формы — общий знак пустоты и
+    «число + закреплённая единица», а написания «единицы нет» в ответе раздела быть не может.
+    Приём `ADR-097` поправка 1 п. 7 (недостижимая страховка заперта посылкой) и `ADR-115`.
+    """
+    for код, единица in WARNING_MEASURED_UNITS.items():
+        with pytest.raises(WarningSetupError):
+            WarningItem(
+                code=код,
+                verdict=WARNING_RAISED,
+                measured=Decimal("1"),
+                unit=None,
+                reasons=(),
+                detail="число",
+            )
+        with pytest.raises(WarningSetupError):
+            WarningItem(
+                code=код,
+                verdict=WARNING_RAISED,
+                measured=Decimal("1"),
+                unit="проценты" if единица != "проценты" else "секунды",
+                reasons=(),
+                detail="число",
+            )
+    for код, единица in WARNING_MEASURED_UNITS.items():
+        if единица is None:
+            предмет = WarningItem(
+                code=код,
+                verdict=WARNING_UNMEASURED,
+                measured=None,
+                unit=None,
+                reasons=(WARNING_REASON_MODE_NOT_REPORTED,),
+                detail="режим не доложен",
+            )
+            assert (
+                _measured_text(предмет) == NO_DATA_LABEL
+            ), f"{код}: код без числа печатает не общий знак пустоты, а {_measured_text(предмет)!r}"
+        else:
+            предмет = WarningItem(
+                code=код,
+                verdict=WARNING_RAISED,
+                measured=Decimal("1"),
+                unit=единица,
+                reasons=(),
+                detail="число",
+            )
+            assert (
+                _measured_text(предмет) == f"1 {единица}"
+            ), f"{код}: клетка числа потеряла закреплённую единицу: {_measured_text(предмет)!r}"
+        assert "единицы нет" not in _measured_text(
+            предмет
+        ), f"{код}: законный предмет напечатал написание недосяжной ветви слоя"
+    runs = _опубликовать(tmp_path, base_record())
+    _админ_и_каталог(client, store, runs)
+    ответ = _карточка(client, FIRST_UID)
+    assert ответ.status_code == 200, ответ.text[:300]
+    assert (
+        "единицы нет" not in ответ.text
+    ), "карточка прогона напечатала написание недосяжной ветви `_measured_text`"

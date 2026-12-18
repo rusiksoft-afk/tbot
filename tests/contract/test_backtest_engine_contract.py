@@ -49,7 +49,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Any, Final, cast
 
 import pytest
 import yaml
@@ -6010,27 +6010,18 @@ def test_имя_закрытия_порождается_носителем_по�
     ), "файл закрытого реестра называет себя производителем собственных имён"
 
     # Пустота перечня обязана оставаться названным значением: литерал `frozenset()`/`set()`
-    # прячет находку (приём `ADR-113`, находка среза `R4`).
-    empty_literals: list[str] = []
-    own_source = Path(__file__).read_text(encoding="utf-8")
-    for node in ast.walk(ast.parse(own_source)):
-        if not isinstance(node, ast.Assign):
-            continue
-        names = {target.id for target in node.targets if isinstance(target, ast.Name)}
-        if not names & {
-            "WARNING_CLOSE_UNPRODUCED_NAMES",
-            "WARNING_CLOSE_PRODUCED_NAMES",
-            "WARNING_CLOSE_DECLARING_SOURCES",
-            "WARNING_CLOSE_WRITING_SOURCES",
-            "CLOSE_EVENT_NAMES_WITHOUT_WRITER",
-        }:
-            continue
-        метка = _empty_registry_literal_117(node.value)
-        if метка is not None:
-            empty_literals.append(метка)
-    assert not empty_literals, (
-        f"пустота перечня записана литералом {empty_literals}: находка «писателя нет» не имеет"
-        " права прятаться за `frozenset()`/`set()`"
+    # прячет находку (приём `ADR-113`, находка среза `R4`); половина разбора обязана видеть
+    # и `AnnAssign` — находка `K836` матрицы подмен `ADR-117`.
+    assert len(EMPTY_WATCH_NAMES_117) == MIN_EMPTY_WATCH_NAMES_117, (
+        f"имён под наблюдением {len(EMPTY_WATCH_NAMES_117)}, а граница"
+        f" {MIN_EMPTY_WATCH_NAMES_117}: снятое имя красит CI"
+    )
+    пустота = _own_empty_literal_defects_117(
+        Path(__file__).read_text(encoding="utf-8"), EMPTY_WATCH_NAMES_117
+    )
+    assert not пустота, (
+        f"пустота перечня записана литералом {пустота}: находка «писателя нет» не имеет права"
+        " прятаться за `frozenset()`/`set()`"
     )
 
     # Мера обязана оставаться чувствительной: файл, где имя стоит только в docstring-е,
@@ -7367,33 +7358,30 @@ def test_ключи_контекста_страниц_замкнуты_реес�
     module = _page_layer_tree()
     for name, expected in PAGE_CONTEXT_KEYS_097.items():
         func = _page_function(module, name)
-        dicts = [
-            tuple(key.value for key in node.keys if isinstance(key, ast.Constant))
-            for node in ast.walk(func)
-            if isinstance(node, ast.Dict)
-            and len(node.keys) == len(expected)
-            and all(
-                isinstance(key, ast.Constant) and isinstance(key.value, str) for key in node.keys
-            )
-        ]
-        assert len(dicts) == MIN_PAGE_CONTEXT_DICTS_117, (
-            f"{name}: словарных литералов контекста {len(dicts)}, а закрытый перечень"
+        ключевых, глухих = _context_literals_117(func, expected)
+        assert ключевых == MIN_PAGE_CONTEXT_DICTS_117, (
+            f"{name}: словарных литералов контекста {ключевых}, а закрытый перечень"
             f" называет {MIN_PAGE_CONTEXT_DICTS_117}"
         )
-        глухие = [
-            узел
+        assert глухих == MAX_PAGE_NON_CONSTANT_KEYS_117, (
+            f"{name}: словарей с неключевыми литералами {глухих} при замере"
+            f" {MAX_PAGE_NON_CONSTANT_KEYS_117}: посылка названной эквивалентности держится"
+            " отдельно от состава ключей"
+        )
+        dicts = [
+            tuple(
+                ключ.value
+                for ключ in узел.keys
+                if isinstance(ключ, ast.Constant) and isinstance(ключ.value, str)
+            )
             for узел in ast.walk(func)
             if isinstance(узел, ast.Dict)
             and len(узел.keys) == len(expected)
-            and not all(
+            and all(
                 isinstance(ключ, ast.Constant) and isinstance(ключ.value, str) for ключ in узел.keys
             )
         ]
-        assert len(глухие) == MAX_PAGE_NON_CONSTANT_KEYS_117, (
-            f"{name}: словарей с неключевыми литералами {len(глухие)} при замере"
-            f" {MAX_PAGE_NON_CONSTANT_KEYS_117}: посылка названной эквивалентности"
-            " рядом с проверкой состава держится отдельно"
-        )
+
         wrong = [отказ for ключи in dicts for отказ in _context_key_defects_117(ключи, expected)]
         assert (
             not wrong
@@ -7949,8 +7937,16 @@ EQUALITY_FLOORS_117: Final[tuple[str, ...]] = (
     "MIN_PAGE_LAYER_DEFS_117",
     "MAX_PAGE_NON_CONSTANT_KEYS_117",
     "MAX_PAGE_MARK_CLASHES_117",
+    "MIN_PAGE_ROW_CLASSES_117",
+    "MIN_PAGE_NUMBERS_PAIRS_117",
+    "MIN_PAGE_CONTEXT_PAIRS_117",
+    "MIN_PAGE_PATH_NAMES_117",
+    "MIN_GATE_CHECKS_117",
+    "MIN_GATE_ASSERT_STATEMENTS_117",
+    "MIN_EMPTY_WATCH_NAMES_117",
+    "MIN_PROBED_HELPERS_117",
 )
-MIN_EQUALITY_FLOORS_117: Final = 19
+MIN_EQUALITY_FLOORS_117: Final = 27
 
 #: Помощники правила, которым обязаны существовать синтетические пробы.
 PROBED_HELPERS_117: Final[tuple[str, ...]] = (
@@ -7964,8 +7960,29 @@ PROBED_HELPERS_117: Final[tuple[str, ...]] = (
     "_remainder_measure_defect_117",
     "_close_note_pairs_117",
     "_close_redirect_codes_117",
+    "_own_empty_literal_defects_117",
+    "_context_literals_117",
 )
-MIN_PROBED_HELPERS_117: Final = 10
+MIN_PROBED_HELPERS_117: Final = 12
+
+#: Составы закрытых реестров страницы — держатели против снятой половины (находки `T1105`…
+#: `T1261` матрицы подмен `ADR-117`).
+MIN_PAGE_ROW_CLASSES_117: Final = 6
+MIN_PAGE_NUMBERS_PAIRS_117: Final = 3
+MIN_PAGE_CONTEXT_PAIRS_117: Final = 3
+MIN_PAGE_PATH_NAMES_117: Final = 4
+MIN_GATE_CHECKS_117: Final = 117
+MIN_GATE_ASSERT_STATEMENTS_117: Final = 742
+MIN_EMPTY_WATCH_NAMES_117: Final = 5
+
+#: Имена закрытых реестров гейта, которым не позволено быть пустыми литералами.
+EMPTY_WATCH_NAMES_117: Final[tuple[str, ...]] = (
+    "WARNING_CLOSE_UNPRODUCED_NAMES",
+    "WARNING_CLOSE_PRODUCED_NAMES",
+    "WARNING_CLOSE_DECLARING_SOURCES",
+    "WARNING_CLOSE_WRITING_SOURCES",
+    "CLOSE_EVENT_NAMES_WITHOUT_WRITER",
+)
 
 
 def _int_floors_117(дерево: ast.Module) -> set[str]:
@@ -8018,6 +8035,56 @@ def _empty_registry_literal_117(значение: ast.expr | None) -> str | None
     if значение.args or значение.keywords:
         return None
     return ast.unparse(значение)
+
+
+def _own_empty_literal_defects_117(источник: str, имена: Sequence[str]) -> tuple[str, ...]:
+    """Пустота закрытого перечня имён гейта, записанная литералом, — находка правила.
+
+    Разбор видит и `Assign`, и `AnnAssign`: реестры объявлены с `: Final`, и прежняя половина
+    разбора, смотревшая только `Assign`, не находила ни одного кандидата (находка `K836`
+    матрицы подмен `ADR-117`).
+    """
+    наблюдаемые = set(имена)
+    дефекты: list[str] = []
+    for узел in ast.walk(ast.parse(источник)):
+        целевые: list[str] = []
+        значение: ast.expr | None = None
+        if isinstance(узел, ast.Assign):
+            целевые = [цель.id for цель in узел.targets if isinstance(цель, ast.Name)]
+            значение = узел.value
+        elif isinstance(узел, ast.AnnAssign) and isinstance(узел.target, ast.Name):
+            целевые = [узел.target.id]
+            значение = узел.value
+        else:
+            continue
+        if not set(целевые) & наблюдаемые or значение is None:
+            continue
+        метка = _empty_registry_literal_117(значение)
+        if метка is not None:
+            дефекты.append(метка)
+    return tuple(дефекты)
+
+
+def _context_literals_117(func: ast.FunctionDef, ожидание: Sequence[str]) -> tuple[int, int]:
+    """Два счётца словарных литералов контекста: ключевой и «глухой».
+
+    Ширина ключей и форма литерала — два разных признака; пары счётцев позволяют красить и
+    сужение ширины, и потерю различения ключевого литерала (находки `B915`, `K918`, `B919`
+    матрицы держались только телом самой проверки).
+    """
+    ширина = len(ожидание)
+    ключевые = 0
+    глухие = 0
+    for узел in ast.walk(func):
+        if not isinstance(узел, ast.Dict) or len(узел.keys) != ширина:
+            continue
+        if all(
+            isinstance(ключ, ast.Constant) and isinstance(ключ.value, str) for ключ in узел.keys
+        ):
+            ключевые += 1
+        else:
+            глухие += 1
+    return ключевые, глухие
 
 
 def _mark_occurrence_defect_117(
@@ -8191,6 +8258,47 @@ def test_помощники_правила_предъявляются_синте
     for имя in PROBED_HELPERS_117:
         assert callable(globals().get(имя)), f"помощник {имя} не найден в модуле гейта"
 
+    пустота = _own_empty_literal_defects_117(
+        f"{EMPTY_WATCH_NAMES_117[0]}: Final = frozenset()\nнезрячее = set()\n",
+        (EMPTY_WATCH_NAMES_117[0],),
+    )
+    assert len(пустота) == 1, (
+        f"AnnAssign-объявление закрытого реестра с пустым литералом дало {пустота}: прежняя"
+        " половина разбора смотрела только `Assign` и молчала (находка `K836` матрицы)"
+    )
+    assert (
+        len(
+            _own_empty_literal_defects_117(
+                f"{EMPTY_WATCH_NAMES_117[0]} = set()\n", (EMPTY_WATCH_NAMES_117[0],)
+            )
+        )
+        == 1
+    ), "обычное присваивание с пустым литералом перестало называться (находка `P834`)"
+    assert (
+        _own_empty_literal_defects_117(
+            f"{EMPTY_WATCH_NAMES_117[0]}: Final = ('a',)\nнезрячее = frozenset()\n",
+            (EMPTY_WATCH_NAMES_117[0],),
+        )
+        == ()
+    ), "помощник называет пустоту имени вне закрытого перечня: фильтр имён красит чистое дерево"
+    синт = ast.parse(
+        "def f():\n"
+        "    a = {'x': 1, 'y': 2}\n"
+        "    b = {'x': 1, заглавие: 2}\n"
+        "    c = {'x': 1}\n"
+    )
+    синт_функция = cast(ast.FunctionDef, синт.body[0])
+    ключевых, глухих = _context_literals_117(синт_функция, ("x", "y"))
+    assert (ключевых, глухих) == (1, 1), (
+        f"синтетическое дерево дало ({ключевых}, {глухих}), а ждалось (1, 1): ширина ключей или"
+        " различение ключевого литерала разъехались (находки `B915`, `K918`, `B919`)"
+    )
+    чисто = cast(ast.FunctionDef, ast.parse("def f():\n    a = {'x': 1, 'y': 2}\n").body[0])
+    assert _context_literals_117(чисто, ("x", "y")) == (
+        1,
+        0,
+    ), "чистое синтетическое дерево назвало глухой словарь: второй счётчик красит зелёное дерево"
+
     пусто = _expr_of_117("x = frozenset()")
     наполнено = _expr_of_117("x = frozenset({1})")
     assert (
@@ -8290,4 +8398,63 @@ def test_границы_замеров_среза_держатся_равенс�
     assert not мягкие, (
         "граница перестала сверяться равенством замера (сравнение снято или заменено на "
         f"«не меньше»): {мягкие}"
+    )
+
+
+def test_состав_реестров_страницы_замкнут_классами_и_числами_117() -> None:
+    """Снятая половина закрытого реестра страницы не имеет права прятать правило.
+
+    Матрица подмен `ADR-117` показала зелёными ряды `T1105`…`T1261`: снятая пара или снятый
+    элемент реестра сокращали объём сверки молча, потому что прежняя сверка была подмножеством
+    (`names <= present`), а числа пар держались полом «не меньше». Держатель — равенство:
+    состав датаклассов вывода обязан совпасть с ключами реестра полей, а число пар каждого
+    реестра — с числом носителя правила (приём `ADR-112`: на равенство переводятся ровно те
+    границы, где матрица показала зелёное снятие держателя).
+    """
+    слой = _page_layer_tree()
+    классы = {узел.name for узел in слой.body if isinstance(узел, ast.ClassDef)}
+    assert классы == set(PAGE_ROW_FIELDS_097), (
+        f"датаклассов вывода в слое {sorted(классы)}, а реестр полей называет"
+        f" {sorted(PAGE_ROW_FIELDS_097)}: датакласс вне реестра остаётся без сверки полей,"
+        " а снятая пара реестра перестаёт сверять что-либо"
+    )
+    assert (
+        len(PAGE_ROW_FIELDS_097) == MIN_PAGE_ROW_CLASSES_117
+    ), f"пар реестра полей {len(PAGE_ROW_FIELDS_097)}, а граница {MIN_PAGE_ROW_CLASSES_117}"
+    assert len(PAGE_NUMBERS_097) == MIN_PAGE_NUMBERS_PAIRS_117, (
+        f"пар границ и кодов ответов раздела {len(PAGE_NUMBERS_097)}, а граница"
+        f" {MIN_PAGE_NUMBERS_PAIRS_117}"
+    )
+    assert len(PAGE_CONTEXT_KEYS_097) == MIN_PAGE_CONTEXT_PAIRS_117, (
+        f"реестров ключей контекста {len(PAGE_CONTEXT_KEYS_097)}, а граница"
+        f" {MIN_PAGE_CONTEXT_PAIRS_117}"
+    )
+    assert (
+        len(PAGE_PATH_NAMES_097) == MIN_PAGE_PATH_NAMES_117
+    ), f"имён путей раздела {len(PAGE_PATH_NAMES_097)}, а граница {MIN_PAGE_PATH_NAMES_117}"
+
+
+def test_гейт_раздела_держит_закрытое_число_проверок_117() -> None:
+    """Снятая проверка гейта красит CI числом, а не молчанием соседних проб.
+
+    Ряды семейств `Q` и `Y` этой половины показывали снятую проверку раздела зелёной: у числа
+    проверок держателя не было. Приём `ADR-108` (клетка `GATE_CHECKS` сверяется с фактическим
+    числом `def test_`), переснятый равенством по приёму `ADR-112`.
+    """
+    дерево = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    проверки = [
+        узел.name
+        for узел in дерево.body
+        if isinstance(узел, ast.FunctionDef) and узел.name.startswith("test_")
+    ]
+    assert len(проверки) == MIN_GATE_CHECKS_117, (
+        f"проверок гейта {len(проверки)}, а закрытая граница {MIN_GATE_CHECKS_117}: снятая"
+        " проверка раздела — молчаливое ослабление гейта"
+    )
+    утверждений = sum(1 for узел in ast.walk(дерево) if isinstance(узел, ast.Assert))
+    assert утверждений == MIN_GATE_ASSERT_STATEMENTS_117, (
+        f"утверждений в гейте {утверждений}, а закрытая граница"
+        f" {MIN_GATE_ASSERT_STATEMENTS_117}: снятое утверждение внутри проверки — то же"
+        " молчаливое ослабление, что и снятая проверка (ряды `A076`, `A095`, `A103`, `A142`,"
+        " `A160`, `A238`, `A251` матрицы были зелёными)"
     )
