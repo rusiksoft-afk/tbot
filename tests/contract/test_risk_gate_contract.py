@@ -54,7 +54,7 @@ ADR_101_PATH = (
 MIN_LAYER_FILES = 4
 MIN_SLICE_TEST_FILES = 4
 MIN_SLICE_UNIT_TESTS = 193
-MIN_GATE_CHECKS = 39
+MIN_GATE_CHECKS = 44
 MIN_RULE_CODES = 35
 MIN_TZ_RULE_ITEMS = 35
 MIN_TZ_LIMIT_ROWS = 15
@@ -68,6 +68,20 @@ MIN_ADR_101_MARKERS = 18
 MIN_GUARD_MARKS = 31
 MIN_MOMENT_WORDS = 6
 MIN_MOMENT_GUARD_CALLS = 7
+
+#: Публичная поверхность слоя: состав `__all__` каждого файла сверяется с деревом двумя
+#: независимыми счетами, а бочка пакета — с объединением модульных `__all__` плюс закрытым
+#: перечнем несомых имен (`ADR-119`; закрывает названную границу `ADR-101` п. 12.6).
+MIN_MODEL_ALL_NAMES = 155
+MIN_CODES_ALL_NAMES = 30
+MIN_LIMITS_ALL_NAMES = 53
+MIN_CHECKS_ALL_NAMES = 118
+MIN_INIT_PACKAGE_NAMES = 276
+MIN_BARREL_EXPORTS = 276
+MIN_BARREL_WITHHELD_NAMES = 12
+MIN_PUBLIC_ALL_FILES = 5
+MAX_ALL_VS_TREE_DIFFERENCES = 0
+MAX_ALL_DUPLICATE_ENTRIES = 0
 
 SLICE_FILE_TEST_FLOORS: dict[str, int] = {
     "tests/unit/test_risk_gate_frame.py": 41,
@@ -87,6 +101,56 @@ ADR_101_MARKER_FLOORS: dict[str, int] = {
     "носителя значения": 2,
     "названный остаток": 2,
     "эвристическ": 2,
+}
+
+ADR_119_PATH = "docs/adr/ADR-119-risk-gate-public-all-surface-two-count-barrel-gate.md"
+
+#: Имена, которые `__all__` модулей слоя объявляют, но бочка пакета `packages.risk_gate`
+#: наружу не несёт. Перечень закрыт: появление такого имени в бочке или исчезновение имени
+#: из перечня красит сверку множеств, а не прячется под «просто другой экспорт».
+BARREL_WITHHELD_NAMES: tuple[str, ...] = (
+    "MARGIN_ENABLED_EVENT",
+    "RISK_EVENT_NAMED_CODES",
+    "RISK_SCHEDULE_DAY_PAIR",
+    "RULE_CODE_DIGITS",
+    "RULE_CODE_FIRST",
+    "RULE_CODE_LAST",
+    "RULE_CODE_PREFIX",
+    "UNIT_SHARES",
+    "codes",
+    "limits",
+    "require_rule_code",
+    "rule_code_grammar",
+)
+
+#: Имена констант границ этого среза: таблица границ `ADR-119` обязана совпасть с ними
+#: ровно в обе стороны.
+ADR_119_TABLE_NAMES: tuple[str, ...] = (
+    "MIN_MODEL_ALL_NAMES",
+    "MIN_CODES_ALL_NAMES",
+    "MIN_LIMITS_ALL_NAMES",
+    "MIN_CHECKS_ALL_NAMES",
+    "MIN_INIT_PACKAGE_NAMES",
+    "MIN_BARREL_EXPORTS",
+    "MIN_BARREL_WITHHELD_NAMES",
+    "MIN_PUBLIC_ALL_FILES",
+    "MAX_ALL_VS_TREE_DIFFERENCES",
+    "MAX_ALL_DUPLICATE_ENTRIES",
+    "MIN_GATE_CHECKS",
+)
+
+#: Отметки оформления `ADR-119`: индивидуальный пол на каждую (`ADR-089` приём).
+ADR_119_MARKER_FLOORS: dict[str, int] = {
+    "`__all__`": 6,
+    "бочка": 4,
+    "несомых": 2,
+    "названн": 3,
+    "двумя независимыми счетами": 1,
+    "`ADR-100`": 1,
+    "`ADR-101`": 3,
+    "`ADR-107`": 1,
+    "`ADR-110`": 1,
+    "`ADR-117`": 2,
 }
 
 #: Контролирующие ветви разрешения лимитов и каркаса: снятый текст условия красит CI.
@@ -347,7 +411,89 @@ def _layer_texts() -> dict[str, str]:
 
 
 def _layer_tree(module: str) -> ast.Module:
+    if module == "__init__":
+        return ast.parse((LAYER_DIR / "__init__.py").read_text(encoding="utf-8"))
     return ast.parse(_layer_texts()[module])
+
+
+def _public_all_nodes(module: str) -> list[ast.Assign | ast.AnnAssign]:
+    """Верхнеуровневые присваивания `__all__` файла слоя (`__init__` тоже файл)."""
+    found: list[ast.Assign | ast.AnnAssign] = []
+    for node in _layer_tree(module).body:
+        if not isinstance(node, ast.Assign | ast.AnnAssign):
+            continue
+        target: ast.expr | None = (
+            node.target if isinstance(node, ast.AnnAssign) else node.targets[0]
+        )
+        if isinstance(target, ast.Name) and target.id == "__all__":
+            found.append(node)
+    return found
+
+
+def _all_literal_names(module: str) -> tuple[str, ...]:
+    """Имена из литерала `__all__` (третий срез оформления: перечни и бочка заданы именно
+    списком строковых литералов, а не склейкой или звёздочкой)."""
+    nodes = _public_all_nodes(module)
+    assert len(nodes) == 1, (module, len(nodes))
+    value = nodes[0].value
+    assert value is not None, module
+    assert isinstance(value, ast.List | ast.Tuple), (module, type(value).__name__)
+    bad = [
+        element
+        for element in value.elts
+        if not (isinstance(element, ast.Constant) and isinstance(element.value, str))
+    ]
+    if bad:
+        raise AssertionError((module, [ast.dump(element) for element in bad]))
+    return tuple(element.value for element in value.elts)
+
+
+def _all_declared_names(module: str) -> tuple[str, ...]:
+    """Второй счёт: что перечисляет `__all__` исполняемого модуля."""
+    target: object = (
+        importlib.import_module("packages.risk_gate")
+        if module == "__init__"
+        else _layer_module(module)
+    )
+    declared = getattr(target, "__all__", None)
+    assert declared is not None, module
+    return tuple(declared)
+
+
+def _is_same_package_import(node: ast.ImportFrom) -> bool:
+    module = node.module or ""
+    return (
+        bool(node.level)
+        or module == "packages.risk_gate"
+        or module.startswith("packages.risk_gate.")
+    )
+
+
+def _package_surface(module: str) -> set[str]:
+    """Первый счёт публичной поверхности: имена верхнего уровня, которые файл сам
+    определяет или импортирует из соседних модулей пакета (приём `_module_public_names`
+    каталога `ADR-100`/`ADR-107`, расширенный на абсолютные импорты своего пакета)."""
+    names: set[str] = set()
+    for node in _layer_tree(module).body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and not target.id.startswith("_"):
+                    names.add(target.id)
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and not node.target.id.startswith("_"):
+                names.add(node.target.id)
+        elif isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
+            if not node.name.startswith("_"):
+                names.add(node.name)
+        elif isinstance(node, ast.ImportFrom) and _is_same_package_import(node):
+            for alias in node.names:
+                if not alias.name.startswith("_"):
+                    names.add(alias.asname or alias.name)
+    return names
+
+
+def _adr_119() -> str:
+    return (ROOT / ADR_119_PATH).read_text(encoding="utf-8")
 
 
 def _constants(module: str) -> dict[str, str]:
@@ -1079,6 +1225,109 @@ def test_у_слоя_нет_метрологии_базы_клиента_бро�
     assert "monotonic" not in text
     for module, body in _layer_texts().items():
         assert "float(" not in body, module
+
+
+def test_публичные_имена_каждого_модуля_сверяются_с_ал_двумя_независимыми_счетами() -> None:
+    """Первый счёт — дерево: что модуль определяет на верхнем уровне или импортирует из
+    соседних модулей пакета; второй счёт — `__all__` исполняемого модуля. Сравниваются оба
+    направления: снятый элемент `__all__`, добавленное в него неопределяемое имя и публичное
+    имя определённое но неэкспортируемое красят CI, а дубль элемента называется отдельно
+    (закрывает названную границу `ADR-101` п. 12.6 — приём публичного экспорта `ADR-100`)."""
+    floors = {
+        "model": MIN_MODEL_ALL_NAMES,
+        "codes": MIN_CODES_ALL_NAMES,
+        "limits": MIN_LIMITS_ALL_NAMES,
+        "checks": MIN_CHECKS_ALL_NAMES,
+    }
+    differences = 0
+    duplicates = 0
+    for module in LAYER_MODULES:
+        declared = _all_declared_names(module)
+        defined = _package_surface(module)
+        if len(declared) != len(set(declared)):
+            duplicates += 1
+        differences += len(set(declared) - defined)
+        differences += len(defined - set(declared))
+        missing = [name for name in declared if not hasattr(_layer_module(module), name)]
+        assert not missing, (module, missing)
+        assert len(declared) >= floors[module], (module, len(declared))
+    assert differences <= MAX_ALL_VS_TREE_DIFFERENCES, differences
+    assert duplicates <= MAX_ALL_DUPLICATE_ENTRIES, duplicates
+
+
+def test_публичный_ал_каждого_файла_слоя_задан_один_раз_литералом_строковых_имен() -> None:
+    """У каждого из пяти файлов (`model`, `codes`, `limits`, `checks`, `__init__`) ровно одно
+    верхнеуровневое присваивание `__all__`, и оно задано списком или кортежем строковых
+    литералов без дублей: склейка перечней или имя вместо литерала превращают второй счёт
+    в третьего посредника."""
+    covered = 0
+    for module in (*LAYER_MODULES, "__init__"):
+        assert len(_public_all_nodes(module)) == 1, module
+        names = _all_literal_names(module)
+        assert names, module
+        assert len(names) == len(set(names)), module
+        assert names == _all_declared_names(module), module
+        covered += 1
+    assert covered >= MIN_PUBLIC_ALL_FILES, covered
+
+
+def test_бочка_пакета_сходится_с_объединением_модульных_ал_плюс_закрытый_перечень_несомых() -> None:
+    """Бочка пакета (`__init__.__all__`) обязана нести ровно объединение модульных `__all__`
+    минус закрытый перечень `BARREL_WITHHELD_NAMES`, совпадать с поверхностью импортов
+    `__init__`, а каждое её имя разрешаться в тот же объект что у объявившего его модуля.
+    Иначе перечень экспорта становится вторым словарём расходящимся со слоем молча."""
+    package = importlib.import_module("packages.risk_gate")
+    declared_by_module = {module: set(_all_declared_names(module)) for module in LAYER_MODULES}
+    union: set[str] = set().union(*declared_by_module.values())
+    barrel = tuple(package.__all__)
+    assert len(barrel) == len(set(barrel)), "дубль в бочке пакета"
+    assert not set(barrel) - union, sorted(set(barrel) - union)
+    withheld = union - set(barrel)
+    assert withheld == set(BARREL_WITHHELD_NAMES), withheld ^ set(BARREL_WITHHELD_NAMES)
+    assert len(BARREL_WITHHELD_NAMES) >= MIN_BARREL_WITHHELD_NAMES, len(BARREL_WITHHELD_NAMES)
+    assert len(barrel) >= MIN_BARREL_EXPORTS, len(barrel)
+    init_surface = _package_surface("__init__")
+    assert set(barrel) == init_surface, set(barrel) ^ init_surface
+    assert len(init_surface) >= MIN_INIT_PACKAGE_NAMES, len(init_surface)
+    for name in barrel:
+        assert hasattr(package, name), name
+        holders = [module for module in LAYER_MODULES if name in declared_by_module[module]]
+        assert holders, name
+        assert any(
+            getattr(package, name) is getattr(_layer_module(module), name) for module in holders
+        ), name
+
+
+def test_таблица_границ_adr_119_сверяется_с_константами_гейта_в_обе_стороны() -> None:
+    """Каждая строка таблицы границ `ADR-119` обязана называть константу гейта равным ей
+    числом, а состав таблицы — совпасть с закрытым перечнем `ADR_119_TABLE_NAMES`
+    (приём таблицы границ `ADR-088`, двусторонняя сверка состава — приём `ADR-118`)."""
+    doc = _adr_119()
+    forms = re.findall(r"^\|\s*`([A-Z_0-9]+)`\s*\|\s*(\d+)\s*\|", doc, re.M)
+    assert forms, "таблица границ `ADR-119` не найдена"
+    gate_values = {
+        name: value
+        for name, value in globals().items()
+        if name.startswith(("MIN_", "MAX_")) and isinstance(value, int)
+    }
+    for name, value in forms:
+        assert name in gate_values, name
+        assert gate_values[name] == int(value), (name, gate_values[name], int(value))
+    assert {name for name, _ in forms} == set(ADR_119_TABLE_NAMES), {
+        name for name, _ in forms
+    } ^ set(ADR_119_TABLE_NAMES)
+
+
+def test_оформление_adr_119_называет_остаток_и_несомых_имена_своими_словами() -> None:
+    """Оформление обязано называть закрываемый остаток (`ADR-101` п. 12.6, `ADR-117`
+    п. 6.10), бочку, закрытый перечень несомях имен пофамильно и держатели границ."""
+    doc = _adr_119()
+    for marker, floor in ADR_119_MARKER_FLOORS.items():
+        assert doc.count(marker) >= floor, (marker, doc.count(marker))
+    for name in BARREL_WITHHELD_NAMES:
+        assert f"`{name}`" in doc, name
+    assert "п. 12.6" in doc
+    assert "п. 6.10" in doc
 
 
 def test_оформление_называет_расхождения_остатки_и_границы_своими_словами() -> None:
