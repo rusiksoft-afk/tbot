@@ -438,14 +438,16 @@ def _all_literal_names(module: str) -> tuple[str, ...]:
     value = nodes[0].value
     assert value is not None, module
     assert isinstance(value, ast.List | ast.Tuple), (module, type(value).__name__)
-    bad = [
-        element
-        for element in value.elts
-        if not (isinstance(element, ast.Constant) and isinstance(element.value, str))
-    ]
+    names: list[str] = []
+    bad: list[ast.expr] = []
+    for element in value.elts:
+        if isinstance(element, ast.Constant) and isinstance(element.value, str):
+            names.append(element.value)
+        else:
+            bad.append(element)
     if bad:
         raise AssertionError((module, [ast.dump(element) for element in bad]))
-    return tuple(element.value for element in value.elts)
+    return tuple(names)
 
 
 def _all_declared_names(module: str) -> tuple[str, ...]:
