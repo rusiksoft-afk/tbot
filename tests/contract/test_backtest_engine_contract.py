@@ -7997,8 +7997,8 @@ MIN_PAGE_ROW_CLASSES_117: Final = 6
 MIN_PAGE_NUMBERS_PAIRS_117: Final = 3
 MIN_PAGE_CONTEXT_PAIRS_117: Final = 3
 MIN_PAGE_PATH_NAMES_117: Final = 4
-MIN_GATE_CHECKS_117: Final = 121
-MIN_GATE_ASSERT_STATEMENTS_117: Final = 772
+MIN_GATE_CHECKS_117: Final = 126
+MIN_GATE_ASSERT_STATEMENTS_117: Final = 793
 MIN_EMPTY_WATCH_NAMES_117: Final = 5
 
 #: Имена закрытых реестров гейта, которым не позволено быть пустыми литералами.
@@ -8566,12 +8566,12 @@ WEB_OFFLINE_CLOSURE_FILE_118: Final = ROOT / "tests" / "integration" / "test_web
 WEB_OFFLINE_PAGES_FILE_118: Final = ROOT / "tests" / "integration" / "test_web_backtest_pages.py"
 
 #: Числа оффлайн-половин — замеры этой головы, сверяемые равенством (ряды `Y`/`Q` `ADR-117`).
-MIN_WEB_OFFLINE_CLOSURE_CHECKS_118: Final = 21
-MIN_WEB_OFFLINE_CLOSURE_ASSERTS_118: Final = 96
+MIN_WEB_OFFLINE_CLOSURE_CHECKS_118: Final = 29
+MIN_WEB_OFFLINE_CLOSURE_ASSERTS_118: Final = 129
 MIN_WEB_OFFLINE_PAGES_CHECKS_118: Final = 35
 MIN_WEB_OFFLINE_PAGES_ASSERTS_118: Final = 222
-MIN_OFFLINE_HALF_TOTAL_CHECKS_118: Final = 56
-MIN_OFFLINE_HALF_TOTAL_ASSERTS_118: Final = 318
+MIN_OFFLINE_HALF_TOTAL_CHECKS_118: Final = 64
+MIN_OFFLINE_HALF_TOTAL_ASSERTS_118: Final = 351
 
 #: Разделяющая точка имени журнала `§8.7` и её ожидаемое число (ряд `W994` `ADR-117`).
 CLOSE_EVENT_DOT_118: Final = "."
@@ -8763,6 +8763,373 @@ def test_границы_ADR_118_перечислены_и_сверяются_р�
     assert not вне, f"реестр называет границу, которой нет среди целых констант гейта: {вне}"
     сравнены = _equality_compared_117(дерево)
     мягкие = sorted(set(EQUALITY_FLOORS_118) - сравнены)
+    assert not мягкие, (
+        "граница перестала сверяться равенством замера (сравнение снято или заменено на"
+        f" «не меньше»): {мягкие}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Срез `ADR-123` (`T-506` срез `R7`): названный остаток `ADR-122` — девять рядов
+# семейства `G`, державшихся только числовым полом высказываний. Восемь получают
+# вторую поведенческую пробу оффлайн-половины, девятый (`G1557`) — структурного
+# держателя посылки в этом гейте, потому что подмена слоя для него инертна.
+# ---------------------------------------------------------------------------
+
+#: Оформление этого среза: таблица границ читается машинно (приём `ADR-094`/`ADR-118`).
+ADR_123: Final = (
+    ROOT / "docs" / "adr" / "ADR-123-g-pair-behavioural-probes-and-inert-placeholder-"
+    "premise-gate.md"
+)
+ADR_123_FLOOR_SECTION: Final = "Границы среза (`ADR-123`)"
+
+#: Проба оффлайн-половины закрытия — файл, чьи числа держит гейт (`ADR-118`).
+WEB_OFFLINE_CLOSURE_SOURCE_123: Final = WEB_OFFLINE_CLOSURE_FILE_118
+
+#: Восемь поведенческих проб, заведённых этим срезом: по одной на каждый из восьми
+#: дефектов семейства `G`, у которых раньше был единственный поведенческий свидетель.
+#: Снятие любого имени из перечня или переименование пробы красит эту проверку, а не
+#: уводит молча число высказываний (приём `ADR-105`: имена заперты закрытым составом).
+CLOSE_PROBE_NAMES_123: Final[tuple[str, ...]] = (
+    "test_публикация_ряда_фиксируется_коммитом_раздела",
+    "test_граница_окна_причины_проходит_между_границей_и_знаком_ниже",
+    "test_отказанная_причина_не_закрывает_код_и_объяснена_карточкой",
+    "test_клетка_состояния_названа_классом_и_пояснением_не_прочитано",
+    "test_запасная_клетка_названа_классом_и_пояснением_не_прочитано",
+    "test_роль_без_допуска_отвергается_до_чтения_записи_прогона",
+    "test_объяснение_отказа_для_снятого_кода_напечатано_словами_перечня",
+    "test_неизвестному_прогону_не_остаётся_ни_ряда_ни_строки_журнала",
+)
+MIN_CLOSE_PROBE_NAMES_123: Final = 8
+MIN_CLOSE_PROBE_ASSERTS_123: Final = 33
+
+#: Ряд `G1557`: ключ плашки границы в каркасе — пустой знак без производителя
+#: непустого значения. Единственный писатель непустого значения ставит ключ после
+#: слияния каркаса, поэтому перенос имени ключа в `_card_base` ничего не меняет в
+#: напечатанной странице. Посылка заперта структурной проверкой ниже.
+CLOSURE_BOUNDARY_KEY_123: Final = "closure_boundary"
+CLOSURE_BOUNDARY_EMPTY_FUNCTION_123: Final = "_card_base"
+CLOSURE_BOUNDARY_REWRITE_FUNCTION_123: Final = "backtest_run_page"
+CLOSURE_BOUNDARY_KIND_EMPTY: Final = "пустая_строка"
+CLOSURE_BOUNDARY_KIND_EXPRESSION: Final = "выражение"
+MIN_CLOSURE_BOUNDARY_SITES_123: Final = 2
+
+#: Ряд `G1705`: ветвь «каталога прогонов нет» обязана вернуть отказ **до** первого
+#: обращения к носителю записей. Снятие тела этой ветви наблюдательно не отличается от
+#: прежнего отказа (носитель сам отказывает тем же словом), поэтому ряд держит
+#: структурный посылочный держатель, а не вторая поведенческая проба.
+ABSENT_CATALOG_FUNCTION_123: Final = "backtest_warning_close_page"
+ABSENT_CATALOG_TEST_123: Final = "catalog_dir is None"
+ABSENT_CATALOG_CALL_123: Final = "record_path"
+ABSENT_CATALOG_VERDICTS_123: Final[tuple[str, ...]] = (
+    "ветвь_найдена",
+    "один_возврат",
+    "возврат_до_носителя",
+)
+MIN_ABSENT_CATALOG_RETURNS_123: Final = 1
+
+#: Закрытый перечень строк таблицы границ этого среза; клетку читает машинная сверка.
+FLOOR_FORMS_123: Final[tuple[str, ...]] = (
+    "MIN_WEB_OFFLINE_CLOSURE_CHECKS_118",
+    "MIN_WEB_OFFLINE_CLOSURE_ASSERTS_118",
+    "MIN_OFFLINE_HALF_TOTAL_CHECKS_118",
+    "MIN_OFFLINE_HALF_TOTAL_ASSERTS_118",
+    "MIN_CLOSE_PROBE_NAMES_123",
+    "MIN_CLOSE_PROBE_ASSERTS_123",
+    "MIN_CLOSURE_BOUNDARY_SITES_123",
+    "MIN_GATE_CHECKS_117",
+    "MIN_GATE_ASSERT_STATEMENTS_117",
+    "MIN_ADR_123_FLOOR_ROWS",
+    "MIN_EQUALITY_FLOORS_123",
+    "MIN_ABSENT_CATALOG_RETURNS_123",
+)
+MIN_ADR_123_FLOOR_ROWS: Final = 12
+
+#: Границы этого среза, обязанные сверяться равенством замера (приём `ADR-112`/`ADR-118`).
+EQUALITY_FLOORS_123: Final[tuple[str, ...]] = (
+    "MIN_WEB_OFFLINE_CLOSURE_CHECKS_118",
+    "MIN_WEB_OFFLINE_CLOSURE_ASSERTS_118",
+    "MIN_OFFLINE_HALF_TOTAL_CHECKS_118",
+    "MIN_OFFLINE_HALF_TOTAL_ASSERTS_118",
+    "MIN_CLOSE_PROBE_NAMES_123",
+    "MIN_CLOSE_PROBE_ASSERTS_123",
+    "MIN_CLOSURE_BOUNDARY_SITES_123",
+    "MIN_GATE_CHECKS_117",
+    "MIN_GATE_ASSERT_STATEMENTS_117",
+    "MIN_ADR_123_FLOOR_ROWS",
+    "MIN_EQUALITY_FLOORS_123",
+    "MIN_ABSENT_CATALOG_RETURNS_123",
+)
+MIN_EQUALITY_FLOORS_123: Final = 12
+
+
+def _closure_probe_facts_123(источник: str, имена: Sequence[str]) -> tuple[tuple[str, int], ...]:
+    """Пары «имя пробы → число высказываний внутри неё» для закрытого перечня имён.
+
+    Отсутствующая или переименованная проба даёт ноль: так снятая проба не становится
+    просто отсутствующим элементом перечня, а `sum` по числам не теряет её молча.
+    """
+    множества = set(имена)
+    счёт: dict[str, int] = {}
+    for узел in ast.walk(ast.parse(источник)):
+        if isinstance(узел, ast.FunctionDef) and узел.name in множества:
+            счёт[узел.name] = счёт.get(узел.name, 0) + sum(
+                1 for знак in ast.walk(узел) if isinstance(знак, ast.Assert)
+            )
+    return tuple((имя, счёт.get(имя, 0)) for имя in имена)
+
+
+def _closure_boundary_sites_123(дерево: ast.Module) -> tuple[tuple[str, str], ...]:
+    """Пары «функция → род значения ключа плашки границы» во всех словарных литералах слоя."""
+    пары: list[tuple[str, str]] = []
+    for функция in ast.walk(дерево):
+        if not isinstance(функция, ast.FunctionDef):
+            continue
+        for литерал in ast.walk(функция):
+            if not isinstance(литерал, ast.Dict):
+                continue
+            for ключ, значение in zip(литерал.keys, литерал.values, strict=True):
+                if not (isinstance(ключ, ast.Constant) and ключ.value == CLOSURE_BOUNDARY_KEY_123):
+                    continue
+                род = (
+                    CLOSURE_BOUNDARY_KIND_EMPTY
+                    if isinstance(значение, ast.Constant) and значение.value == ""
+                    else CLOSURE_BOUNDARY_KIND_EXPRESSION
+                )
+                пары.append((функция.name, род))
+    return tuple(пары)
+
+
+def test_пробы_остатка_семейства_G_названы_и_держат_утверждения_123() -> None:
+    """Восемь вторых поведенческих проб перечислены именами и держат число высказываний.
+
+    Остаток `ADR-122` п. 8: девять пар семейства `G` краснели только числовым полом
+    `MIN_OFFLINE_HALF_TOTAL_ASSERTS_118`, потому что снятая проба оставалась единственным
+    поведенческим свидетелем дефекта. Здесь у восьми из девяти появляются вторые пробы, и
+    их имена заперты закрытым составом (приём `ADR-120`: имя реестра, а не число, держит
+    содержание), а число высказываний внутри них сверяется равенством — оглушённое до
+    `assert True` тело (ряды рода `A`) красит и состав, и сумму.
+    """
+    пары = _closure_probe_facts_123(
+        WEB_OFFLINE_CLOSURE_SOURCE_123.read_text(encoding="utf-8"), CLOSE_PROBE_NAMES_123
+    )
+    assert len(CLOSE_PROBE_NAMES_123) == MIN_CLOSE_PROBE_NAMES_123, (
+        f"имён в закрытом перечне проб {len(CLOSE_PROBE_NAMES_123)}, а граница"
+        f" {MIN_CLOSE_PROBE_NAMES_123}: усохший или выросший перечень красен, а не мягче"
+    )
+    потерянные = sorted(имя for имя, высказываний in пары if высказываний == 0)
+    assert not потерянные, (
+        "проба из перечня отсутствует в оффлайн-половине или переименована (число"
+        f" высказываний 0): {потерянные}"
+    )
+    сумма = sum(высказываний for _, высказываний in пары)
+    assert сумма == MIN_CLOSE_PROBE_ASSERTS_123, (
+        f"высказываний внутри восьми названных проб {сумма}, а граница"
+        f" {MIN_CLOSE_PROBE_ASSERTS_123}: оглушение или снятие утверждения внутри пробы —"
+        " то же молчаливое ослабление, что ряды `A`/`N` матрицы `ADR-117`"
+    )
+    # Синтетическая проба помощника (приём `ADR-105`): без неё ветвь «пробы нет» и счёт
+    # высказываний исполняются только на дереве репозитория.
+    образец = _closure_probe_facts_123(
+        "def test_x():\n    assert 1\n\ndef test_чужое():\n    assert 1\n    assert 2\n",
+        ("test_x", "test_нет_такой"),
+    )
+    assert образец == (("test_x", 1), ("test_нет_такой", 0)), (
+        f"помощник счёта проб вернул {образец}: снятый счётчик или снятая ветвь «ноля»"
+        " делает потерянную пробу невидимой"
+    )
+
+
+def test_пустой_знак_плашки_границы_заперт_посылкой_ряда_G1557_123() -> None:
+    """Единственный писатель плашки границы назван: пустой знак каркаса не имеет значения.
+
+    Ряд `G1557` матрицы `ADR-122` был красен только числовым полом, потому что перенос
+    имени ключа `"closure_boundary"` в `_card_base` не меняет ни одной напечатанной
+    страницы: непустое значение ключу ставит `backtest_run_page` **после** слияния каркаса
+    (`ADR-116` п. 2). Это названная эквивалентность, и её посылка замурована здесь: среди
+    словарных литералов слоя ровно два места называют этот ключ — пустая строка в каркасе
+    и выражение в странице, — и у пустого знака нет производителя непустого значения.
+    Перенос имени в каркасе красит эту проверку, а не молчит.
+    """
+    пары = _closure_boundary_sites_123(tree(PAGE_LAYER_097))
+    assert len(пары) == MIN_CLOSURE_BOUNDARY_SITES_123, (
+        f"мест, называющих ключ {CLOSURE_BOUNDARY_KEY_123!r}, в слое {len(пары)}, а посылка"
+        f" заперта числом {MIN_CLOSURE_BOUNDARY_SITES_123}: третье место — второй писатель"
+        " состояния, которого в оформлении нет, а снятое место — исчезнувшая половина посылки"
+    )
+    ожидание = (
+        (CLOSURE_BOUNDARY_EMPTY_FUNCTION_123, CLOSURE_BOUNDARY_KIND_EMPTY),
+        (CLOSURE_BOUNDARY_REWRITE_FUNCTION_123, CLOSURE_BOUNDARY_KIND_EXPRESSION),
+    )
+    assert пары == ожидание, (
+        f"пары «функция → род значения»: {пары}, а посылка ряда `G1557` заперта как"
+        f" {ожидание}: пустой знак каркаса перестал быть пустым знаком или непустое значение"
+        " переехал в каркас"
+    )
+    образец = _closure_boundary_sites_123(
+        ast.parse(
+            'def _card_base():\n    return {"closure_boundary": ""}\n'
+            'def backtest_run_page():\n    return {"closure_boundary": текст}\n'
+            'def chuzhaya():\n    return {"closure_boundary": ""}\n'
+        )
+    )
+    assert len(образец) == 3, (
+        f"помощник мест нашёл {len(образец)} из трёх: счёт мест снят, и исчезновение"
+        " половины посылки прошло бы молча"
+    )
+
+
+def _образец_функции_123(код: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
+    """Синтетическая функция помощника: тело держателя меряется на дереве пробы, а не слоя."""
+    первый = ast.parse(код).body[0]
+    if not isinstance(первый, ast.FunctionDef | ast.AsyncFunctionDef):
+        raise TypeError(f"проба обязана быть функцией верхнего уровня: {код!r}")
+    return первый
+
+
+def _обработчик_123(модуль: ast.Module, имя: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
+    """Функция слоя страниц, включая `async def`: обработчик закрытия — асинхронный.
+
+    Прежний помощник `_page_function` (`ADR-116`) перебирает только `def` и на этом
+    обработчике отказывает; находка названа: второй помощник заведён вместо правки чужого
+    блока, потому что проверки `ADR-116`/`ADR-117` считают ровно обычные `def`.
+    """
+    for узел in модуль.body:
+        if isinstance(узел, ast.FunctionDef | ast.AsyncFunctionDef) and узел.name == имя:
+            return узел
+    raise AssertionError(f"в слое страниц нет функции {имя!r}: {PAGE_LAYER_097}")
+
+
+def _absent_catalog_guard_123(
+    функция: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> tuple[str, ...]:
+    """Отметки структурной посылки ряда `G1705`: где ветвь и что в ней."""
+    ветви = [
+        узел
+        for узел in ast.walk(функция)
+        if isinstance(узел, ast.If) and ast.unparse(узел.test) == ABSENT_CATALOG_TEST_123
+    ]
+    if len(ветви) != 1:
+        return (f"ветвей_{len(ветви)}",)
+    ветвь = ветви[0]
+    возвраты = [знак for знак in ветвь.body if isinstance(знак, ast.Return)]
+    if len(возвраты) != MIN_ABSENT_CATALOG_RETURNS_123:
+        return ("ветвь_найдена", f"возвратов_{len(возвраты)}")
+    вызовы = [
+        узел
+        for узел in ast.walk(функция)
+        if isinstance(узел, ast.Call) and getattr(узел.func, "id", "") == ABSENT_CATALOG_CALL_123
+    ]
+    if not вызовы:
+        return ("ветвь_найдена", "один_возврат", "носитель_не_зван")
+    if min(узел.lineno for узел in вызовы) < возвраты[0].lineno:
+        return ("ветвь_найдена", "один_возврат", "носитель_раньше_возврата")
+    return ABSENT_CATALOG_VERDICTS_123
+
+
+def test_ветвь_отсутствия_каталога_возвращает_отказ_до_носителя_123() -> None:
+    """Ветвь «каталога прогонов нет» закрывает ряд `G1705` структурно, а не второй пробой.
+
+    Точечный прогон этой подмены (`ADR-123` раздел 5, голова замера назана в оформлении)
+    показал: снятое тело ветви `if catalog_dir is None:` не меняет ни статуса, ни отметки —
+    отказывает сам носитель тем же словом `close_record_absent`, и вторая поведенческая
+    проба на этот дефект **не** работает. Поэтому ряд держит посылку: ветвь обязана вернуть
+    отказ до первого обращения к `record_path`. Снятие возврата или перенос ветви за вызов
+    красит эту проверку, а не молчит; пограничная ветвь `except RunCatalogSetupError`
+    остаётся запасной ровно потому, что первая ветвь стоит до носителя (ряд `P053`).
+    """
+    функция = _обработчик_123(_page_layer_tree(), ABSENT_CATALOG_FUNCTION_123)
+    отметки = _absent_catalog_guard_123(функция)
+    assert (
+        отметки == ABSENT_CATALOG_VERDICTS_123
+    ), f"посылка ряда `G1705` нарушена: {отметки}, а заперта как {ABSENT_CATALOG_VERDICTS_123}"
+    образец = _absent_catalog_guard_123(
+        _образец_функции_123(
+            "def backtest_warning_close_page():\n"
+            "    if catalog_dir is None:\n"
+            "        return отказ\n"
+            "    path = record_path(catalog_dir, run_uid)\n"
+        )
+    )
+    assert образец == ABSENT_CATALOG_VERDICTS_123, (
+        f"положительная синтетическая проба помощника дала {образец}: счётчик ветвей или"
+        " порядок сравнения позиций сняты, и настоящая посылка перестала измеряться"
+    )
+    снятая = _absent_catalog_guard_123(
+        _образец_функции_123(
+            "def backtest_warning_close_page():\n"
+            "    if catalog_dir is None:\n"
+            "        pass\n"
+            "    path = record_path(catalog_dir, run_uid)\n"
+        )
+    )
+    assert (
+        снятая != ABSENT_CATALOG_VERDICTS_123
+    ), "помощник не заметил снятое тело ветви: держатель ряда пережил бы собственное снятие"
+    перенесённая = _absent_catalog_guard_123(
+        _образец_функции_123(
+            "def backtest_warning_close_page():\n"
+            "    path = record_path(catalog_dir, run_uid)\n"
+            "    if catalog_dir is None:\n"
+            "        return отказ\n"
+        )
+    )
+    assert перенесённая == ("ветвь_найдена", "один_возврат", "носитель_раньше_возврата"), (
+        f"перенос ветви за вызов носителя дал {перенесённая}: порядок сравнения позиций снят,"
+        " и отказ начал бы зависеть от носителя молча"
+    )
+
+
+def test_границы_оформления_ADR_123_читаются_из_носителя() -> None:
+    """Таблица границ `ADR-123` обязана называть те же числа, что держат проверки.
+
+    Приём `ADR-094`/`ADR-118`: без машинной сверки чисел таблица границ — проза. Сбор
+    расхождений идёт прежним помощником `_doc_floor_mismatches_118`, у которого есть своя
+    проба (`ADR-117`, находка `P867`).
+    """
+    текст = ADR_123.read_text(encoding="utf-8")
+    части = текст.split(ADR_123_FLOOR_SECTION)
+    assert len(части) == 2, (
+        f"раздел границ {ADR_123_FLOOR_SECTION!r} встречается в оформлении"
+        f" {len(части) - 1} раз: строки таблицы читались бы из чужого раздела"
+    )
+    таблица = части[1].split("\n## ")[0]
+    строки = re.findall(r"^\|\s*`([A-Z_0-9]+)`\s*\|\s*(\d+)\s*\|", таблица, re.MULTILINE)
+    assert строки, f"в оформлении нет таблицы границ раздела {ADR_123_FLOOR_SECTION!r}"
+    названо = {имя: int(число) for имя, число in строки}
+    assert len(строки) == MIN_ADR_123_FLOOR_ROWS, (
+        f"строк таблицы границ {len(строки)}, а граница {MIN_ADR_123_FLOOR_ROWS}: пол стоит"
+        " ровно на замере, поэтому снятая, лишняя или пропущенная строка красит CI"
+    )
+    снято = sorted(set(FLOOR_FORMS_123) - set(названо))
+    assert not снято, f"граница не названа в таблице оформления: {снято}"
+    лишнее = sorted(set(названо) - set(FLOOR_FORMS_123))
+    assert not лишнее, f"таблица называет границу вне закрытого перечня проверки: {лишнее}"
+    разъезды = _doc_floor_mismatches_118(FLOOR_FORMS_123, globals(), названо)
+    assert not разъезды, "число оформления разъехалось с числом носителя: " + "; ".join(разъезды)
+    assert len(FLOOR_FORMS_123) == MIN_ADR_123_FLOOR_ROWS, (
+        f"закрытый перечень таблицы {len(FLOOR_FORMS_123)}, а граница"
+        f" {MIN_ADR_123_FLOOR_ROWS}: усохший перечень красен, а не мягче"
+    )
+
+
+def test_границы_ADR_123_перечислены_и_сверяются_равенством() -> None:
+    """Границы этого среза перечислены закрытым реестром и сверяются равенством замера.
+
+    Приём `ADR-112`/`ADR-118`: на равенство переводятся ровно те границы, где матрица
+    подмен показала зелёное снятие держателя — здесь это обе снятые пробы (числа половин)
+    и оба новых числа (`ADR-122` держался только суммой высказываний, а не каждой пробой).
+    """
+    дерево = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    assert len(EQUALITY_FLOORS_123) == MIN_EQUALITY_FLOORS_123, (
+        f"в реестре равенственных границ {len(EQUALITY_FLOORS_123)} при замере"
+        f" {MIN_EQUALITY_FLOORS_123}: пол стоит ровно на замере"
+    )
+    границы = _int_floors_117(дерево)
+    вне = sorted(set(EQUALITY_FLOORS_123) - границы)
+    assert not вне, f"реестр называет границу, которой нет среди целых констант гейта: {вне}"
+    сравнены = _equality_compared_117(дерево)
+    мягкие = sorted(set(EQUALITY_FLOORS_123) - сравнены)
     assert not мягкие, (
         "граница перестала сверяться равенством замера (сравнение снято или заменено на"
         f" «не меньше»): {мягкие}"

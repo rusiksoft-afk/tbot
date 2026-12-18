@@ -31,6 +31,7 @@ from fastapi.testclient import TestClient
 from httpx import Response
 
 from apps.web.routes.backtests import (
+    ABSENT_STATUS,
     BACKTEST_RUN_PATH,
     CLOSE_NOTES,
     CLOSE_REASON_FIELD,
@@ -50,10 +51,12 @@ from apps.web.store import StoreUnavailableError
 from apps.web.ui_labels import (
     NO_DATA_LABEL,
     WARNING_CLOSE_STATE_CLOSED,
+    WARNING_CLOSE_STATE_CSS_CLASSES,
     WARNING_CLOSE_STATE_LABELS,
     WARNING_CLOSE_STATE_OPEN,
     WARNING_CLOSE_STATE_UNREADABLE,
     WARNING_CLOSE_STATES,
+    warning_close_state_hint,
 )
 from packages.backtest.run_catalog import (
     RunCatalogSetupError,
@@ -340,6 +343,40 @@ def test_подтверждение_закрывает_код_а_карточк�
     ), "форма осталась напечатана у закрытого кода"
 
 
+def test_публикация_ряда_фиксируется_коммитом_раздела(
+    client: TestClient, store: MemoryStore, tmp_path: Path
+) -> None:
+    """Ряд подтверждения и строку журнала фиксирует `commit()` самого раздела (`ADR-025` п. 6).
+
+    Граница памяти названа в `web_support.py`: `MemoryStore` не прячет непрокоммиченные объекты,
+    поэтому ответственный счётчик здесь — число коммитов. Продление живого сеанса
+    (`security/sessions.py::touch_session`) коммитит на каждом охраняемом запросе, поэтому проба
+    сравнивает **дельту** принятой мутации с дельтой отказанной (при отказе носитель не вызван):
+    разницу даёт ровно `commit()` раздела, а не обвязка входа. Снятие этого вызова (`ADR-116` п. 3,
+    ряд `G1559` матрицы `ADR-122`) оставляет полураспавшуюся пару «ряд + строка журнала».
+    """
+    _каталог(client, tmp_path, base_record())
+    _войти_до_full(client, store, ADMIN_LOGIN)
+    код = _код_поднятый()
+
+    до_отказа = store.commits
+    assert _код_отметки(_подтвердить(client, store, FIRST_UID, "FIFTH_CODE")) == (
+        "close_code_unknown"
+    )
+    дельта_отказа = store.commits - до_отказа
+
+    до_публикации = store.commits
+    assert _код_отметки(_подтвердить(client, store, FIRST_UID, код)) == "close_published"
+    дельта_публикации = store.commits - до_публикации
+
+    assert len(store.closure_rows()) == 1, "публикация не оставила ряда подтверждения"
+    assert дельта_публикации == дельта_отказа + 1, (
+        f"принятая мутация добавила {дельта_публикации} коммитов против {дельта_отказа} у"
+        " отказанной: ряд подтверждения и строка журнала обязаны фиксироваться одним `commit()`"
+        " раздела сразу за вызовом носителя (`ADR-025` п. 6)"
+    )
+
+
 def test_повтор_подтверждения_тем_же_оператором_не_плодит_второго_ряда_и_журнала(
     client: TestClient, store: MemoryStore, tmp_path: Path
 ) -> None:
@@ -454,6 +491,71 @@ def test_границы_окна_причины_принимаются_ровн�
     assert len(store.closure_rows()) == 2, "два подтверждения на двух кодах — два ряда"
 
 
+def test_граница_окна_причины_проходит_между_границей_и_знаком_ниже(
+    client: TestClient, store: MemoryStore, tmp_path: Path
+) -> None:
+    """Шаг границы измерен соседством: значение ровно на границе принято, на знак короче — нет.
+
+    Отдельная проба обязана мерить **соседство** двух значений, а не каждое по отдельности:
+    переворот `<=` → `<` в охране окна (`ADR-116` п. 3, ряд `G1564` матрицы `ADR-122`) отвергает
+    ровно значение на границе, и ни «отказ ниже границы», ни «приём на границе» по отдельности
+    этого не видят — обе прежние пробы остаются зелёными. Третий закрытый код: `закрытые[0]` и
+    `закрытые[1]` заняты пробой `test_границы_окна_причины_принимаются_ровно_на_краю`.
+    """
+    _каталог(client, tmp_path, base_record())
+    _войти_до_full(client, store, ADMIN_LOGIN)
+    закрытые = tuple(e.code for e in base_record().warnings.items if e.verdict in CLOSEABLE)
+    assert len(закрытые) == 3, f"закрытых кодов {len(закрытые)}, а проба берёт третий"
+    ниже = _код_отметки(
+        _подтвердить(
+            client, store, FIRST_UID, закрытые[2], reason="е" * (CLOSE_REASON_MIN_CHARS - 1)
+        )
+    )
+    assert ниже == "close_reason_range", (
+        f"пояснение длиной {CLOSE_REASON_MIN_CHARS - 1} принято: нижний край окна перестал"
+        " отказывать"
+    )
+    ровно = _код_отметки(
+        _подтвердить(client, store, FIRST_UID, закрытые[2], reason="е" * CLOSE_REASON_MIN_CHARS)
+    )
+    assert ровно == "close_published", (
+        f"пояснение длиной ровно {CLOSE_REASON_MIN_CHARS} отвергнуто: граница окна ужесточена"
+        " посредине соседних значений"
+    )
+    assert len(store.closure_rows()) == 1, "между соседними значениями окна родился лишний ряд"
+
+
+def test_отказанная_причина_не_закрывает_код_и_объяснена_карточкой(
+    client: TestClient, store: MemoryStore, tmp_path: Path
+) -> None:
+    """После отказа окна причины: код незакрыт, ряда нет, журнала нет, объяснение напечатано.
+
+    Проба `test_короткая_и_пустая_причина_отвергнуты` читает коды отметок; здесь проверяется
+    состояние перечня и пустота обоих носителей. «Закрыто» держится рядом подтверждения этого
+    содержимого (`ADR-114` п. 6), поэтому отказ в пояснении не имеет права оставить ни закрытую
+    клетку, ни полураспавшуюся пару носителей. Снятие ветви отказа по окну причины (`ADR-116` п. 3,
+    ряд `G1563` матрицы `ADR-122`) закрывает код почти пустым подтверждением, и §11.4 перестаёт
+    означать «явным подтверждением оператора».
+    """
+    _каталог(client, tmp_path, base_record())
+    _войти_до_full(client, store, ADMIN_LOGIN)
+    код = _код_поднятый()
+    отметка = _код_отметки(
+        _подтвердить(client, store, FIRST_UID, код, reason="е" * (CLOSE_REASON_MIN_CHARS - 1))
+    )
+    карточка = _карточка(client, FIRST_UID, note=отметка)
+    assert карточка.status_code == 200, карточка.text
+    assert (
+        CLOSE_NOTES["close_reason_range"] in карточка.text
+    ), "отказ окна причины не объяснён словами перечня (§9.4)"
+    assert карточка.text.count(WARNING_CLOSE_STATE_LABELS[WARNING_CLOSE_STATE_OPEN]) == len(
+        WARNING_CODES
+    ), "отказанное подтверждение сняло состояние «незакрыто» хотя бы у одного кода"
+    assert WARNING_CLOSE_STATE_LABELS[WARNING_CLOSE_STATE_CLOSED] not in карточка.text
+    assert store.closure_rows() == (), "отказанное подтверждение оставило ряд в носителе"
+    assert _журнал_подтверждений(store, datetime.now().astimezone()) == ()
+
+
 def test_записи_прогона_нет_подтверждение_не_принято(
     client: TestClient, store: MemoryStore, tmp_path: Path
 ) -> None:
@@ -465,6 +567,40 @@ def test_записи_прогона_нет_подтверждение_не_пр
         "close_record_absent"
     )
     assert store.closure_rows() == ()
+
+
+def test_неизвестному_прогону_не_остаётся_ни_ряда_ни_строки_журнала(
+    client: TestClient, store: MemoryStore, tmp_path: Path
+) -> None:
+    """Отказ «записи прогона нет» не оставляет следа ни в одном из двух носителей.
+
+    Парная проба читает код отметки в переходе; здесь проверяются пустота ряда подтверждения,
+    пустота строк журнала `backtest.warning_closed`, состояние перечня на карточке и текст
+    объяснения: вторая половина доказательства ряда `G1565` (`ADR-122`) обязана покраснеть,
+    если отказ перестал быть пустым.
+
+    Границу называет точечный прогон `ADR-123`: снятие тела ветви `if catalog_dir is None:`
+    для этой пробы **инертно** — отказывает сам носитель тем же словом `close_record_absent`,
+    и наблюдаемый ответ не меняется. Тот ряд держит структурный держатель гейта
+    `test_ветвь_отсутствия_каталога_возвращает_отказ_до_носителя_123` (ветвь обязана вернуть
+    отказ до первого вызова `record_path`), а посылку запасной ветви меряет `P053`
+    (`test_каталога_записей_нет_носитель_отвергает_путь_до_открытия_файла`).
+    """
+    _каталог(client, tmp_path, base_record())
+    _войти_до_full(client, store, ADMIN_LOGIN)
+    отметка = _код_отметки(_подтвердить(client, store, "run-2026-12-08-zz9", _код_поднятый()))
+    карточка = _карточка(client, "run-2026-12-08-zz9", note=отметка)
+    assert карточка.status_code == ABSENT_STATUS, (
+        f"карточка неизвестного прогона ответила {карточка.status_code}: отказ раздела не"
+        " дошёл до человека"
+    )
+    assert (
+        CLOSE_NOTES["close_record_absent"] in карточка.text
+    ), "отказ «записи прогона нет» не объяснён словами перечня (§9.4)"
+    assert store.closure_rows() == (), "подтверждение прогону без записи оставило ряд"
+    assert (
+        _журнал_подтверждений(store, datetime.now().astimezone()) == ()
+    ), "подтверждение прогону без записи оставило строку журнала"
 
 
 def test_каталога_записей_нет_носитель_отвергает_путь_до_открытия_файла() -> None:
@@ -630,6 +766,84 @@ def test_код_без_состояния_в_перечне_назван_не_п
         ), f"код {code!r} с прочитанным состоянием поехал за запасное значение"
 
 
+def test_клетка_состояния_названа_классом_и_пояснением_не_прочитано(
+    settings: Settings, tmp_path: Path
+) -> None:
+    """Отказ чтения назван классом клетки и её пояснением, а не только подписью.
+
+    Класс (§9.2 «смысл не зависит от цвета») и пояснение — вторая поверхность той же клетки:
+    свести «не прочитано» к «не закрыто» можно молча, поменяв одно слово в сборке состояний
+    (ряд `G1570` матрицы `ADR-122`), — тогда отказ ещё читается правильным словом, а класс и
+    пояснение уже говорят о закрытом коде. Проба читает все три поля одной клетки.
+    """
+
+    class _ЧитающийСОтказом(MemoryStore):
+        def warning_closure_rows(self, **kwargs: object) -> tuple[ClosureRow, ...]:
+            raise WarningClosureDataError("CLOSURE_READ_COUNT_DIVERGED: счётцы чтения разошлись")
+
+    магазин = _ЧитающийСОтказом()
+    account = магазин.seed_user(login=ADMIN_LOGIN, role="admin")
+    account.id = uuid.uuid4()
+    мой_класс = f'class="{WARNING_CLOSE_STATE_CSS_CLASSES[WARNING_CLOSE_STATE_UNREADABLE]}"'
+    chuzhoy_класс = f'class="{WARNING_CLOSE_STATE_CSS_CLASSES[WARNING_CLOSE_STATE_OPEN]}"'
+    пояснение = warning_close_state_hint(WARNING_CLOSE_STATE_UNREADABLE)
+    with build_client(магазин, settings) as client2:
+        _войти_до_full(client2, магазин, ADMIN_LOGIN)
+        _каталог(client2, tmp_path, base_record())
+        ответ = _карточка(client2, FIRST_UID)
+        assert ответ.status_code == 200, ответ.text
+        показано = ответ.text.count(мой_класс)
+        assert показано == len(WARNING_CODES), (
+            f"клеток с классом «{WARNING_CLOSE_STATE_CSS_CLASSES[WARNING_CLOSE_STATE_UNREADABLE]}»"
+            f" показано {показано} на {len(WARNING_CODES)} кодов: отказ чтения обязан называть"
+            " каждую клетку перечня"
+        )
+        assert ответ.text.count(пояснение) == len(
+            WARNING_CODES
+        ), "пояснение «носитель отказался отвечать» напечатано не у каждой клетки"
+        assert chuzhoy_класс not in ответ.text, (
+            "клетка отказа чтения получила класс поднятого кода: «не прочитано» свелось к"
+            " «незакрыто»"
+        )
+
+
+def test_запасная_клетка_названа_классом_и_пояснением_не_прочитано() -> None:
+    """Запасное состояние держит слово «не прочитано» классом и пояснением, а не только подписью.
+
+    Тот же род, что у предыдущей пробы, но другой носитель слова: запасное значение
+    `_FALLBACK_STATE` (ряд `G1571` матрицы `ADR-122`). Разметка печатает класс и пояснение теми же
+    полями строки карточки, поэтому подмена слова в запасном состоянии красится и здесь, а не
+    только в подписи.
+    """
+    отчёт = base_record().warnings
+    коды = tuple(item.code for item in отчёт.items)
+    состояния = {
+        code: ClosureState(
+            code=code,
+            state=WARNING_CLOSE_STATE_OPEN,
+            author=NO_DATA_LABEL,
+            moment=NO_DATA_LABEL,
+            journal=NO_DATA_LABEL,
+            address="",
+        )
+        for code in коды[1:]
+    }
+    строки = {row.code: row for row in _warning_rows(отчёт, состояния)}
+    ряд = строки[коды[0]]
+    этот_класс = WARNING_CLOSE_STATE_CSS_CLASSES[WARNING_CLOSE_STATE_UNREADABLE]
+    assert ряд.close_class == этот_класс, (
+        f"запасная клетка получила класс {ряд.close_class!r}: состояние названо подписью, но"
+        " класс и пояснение говорят о другом"
+    )
+    assert ряд.close_hint == warning_close_state_hint(
+        WARNING_CLOSE_STATE_UNREADABLE
+    ), "пояснение запасной клетки разошлось со словом «не прочитано»"
+    for code in коды[1:]:
+        assert (
+            строки[code].close_class == WARNING_CLOSE_STATE_CSS_CLASSES[WARNING_CLOSE_STATE_OPEN]
+        ), f"код {code!r} с прочитанным состоянием поехал за запасной класс"
+
+
 # ─── охрана: отказ допуска ничего не пишет ─────────────────────────────────────────────────────
 
 
@@ -650,6 +864,27 @@ def test_роль_без_допуска_не_закрывает_предупре
     )
     assert store.closure_rows() == ()
     assert _журнал_подтверждений(store, datetime.now().astimezone()) == ()
+
+
+def test_роль_без_допуска_отвергается_до_чтения_записи_прогона(
+    client: TestClient, store: MemoryStore, tmp_path: Path
+) -> None:
+    """Отказ допуска не отвечает на вопрос «есть ли такой прогон»: роль проверяется до чтения.
+
+    Порядок задаёт цепочка зависимостей (`ADR-017` п. 3, `ADR-116` п. 3): роль — последний шаг
+    допуска и всё равно раньше чтения записи. Снятие `enforce_role` из зависимости мутации
+    (`ADR-116` п. 3, ряд `G1572` матрицы `ADR-122`) превращает отказ в переход с отметкой
+    «записи прогона нет»: человек без допуска получил бы ответ о существовании чужого прогона.
+    """
+    _каталог(client, tmp_path, base_record())
+    _войти_до_full(client, store, OPERATOR_LOGIN)
+    ответ = _подтвердить(client, store, "run-2026-12-18-otsutstvuet", _код_поднятый())
+    assert ответ.status_code == 403, (
+        f"мутация по неизвестному прогону ответила {ответ.status_code}: роль обязана"
+        " отвергаться до чтения записи, иначе отказ сообщает о существовании прогона"
+    )
+    assert "location" not in ответ.headers, "отказ допуска ушёл в переход раздела с отметкой"
+    assert store.closure_rows() == ()
 
 
 def test_мутация_без_токена_формы_отвергнута(
@@ -702,6 +937,34 @@ def test_отметка_итога_показана_карточкой_и_каж
     ответ3 = _карточка(client, FIRST_UID)
     assert ответ3.status_code == 200, ответ3.text
     assert NOTE_UNPARSED_TEXT not in ответ3.text
+
+
+def test_объяснение_отказа_для_снятого_кода_напечатано_словами_перечня(
+    client: TestClient, store: MemoryStore, tmp_path: Path
+) -> None:
+    """«Закрывать нечего» доходит до человека своим текстом, а не словами отказа носителя.
+
+    Парная проба читает код отметки в переходе; здесь проверяется вторая поверхность — текст,
+    который карточка печатает после перехода. Снятие ветви «код не поднят» (`ADR-116` п. 3,
+    ряд `G1568` матрицы `ADR-122`) отправляет подтверждение носителю и возвращает отметку
+    `close_refused`: коды отметок разные, но человек прочитал бы «носитель отказал» там, где
+    раздел знает, что закрывать нечего, — §9.4 требует называть отказ, а не прятать его за
+    чужим отказом.
+    """
+    _каталог(client, tmp_path, base_record())
+    _войти_до_full(client, store, ADMIN_LOGIN)
+    снятый = next(e.code for e in base_record().warnings.items if e.verdict == WARNING_CLEAR)
+    отметка = _код_отметки(_подтвердить(client, store, FIRST_UID, снятый))
+    assert отметка == "close_not_raised", f"отказ назван отметкой {отметка!r}"
+    карточка = _карточка(client, FIRST_UID, note=отметка)
+    assert карточка.status_code == 200, карточка.text
+    assert (
+        CLOSE_NOTES["close_not_raised"] in карточка.text
+    ), "карточка не напечатала объяснение отказа «код не поднят» (§9.4)"
+    assert (
+        CLOSE_NOTES["close_refused"] not in карточка.text
+    ), "отказ раздела «закрывать нечего» показан словами отказа носителя подтверждений"
+    assert store.closure_rows() == ()
 
 
 def test_подпись_состояния_закрытия_совпадает_со_словами_дополнения_к_редакции(
