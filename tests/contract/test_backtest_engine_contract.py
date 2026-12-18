@@ -5934,6 +5934,13 @@ def test_состояние_закрытия_названо_в_тексте_11_4
         f" {list(WARNING_TZ_ORDER_EXPECTED)}"
     )
     assert WARNING_CLOSE_EVENT not in codes, "имя журнала стало кодом предупреждения"
+    # Ряд `W994` матрицы `ADR-117`: `rsplit(".", 1)` и `rsplit(".", 2)` совпадали молча, потому
+    # что у имени ровно одна точка. Посылка заперта до того, как форма имени стала основанием.
+    assert WARNING_CLOSE_EVENT.count(CLOSE_EVENT_DOT_118) == MIN_CLOSE_EVENT_DOTS_118, (
+        f"в имени {WARNING_CLOSE_EVENT!r} не одна разделяющая точка: форма пары «группа → имя»"
+        " перестала быть одной точкой, и сверка `rsplit` перестала бы отвечать на вопрос"
+        " о форме имени (ряд `W994` матрицы `ADR-117`)"
+    )
     assert WARNING_CLOSE_EVENT.rsplit(".", 1) == [
         CLOSE_EVENT_GROUP_117,
         CLOSE_EVENT_LOCAL_NAME_117,
@@ -6086,16 +6093,11 @@ def test_границы_оформления_ADR_113_читаются_из_но�
     assert not missing, f"граница не названа в таблице оформления: {missing}"
     extra = sorted(set(declared) - set(FLOOR_FORMS_113))
     assert not extra, f"таблица называет границу вне закрытого перечня проверки: {extra}"
-    wrong = []
-    сверено = 0
-    for name in FLOOR_FORMS_113:
-        сверено += 1
-        отказ = _floor_row_mismatch_117(name, globals().get(name), declared[name])
-        if отказ is not None:
-            wrong.append(отказ)
-    assert сверено == len(FLOOR_FORMS_113) == MIN_ADR_113_FLOOR_ROWS, (
-        f"строк сверено {сверено}, перечня {len(FLOOR_FORMS_113)}, а граница"
-        f" {MIN_ADR_113_FLOOR_ROWS}"
+    wrong = _doc_floor_mismatches_118(FLOOR_FORMS_113, globals(), declared)
+    assert len(FLOOR_FORMS_113) == MIN_ADR_113_FLOOR_ROWS, (
+        f"строк в закрытом перечне {len(FLOOR_FORMS_113)}, а граница"
+        f" {MIN_ADR_113_FLOOR_ROWS}: пол стоит ровно на замере, поэтому снятая, лишняя или"
+        " пропущенная строка красит CI"
     )
     assert not wrong, "число оформления разъехалось с числом носителя: " + "; ".join(wrong)
 
@@ -7383,6 +7385,13 @@ def test_ключи_контекста_страниц_замкнуты_реес�
         ]
 
         wrong = [отказ for ключи in dicts for отказ in _context_key_defects_117(ключи, expected)]
+        # Ряд `K936` матрицы `ADR-117`: инверсия фильтра ширины не выбирала ни одного
+        # кандидата, и пустая выборка выглядела зелёной. Два счётца считаются разными
+        # частями кода и обязаны сойтись.
+        assert len(dicts) == ключевых, (
+            f"{name}: кандидатов словарей контекста {len(dicts)}, а счётчик ключевого"
+            f" литерала — {ключевых}: фильтр ширины опустел или набрал лишнее"
+        )
         assert (
             not wrong
         ), f"{name}: ключи контекста разъехались\nожидались: {expected}\nв слое: {wrong}"
@@ -7962,8 +7971,10 @@ PROBED_HELPERS_117: Final[tuple[str, ...]] = (
     "_close_redirect_codes_117",
     "_own_empty_literal_defects_117",
     "_context_literals_117",
+    "_doc_floor_mismatches_118",
+    "_offline_half_counts_118",
 )
-MIN_PROBED_HELPERS_117: Final = 12
+MIN_PROBED_HELPERS_117: Final = 14
 
 #: Составы закрытых реестров страницы — держатели против снятой половины (находки `T1105`…
 #: `T1261` матрицы подмен `ADR-117`).
@@ -7971,8 +7982,8 @@ MIN_PAGE_ROW_CLASSES_117: Final = 6
 MIN_PAGE_NUMBERS_PAIRS_117: Final = 3
 MIN_PAGE_CONTEXT_PAIRS_117: Final = 3
 MIN_PAGE_PATH_NAMES_117: Final = 4
-MIN_GATE_CHECKS_117: Final = 117
-MIN_GATE_ASSERT_STATEMENTS_117: Final = 742
+MIN_GATE_CHECKS_117: Final = 121
+MIN_GATE_ASSERT_STATEMENTS_117: Final = 771
 MIN_EMPTY_WATCH_NAMES_117: Final = 5
 
 #: Имена закрытых реестров гейта, которым не позволено быть пустыми литералами.
@@ -8258,13 +8269,23 @@ def test_помощники_правила_предъявляются_синте
     for имя in PROBED_HELPERS_117:
         assert callable(globals().get(имя)), f"помощник {имя} не найден в модуле гейта"
 
-    пустота = _own_empty_literal_defects_117(
-        f"{EMPTY_WATCH_NAMES_117[0]}: Final = frozenset()\nнезрячее = set()\n",
-        (EMPTY_WATCH_NAMES_117[0],),
+    for имя in EMPTY_WATCH_NAMES_117:
+        пустота = _own_empty_literal_defects_117(
+            f"{имя}: Final = frozenset()\nнезрячее = set()\n", (имя,)
+        )
+        assert len(пустота) == 1, (
+            f"AnnAssign-объявление закрытого реестра {имя} с пустым литералом дало {пустота}:"
+            " прежняя половина разбора смотрела только `Assign` и молчала (находка `K836`"
+            " матрицы); пустота обязана называться для каждого имени закрытого перечня"
+            " (ряд `W1022` матрицы `ADR-117`)"
+        )
+    всего_пустот = sum(
+        len(_own_empty_literal_defects_117(f"{имя}: Final = frozenset()\n", (имя,)))
+        for имя in EMPTY_WATCH_NAMES_117
     )
-    assert len(пустота) == 1, (
-        f"AnnAssign-объявление закрытого реестра с пустым литералом дало {пустота}: прежняя"
-        " половина разбора смотрела только `Assign` и молчала (находка `K836` матрицы)"
+    assert всего_пустот == len(EMPTY_WATCH_NAMES_117), (
+        f"из закрытого перечня пустотой названы {всего_пустот} объявлений, а имён"
+        f" {len(EMPTY_WATCH_NAMES_117)}: пропущенное имя — та же дыра, что и снятая проба"
     )
     assert (
         len(
@@ -8298,6 +8319,31 @@ def test_помощники_правила_предъявляются_синте
         1,
         0,
     ), "чистое синтетическое дерево назвало глухой словарь: второй счётчик красит зелёное дерево"
+
+    половина = _offline_half_counts_118(
+        "def test_a():\n    assert 1\n\ndef helper():\n    assert 2\n"
+    )
+    assert половина == (1, 2), (
+        f"синтетическое дерево оффлайн-половины дало {половина}, а ждалось (1, 2): счётчики"
+        " числа проверок и числа утверждений разъехались — пол держится помощником, а не"
+        " телом прогона (приём `ADR-105`)"
+    )
+    assert _offline_half_counts_118("x = 1\n") == (
+        0,
+        0,
+    ), "пустой модуль оффлайн-половины назван ненулевым: счётчик красит зелёное дерево"
+    разъезд_цикла = _doc_floor_mismatches_118(("X",), {"X": 6}, {"X": 7})
+    assert разъезд_цикла, (
+        f"ветвь сборки расхождений таблицы границ перестала называть разъезд:"
+        f" {'; '.join(разъезд_цикла)}"
+        " (находка `P867` матрицы `ADR-117`: на чистом дереве ветвь не исполнялась)"
+    )
+    assert (
+        len(разъезд_цикла) == 1
+    ), "ветвь называет расхождений больше, чем внесено: мера меряет не только свою пару"
+    assert (
+        _doc_floor_mismatches_118(("X",), {"X": 7}, {"X": 7}) == ()
+    ), "совпавшие числа названы разъехавшимися: мера даёт ложную находку"
 
     пусто = _expr_of_117("x = frozenset()")
     наполнено = _expr_of_117("x = frozenset({1})")
@@ -8457,4 +8503,242 @@ def test_гейт_раздела_держит_закрытое_число_про
         f" {MIN_GATE_ASSERT_STATEMENTS_117}: снятое утверждение внутри проверки — то же"
         " молчаливое ослабление, что и снятая проверка (ряды `A076`, `A095`, `A103`, `A142`,"
         " `A160`, `A238`, `A251` матрицы были зелёными)"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Срез `ADR-118` (`T-506` срез `R7`): полы оффлайн-половин страницы, посылка
+# окна причины, таблица границ оформления и равенства новых границ
+# ---------------------------------------------------------------------------
+
+#: Оформление этого среза: таблица границ читается машинно (приём `ADR-094`).
+ADR_118: Final = (
+    ROOT / "docs" / "adr" / "ADR-118-web-offline-half-count-floors-reason-window-premise-and-"
+    "pages-text-substitution-gate.md"
+)
+ADR_118_FLOOR_SECTION: Final = "Границы среза (`ADR-118`)"
+
+#: Закрытый перечень строк таблицы границ этого среза.
+FLOOR_FORMS_118: Final[tuple[str, ...]] = (
+    "MIN_WEB_OFFLINE_CLOSURE_CHECKS_118",
+    "MIN_WEB_OFFLINE_CLOSURE_ASSERTS_118",
+    "MIN_WEB_OFFLINE_PAGES_CHECKS_118",
+    "MIN_WEB_OFFLINE_PAGES_ASSERTS_118",
+    "MIN_OFFLINE_HALF_TOTAL_CHECKS_118",
+    "MIN_OFFLINE_HALF_TOTAL_ASSERTS_118",
+    "CLOSURE_REASON_MIN_CARRIER_118",
+    "CLOSURE_REASON_MAX_CARRIER_118",
+    "MIN_REASON_WINDOW_GAP_118",
+    "MIN_CLOSE_EVENT_DOTS_118",
+    "MIN_GATE_CHECKS_117",
+    "MIN_GATE_ASSERT_STATEMENTS_117",
+    "MIN_ADR_118_FLOOR_ROWS",
+)
+MIN_ADR_118_FLOOR_ROWS: Final = 13
+
+#: Оффлайн-половины страницы `§9.3` п. 19 — файлы, чьи числа теперь держатся гейтом.
+WEB_OFFLINE_CLOSURE_FILE_118: Final = ROOT / "tests" / "integration" / "test_web_warning_closure.py"
+WEB_OFFLINE_PAGES_FILE_118: Final = ROOT / "tests" / "integration" / "test_web_backtest_pages.py"
+
+#: Числа оффлайн-половин — замеры этой головы, сверяемые равенством (ряды `Y`/`Q` `ADR-117`).
+MIN_WEB_OFFLINE_CLOSURE_CHECKS_118: Final = 21
+MIN_WEB_OFFLINE_CLOSURE_ASSERTS_118: Final = 94
+MIN_WEB_OFFLINE_PAGES_CHECKS_118: Final = 34
+MIN_WEB_OFFLINE_PAGES_ASSERTS_118: Final = 219
+MIN_OFFLINE_HALF_TOTAL_CHECKS_118: Final = 55
+MIN_OFFLINE_HALF_TOTAL_ASSERTS_118: Final = 313
+
+#: Разделяющая точка имени журнала `§8.7` и её ожидаемое число (ряд `W994` `ADR-117`).
+CLOSE_EVENT_DOT_118: Final = "."
+MIN_CLOSE_EVENT_DOTS_118: Final[int] = 1
+
+#: Числа окна причины у носителя подтверждений (`ADR-114`): веб-слой копирует их импортом.
+CLOSURE_REASON_MIN_CARRIER_118: Final[int] = 3
+CLOSURE_REASON_MAX_CARRIER_118: Final[int] = 500
+MIN_REASON_WINDOW_GAP_118: Final[int] = 497
+
+#: Границы этого среза, обязанные сверяться равенством замера (приём `ADR-112`).
+EQUALITY_FLOORS_118: Final[tuple[str, ...]] = (
+    "MIN_WEB_OFFLINE_CLOSURE_CHECKS_118",
+    "MIN_WEB_OFFLINE_CLOSURE_ASSERTS_118",
+    "MIN_WEB_OFFLINE_PAGES_CHECKS_118",
+    "MIN_WEB_OFFLINE_PAGES_ASSERTS_118",
+    "MIN_OFFLINE_HALF_TOTAL_CHECKS_118",
+    "MIN_OFFLINE_HALF_TOTAL_ASSERTS_118",
+    "CLOSURE_REASON_MIN_CARRIER_118",
+    "CLOSURE_REASON_MAX_CARRIER_118",
+    "MIN_REASON_WINDOW_GAP_118",
+    "MIN_CLOSE_EVENT_DOTS_118",
+    "MIN_ADR_118_FLOOR_ROWS",
+    "MIN_EQUALITY_FLOORS_118",
+)
+MIN_EQUALITY_FLOORS_118: Final = 12
+
+
+def _offline_half_counts_118(источник: str) -> tuple[int, int]:
+    """Два счётца оффлайн-половины: число `def test_` и число `assert` модуля.
+
+    Пол числа держится этим помощником и мерится синтетической пробой (приём `ADR-105`):
+    снятый счётчик внутри помощника красит CI здесь, а не там, где прогон случайно теряет
+    пробу. Ряды `Y`/`Q` матрицы `ADR-117` показывали снятую пробу зелёной именно потому,
+    что у этих чисел держателя не было (остаток `ADR-117` §6.1).
+    """
+    проверки = 0
+    утверждений = 0
+    for узел in ast.walk(ast.parse(источник)):
+        if isinstance(узел, ast.FunctionDef) and узел.name.startswith("test_"):
+            проверки += 1
+        if isinstance(узел, ast.Assert):
+            утверждений += 1
+    return проверки, утверждений
+
+
+def _doc_floor_mismatches_118(
+    имена: Sequence[str], носитель: Mapping[str, object], оформление: Mapping[str, int]
+) -> tuple[str, ...]:
+    """Числа оформления, разъехавшиеся с числами носителя: цикл со сбором расхождений.
+
+    Находка `P867` матрицы `ADR-117`: ветвь «отказ не пуст» на чистом дереве не исполнялась
+    ни разу и синтетической пробы не имела — снятая ветвь краснела бы молча. Ветвь перенесена
+    в помощника, а помощника мерит своя проба (`test_помощники_правила_предъявляются...`).
+    """
+    return tuple(
+        отказ
+        for имя in имена
+        if (отказ := _floor_row_mismatch_117(имя, носитель.get(имя), оформление[имя])) is not None
+    )
+
+
+def test_оффлайн_половины_страниц_держат_числа_проверок_и_утверждений_118() -> None:
+    """Числа проверок и утверждений оффлайн-половин страницы — закрытые границы гейта.
+
+    Остаток `ADR-117` §6.1: у оглушённых до `True` высказываний и снятых утверждений внутри
+    проб (ряды `A`/`N`/`Q`/`Y` той матрицы) держателя в самих оффлайн-половинах не было, а
+    пол числа утверждений был заведён только для гейта. Здесь держатель — равенство двух
+    счётцов каждого файла и суммы по половине (приём `ADR-112`: ровно те границы, где
+    матрица показала зелёное снятие).
+    """
+    закрытия = _offline_half_counts_118(WEB_OFFLINE_CLOSURE_FILE_118.read_text(encoding="utf-8"))
+    страницы = _offline_half_counts_118(WEB_OFFLINE_PAGES_FILE_118.read_text(encoding="utf-8"))
+    assert закрытия[0] == MIN_WEB_OFFLINE_CLOSURE_CHECKS_118, (
+        f"проверок в `{WEB_OFFLINE_CLOSURE_FILE_118.name}` {закрытия[0]}, а закрытая граница"
+        f" {MIN_WEB_OFFLINE_CLOSURE_CHECKS_118}: снятая проба оффлайн-половины — ослабление"
+        " доказательства, а не рефакторинг (ряды `Q` матрицы `ADR-117`)"
+    )
+    assert закрытия[1] == MIN_WEB_OFFLINE_CLOSURE_ASSERTS_118, (
+        f"утверждений в `{WEB_OFFLINE_CLOSURE_FILE_118.name}` {закрытия[1]}, а граница"
+        f" {MIN_WEB_OFFLINE_CLOSURE_ASSERTS_118}: оглушённое или снятое высказывание внутри"
+        " пробы — то же молчаливое ослабление, что ряды `A`/`N` `ADR-117`"
+    )
+    assert страницы[0] == MIN_WEB_OFFLINE_PAGES_CHECKS_118, (
+        f"проверок в `{WEB_OFFLINE_PAGES_FILE_118.name}` {страницы[0]}, а граница"
+        f" {MIN_WEB_OFFLINE_PAGES_CHECKS_118}: текстовая матрица этой половины снимается"
+        " этим срезом, и снятая проверка обязана красить CI числом"
+    )
+    assert страницы[1] == MIN_WEB_OFFLINE_PAGES_ASSERTS_118, (
+        f"утверждений в `{WEB_OFFLINE_PAGES_FILE_118.name}` {страницы[1]}, а граница"
+        f" {MIN_WEB_OFFLINE_PAGES_ASSERTS_118}: снятый `assert` остаётся зелёным без"
+        " держателя — находка того же рода, что `A076`/`A095` гейта"
+    )
+    assert закрытия[0] + страницы[0] == MIN_OFFLINE_HALF_TOTAL_CHECKS_118, (
+        f"проверок по обеим оффлайн-половинам {закрытия[0] + страницы[0]}, а сумма-граница"
+        f" {MIN_OFFLINE_HALF_TOTAL_CHECKS_118}: число половины могло уехать за счёт другой"
+    )
+    assert закрытия[1] + страницы[1] == MIN_OFFLINE_HALF_TOTAL_ASSERTS_118, (
+        f"утверждений по обеим половинам {закрытия[1] + страницы[1]}, а сумма-граница"
+        f" {MIN_OFFLINE_HALF_TOTAL_ASSERTS_118}: тот же инвариант суммы для утверждений"
+    )
+
+
+def test_окно_причины_носителя_состоит_из_двух_различных_чисел() -> None:
+    """Посылка названной эквивалентности `K296` (`ADR-117` §6.5) заперта отдельно.
+
+    Сдвиг строгого сравнения окна причины в нестрогое на двух различных числах не менял
+    вердикта, и ряд остался зелёным, названный эквивалентностью; посылка «окно состоит из
+    двух различных чисел» отдельной проверкой не держалась — это закрытый остаток §6.5.
+    Числа принадлежат носителю подтверждений, а веб-слой копирует их импортом (`ADR-116`:
+    форма держит окно числа носителя, второго набора чисел нет), поэтому сверка идёт с
+    носителем и с числами оформления этого среза.
+    """
+    from packages.storage.warning_closure_store import (
+        CLOSURE_REASON_MAX_CHARS,
+        CLOSURE_REASON_MIN_CHARS,
+    )
+
+    assert CLOSURE_REASON_MIN_CARRIER_118 == CLOSURE_REASON_MIN_CHARS, (
+        f"оформление пишет {CLOSURE_REASON_MIN_CARRIER_118}, а носитель — "
+        f"{CLOSURE_REASON_MIN_CHARS}: нижняя граница окна уехала, и её обязаны переснять"
+        " этим срезом носителя, а не молча"
+    )
+    assert CLOSURE_REASON_MAX_CARRIER_118 == CLOSURE_REASON_MAX_CHARS, (
+        f"описание {CLOSURE_REASON_MAX_CARRIER_118}, а носитель — "
+        f"{CLOSURE_REASON_MAX_CHARS}: верхняя граница окна уехала"
+    )
+    assert CLOSURE_REASON_MIN_CARRIER_118 != CLOSURE_REASON_MAX_CARRIER_118, (
+        "окно причины перестало состоять из двух различных чисел: посылка названной"
+        " эквивалентности `K296` исчезла, и её зелёный ряд обязан красить CI"
+    )
+    зазор = CLOSURE_REASON_MAX_CARRIER_118 - CLOSURE_REASON_MIN_CARRIER_118
+    assert зазор == MIN_REASON_WINDOW_GAP_118, (
+        f"зазор окна {зазор}, а граница {MIN_REASON_WINDOW_GAP_118}: зазор стоит ровно на"
+        " замере — правка окна относится к срезу носителя, а не к этой границе"
+    )
+    assert (
+        CLOSURE_REASON_MIN_CARRIER_118 < CLOSURE_REASON_MAX_CARRIER_118
+    ), "окно формы вырождено: охрана носителя не приняла бы ни одну причину"
+
+
+def test_границы_оформления_ADR_118_читаются_из_носителя() -> None:
+    """Таблица границ `ADR-118` обязана называть те же числа, что держат проверки.
+
+    Приём `ADR-094`/`ADR-113`: без машинной сверки чисел таблица границ — проза. Сбор
+    расхождений идёт помощником `_doc_floor_mismatches_118` (находка `P867`), поэтому ветвь
+    «число разъехалось» имеет собственную пробу.
+    """
+    текст = ADR_118.read_text(encoding="utf-8")
+    части = текст.split(ADR_118_FLOOR_SECTION)
+    assert len(части) == 2, (
+        f"раздел границ {ADR_118_FLOOR_SECTION!r} встречается в оформлении"
+        f" {len(части) - 1} раз: строки таблицы читались бы из чужого раздела"
+    )
+    таблица = части[1].split("\n## ")[0]
+    строки = re.findall(r"^\|\s*`([A-Z_0-9]+)`\s*\|\s*(\d+)\s*\|", таблица, re.MULTILINE)
+    assert строки, f"в оформлении нет таблицы границ раздела {ADR_118_FLOOR_SECTION!r}"
+    названо = {имя: int(число) for имя, число in строки}
+    assert len(строки) == MIN_ADR_118_FLOOR_ROWS, (
+        f"строк таблицы границ {len(строки)}, а граница {MIN_ADR_118_FLOOR_ROWS}: пол стоит"
+        " ровно на замере, поэтому снятая, лишняя или пропущенная строка красит CI"
+    )
+    снято = sorted(set(FLOOR_FORMS_118) - set(названо))
+    assert not снято, f"граница не названа в таблице оформления: {снято}"
+    лишнее = sorted(set(названо) - set(FLOOR_FORMS_118))
+    assert not лишнее, f"таблица называет границу вне закрытого перечня проверки: {лишнее}"
+    разъезды = _doc_floor_mismatches_118(FLOOR_FORMS_118, globals(), названо)
+    assert not разъезды, "число оформления разъехалось с числом носителя: " + "; ".join(разъезды)
+    assert len(FLOOR_FORMS_118) == MIN_ADR_118_FLOOR_ROWS, (
+        f"закрытый перечень таблицы {len(FLOOR_FORMS_118)}, а граница"
+        f" {MIN_ADR_118_FLOOR_ROWS}: усохший перечень красен, а не мягче"
+    )
+
+
+def test_границы_ADR_118_перечислены_и_сверяются_равенством() -> None:
+    """Новые границы этого среза перечислены закрытым реестром и сверяются равенством.
+
+    Приём `ADR-112`/`ADR-117`: на равенство переводятся ровно те границы, где матрица
+    подмен показала зелёное снятие держателя. Ряд `W1022` держался поимённым перебором
+    закрытого перечня, а не единичным обращением к первому имени.
+    """
+    дерево = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    assert len(EQUALITY_FLOORS_118) == MIN_EQUALITY_FLOORS_118, (
+        f"в реестре равенственных границ {len(EQUALITY_FLOORS_118)} при замере"
+        f" {MIN_EQUALITY_FLOORS_118}: пол стоит ровно на замере"
+    )
+    границы = _int_floors_117(дерево)
+    вне = sorted(set(EQUALITY_FLOORS_118) - границы)
+    assert not вне, f"реестр называет границу, которой нет среди целых констант гейта: {вне}"
+    сравнены = _equality_compared_117(дерево)
+    мягкие = sorted(set(EQUALITY_FLOORS_118) - сравнены)
+    assert not мягкие, (
+        "граница перестала сверяться равенством замера (сравнение снято или заменено на"
+        f" «не меньше»): {мягкие}"
     )
