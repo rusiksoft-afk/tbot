@@ -5658,6 +5658,12 @@ MIN_AUDIT_ACTIONS_NAMES: Final[int] = 43
 AUDIT_REGISTRY_SOURCE: Final = ROOT / "packages" / "identity" / "audit.py"
 PRODUCER_SCAN_ROOTS: Final[tuple[Path, ...]] = (ROOT / "packages", ROOT / "apps")
 
+#: Корни поиска производителя записаны реестром: снятие одного корня сужает ответ на вопрос
+#: «где объявитель и где писатель», и снятие `apps/` оставалось зелёным (ряд `PRODUCER_SCAN_ROOTS
+#: elt[1]` матрицы подмен `ADR-121`: писатель носителя живёт в `packages/`, поэтому сужение
+#: перечня молча не меняло вердикта, а будущего писателя в `apps/` скан бы уже не увидел).
+PRODUCER_SCAN_ROOT_DIRS_121: Final[tuple[str, ...]] = ("packages", "apps")
+
 #: Оформление этого среза и его таблица границ: имя строки обязано совпасть с именем константы
 #: проверки, а число — со значением константы (приём `FLOOR_FORMS_094`).
 ADR_113: Final = (
@@ -5969,6 +5975,15 @@ def test_имя_закрытия_порождается_носителем_по�
     4. производителем стал бы файл, где имя стоит только в комментарии или docstring-е, — отсюда
        разбор деревом и две синтетические пробы на саму меру.
     """
+    assert (
+        tuple(p.relative_to(ROOT).as_posix() for p in PRODUCER_SCAN_ROOTS)
+        == PRODUCER_SCAN_ROOT_DIRS_121
+    ), (
+        "корни поиска производителя разошлись с закрытым реестром: снятый корень молча сужает"
+        " поиск — писатель в `apps/` или новый объявитель в `packages/` исчезли бы из ответа"
+        " не красным рядом, а отсутствием проверки (ряд `PRODUCER_SCAN_ROOTS elt[1]` матрицы"
+        " подмен `ADR-121`)"
+    )
     declared, written = _warning_close_role_paths()
     assert declared == set(WARNING_CLOSE_DECLARING_SOURCES), (
         f"объявители {WARNING_CLOSE_EVENT!r} в коде: {sorted(declared)}, а закрытый перечень называет"
@@ -7983,7 +7998,7 @@ MIN_PAGE_NUMBERS_PAIRS_117: Final = 3
 MIN_PAGE_CONTEXT_PAIRS_117: Final = 3
 MIN_PAGE_PATH_NAMES_117: Final = 4
 MIN_GATE_CHECKS_117: Final = 121
-MIN_GATE_ASSERT_STATEMENTS_117: Final = 771
+MIN_GATE_ASSERT_STATEMENTS_117: Final = 772
 MIN_EMPTY_WATCH_NAMES_117: Final = 5
 
 #: Имена закрытых реестров гейта, которым не позволено быть пустыми литералами.
