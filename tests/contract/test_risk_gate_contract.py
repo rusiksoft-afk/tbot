@@ -54,7 +54,7 @@ ADR_101_PATH = (
 MIN_LAYER_FILES = 4
 MIN_SLICE_TEST_FILES = 4
 MIN_SLICE_UNIT_TESTS = 194
-MIN_GATE_CHECKS = 47
+MIN_GATE_CHECKS = 48
 MIN_RULE_CODES = 35
 MIN_TZ_RULE_ITEMS = 35
 MIN_TZ_LIMIT_ROWS = 15
@@ -62,6 +62,7 @@ MIN_LIMIT_KEYS = 19
 MIN_METRIC_SPECS = 50
 MIN_REFUSAL_WORDS = 57
 MIN_MODEL_ROW_REFUSALS_120 = 28
+MIN_RECORD_ASSIGNED_KEYS_120 = 1
 MIN_LAYER_RAISES = 107
 MIN_TZ_NUMBER_CLAIMS = 3
 MIN_DOC_CLAIMS = 8
@@ -312,6 +313,11 @@ MODEL_ROW_REFUSAL_ENUM: tuple[str, ...] = (
     model.RISK_METRIC_NAME_UNKNOWN,
     model.RISK_METRIC_NAME_DUPLICATE,
 )
+
+#: Закрытый состав ключей `model.RISK_RECORD_ASSIGNED_FIELDS` (находка `T0119`):
+#: батарея пинует имя реестра, но не его содержимое — полный перевод в пустой литерал
+#: проходил молча.
+MODEL_RECORD_ASSIGNED_KEYS: tuple[str, ...] = ("decision_id",)
 
 #: Реестры перечней слов, держящие закрытость домена отказа.
 REFUSAL_REGISTRIES: tuple[str, ...] = (
@@ -1399,6 +1405,14 @@ def test_перечень_отказов_модели_заперт_закрыт�
     Состав перечня модели сверяется закрытым составом гейта, а не только числом объединения."""
     assert tuple(model.RISK_ROW_REFUSALS) == MODEL_ROW_REFUSAL_ENUM
     assert len(MODEL_ROW_REFUSAL_ENUM) == MIN_MODEL_ROW_REFUSALS_120
+
+
+def test_перечень_полей_записи_решения_заперт_ключами() -> None:
+    """Срез `R61`, находка `T0119`: замена `RISK_RECORD_ASSIGNED_FIELDS` пустым литералом
+    проходила молча — батарея пинует имя реестра, но не его содержимое. Единственный ключ
+    `decision_id` (сторона записи, `REQ-arch-04`) заперт закрытым составом."""
+    assert tuple(model.RISK_RECORD_ASSIGNED_FIELDS) == MODEL_RECORD_ASSIGNED_KEYS
+    assert len(MODEL_RECORD_ASSIGNED_KEYS) == MIN_RECORD_ASSIGNED_KEYS_120
 
 
 def test_спеки_держат_обе_границы_коридора_или_ни_одной() -> None:
