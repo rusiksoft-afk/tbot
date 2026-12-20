@@ -31,18 +31,19 @@ from pathlib import Path
 
 import pytest
 
-from packages.risk_gate import checks, codes, limits, model
+from packages.risk_gate import checks, codes, killswitch, limits, model
 
 ROOT = Path(__file__).resolve().parents[2]
 LAYER_DIR = ROOT / "packages" / "risk_gate"
 TZ_DIR = ROOT / "docs" / "tz"
 
-LAYER_MODULES: tuple[str, ...] = ("model", "codes", "limits", "checks")
+LAYER_MODULES: tuple[str, ...] = ("model", "codes", "limits", "checks", "killswitch")
 SLICE_TEST_FILES: tuple[str, ...] = (
     "tests/unit/test_risk_gate_frame.py",
     "tests/unit/test_risk_gate_rules.py",
     "tests/unit/test_risk_gate_limits.py",
     "tests/unit/test_risk_gate_locks.py",
+    "tests/unit/test_risk_gate_killswitch.py",
 )
 ROWS_HELPER = "tests/unit/risk_gate_rows.py"
 ADR_101_PATH = (
@@ -51,23 +52,23 @@ ADR_101_PATH = (
 
 # ─────────────────────────── границы: единственный носитель чисел ───────────────────────────
 
-MIN_LAYER_FILES = 4
-MIN_SLICE_TEST_FILES = 4
-MIN_SLICE_UNIT_TESTS = 194
-MIN_GATE_CHECKS = 48
+MIN_LAYER_FILES = 5
+MIN_SLICE_TEST_FILES = 5
+MIN_SLICE_UNIT_TESTS = 223
+MIN_GATE_CHECKS = 55
 MIN_RULE_CODES = 35
 MIN_TZ_RULE_ITEMS = 35
 MIN_TZ_LIMIT_ROWS = 15
 MIN_LIMIT_KEYS = 19
 MIN_METRIC_SPECS = 50
-MIN_REFUSAL_WORDS = 57
+MIN_REFUSAL_WORDS = 76
 MIN_MODEL_ROW_REFUSALS_120 = 28
 MIN_RECORD_ASSIGNED_KEYS_120 = 1
-MIN_LAYER_RAISES = 107
+MIN_LAYER_RAISES = 140
 MIN_TZ_NUMBER_CLAIMS = 3
-MIN_DOC_CLAIMS = 8
+MIN_DOC_CLAIMS = 16
 MIN_ADR_101_MARKERS = 18
-MIN_GUARD_MARKS = 31
+MIN_GUARD_MARKS = 66
 MIN_MOMENT_WORDS = 6
 MIN_MOMENT_GUARD_CALLS = 7
 
@@ -78,10 +79,22 @@ MIN_MODEL_ALL_NAMES = 155
 MIN_CODES_ALL_NAMES = 30
 MIN_LIMITS_ALL_NAMES = 53
 MIN_CHECKS_ALL_NAMES = 118
-MIN_INIT_PACKAGE_NAMES = 276
-MIN_BARREL_EXPORTS = 276
+MIN_KILLSWITCH_ALL_NAMES = 69
+MIN_KILLSWITCH_REFUSAL_WORDS = 19
+MIN_KILLSWITCH_GUARD_MARKS = 35
+MIN_KILLSWITCH_ROW_CONSTRUCTIONS = 2
+MIN_KILL_SWITCH_LEVEL_ROWS = 3
+MIN_KILL_SWITCH_FACTORS = 2
+MIN_KILL_SWITCH_ACTIONS = 2
+MIN_KILL_SWITCH_AUTOMATIC_CODES = 3
+MIN_KILL_SWITCH_INTENT_VERDICTS = 3
+MIN_KILL_SWITCH_REACTION_VERDICTS = 2
+MIN_KILL_SWITCH_ENGAGEMENT_MAX_SECONDS = 2
+MIN_KILLSWITCH_MODULE_LINES = 705
+MIN_INIT_PACKAGE_NAMES = 334
+MIN_BARREL_EXPORTS = 334
 MIN_BARREL_WITHHELD_NAMES = 12
-MIN_PUBLIC_ALL_FILES = 5
+MIN_PUBLIC_ALL_FILES = 6
 MAX_ALL_VS_TREE_DIFFERENCES = 0
 MAX_ALL_DUPLICATE_ENTRIES = 0
 
@@ -90,6 +103,7 @@ SLICE_FILE_TEST_FLOORS: dict[str, int] = {
     "tests/unit/test_risk_gate_rules.py": 81,
     "tests/unit/test_risk_gate_limits.py": 34,
     "tests/unit/test_risk_gate_locks.py": 37,
+    "tests/unit/test_risk_gate_killswitch.py": 29,
 }
 
 #: Отметки оформления: индивидуальный пол на каждую (`ADR-089` приём).
@@ -132,6 +146,7 @@ ADR_119_TABLE_NAMES: tuple[str, ...] = (
     "MIN_CODES_ALL_NAMES",
     "MIN_LIMITS_ALL_NAMES",
     "MIN_CHECKS_ALL_NAMES",
+    "MIN_KILLSWITCH_ALL_NAMES",
     "MIN_INIT_PACKAGE_NAMES",
     "MIN_BARREL_EXPORTS",
     "MIN_BARREL_WITHHELD_NAMES",
@@ -154,6 +169,30 @@ ADR_119_MARKER_FLOORS: dict[str, int] = {
     "`ADR-110`": 1,
     "`ADR-117`": 2,
 }
+
+#: Закрытый состав слов отказа рубильника: снятие слова из перечня модуля красит CI, а не
+#: уменьшает ожидание (приём находки `ADR-120` `T0022`/`T0029`).
+KILLSWITCH_REFUSAL_ENUM: tuple[str, ...] = (
+    "RISK_KILL_SWITCH_LEVEL_UNKNOWN",
+    "RISK_KILL_SWITCH_ACTOR_TEXT_REQUIRED",
+    "RISK_KILL_SWITCH_REASON_REQUIRED",
+    "RISK_KILL_SWITCH_TOTP_REQUIRED",
+    "RISK_KILL_SWITCH_SECOND_FACTOR_REQUIRED",
+    "RISK_KILL_SWITCH_FACTOR_UNKNOWN",
+    "RISK_KILL_SWITCH_LEVEL_ALREADY_ENGAGED",
+    "RISK_KILL_SWITCH_LEVEL_NOT_ENGAGED",
+    "RISK_KILL_SWITCH_TRIGGER_NONE",
+    "RISK_KILL_SWITCH_TRIGGER_CODE_UNKNOWN",
+    "RISK_KILL_SWITCH_TRIGGER_NOT_AUTOMATIC",
+    "RISK_KILL_SWITCH_ACTION_UNKNOWN",
+    "RISK_KILL_SWITCH_ACTION_CONFIRMATION_REQUIRED",
+    "RISK_KILL_SWITCH_SCOPE_UNKNOWN",
+    "RISK_KILL_SWITCH_SCOPE_NOT_IN_LEVEL",
+    "RISK_KILL_SWITCH_ROW_FORM",
+    "RISK_KILL_SWITCH_REACTION_ORDER",
+    "RISK_KILL_SWITCH_ROW_MISSING",
+    "RISK_KILL_SWITCH_LEVEL_UNCARRIED",
+)
 
 #: Контролирующие ветви разрешения лимитов и каркаса: снятый текст условия красит CI.
 GUARD_MARKS: tuple[tuple[str, str], ...] = (
@@ -195,6 +234,47 @@ GUARD_MARKS: tuple[tuple[str, str], ...] = (
     ("model", "isinstance(value, str)"),
     ("model", "not isinstance(value, datetime)"),
     ("model", "self.engaged_at is None"),
+    ("killswitch", "not isinstance(actor, str) or not actor.strip()"),
+    ("killswitch", "not isinstance(reason, str) or not reason.strip()"),
+    ("killswitch", "level not in KILL_SWITCH_LEVELS"),
+    ("killswitch", "totp_confirmed is True"),
+    ("killswitch", "second_factor_confirmed is True"),
+    ("killswitch", "engagement.level != KILL_SWITCH_LEVEL_GLOBAL"),
+    ("killswitch", "not isinstance(row, KillSwitchRow)"),
+    ("killswitch", "row.engaged"),
+    ("killswitch", "discharge.level != KILL_SWITCH_LEVEL_GLOBAL"),
+    ("killswitch", "not row.engaged"),
+    ("killswitch", "scope not in LIMIT_SCOPES"),
+    ("killswitch", "scope not in scopes"),
+    ("killswitch", "row is not None and (not isinstance(row, KillSwitchRow))"),
+    ("killswitch", "level != KILL_SWITCH_LEVEL_GLOBAL"),
+    ("killswitch", "row is None"),
+    ("killswitch", "refused < pressed"),
+    ("killswitch", "self.level not in KILL_SWITCH_LEVELS"),
+    ("killswitch", "not isinstance(self.factors, tuple)"),
+    ("killswitch", "self.action not in KILL_SWITCH_ACTIONS"),
+    ("killswitch", "self.confirmed is not True and self.confirmed is not False"),
+    ("killswitch", "self.confirmed is not True"),
+    ("killswitch", "not self.codes"),
+    ("killswitch", "unknown"),
+    ("killswitch", "foreign"),
+    ("killswitch", "self.verdict not in KILL_SWITCH_INTENT_VERDICTS"),
+    ("killswitch", "self.verdict == KILL_SWITCH_INTENT_UNMEASURED and (not self.word)"),
+    ("killswitch", "self.verdict != KILL_SWITCH_INTENT_UNMEASURED and self.word"),
+    ("killswitch", "self.verdict not in KILL_SWITCH_REACTION_VERDICTS"),
+    ("killswitch", "not isinstance(self.elapsed_seconds, Decimal)"),
+    ("killswitch", "self.elapsed_seconds < 0"),
+    (
+        "killswitch",
+        "self.verdict == KILL_SWITCH_REACTION_WITHIN and self.elapsed_seconds > Decimal(KILL_SWITCH_ENGAGEMENT_MAX_SECONDS)",
+    ),
+    (
+        "killswitch",
+        "self.verdict == KILL_SWITCH_REACTION_OVER and self.elapsed_seconds <= Decimal(KILL_SWITCH_ENGAGEMENT_MAX_SECONDS)",
+    ),
+    ("killswitch", "factor not in KILL_SWITCH_FACTORS"),
+    ("killswitch", "factor == KILL_SWITCH_FACTOR_TOTP and factor not in self.factors"),
+    ("killswitch", "factor == KILL_SWITCH_FACTOR_SECOND_ADMIN and factor not in self.factors"),
 )
 
 #: Моментные слова слоя: три на конце ряда и три на конце вызова. Седьмого нет —
@@ -220,7 +300,7 @@ MOMENT_GUARD_ORDER: tuple[str, ...] = (
 #: Снятый вызов отличается числом, а молчание точки — отсутствием имени.
 MOMENT_GUARD_CALLS: dict[str, int] = {
     "require_row_moment": 5,
-    "require_argument_moment": 2,
+    "require_argument_moment": 6,
 }
 MIN_GUARD_MARKS_LIMITS = 8
 
@@ -247,6 +327,24 @@ SPOKEN_WORDS: tuple[tuple[str, str], ...] = (
     ("limits", "LIMIT_ROW_OUT_OF_RANGE"),
     ("limits", "LIMIT_ROW_ABOVE_CEILING"),
     ("limits", "LIMIT_ROW_VALUE_UNDECLARED"),
+    ("killswitch", "RISK_KILL_SWITCH_LEVEL_UNKNOWN"),
+    ("killswitch", "RISK_KILL_SWITCH_ACTOR_TEXT_REQUIRED"),
+    ("killswitch", "RISK_KILL_SWITCH_REASON_REQUIRED"),
+    ("killswitch", "RISK_KILL_SWITCH_TOTP_REQUIRED"),
+    ("killswitch", "RISK_KILL_SWITCH_SECOND_FACTOR_REQUIRED"),
+    ("killswitch", "RISK_KILL_SWITCH_FACTOR_UNKNOWN"),
+    ("killswitch", "RISK_KILL_SWITCH_LEVEL_ALREADY_ENGAGED"),
+    ("killswitch", "RISK_KILL_SWITCH_LEVEL_NOT_ENGAGED"),
+    ("killswitch", "RISK_KILL_SWITCH_TRIGGER_NONE"),
+    ("killswitch", "RISK_KILL_SWITCH_TRIGGER_CODE_UNKNOWN"),
+    ("killswitch", "RISK_KILL_SWITCH_TRIGGER_NOT_AUTOMATIC"),
+    ("killswitch", "RISK_KILL_SWITCH_ACTION_UNKNOWN"),
+    ("killswitch", "RISK_KILL_SWITCH_ACTION_CONFIRMATION_REQUIRED"),
+    ("killswitch", "RISK_KILL_SWITCH_SCOPE_UNKNOWN"),
+    ("killswitch", "RISK_KILL_SWITCH_SCOPE_NOT_IN_LEVEL"),
+    ("killswitch", "RISK_KILL_SWITCH_ROW_FORM"),
+    ("killswitch", "RISK_KILL_SWITCH_REACTION_ORDER"),
+    ("killswitch", "RISK_KILL_SWITCH_ROW_MISSING"),
 )
 
 #: Слова, которые слой обязан произносить в отказе: снятая ветвь отказа красит CI.
@@ -269,6 +367,24 @@ RAISED_WORDS: tuple[tuple[str, str], ...] = (
     ("limits", "RISK_ROW_LIMIT_VALUE_NOT_DECIMAL"),
     ("limits", "RISK_ROW_LIMIT_SCOPE_UNKNOWN"),
     ("limits", "LIMIT_ROW_VALUE_UNDECLARED"),
+    ("killswitch", "RISK_KILL_SWITCH_LEVEL_UNKNOWN"),
+    ("killswitch", "RISK_KILL_SWITCH_ACTOR_TEXT_REQUIRED"),
+    ("killswitch", "RISK_KILL_SWITCH_REASON_REQUIRED"),
+    ("killswitch", "RISK_KILL_SWITCH_TOTP_REQUIRED"),
+    ("killswitch", "RISK_KILL_SWITCH_SECOND_FACTOR_REQUIRED"),
+    ("killswitch", "RISK_KILL_SWITCH_FACTOR_UNKNOWN"),
+    ("killswitch", "RISK_KILL_SWITCH_LEVEL_ALREADY_ENGAGED"),
+    ("killswitch", "RISK_KILL_SWITCH_LEVEL_NOT_ENGAGED"),
+    ("killswitch", "RISK_KILL_SWITCH_TRIGGER_NONE"),
+    ("killswitch", "RISK_KILL_SWITCH_TRIGGER_CODE_UNKNOWN"),
+    ("killswitch", "RISK_KILL_SWITCH_TRIGGER_NOT_AUTOMATIC"),
+    ("killswitch", "RISK_KILL_SWITCH_ACTION_UNKNOWN"),
+    ("killswitch", "RISK_KILL_SWITCH_ACTION_CONFIRMATION_REQUIRED"),
+    ("killswitch", "RISK_KILL_SWITCH_SCOPE_UNKNOWN"),
+    ("killswitch", "RISK_KILL_SWITCH_SCOPE_NOT_IN_LEVEL"),
+    ("killswitch", "RISK_KILL_SWITCH_ROW_FORM"),
+    ("killswitch", "RISK_KILL_SWITCH_REACTION_ORDER"),
+    ("killswitch", "RISK_KILL_SWITCH_ROW_MISSING"),
 )
 
 #: Слова, которые слой выставляет вердиктом строки разрешения, а не отказом: их держит
@@ -326,6 +442,7 @@ REFUSAL_REGISTRIES: tuple[str, ...] = (
     "model:RISK_ALL_REFUSALS",
     "limits:LIMIT_SETUP_REFUSALS",
     "limits:LIMIT_ROW_VERDICTS",
+    "killswitch:KILL_SWITCH_REFUSALS",
 )
 
 #: Ключи `§6.1`, у которых `§6.5` не объявил значения: отсутствие обязано оставаться названным.
@@ -1281,6 +1398,7 @@ def test_публичные_имена_каждого_модуля_сверяю�
         "codes": MIN_CODES_ALL_NAMES,
         "limits": MIN_LIMITS_ALL_NAMES,
         "checks": MIN_CHECKS_ALL_NAMES,
+        "killswitch": MIN_KILLSWITCH_ALL_NAMES,
     }
     differences = 0
     duplicates = 0
@@ -1299,7 +1417,8 @@ def test_публичные_имена_каждого_модуля_сверяю�
 
 
 def test_публичный_ал_каждого_файла_слоя_задан_один_раз_литералом_строковых_имен() -> None:
-    """У каждого из пяти файлов (`model`, `codes`, `limits`, `checks`, `__init__`) ровно одно
+    """У каждого из шести файлов (`model`, `codes`, `limits`, `checks`, `killswitch`,
+    `__init__`) ровно одно
     верхнеуровневое присваивание `__all__`, и оно задано списком или кортежем строковых
     литералов без дублей: склейка перечней или имя вместо литерала превращают второй счёт
     в третьего посредника."""
@@ -1439,6 +1558,7 @@ def test_документация_слоя_называет_основания_�
         ("codes.py", ("R01…R35", "§6.4")),
         ("limits.py", ("§6.5", "§4.8")),
         ("checks.py", ("R30", "снимок", "§6.5", "§6.1")),
+        ("killswitch.py", ("§6.3", "docs/tz/08 §10", "REQ-risk-gate-03", "носителя")),
     ):
         body = (LAYER_DIR / module).read_text("utf-8")
         for needle in needles:
@@ -1464,3 +1584,143 @@ def test_проверки_среза_покрывают_каждый_модул�
             for rel in (*SLICE_TEST_FILES, ROWS_HELPER)
         )
         assert hits >= 1, module
+
+
+def test_рубильник_держит_закрытый_перечень_слов_отказа() -> None:
+    """Срез `T-304` `R2` (`ADR-126`). Приём находки `ADR-120` (`T0022`/`T0029`): снятие слова
+    из перечня модуля не должно проходить под дедупликацией объединения реестров. Состав
+    `KILL_SWITCH_REFUSALS` сверяется закрытым составом гейта, а каждое слово обязана
+    произносить ветвь `raise` или точка вердикта (это держит общая проверка слов)."""
+    assert tuple(killswitch.KILL_SWITCH_REFUSALS) == KILLSWITCH_REFUSAL_ENUM
+    assert len(KILLSWITCH_REFUSAL_ENUM) == MIN_KILLSWITCH_REFUSAL_WORDS
+    unlisted = [
+        name
+        for name, value in _constants("killswitch").items()
+        if name.startswith("RISK_KILL_SWITCH_") and value not in killswitch.KILL_SWITCH_REFUSALS
+    ]
+    assert not unlisted, unlisted
+
+
+def test_уровни_факторы_области_и_исходы_рубильника_выведены_из_слоя_модели() -> None:
+    """Срез `T-304` `R2` (`ADR-126`). Второго перечня уровней нет: `§6.3` называет три уровня,
+    а `docs/tz/04 §4.8` держит одну строку без колонки уровня. Гейт держит, что отображения
+    «уровень → факторы» и «уровень → области» покрывают ровно единственный перечень
+    `model.KILL_SWITCH_LEVELS`, а области взяты из `model.LIMIT_SCOPES` (`§4.8`)."""
+    own_levels = [
+        name for name in _constants("killswitch") if name.startswith("KILL_SWITCH_LEVEL_")
+    ]
+    assert not own_levels, own_levels
+    for registry in (
+        killswitch.KILL_SWITCH_DISCHARGE_FACTORS,
+        killswitch.KILL_SWITCH_SCOPES_BY_LEVEL,
+    ):
+        assert set(registry) == set(model.KILL_SWITCH_LEVELS), registry
+    assert len(killswitch.KILL_SWITCH_SCOPES_BY_LEVEL) == MIN_KILL_SWITCH_LEVEL_ROWS
+    assert len(killswitch.KILL_SWITCH_FACTORS) == MIN_KILL_SWITCH_FACTORS
+    assert len(killswitch.KILL_SWITCH_ACTIONS) == MIN_KILL_SWITCH_ACTIONS
+    assert len(killswitch.KILL_SWITCH_INTENT_VERDICTS) == MIN_KILL_SWITCH_INTENT_VERDICTS
+    assert len(killswitch.KILL_SWITCH_REACTION_VERDICTS) == MIN_KILL_SWITCH_REACTION_VERDICTS
+    for scopes in killswitch.KILL_SWITCH_SCOPES_BY_LEVEL.values():
+        assert scopes
+        assert set(scopes) <= set(model.LIMIT_SCOPES), scopes
+    for factors in killswitch.KILL_SWITCH_DISCHARGE_FACTORS.values():
+        assert factors
+        assert set(factors) <= set(killswitch.KILL_SWITCH_FACTORS), factors
+    assert killswitch.KILL_SWITCH_LEVEL_UNCARRIED == model.KILL_SWITCH_LEVEL_UNCARRIED
+
+
+def test_действия_и_производители_автоматического_уровня_читаются_текстом_тз() -> None:
+    """Срез `T-304` `R2` (`ADR-126`). Приём `ADR-055`/`ADR-087`: перечень сверяется с текстом
+    ТЗ в обе стороны. Отдельные действия `§6.3` названы формулировками текста, а имена им
+    называет слой; список производителей автоматического уровня разбирается из дословной формы
+    перечисления текста, поэтому новый код в тексте без записи в слой красит CI."""
+    section = _section("06-risk-engine.md", "## 6.3", "## 6.4")
+    for name, wording in killswitch.KILL_SWITCH_ACTION_TZ_WORDS.items():
+        assert wording in section, (name, wording)
+        assert name not in section, name
+    assert killswitch.KILL_SWITCH_AUTOMATIC_TRIGGER_TZ_FORM in section
+    codes_in_text = killswitch.KILL_SWITCH_AUTOMATIC_TRIGGER_TZ_FORM.split("/")
+    assert tuple(codes_in_text) == tuple(killswitch.KILL_SWITCH_AUTOMATIC_TRIGGER_CODES)
+    assert len(killswitch.KILL_SWITCH_AUTOMATIC_TRIGGER_CODES) == MIN_KILL_SWITCH_AUTOMATIC_CODES
+    for code in killswitch.KILL_SWITCH_AUTOMATIC_TRIGGER_CODES:
+        assert code in codes.RISK_RULE_BY_CODE, code
+
+
+def test_снятие_требует_totp_и_второй_админ_фактора_разными_словами() -> None:
+    """Срез `T-304` `R2` (`ADR-126`). `§6.3` требует второй фактор и строку журнала при
+    отключении, а `docs/tz/08 §10` для `off` называет пару «TOTP + второй админ-фактор».
+    Гейт держит, что два требования называются двумя разными словами и что неполная циеремония
+    отказывает до всякого вердикта."""
+    for level, required in killswitch.KILL_SWITCH_DISCHARGE_FACTORS.items():
+        assert killswitch.KILL_SWITCH_FACTOR_TOTP in required, level
+    with pytest.raises(model.RiskSetupError) as caught:
+        killswitch.kill_switch_discharge(
+            killswitch.KILL_SWITCH_LEVEL_GLOBAL,
+            totp_confirmed=False,
+            second_factor_confirmed=False,
+            actor="admin-1",
+            reason="учения",
+        )
+    assert killswitch.RISK_KILL_SWITCH_TOTP_REQUIRED in str(caught.value)
+    with pytest.raises(model.RiskSetupError) as caught:
+        killswitch.kill_switch_discharge(
+            killswitch.KILL_SWITCH_LEVEL_GLOBAL,
+            totp_confirmed=True,
+            second_factor_confirmed=False,
+            actor="admin-1",
+            reason="учения",
+        )
+    assert killswitch.RISK_KILL_SWITCH_SECOND_FACTOR_REQUIRED in str(caught.value)
+    arms = "\n".join(_raise_arms("killswitch"))
+    assert killswitch.RISK_KILL_SWITCH_TOTP_REQUIRED in arms
+    assert killswitch.RISK_KILL_SWITCH_SECOND_FACTOR_REQUIRED in arms
+
+
+def test_бюджет_реакции_измеряется_одним_числом_а_граница_заперта_условием() -> None:
+    """Срез `T-304` `R2` (`ADR-126`). `REQ-risk-gate-03` требует «не более 2 с от нажатия до
+    первого отклонённого намерения»: число живёт одной константой слоя, а вердикт обязан
+    сходиться с длительностью — на границе бюджет не превышен. Число не становится строкой
+    ТЗ вторым перечнем: тексты текста проверяет оффлайн-половина."""
+    assert killswitch.KILL_SWITCH_ENGAGEMENT_MAX_SECONDS == MIN_KILL_SWITCH_ENGAGEMENT_MAX_SECONDS
+    body = _layer_texts()["killswitch"]
+    assert body.count("KILL_SWITCH_ENGAGEMENT_MAX_SECONDS") >= 3
+    assert "self.elapsed_seconds > Decimal(KILL_SWITCH_ENGAGEMENT_MAX_SECONDS)" in body
+    assert "self.elapsed_seconds <= Decimal(KILL_SWITCH_ENGAGEMENT_MAX_SECONDS)" in body
+    assert killswitch.KILL_SWITCH_REACTION_VERDICTS == (
+        killswitch.KILL_SWITCH_REACTION_WITHIN,
+        killswitch.KILL_SWITCH_REACTION_OVER,
+    )
+
+
+def test_рубильник_не_сплетается_с_рамкой_проверок_и_не_заводит_носителя() -> None:
+    """Срез `T-304` `R2` (`ADR-126`). Рамка `checks` обязана оставаться вызываемой без
+    рубильника, а рубильник — без базы, метрологии и журнала: носителя значения срез не
+    заводит (`§4.8` — позиция заказчику, `ADR-126` раздел 5), Telegram-половина — `T-714`."""
+    texts = _layer_texts()
+    assert "killswitch" not in texts["checks"]
+    for token in (
+        "kill_switch_engagement(",
+        "kill_switch_discharge(",
+        "kill_switch_intent_verdict(",
+        "kill_switch_reaction(",
+    ):
+        assert token not in texts["checks"], token
+    assert "from packages.risk_gate.checks" not in texts["killswitch"]
+    for token in ("packages.storage", "psycopg", "sqlalchemy", "CREATE TABLE", "metrics"):
+        assert token not in texts["killswitch"], token
+    assert texts["killswitch"].count("KillSwitchRow(") == MIN_KILLSWITCH_ROW_CONSTRUCTIONS
+    assert texts["killswitch"].count("\n") >= MIN_KILLSWITCH_MODULE_LINES
+
+
+def test_метки_рубрики_рубильника_стоят_в_теле_и_не_уезжают() -> None:
+    """Срез `T-304` `R2` (`ADR-126`). Приём `ADR-088`: закрытый реестр контролирующих ветвей
+    красит CI при снятии текста условия, даже если поведение сохраняет другая ветвь. Для
+    рубильника реестр покрывает каждую ветвь `if` модуля."""
+    carried = sum(1 for module, _ in GUARD_MARKS if module == "killswitch")
+    assert carried == MIN_KILLSWITCH_GUARD_MARKS
+    conditions = {
+        ast.unparse(node.test)
+        for node in ast.walk(_layer_tree("killswitch"))
+        if isinstance(node, ast.If)
+    }
+    assert conditions == {mark for module, mark in GUARD_MARKS if module == "killswitch"}

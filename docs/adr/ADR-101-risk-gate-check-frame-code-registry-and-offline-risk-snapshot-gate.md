@@ -200,26 +200,38 @@ TOTP-подтверждение (`RISK_RELAX_TOTP_MISSING`) и запись в `
 
 | Константа гейта | Значение |
 | --- | --- |
-| `MIN_LAYER_FILES` | 4 |
-| `MIN_SLICE_TEST_FILES` | 4 |
-| `MIN_SLICE_UNIT_TESTS` | 194 |
-| `MIN_GATE_CHECKS` | 48 |
+| `MIN_LAYER_FILES` | 5 |
+| `MIN_SLICE_TEST_FILES` | 5 |
+| `MIN_SLICE_UNIT_TESTS` | 223 |
+| `MIN_GATE_CHECKS` | 55 |
 | `MIN_RULE_CODES` | 35 |
 | `MIN_TZ_RULE_ITEMS` | 35 |
 | `MIN_TZ_LIMIT_ROWS` | 15 |
 | `MIN_LIMIT_KEYS` | 19 |
 | `MIN_METRIC_SPECS` | 50 |
-| `MIN_REFUSAL_WORDS` | 57 |
+| `MIN_REFUSAL_WORDS` | 76 |
 | `MIN_MODEL_ROW_REFUSALS_120` | 28 |
 | `MIN_RECORD_ASSIGNED_KEYS_120` | 1 |
-| `MIN_LAYER_RAISES` | 107 |
+| `MIN_LAYER_RAISES` | 140 |
 | `MIN_TZ_NUMBER_CLAIMS` | 3 |
-| `MIN_DOC_CLAIMS` | 8 |
+| `MIN_DOC_CLAIMS` | 16 |
 | `MIN_ADR_101_MARKERS` | 18 |
-| `MIN_GUARD_MARKS` | 31 |
+| `MIN_GUARD_MARKS` | 66 |
 | `MIN_GUARD_MARKS_LIMITS` | 8 |
 | `MIN_MOMENT_WORDS` | 6 |
 | `MIN_MOMENT_GUARD_CALLS` | 7 |
+| `MIN_KILLSWITCH_ALL_NAMES` | 69 |
+| `MIN_KILLSWITCH_REFUSAL_WORDS` | 19 |
+| `MIN_KILLSWITCH_GUARD_MARKS` | 35 |
+| `MIN_KILL_SWITCH_LEVEL_ROWS` | 3 |
+| `MIN_KILL_SWITCH_FACTORS` | 2 |
+| `MIN_KILL_SWITCH_ACTIONS` | 2 |
+| `MIN_KILL_SWITCH_AUTOMATIC_CODES` | 3 |
+| `MIN_KILL_SWITCH_INTENT_VERDICTS` | 3 |
+| `MIN_KILL_SWITCH_REACTION_VERDICTS` | 2 |
+| `MIN_KILL_SWITCH_ENGAGEMENT_MAX_SECONDS` | 2 |
+| `MIN_KILLSWITCH_ROW_CONSTRUCTIONS` | 2 |
+| `MIN_KILLSWITCH_MODULE_LINES` | 705 |
 
 Отдельно гейт держит три реестры производства слова отказа: слова, которые обязана произносить
 ветвь `raise`; слова, которые слой выставляет вердиктом строки разрешения (их держит функция —
