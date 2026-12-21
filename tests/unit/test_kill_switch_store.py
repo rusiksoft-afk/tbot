@@ -721,6 +721,69 @@ def test_известные_имена_охран_разбираются_сво�
         assert sqlstate in message, f"код состояния потерян в разборе: {message}"
 
 
+def test_текст_базы_в_отказе_несёт_сообщение_диагностики_а_не_кортеж_аргументов_128() -> None:
+    """Находка `B0024`: `message_default or args` → `and` проходило молча.
+
+    Прежние пробы сверяли диагностику подстрокой (`relation … does not exist`), а подстрока
+    сидит и внутри `repr` кортежа `args`: при переводе знака несущей становится половина
+    `orig.args`, и отказ печатал бы `('relation …',)` вместо сообщения диагностики —
+    доказательство «что именно сказала база» стало бы несвериваемым (тот же род находки,
+    что `ADR-099` п. 11 про подставляемое слово вместо текста базы). Половина `args` здесь
+    намеренно отличается от `message_default`, иначе обе ветви печатали бы одно и то же.
+    """
+
+    class _OrigSplitMessages(_OrigFailure):
+        """`args` и `diag.message_default` названы разными текстами — иначе ряд не измерим."""
+
+        def __init__(self, sqlstate: str, diag_text: str, args_text: str) -> None:
+            super().__init__(sqlstate, diag_text)
+            self.args = (args_text,)
+
+    diag_text = 'relation "kill_switch_state" does not exist'
+    args_text = "текст аргументов орига"
+    failure = DatabaseError(
+        "служебный текст драйвера", {}, _OrigSplitMessages("42P01", diag_text, args_text)
+    )
+    session = _ScriptedSession([_Result(scalar=LOGIN), _Result(failure=failure)])
+    with pytest.raises(KillSwitchStoreDataError) as caught:
+        engage_kill_switch_state(as_session(session), _engagement(), actor_account=ACTOR, at=MOMENT)
+    message = str(caught.value)
+    assert KILL_SWITCH_READ_FAILED in message, message
+    assert (
+        f"код 42P01: {diag_text}" in message
+    ), f"несущей обязана быть сообщение диагностики, а не кортеж аргументов: {message}"
+    assert (
+        args_text not in message
+    ), f"ветвь `or` потерялась и отказ печатает аргументы драйвера: {message}"
+    assert session.remaining == 0
+
+
+def test_чужое_имя_охраны_в_отказе_не_по_охране_сохраняется_текстом_128() -> None:
+    """Находка `B0027`: `constraint or "без имени"` → `and` проходило молча.
+
+    В ветви «отказ не по охране» (`sqlstate` вне `CONSTRAINT_SQLSTATES`) имя ограничения
+    обязано сохраниться текстом: при `and` на месте имени печаталось бы `без имени`, и
+    доказательство «какая охрана или какой индекс отказали» терялось бы именно там, где
+    имени нет в закрытом перечне (прецедент `ADR-127` п. 9: чужое имя сохраняется текстом,
+    а не подменяется ближайшим словом). Прежние пробы подавали пустое имя и потому не
+    различали две половины высказывания.
+    """
+    constraint = "ix_kill_switch_state_external"
+    failure = db_failure(
+        "database", "42P01", 'index "kill_switch_state_external" does not exist', constraint
+    )
+    session = _ScriptedSession([_Result(scalar=LOGIN), _Result(failure=failure)])
+    with pytest.raises(KillSwitchStoreDataError) as caught:
+        engage_kill_switch_state(as_session(session), _engagement(), actor_account=ACTOR, at=MOMENT)
+    message = str(caught.value)
+    assert KILL_SWITCH_READ_FAILED in message, message
+    assert constraint in message, f"имя ограничения потеряно в ветви отказа не по охране: {message}"
+    assert (
+        "без имени" not in message
+    ), f"при `and` имя ограничения подменяется служебным словом: {message}"
+    assert session.remaining == 0
+
+
 # --- входные грамматики глаголов ------------------------------------------------------------------
 
 
