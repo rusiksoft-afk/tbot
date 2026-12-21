@@ -42,12 +42,16 @@
   держит `ADR-105`, строку `§8.7` срез не заводит; Telegram-половина (`/kill`, `/kill off`,
   `/flatten`, `/cancelall`) — половина `tgbot` (`T-704`/`T-714`), не заведена.
 
-Названное расхождение (`ADR-101` раздел 8 — здесь оно работает как граница слоя): `§6.3`
-описывает **три** уровня рубильника, а `docs/tz/04 §4.8` держит **одну** строку
-`kill_switch_state` без колонки уровня. Поэтому глобальный уровень оценивается по несомому
-ряду, а `user`/`auto` — всегда «не измерено» словом `model.KILL_SWITCH_LEVEL_UNCARRIED`. Срез
-не выдумывает колонку уровня и не заводит второй носитель: это позиция заказчику, а не дыра
-слоя (`ADR-126` раздел 5).
+Закрытое этим рядом расхождение (`ADR-101` раздел 8, `ADR-126` раздел 5): `§6.3` описывает
+**три** уровня рубильника, а эскиз `docs/tz/04 §4.8` держал **одну** строку `kill_switch_state`
+без колонки уровня — из-за чего `user`/`auto` отвечались словом «не измерено»
+(`KILL_SWITCH_LEVEL_UNCARRIED`). Носитель отношения с колонкой уровня заведён срезом `T-304`
+`R2` (`ADR-127`, ревизия `0017`, ответ заказчика `carrier_with_level`, ask
+`7061fd95-58db-4a11-aa7c-5f7ed8a3dc73`), поэтому слово снято вместе с ветвями, которые его
+произносили: ряд несёт уровень включения, и строка отвечает про рубильник **целиком** —
+включённый ряд блокирует намерение на любом уровне, снятый ряд отвечает «разрешено», а отсутствующий
+ряд остаётся «не измерено» словом `RISK_KILL_SWITCH_ROW_MISSING`. Молчаливого допуска без ряда
+здесь нет: вердикт «разрешено» произносит только прочитанный снятый ряд (`ADR-127` раздел 4).
 """
 
 from __future__ import annotations
@@ -62,7 +66,6 @@ from packages.risk_gate.codes import RISK_RULE_BY_CODE
 from packages.risk_gate.model import (
     KILL_SWITCH_LEVEL_AUTO,
     KILL_SWITCH_LEVEL_GLOBAL,
-    KILL_SWITCH_LEVEL_UNCARRIED,
     KILL_SWITCH_LEVEL_USER,
     KILL_SWITCH_LEVELS,
     LIMIT_SCOPES,
@@ -164,7 +167,6 @@ KILL_SWITCH_REFUSALS: Final[tuple[str, ...]] = (
     RISK_KILL_SWITCH_ROW_FORM,
     RISK_KILL_SWITCH_REACTION_ORDER,
     RISK_KILL_SWITCH_ROW_MISSING,
-    KILL_SWITCH_LEVEL_UNCARRIED,
 )
 
 # --- закрытые реестры --------------------------------------------------------------------------
@@ -520,16 +522,13 @@ def kill_switch_row_engaged(
 ) -> KillSwitchRow:
     """Новый включённый ряд `kill_switch_state`; прежний ряд не правится.
 
-    Включение несёт `engaged_by`, `engaged_at` и причину (`§6.3`, `§4.8`). Уровень, которого
-    носитель не держит, отказывает словом `model.KILL_SWITCH_LEVEL_UNCARRIED`: ряд один
-    (`check (id=1)`), колонки уровня в `§4.8` нет — срез её не выдумывает.
+    Включение несёт `engaged_by`, `engaged_at`, причину **и уровень** (`§6.3`, `§4.8` в редакции
+    колонки `level` — `ADR-127`): ряд один (`check (id=1)`), и уровень ряда — тот уровень, на
+    котором рубильник включён. Отдельного отказа на `user`/`auto` больше нет: носитель держит
+    уровень, и ветви, произносишие `KILL_SWITCH_LEVEL_UNCARRIED`, сняты этим срезом как
+    неимеющие основания (`ADR-127` раздел 3).
     """
     moment = require_argument_moment(at, where="kill_switch.engaged_at (§6.3: момент нажатия)")
-    if engagement.level != KILL_SWITCH_LEVEL_GLOBAL:
-        raise RiskSetupError(
-            f"{KILL_SWITCH_LEVEL_UNCARRIED}: {engagement.level} "
-            "(§4.8: одна строка id=1, колонки уровня нет)"
-        )
     if not isinstance(row, KillSwitchRow):
         raise RiskSetupError(f"{RISK_KILL_SWITCH_ROW_FORM}: ряд {type(row).__name__}")
     if row.engaged:
@@ -538,6 +537,7 @@ def kill_switch_row_engaged(
         )
     return KillSwitchRow(
         engaged=True,
+        level=engagement.level,
         reason=engagement.reason,
         engaged_by=engagement.actor,
         engaged_at=moment,
@@ -550,20 +550,18 @@ def kill_switch_row_released(
     """Новый снятый ряд: пара `released_by`/`released_at` (`§4.8`) при неизменной причине ряда.
 
     Снятие рубильника, который не включён, — отказ словом, а не «успех без изменений»: иначе
-    вызывающий слой не отличил бы команду `off` от повторной команды `off`.
+    вызывающий слой не отличил бы команду `off` от повторной команды `off`. Уровень снятого ряда
+    сохраняется: он говорит, на каком уровне рубильник стоял до отключения (`§6.3`: факторы
+    отключения зависят от уровня — `KILL_SWITCH_DISCHARGE_FACTORS`).
     """
     moment = require_argument_moment(at, where="kill_switch.released_at (§6.3: момент отключения)")
-    if discharge.level != KILL_SWITCH_LEVEL_GLOBAL:
-        raise RiskSetupError(
-            f"{KILL_SWITCH_LEVEL_UNCARRIED}: {discharge.level} "
-            "(§4.8: одна строка id=1, колонки уровня нет)"
-        )
     if not isinstance(row, KillSwitchRow):
         raise RiskSetupError(f"{RISK_KILL_SWITCH_ROW_FORM}: ряд {type(row).__name__}")
     if not row.engaged:
         raise RiskSetupError(f"{RISK_KILL_SWITCH_LEVEL_NOT_ENGAGED}: §6.3 (снимать нечего)")
     return KillSwitchRow(
         engaged=False,
+        level=row.level,
         reason=row.reason,
         engaged_by=row.engaged_by,
         engaged_at=row.engaged_at,
@@ -577,10 +575,13 @@ def kill_switch_intent_verdict(
 ) -> KillSwitchIntentVerdict:
     """Ответ новому намерению: `blocked` / `allowed` / `unmeasured` со словом-основанием.
 
-    Глобальный уровень оценивается по несомому ряду `§4.8`; пользовательский и автоматический —
-    всегда `unmeasured` словом `model.KILL_SWITCH_LEVEL_UNCARRIED` (названное расхождение
-    `ADR-101` раздела 8). «Не измерено» обязано быть отличимым от «разрешено»: молчаливый допуск
-    на уровне, состояния которого носитель не держит, и есть дыра.
+    Ряд `kill_switch_state` один (`check (id=1)`) и отвечает про рубильник целиком: включённый
+    ряд блокирует намерение на любом уровне (колонка `level` называет уровень включения —
+    `ADR-127`), прочитанный снятый ряд отвечает `allowed`, а отсутствующий ряд — `unmeasured`
+    словом `RISK_KILL_SWITCH_ROW_MISSING`. Прежнее `unmeasured` словом `KILL_SWITCH_LEVEL_UNCARRIED`
+    для `user`/`auto` снято вместе с расхождением, которое его порождает: носитель держит уровень
+    (`ADR-127`). «Не измерено» обязано быть отличимым от «разрешено»: `allowed` произносит только
+    прочитанный ряд, и молчаливого допуска без ряда здесь нет.
     """
     scopes = kill_switch_level_scopes(level)
     if scope not in LIMIT_SCOPES:
@@ -591,11 +592,6 @@ def kill_switch_intent_verdict(
         )
     if row is not None and not isinstance(row, KillSwitchRow):
         raise RiskSetupError(f"{RISK_KILL_SWITCH_ROW_FORM}: ряд {type(row).__name__}")
-    if level != KILL_SWITCH_LEVEL_GLOBAL:
-        return KillSwitchIntentVerdict(
-            verdict=KILL_SWITCH_INTENT_UNMEASURED,
-            word=KILL_SWITCH_LEVEL_UNCARRIED,
-        )
     if row is None:
         return KillSwitchIntentVerdict(
             verdict=KILL_SWITCH_INTENT_UNMEASURED,
@@ -648,7 +644,6 @@ __all__ = [
     "KILL_SWITCH_LEVELS",
     "KILL_SWITCH_LEVEL_AUTO",
     "KILL_SWITCH_LEVEL_GLOBAL",
-    "KILL_SWITCH_LEVEL_UNCARRIED",
     "KILL_SWITCH_LEVEL_USER",
     "KILL_SWITCH_REACTION_OVER",
     "KILL_SWITCH_REACTION_VERDICTS",

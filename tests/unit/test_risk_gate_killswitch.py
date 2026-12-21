@@ -89,7 +89,10 @@ def test_уровни_взяты_из_единственного_перечня_
     """Второго перечня уровней нет: модуль **импортирует** `model.KILL_SWITCH_LEVELS`."""
     assert gate_kill.KILL_SWITCH_LEVELS is gate_model.KILL_SWITCH_LEVELS
     assert gate_kill.KILL_SWITCH_LEVEL_GLOBAL is gate_model.KILL_SWITCH_LEVEL_GLOBAL
-    assert gate_kill.KILL_SWITCH_LEVEL_UNCARRIED is gate_model.KILL_SWITCH_LEVEL_UNCARRIED
+    # Слово «не несётся» снято срезом `ADR-127` (колонка `level` в отношении, ревизия `0017`):
+    # ни модель, ни модуль не имеют права его вернуть — иначе вернутся и снятые ветви.
+    assert not hasattr(gate_model, "KILL_SWITCH_LEVEL_UNCARRIED")
+    assert not hasattr(gate_kill, "KILL_SWITCH_LEVEL_UNCARRIED")
     assigned = _assigned_names(ast.parse(CARRIER.read_text("utf-8")))
     assert "KILL_SWITCH_LEVELS" not in assigned
     assert "KILL_SWITCH_LEVEL_GLOBAL" not in assigned
@@ -318,20 +321,27 @@ def test_снятие_несёт_пару_released_не_трогая_прежн�
     assert gate_kill.RISK_KILL_SWITCH_LEVEL_NOT_ENGAGED in str(nothing.value)
 
 
-def test_уровень_которого_носитель_не_держит_отказывается_словем_несения() -> None:
-    """Названное расхождение `ADR-101` раздела 8: `§4.8` держит одну строку `id=1` без колонки
-    уровня; срез колонку не выдумывает, а отказ называет общим словом несения."""
+def test_уровень_включения_несётся_рядом_а_уровень_вне_перечня_отказывается_словем_модели() -> None:
+    """Носитель держит уровень: колонка `level` отношения `kill_switch_state` заведена срезом
+    `T-304` `R2` (`ADR-127`, ревизия `0017`, ответ заказчика `carrier_with_level`). Ветви,
+    отказывавшие `user`/`auto` словом `KILL_SWITCH_LEVEL_UNCARRIED`, сняты как не имеющие
+    основания: уровень включения ряда — уровень намерения, снятие уровень сохраняет, а уровень
+    вне единственного перечня `model.KILL_SWITCH_LEVELS` отказывает словом модели до записи."""
     for level in (gate_model.KILL_SWITCH_LEVEL_USER, gate_model.KILL_SWITCH_LEVEL_AUTO):
-        with pytest.raises(gate_model.RiskSetupError) as caught:
-            gate_kill.kill_switch_row_engaged(
-                quiet_row(), engagement=engagement(level), at=moment(1)
-            )
-        assert gate_model.KILL_SWITCH_LEVEL_UNCARRIED in str(caught.value)
-        with pytest.raises(gate_model.RiskSetupError) as released:
-            gate_kill.kill_switch_row_released(
-                engaged_row(), discharge=discharge(level), at=moment(1)
-            )
-        assert gate_model.KILL_SWITCH_LEVEL_UNCARRIED in str(released.value)
+        engaged = gate_kill.kill_switch_row_engaged(
+            quiet_row(), engagement=engagement(level), at=moment(1)
+        )
+        assert engaged.engaged is True, level
+        assert engaged.level == level, level
+        released = gate_kill.kill_switch_row_released(
+            engaged, discharge=discharge(level), at=moment(30)
+        )
+        assert released.engaged is False, level
+        assert released.level == level, level
+    for bad in ("nope", "", "Глобальный"):
+        with pytest.raises(gate_model.RiskDataError) as caught:
+            gate_model.KillSwitchRow(engaged=False, level=bad)
+        assert gate_model.RISK_ROW_KILL_SWITCH_LEVEL_UNKNOWN in str(caught.value), bad
 
 
 def test_ряд_поданный_не_той_формой_отказывается_словем_слоя_а_не_базы() -> None:
@@ -399,15 +409,32 @@ def test_глобальный_уровень_оценивается_по_нес�
     assert missing.word == gate_kill.RISK_KILL_SWITCH_ROW_MISSING
 
 
-def test_уровни_которых_носитель_не_держит_всегда_не_измерено_а_не_разрешено() -> None:
+def test_прочие_уровни_оцениваются_по_тому_же_ряду_тремя_исходами_без_молчаливого_допуска() -> None:
+    """Ряд один (`check (id=1)`) и отвечает про рубильник целиком (`ADR-127` раздел 4): прежнее
+    «всегда не измерено» для `user`/`auto` снято вместе с расхождением, которое его порождало.
+    «Не измерено» отделено от «разрешено» по-прежнему: `allowed` произносит только прочитанный
+    снятый ряд, отсутствующий ряд — слово `RISK_KILL_SWITCH_ROW_MISSING`."""
     for level, scope in (
         (gate_model.KILL_SWITCH_LEVEL_USER, "user"),
         (gate_model.KILL_SWITCH_LEVEL_AUTO, "strategy"),
         (gate_model.KILL_SWITCH_LEVEL_AUTO, "user"),
     ):
-        verdict = gate_kill.kill_switch_intent_verdict(level, scope, row=engaged_row())
-        assert verdict.verdict == gate_kill.KILL_SWITCH_INTENT_UNMEASURED, (level, scope)
-        assert verdict.word == gate_model.KILL_SWITCH_LEVEL_UNCARRIED, level
+        blocked = gate_kill.kill_switch_intent_verdict(level, scope, row=engaged_row())
+        assert blocked.verdict == gate_kill.KILL_SWITCH_INTENT_BLOCKED, (level, scope)
+        assert blocked.word == "", (level, scope)
+        allowed = gate_kill.kill_switch_intent_verdict(level, scope, row=quiet_row())
+        assert allowed.verdict == gate_kill.KILL_SWITCH_INTENT_ALLOWED, (level, scope)
+        missing = gate_kill.kill_switch_intent_verdict(level, scope)
+        assert missing.verdict == gate_kill.KILL_SWITCH_INTENT_UNMEASURED, (level, scope)
+        assert missing.word == gate_kill.RISK_KILL_SWITCH_ROW_MISSING, (level, scope)
+    # включённый на `user` ряд блокирует и намерение глобального уровня: строка одна
+    user_engaged = gate_kill.kill_switch_row_engaged(
+        quiet_row(), engagement=engagement(gate_model.KILL_SWITCH_LEVEL_USER), at=moment(1)
+    )
+    blocked_global = gate_kill.kill_switch_intent_verdict(
+        gate_model.KILL_SWITCH_LEVEL_GLOBAL, "global", row=user_engaged
+    )
+    assert blocked_global.verdict == gate_kill.KILL_SWITCH_INTENT_BLOCKED
 
 
 def test_область_уровня_ограничена_доменом_разрешений_двумя_словами() -> None:
@@ -528,7 +555,6 @@ def test_закрытый_перечень_слов_модуля_совпада�
         "RISK_KILL_SWITCH_ROW_FORM",
         "RISK_KILL_SWITCH_REACTION_ORDER",
         "RISK_KILL_SWITCH_ROW_MISSING",
-        "RISK_KILL_SWITCH_LEVEL_UNCARRIED",
     }
     assert set(gate_kill.KILL_SWITCH_REFUSALS) == эталон
     assert len(gate_kill.KILL_SWITCH_REFUSALS) == len(эталон)

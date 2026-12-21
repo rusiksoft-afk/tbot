@@ -399,3 +399,36 @@ tier = "advisory"
 # поэтому сверяется только позиция, а содержание строк остаётся в самом дампе (приём
 # `instrument_snapshots_last_moment`, `risk_events_last_moment`).
 sql = "select coalesce(max(confirmed_at)::text, '-') from backtest_warning_closures"
+
+# Строка рубильника `§6.3` (`T-304` срез `R2`, ревизия `0017`, `ADR-127`; уровень ряда —
+# ответ заказчика `carrier_with_level`, ask `7061fd95-58db-4a11-aa7c-5f7ed8a3dc73`).
+# Жёсткий ярус — только форма отношения: потеря охраны `id = 1` означает, что копия содержит
+# рубильник с двумя строками, и «какой уровень включён» начало бы зависеть от порядка строк;
+# копия обязана это заметить отказом, а не расхождением счётчика (приём
+# `warning_closures_unique_key`, `ADR-114` п. 9).
+[[query]]
+name = "kill_switch_state_checks"
+tier = "hard"
+# Первичный ключ единственного ряда и все четыре `CHECK` (одна строка, домен уровня из
+# `model.KILL_SWITCH_LEVELS`, доказательство включённого ряда, пара снятия). Имена — тот же
+# закрытый перечень, что `packages/storage/kill_switch_names.py` (`ADR-127` п. 10); второго
+# перечня имён охран здесь заводить нельзя.
+sql = "select count(*) from pg_constraint where conname in ('pk_kill_switch_state', 'ck_kill_switch_state_id_one', 'ck_kill_switch_state_level_domain', 'ck_kill_switch_state_engaged_has_evidence', 'ck_kill_switch_state_release_pair')"
+
+# Состояние рубильника — `advisory`: между снятием значений и дампом оператор мог законно
+# включить или снять рубильник (та же причина, что у `warning_closures_count` и
+# `instruments_count`); отсутствие ряда — законное «не измерено» (`ADR-126`), поэтому
+# пустое значение не отказ копии.
+[[query]]
+name = "kill_switch_state_count"
+tier = "advisory"
+sql = "select count(*) from kill_switch_state"
+
+[[query]]
+name = "kill_switch_state_level_engaged"
+tier = "advisory"
+# Пара «уровень : включён» единственного ряда (`-` когда ряда нет): содержание причины
+# перехода в контрольное значение не берётся намеренно — это операторский текст, а
+# доказательство перехода держит строка журнала `risk.kill_switch_changed` в самом дампе
+# (приём `warning_closures_codes`: значение читается из строк, второго перечня нет).
+sql = "select coalesce(level || ':' || engaged::text, '-') from kill_switch_state"

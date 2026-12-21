@@ -787,3 +787,62 @@ def test_стоп_лист_напоминает_что_модель_ролей_�
         "REVOKE + повторный запуск файла прав): без него append-only тихо теряется на первой же "
         "ревизии M1"
     )
+
+
+def test_отношение_kill_switch_state_получает_полный_dml_явным_перечнем() -> None:
+    """`kill_switch_state` (`0017`, `ADR-127`, `T-304` `R2`): раздача названа отношением и правами.
+
+    Явный перечень нужен по той же причине, что и раздача на `history_jobs` и на `risk_limits`:
+    «приложение двигает строку рубильника» обязано быть названо именем таблицы и четырьмя
+    глаголами, а не следовать из оптовой выдачи п. 3 и прав по умолчанию п. 5.
+    """
+    sql = _sql()
+    assert re.search(
+        r"GRANT\s+SELECT,\s*INSERT,\s*UPDATE,\s*DELETE\s+ON\s+TABLE\s+kill_switch_state\s+TO\s+tbot_app",
+        sql,
+        re.IGNORECASE,
+    ), (
+        "в deploy/postgres/roles.sql нет явной выдачи SELECT/INSERT/UPDATE/DELETE на "
+        "`kill_switch_state`: оптовая выдача п. 3 и права по умолчанию п. 5 не называют отношение "
+        "именем, и «приложение включает и снимает рубильник» перестаёт быть проверяемым"
+    )
+    block = _section(sql, "3.6)")
+    for marker in (
+        "carrier_with_level",
+        "7061fd95-58db-4a11-aa7c-5f7ed8a3dc73",
+        "packages/storage/kill_switch_store.py",
+        "ON CONFLICT (id) DO UPDATE",
+    ):
+        assert marker in block, (
+            f"в комментарии к раздаче на `kill_switch_state` пропал {marker}: отношение выглядит "
+            "рядовой таблицей, а смысл раздачи (`UPDATE` нужен для перехода рубильника) "
+            "перестаёт быть зафиксированным"
+        )
+
+
+def test_отношение_kill_switch_state_не_журнальное_и_прав_не_лишается() -> None:
+    """`kill_switch_state` вне реестра append-only: строка рубильника — рабочее состояние.
+
+    * в `APPEND_ONLY_TABLES` отношения нет: рубильник обязан включаться и сниматься одним рядом
+      (`§6.3`: снятие только вручную), и отзыв `UPDATE` сломал бы снятие на первом же `off`;
+    * отзыва прав по этой таблице в файле нет;
+    * `REFERENCES` не отзывается: ссылок на строку рубильника эскиз `§4.8` не ведёт, и запрещать
+      ссылку на состояние схема не вправе (`ADR-051` п. 5, `ADR-105` п. 7);
+    * правил «ровно одна строка» и «пара снятия вместе» в правах базы нет: их держат охраны
+      ревизии `0017` и предикаты носителя, а второй носитель того же правила разошёлся бы
+      с первым (`ADR-127` п. 2, п. 5).
+    """
+    sql = _sql()
+    assert "kill_switch_state" not in APPEND_ONLY_TABLES, (
+        "`kill_switch_state` попало в реестр append-only: снять рубильник было бы нельзя, "
+        "а `§6.3` требует ручного снятия"
+    )
+    revoked = [
+        line.strip()
+        for line in sql.splitlines()
+        if line.strip().upper().startswith("REVOKE") and "KILL_SWITCH_STATE" in line.upper()
+    ]
+    assert not revoked, (
+        f"у `kill_switch_state` появился отзыв прав ({revoked}): строка состояния не журнал, "
+        "её правка — законная операция рубильника"
+    )

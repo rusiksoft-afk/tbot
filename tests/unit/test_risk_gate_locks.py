@@ -1138,6 +1138,7 @@ SLOVA_MODEL = {
     "RISK_ROW_EVENT_CODE_UNKNOWN": "RISK_ROW_EVENT_CODE_UNKNOWN",
     "RISK_ROW_EVENT_CODE_SHAPE": "RISK_ROW_EVENT_CODE_SHAPE",
     "RISK_ROW_KILL_SWITCH_ID": "RISK_ROW_KILL_SWITCH_ID",
+    "RISK_ROW_KILL_SWITCH_LEVEL_UNKNOWN": "RISK_ROW_KILL_SWITCH_LEVEL_UNKNOWN",
     "RISK_ROW_KILL_SWITCH_RELEASE_INCOMPLETE": "RISK_ROW_KILL_SWITCH_RELEASE_INCOMPLETE",
     "RISK_ROW_EVENT_SCOPE_UNKNOWN": "RISK_ROW_EVENT_SCOPE_UNKNOWN",
     "RISK_ROW_LIMIT_KEY_UNKNOWN": "RISK_ROW_LIMIT_KEY_UNKNOWN",
@@ -1206,7 +1207,6 @@ SLOVA_MODEL = {
     "KILL_SWITCH_LEVEL_GLOBAL": "глобальный",
     "KILL_SWITCH_LEVEL_USER": "пользовательский",
     "KILL_SWITCH_LEVEL_AUTO": "автоматический",
-    "KILL_SWITCH_LEVEL_UNCARRIED": "RISK_KILL_SWITCH_LEVEL_UNCARRIED",
     "MARGIN_ENABLED_EVENT": "margin_enabled",
 }
 
@@ -1219,7 +1219,6 @@ OTDACHA_MODEL = [
     "KILL_SWITCH_LEVELS",
     "KILL_SWITCH_LEVEL_AUTO",
     "KILL_SWITCH_LEVEL_GLOBAL",
-    "KILL_SWITCH_LEVEL_UNCARRIED",
     "KILL_SWITCH_LEVEL_USER",
     "LIMIT_SCOPES",
     "MARGIN_ENABLED_EVENT",
@@ -1279,6 +1278,7 @@ OTDACHA_MODEL = [
     "RISK_ROW_EVENT_SEVERITY_UNKNOWN",
     "RISK_ROW_FLAG_NOT_BOOL",
     "RISK_ROW_KILL_SWITCH_ID",
+    "RISK_ROW_KILL_SWITCH_LEVEL_UNKNOWN",
     "RISK_ROW_KILL_SWITCH_RELEASE_INCOMPLETE",
     "RISK_ROW_LIMIT_DUPLICATE",
     "RISK_ROW_LIMIT_KEY_UNKNOWN",
@@ -2451,6 +2451,12 @@ CTOR2: dict[str, Callable[[], object]] = {
     "KillSwitchRow: released_at без пояса": lambda: gate_model.KillSwitchRow(
         engaged=False, released_by="admin", released_at=NAIVE
     ),
+    "KillSwitchRow: уровень вне перечня": lambda: gate_model.KillSwitchRow(
+        engaged=False, level="вне перечня"
+    ),
+    "KillSwitchRow: уровень включённого вне перечня": lambda: gate_model.KillSwitchRow(
+        engaged=True, reason="р", engaged_by="admin", engaged_at=M, level=""
+    ),
     # RiskEventRow
     "RiskEventRow: ts без пояса": lambda: gate_model.RiskEventRow(NAIVE, "global", "R13", "х"),
     "RiskEventRow: scope вне": lambda: gate_model.RiskEventRow(M, "вне", "R13", "х"),
@@ -2794,6 +2800,14 @@ CTOR2_OZHIDANIYA: Final = {
         "RISK_ROW_KILL_SWITCH_RELEASE_INCOMPLETE",
     ),
     "KillSwitchRow: released_at без пояса": ("RiskDataError", "RISK_ROW_MOMENT_NOT_AWARE"),
+    "KillSwitchRow: уровень вне перечня": (
+        "RiskDataError",
+        "RISK_ROW_KILL_SWITCH_LEVEL_UNKNOWN",
+    ),
+    "KillSwitchRow: уровень включённого вне перечня": (
+        "RiskDataError",
+        "RISK_ROW_KILL_SWITCH_LEVEL_UNKNOWN",
+    ),
     "RiskEventRow: ts без пояса": ("RiskDataError", "RISK_ROW_MOMENT_NOT_AWARE"),
     "RiskEventRow: scope вне": ("RiskDataError", "RISK_ROW_EVENT_SCOPE_UNKNOWN"),
     "RiskEventRow: severity вне": ("RiskDataError", "RISK_ROW_EVENT_SEVERITY_UNKNOWN"),
@@ -3557,7 +3571,7 @@ def _границный_контекст(код: str, вариант: str) -> tu
 
 
 def test_отказы_конструкторов_слоя_названы_родом_и_словом() -> None:
-    assert len(CTOR2) == 138, sorted(CTOR2)
+    assert len(CTOR2) == 140, sorted(CTOR2)
     assert set(CTOR2_OZHIDANIYA) == set(CTOR2) - set(ПОЛОЖИТЕЛЬНЫЕ_ТОЧКИ)
     for тег, (имя_рода, слово) in CTOR2_OZHIDANIYA.items():
         with pytest.raises(ОШИБКИ_РОДА[имя_рода]) as отклик:

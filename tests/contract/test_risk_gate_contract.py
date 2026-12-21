@@ -62,13 +62,13 @@ MIN_TZ_LIMIT_ROWS = 15
 MIN_LIMIT_KEYS = 19
 MIN_METRIC_SPECS = 50
 MIN_REFUSAL_WORDS = 76
-MIN_MODEL_ROW_REFUSALS_120 = 28
+MIN_MODEL_ROW_REFUSALS_120 = 29
 MIN_RECORD_ASSIGNED_KEYS_120 = 1
-MIN_LAYER_RAISES = 140
+MIN_LAYER_RAISES = 139
 MIN_TZ_NUMBER_CLAIMS = 3
 MIN_DOC_CLAIMS = 16
 MIN_ADR_101_MARKERS = 18
-MIN_GUARD_MARKS = 66
+MIN_GUARD_MARKS = 64
 MIN_MOMENT_WORDS = 6
 MIN_MOMENT_GUARD_CALLS = 7
 
@@ -79,9 +79,9 @@ MIN_MODEL_ALL_NAMES = 155
 MIN_CODES_ALL_NAMES = 30
 MIN_LIMITS_ALL_NAMES = 53
 MIN_CHECKS_ALL_NAMES = 118
-MIN_KILLSWITCH_ALL_NAMES = 69
-MIN_KILLSWITCH_REFUSAL_WORDS = 19
-MIN_KILLSWITCH_GUARD_MARKS = 35
+MIN_KILLSWITCH_ALL_NAMES = 68
+MIN_KILLSWITCH_REFUSAL_WORDS = 18
+MIN_KILLSWITCH_GUARD_MARKS = 32
 MIN_KILLSWITCH_ROW_CONSTRUCTIONS = 2
 MIN_KILL_SWITCH_LEVEL_ROWS = 3
 MIN_KILL_SWITCH_FACTORS = 2
@@ -90,7 +90,7 @@ MIN_KILL_SWITCH_AUTOMATIC_CODES = 3
 MIN_KILL_SWITCH_INTENT_VERDICTS = 3
 MIN_KILL_SWITCH_REACTION_VERDICTS = 2
 MIN_KILL_SWITCH_ENGAGEMENT_MAX_SECONDS = 2
-MIN_KILLSWITCH_MODULE_LINES = 705
+MIN_KILLSWITCH_MODULE_LINES = 700
 MIN_INIT_PACKAGE_NAMES = 334
 MIN_BARREL_EXPORTS = 334
 MIN_BARREL_WITHHELD_NAMES = 12
@@ -191,7 +191,6 @@ KILLSWITCH_REFUSAL_ENUM: tuple[str, ...] = (
     "RISK_KILL_SWITCH_ROW_FORM",
     "RISK_KILL_SWITCH_REACTION_ORDER",
     "RISK_KILL_SWITCH_ROW_MISSING",
-    "RISK_KILL_SWITCH_LEVEL_UNCARRIED",
 )
 
 #: Контролирующие ветви разрешения лимитов и каркаса: снятый текст условия красит CI.
@@ -234,20 +233,18 @@ GUARD_MARKS: tuple[tuple[str, str], ...] = (
     ("model", "isinstance(value, str)"),
     ("model", "not isinstance(value, datetime)"),
     ("model", "self.engaged_at is None"),
+    ("model", "self.level not in KILL_SWITCH_LEVELS"),
     ("killswitch", "not isinstance(actor, str) or not actor.strip()"),
     ("killswitch", "not isinstance(reason, str) or not reason.strip()"),
     ("killswitch", "level not in KILL_SWITCH_LEVELS"),
     ("killswitch", "totp_confirmed is True"),
     ("killswitch", "second_factor_confirmed is True"),
-    ("killswitch", "engagement.level != KILL_SWITCH_LEVEL_GLOBAL"),
     ("killswitch", "not isinstance(row, KillSwitchRow)"),
     ("killswitch", "row.engaged"),
-    ("killswitch", "discharge.level != KILL_SWITCH_LEVEL_GLOBAL"),
     ("killswitch", "not row.engaged"),
     ("killswitch", "scope not in LIMIT_SCOPES"),
     ("killswitch", "scope not in scopes"),
     ("killswitch", "row is not None and (not isinstance(row, KillSwitchRow))"),
-    ("killswitch", "level != KILL_SWITCH_LEVEL_GLOBAL"),
     ("killswitch", "row is None"),
     ("killswitch", "refused < pressed"),
     ("killswitch", "self.level not in KILL_SWITCH_LEVELS"),
@@ -422,6 +419,7 @@ MODEL_ROW_REFUSAL_ENUM: tuple[str, ...] = (
     model.RISK_ROW_EVENT_CODE_SHAPE,
     model.RISK_ROW_EVENT_SCOPE_UNKNOWN,
     model.RISK_ROW_KILL_SWITCH_ID,
+    model.RISK_ROW_KILL_SWITCH_LEVEL_UNKNOWN,
     model.RISK_ROW_KILL_SWITCH_RELEASE_INCOMPLETE,
     model.RISK_ROW_LIMIT_KEY_UNKNOWN,
     model.RISK_ROW_LIMIT_VALUE_NOT_DECIMAL,
@@ -1174,7 +1172,11 @@ def test_kill_switch_называется_тремя_уровнями_тз_а_с
     assert {"engaged", "reason", "engaged_by", "engaged_at", "released_by", "released_at"} <= (
         columns
     )
-    assert fields <= columns | {"id"}
+    # `level` — не эскиз: колонку ряда ввёл ответ заказчика `carrier_with_level`
+    # (ask `7061fd95-58db-4a11-aa7c-5f7ed8a3dc73`), расхождение с эскизом `§4.8` названо;
+    # молча оно не проходит: отдельная проба требует, чтобы эскиз колонки уровня не имел
+    assert fields <= columns | {"id", "level"}
+    assert "level" not in columns, "эскиз §4.8 колонки уровня не имеет — отступление названо"
     assert "TOTP" in section or "TOTP" in _layer_texts()["model"]
     assert model.RISK_ROW_KILL_SWITCH_RELEASE_INCOMPLETE in model.RISK_ROW_REFUSALS
 
@@ -1626,7 +1628,10 @@ def test_уровни_факторы_области_и_исходы_рубиль
     for factors in killswitch.KILL_SWITCH_DISCHARGE_FACTORS.values():
         assert factors
         assert set(factors) <= set(killswitch.KILL_SWITCH_FACTORS), factors
-    assert killswitch.KILL_SWITCH_LEVEL_UNCARRIED == model.KILL_SWITCH_LEVEL_UNCARRIED
+    # Слово «уровень не несётся» снято срезом `T-304` `R2` (`ADR-127`): колонка `level` в
+    # отношении, ветви сняты. Возврат имени в любой из модулей красит эту проверку.
+    assert not hasattr(model, "KILL_SWITCH_LEVEL_UNCARRIED")
+    assert not hasattr(killswitch, "KILL_SWITCH_LEVEL_UNCARRIED")
 
 
 def test_действия_и_производители_автоматического_уровня_читаются_текстом_тз() -> None:

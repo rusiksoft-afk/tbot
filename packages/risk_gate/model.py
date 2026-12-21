@@ -119,6 +119,10 @@ RISK_ROW_KILL_SWITCH_ID: Final = "RISK_ROW_KILL_SWITCH_ID"
 #: Отключение рубильника названо без момента или без подтверждения: `§6.3` требует причину,
 #: TOTP и пару `released_by`/`released_at`.
 RISK_ROW_KILL_SWITCH_RELEASE_INCOMPLETE: Final = "RISK_ROW_KILL_SWITCH_RELEASE_INCOMPLETE"
+#: Уровень ряда рубильника вне единственного перечня `KILL_SWITCH_LEVELS` (`§6.3`; колонку
+#: уровня несёт отношение `kill_switch_state` с ревизии `0017`, `ADR-127`): уровня рубильника
+#: с таким названием нет, и ряд с ним не описывает состояние.
+RISK_ROW_KILL_SWITCH_LEVEL_UNKNOWN: Final = "RISK_ROW_KILL_SWITCH_LEVEL_UNKNOWN"
 #: Строка `risk_events` называет Scope вне домена `§4.8`.
 RISK_ROW_EVENT_SCOPE_UNKNOWN: Final = "RISK_ROW_EVENT_SCOPE_UNKNOWN"
 #: Ряд лимита называет ключ вне реестра `RISK_LIMIT_KEYS` модуля `limits.py`.
@@ -211,6 +215,7 @@ RISK_ROW_REFUSALS: Final[tuple[str, ...]] = (
     RISK_ROW_EVENT_CODE_SHAPE,
     RISK_ROW_EVENT_SCOPE_UNKNOWN,
     RISK_ROW_KILL_SWITCH_ID,
+    RISK_ROW_KILL_SWITCH_LEVEL_UNKNOWN,
     RISK_ROW_KILL_SWITCH_RELEASE_INCOMPLETE,
     RISK_ROW_LIMIT_KEY_UNKNOWN,
     RISK_ROW_LIMIT_VALUE_NOT_DECIMAL,
@@ -384,7 +389,10 @@ METRIC_UNITS: Final[tuple[str, ...]] = (
 )
 
 #: Уровни рубильника текстом `docs/tz/06 §6.3` («глобальный», «пользовательский»,
-#: «автоматический»). Третьего уровня перечень не имеет.
+#: «автоматический»). Третьего уровня перечень не имеет. С ревизии `0017` эти написания —
+#: домен колонки `level` отношения `kill_switch_state` (`ADR-127`): второй перечень уровней
+#: в схеме не заводится, охрана `ck_kill_switch_state_level_domain` выводится из этого кортежа
+#: моделью, а литерал опубликованной ревизии сверяется с ней контрактом (приём `ADR-105` п. 6).
 KILL_SWITCH_LEVEL_GLOBAL: Final = "глобальный"
 KILL_SWITCH_LEVEL_USER: Final = "пользовательский"
 KILL_SWITCH_LEVEL_AUTO: Final = "автоматический"
@@ -393,11 +401,6 @@ KILL_SWITCH_LEVELS: Final[tuple[str, ...]] = (
     KILL_SWITCH_LEVEL_USER,
     KILL_SWITCH_LEVEL_AUTO,
 )
-
-#: Слово названного расхождения: `§6.3` описывает три уровня рубильника, а отношение
-#: `kill_switch_state` (`docs/tz/04 §4.8`) хранит **одну** строку `id=1` без колонки уровня.
-#: Срез уровень в снимок не пишет и колонку не выдумывает — это позиция заказчику, а не дыра слоя.
-KILL_SWITCH_LEVEL_UNCARRIED: Final = "RISK_KILL_SWITCH_LEVEL_UNCARRIED"
 
 #: Домен `strategies.state` проверкой `docs/tz/04 §4.7`: `R04` запрещает заявки вне
 #: `running`/`armed`, а неизвестное состояние запрещает мутации (`ADR-070`).
@@ -1024,14 +1027,20 @@ class KillSwitchRow:
     записи. `reason` обязателен включённому рубильнику (`§6.3`: «отключение — только вручную, с
     TOTP и указанием причины»), пара `released_by`/`released_at` — либо вместе, либо никак.
 
-    Названное расхождение (`ADR-101` раздел 8): `§6.3` описывает три уровня рубильника
-    (`KILL_SWITCH_LEVELS`), а отношение не держит колонку уровня. Срез не выдумывает колонку и
-    не заводит второй перечень уровней в снимке — слово `KILL_SWITCH_LEVEL_UNCARRIED` называет
-    это состоянием среза.
+    Уровень ряда — это уровень, на котором рубильник включён (или был включён до снятия):
+    колонку `level` несёт отношение с ревизии `0017` (`ADR-127`, ответ заказчика
+    `carrier_with_level`, ask `7061fd95-58db-4a11-aa7c-5f7ed8a3dc73`), и прежнее расхождение
+    `ADR-101` раздела 8 этим закрыто: слова `KILL_SWITCH_LEVEL_UNCARRIED` больше нет. Уровень
+    вне перечня `KILL_SWITCH_LEVELS` отказывает словом `RISK_ROW_KILL_SWITCH_LEVEL_UNKNOWN`.
+    Заводское значение — глобальный уровень: одна строка `id=1` до первого включения описывает
+    **снят** рубильник, а снятый рубильник не имеет уровня включения; глобальный уровень —
+    единственный из трёх, для которого рубильник вообще мог быть включён до появления колонки
+    (`§4.8`), и это значение называется здесь, а не подставляется молча.
     """
 
     engaged: bool
     id: int = 1
+    level: str = KILL_SWITCH_LEVEL_GLOBAL
     reason: str | None = None
     engaged_by: str | None = None
     engaged_at: datetime | None = None
@@ -1042,6 +1051,11 @@ class KillSwitchRow:
         if self.id != 1:
             raise RiskDataError(f"{RISK_ROW_KILL_SWITCH_ID}: {self.id} (проверка id=1 §4.8)")
         require_flag(self.engaged, where="kill_switch.engaged")
+        if self.level not in KILL_SWITCH_LEVELS:
+            raise RiskDataError(
+                f"{RISK_ROW_KILL_SWITCH_LEVEL_UNKNOWN}: {self.level} (§6.3: три уровня,"
+                " третьего нет; колонка level ряда — ADR-127)"
+            )
         if self.engaged:
             require_row_text(self.reason or "", where="kill_switch.reason (рубильник включён)")
             require_row_text(
@@ -1120,7 +1134,6 @@ __all__ = [
     "KILL_SWITCH_LEVELS",
     "KILL_SWITCH_LEVEL_AUTO",
     "KILL_SWITCH_LEVEL_GLOBAL",
-    "KILL_SWITCH_LEVEL_UNCARRIED",
     "KILL_SWITCH_LEVEL_USER",
     "LIMIT_SCOPES",
     "MARGIN_ENABLED_EVENT",
@@ -1180,6 +1193,7 @@ __all__ = [
     "RISK_ROW_EVENT_SEVERITY_UNKNOWN",
     "RISK_ROW_FLAG_NOT_BOOL",
     "RISK_ROW_KILL_SWITCH_ID",
+    "RISK_ROW_KILL_SWITCH_LEVEL_UNKNOWN",
     "RISK_ROW_KILL_SWITCH_RELEASE_INCOMPLETE",
     "RISK_ROW_LIMIT_DUPLICATE",
     "RISK_ROW_LIMIT_KEY_UNKNOWN",

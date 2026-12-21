@@ -88,8 +88,11 @@ from packages.backtest.run_catalog import RUN_UID_MAX_CHARS, RUN_UID_MIN_CHARS
 from packages.backtest.warnings import WARNING_CODES
 from packages.common.crypto import describe_envelope, ensure_envelope
 from packages.common.ids import uuid7
-from packages.risk_gate.model import EVENT_SEVERITIES, LIMIT_SCOPES
+from packages.risk_gate.model import EVENT_SEVERITIES, KILL_SWITCH_LEVELS, LIMIT_SCOPES
 from packages.storage.base import Base
+from packages.storage.kill_switch_names import (
+    KILL_SWITCH_STATE_RELATION_NAME,
+)
 
 # Везде timestamptz (TZ §4 «общие правила»); время в базе — UTC (TZ §2.7, `time_basis` из 0001).
 TIMESTAMPTZ: Final = DateTime(timezone=True)
@@ -2318,4 +2321,137 @@ class BacktestWarningClosure(Base):
             f"<BacktestWarningClosure id={self.id!r} run_uid={self.run_uid!r} "
             f"warning_code={self.warning_code!r} confirmed_at={self.confirmed_at!r} "
             f"confirmed_by={self.confirmed_by!r} audit_id={self.audit_id!r}>"
+        )
+
+
+# --- `kill_switch_state`: одна строка рубильника (`§4.8`, `§6.3`, `T-304` срез `R2`) ---------
+
+# Имена отношения и его держателей задаёт НЕ этот файл: единственный носитель —
+# `packages/storage/kill_switch_names.py` (приём `packages/backtest/warning_codes.py`,
+# `ADR-113`/`ADR-123`; оформление — `ADR-127` п. 10). Модели читают эти имена импортом и
+# обязаны совпадать с ними знаком равенства — проверку держит гейт
+# `tests/contract/test_kill_switch_carrier_contract.py`; второй перечень имён здесь красит его.
+
+
+class KillSwitchState(Base):
+    """Одна строка рубильника `§6.3` (`§4.8` в редакции колонки `level`, `ADR-127`).
+
+    - **строка ровно одна** — `check (id = 1)` из эскиза `§4.8` (`ck_kill_switch_state_id_one`):
+      «состояние рубильника» не может описываться двумя строками, и вторая строка обязана
+      отказывать базой, а не договорённостью вызывающего слоя;
+    - **уровень несёт колонка** — `level text not null` с доменом из единственного перечня
+      `KILL_SWITCH_LEVELS` слоя `packages/risk_gate` (`§6.3`: три уровня, третьего нет).
+      Эскиз `§4.8` колонки не имел — это **названное отступление**, принятое ответом заказчика
+      `carrier_with_level` (ask `7061fd95-58db-4a11-aa7c-5f7ed8a3dc73`, позиция
+      `docs/HANDOFF.md §4` п. 40): левая колонка `§4.8` остаётся неотредактированной до
+      поправки ТЗ заказчиком (прецедент `keep_named_48` у `ADR-105` п. 14), а расхождение
+      `ADR-101` раздела 8 закрыто этим носителем; второго перечня уровней в DDL нет — домен
+      охраны выводится из кортежей слоя (приём `ck_risk_limits_scope`, `ADR-105` п. 6);
+    - **включённый рубильник обязан назвать причину, автора и момент** —
+      `ck_kill_switch_state_engaged_has_evidence` (`§6.3`: «с указанием причины», «кто включил»);
+      та же форма держится слоем `model.KillSwitchRow` до обращения к базе — два независимых
+      счёта одного утверждения (приём `ck_history_jobs_finished_has_progress`, `ADR-099` п. 5);
+    - **пара `released_by`/`released_at` — либо вместе, либо никак** —
+      `ck_kill_switch_state_release_pair`; половину «один без другого» называет слой словом
+      `RISK_ROW_KILL_SWITCH_RELEASE_INCOMPLETE` (эскиз `§4.8` держит обе колонки снятия).
+
+    Заводского значения (`now()` и т.п.) ни одна колонка не имеет: рубильник включается и
+    снимается только решением с моментом, который выставило приложение (`§2.7`, приём
+    `confirmed_at` у `ADR-114`).`id` — `int`, а не `uuid`: эскиз `§4.8` называет
+    `id int pk check (id=1)`, и единственный ряд не нуждается в идентификаторе от приложения.
+    """
+
+    __tablename__ = KILL_SWITCH_STATE_RELATION_NAME
+    __table_args__ = (
+        CheckConstraint("id = 1", name="id_one"),
+        CheckConstraint(f"level IN {KILL_SWITCH_LEVELS!r}", name="level_domain"),
+        CheckConstraint(
+            "engaged IS NOT TRUE OR "
+            "(reason IS NOT NULL AND reason <> '' AND engaged_by IS NOT NULL "
+            "AND engaged_by <> '' AND engaged_at IS NOT NULL)",
+            name="engaged_has_evidence",
+        ),
+        CheckConstraint(
+            "(released_by IS NULL) = (released_at IS NULL)",
+            name="release_pair",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(
+        primary_key=True,
+        comment=(
+            "Единственный идентификатор `id int pk check (id = 1)` из эскиза `§4.8`: строка "
+            "рубильника одна, и вторую строку база отвергает (`ck_kill_switch_state_id_one`) "
+            "— «состояние рубильника» не бывает двух (`ADR-127` п. 2)."
+        ),
+    )
+    engaged: Mapped[bool] = mapped_column(
+        nullable=False,
+        comment=(
+            "Рубильник включён (`engaged boolean NOT NULL` из `§4.8`). «Блокировано» — только "
+            "это значение при строке; отсутствия строки слой называет «не измерено» словом "
+            "`RISK_KILL_SWITCH_ROW_MISSING`, а не «разрешено» (`§6.3`, `ADR-126`)."
+        ),
+    )
+    level: Mapped[str] = mapped_column(
+        Text(),
+        nullable=False,
+        comment=(
+            "Уровень, на котором рубильник включён (или стоял до снятия): `§6.3` называет три "
+            "уровня и ручное снятие каждого; колонку вводит ответ заказчика `carrier_with_level` "
+            "(ask `7061fd95-58db-4a11-aa7c-5f7ed8a3dc73`), домен — `KILL_SWITCH_LEVELS` слоя. "
+            "Заводское значение ряда слоя — глобальный уровень, оно названо в докстринге "
+            "`model.KillSwitchRow`, а не подставляется базой: заводского значения у колонки нет."
+        ),
+    )
+    reason: Mapped[str | None] = mapped_column(
+        Text(),
+        nullable=True,
+        comment=(
+            "Причина включения (`reason text` из `§4.8`; `§6.3`: «с указанием причины»). "
+            "Включённому ряду непустое значение обязано охраной `ck_kill_switch_state_"
+            "engaged_has_evidence`; снятому ряду причина сохраняется — она отвечает, почему "
+            "рубильник вообще подняли (поведение носителя, `ADR-127` п. 4)."
+        ),
+    )
+    engaged_by: Mapped[str | None] = mapped_column(
+        Text(),
+        nullable=True,
+        comment=(
+            "Кто включил (`engaged_by text` из `§4.8`). Имя — логин учётной записи, прочитанный "
+            "носителем из `users` по идентификатору актора журнала: одного актора называют два "
+            "держателя — текстовая колонка ряда и `actor` строки `risk.kill_switch_changed` "
+            "(носитель сверяет их, иначе отказ, `ADR-127` п. 5)."
+        ),
+    )
+    engaged_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment=(
+            "Момент включения (`engaged_at timestamptz` из `§4.8`); выставляет приложение, "
+            "заводского `now()` нет (`§2.7`, приём `ADR-114` п. 2)."
+        ),
+    )
+    released_by: Mapped[str | None] = mapped_column(
+        Text(),
+        nullable=True,
+        comment=(
+            "Кто снял (`released_by text` из `§4.8`; `§6.3`: отключение только вручную). "
+            "Пара с `released_at` держится охраной `ck_kill_switch_state_release_pair`."
+        ),
+    )
+    released_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment=(
+            "Момент снятия (`released_at timestamptz` из `§4.8`); выставляет приложение, "
+            "заводского `now()` нет."
+        ),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<KillSwitchState id={self.id!r} engaged={self.engaged!r} level={self.level!r} "
+            f"engaged_by={self.engaged_by!r} engaged_at={self.engaged_at!r} "
+            f"released_by={self.released_by!r} released_at={self.released_at!r}>"
         )

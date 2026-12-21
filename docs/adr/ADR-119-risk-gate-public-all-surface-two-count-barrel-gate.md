@@ -120,7 +120,7 @@ job'а `миграции`, веб-слой `ADR-116`) читают **модул�
 | `MIN_CODES_ALL_NAMES` | 30 | пол второго счёта `codes` |
 | `MIN_LIMITS_ALL_NAMES` | 53 | пол второго счёта `limits` |
 | `MIN_CHECKS_ALL_NAMES` | 118 | пол второго счёта `checks` |
-| `MIN_KILLSWITCH_ALL_NAMES` | 69 | пол второго счёта `killswitch` (срез `T-304` `R2`, `ADR-126`; 67 собственных имени плюс два имени соседей, перенесённых модулем) |
+| `MIN_KILLSWITCH_ALL_NAMES` | 68 | пол второго счёта `killswitch` (срез `T-304` `R2`, `ADR-126`; переснят срезом `T-304` `R2`/`ADR-127` на замер 68: имя `KILL_SWITCH_LEVEL_UNCARRIED` снят — колонку `level` ряда рубильника завёл носитель по ответу заказчика `carrier_with_level`, ask `7061fd95-58db-4a11-aa7c-5f7ed8a3dc73`) |
 | `MIN_INIT_PACKAGE_NAMES` | 334 | пол поверхности импортов `__init__.py` |
 | `MIN_BARREL_EXPORTS` | 334 | пол бочки пакета |
 | `MIN_BARREL_WITHHELD_NAMES` | 12 | пол размера закрытого перечня несомых имён; само равенство множеств держит состав |
