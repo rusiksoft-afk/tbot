@@ -121,6 +121,7 @@ from packages.storage.kill_switch_store import (
     release_kill_switch_state,
     release_state_statement,
 )
+from packages.storage.models import KillSwitchState
 
 _DB_URL: Final = os.environ.get("TBOT_DB_URL", "")
 _ROLES_SQL: Final = (
@@ -653,7 +654,9 @@ def test_повтор_включения_отсекается_слоем_а_об
 
     # Прямой оператор носителя в обход глагола: предикат `engaged IS NOT TRUE` трогает ноль
     # строк — база не даёт второму включению пройти, даже если слой обошли.
-    statement = engage_state_statement(_raw_engage_row(_ACTOR_LOGIN))
+    # `.returning()` навешивает исполнитель (приём носителя, `ADR-127` п. 13 п. 3):
+    # без него счётчик строк на psycopg3 отказывает `ResourceClosedError`.
+    statement = engage_state_statement(_raw_engage_row(_ACTOR_LOGIN)).returning(KillSwitchState.id)
     second = app_session.execute(statement)
     assert len(second.fetchall()) == 0, "предикат включения тронул уже включённый ряд"
     app_session.rollback()
@@ -663,7 +666,9 @@ def test_повтор_включения_отсекается_слоем_а_об
     release_read = _row_values(admin_connection)
     assert release_read is not None
     assert release_read["engaged"] is True
-    discharge_statement = release_state_statement(_raw_release_row(_ACTOR_LOGIN))
+    discharge_statement = release_state_statement(_raw_release_row(_ACTOR_LOGIN)).returning(
+        KillSwitchState.id
+    )
     touched = app_session.execute(discharge_statement)
     assert len(touched.fetchall()) == 1, "ряд включён — снятие обязано тронуть ровно одну"
     app_session.rollback()
