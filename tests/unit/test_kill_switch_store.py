@@ -399,6 +399,9 @@ def test_тексты_обоих_операторов_держат_свои_пр
     # отвергает `42702` — предикат обязан быть квалифицирован именем отношения.
     assert "WHERE kill_switch_state.engaged IS NOT TRUE" in engage_text
     assert "WHERE engaged IS NOT TRUE" not in engage_text
+    # Находка второго живого прогона (`ADR-127` п. 13): без `RETURNING` оператор на psycopg3
+    # не возвращает строк, и счёт перехода отказывает `ResourceClosedError`.
+    assert "RETURNING kill_switch_state.id" in engage_text
 
     release_session = _green_release()
     release_text = release_session.calls[release_session.index_of("ON CONFLICT (id)")]
@@ -406,6 +409,7 @@ def test_тексты_обоих_операторов_держат_свои_пр
     assert KILL_SWITCH_ENGAGE_PREDICATE_TEXT not in release_text
     assert "WHERE kill_switch_state.engaged IS TRUE" in release_text
     assert "WHERE engaged IS TRUE" not in release_text
+    assert "RETURNING kill_switch_state.id" in release_text
 
 
 # --- счёт строк и перечитка ----------------------------------------------------------------------

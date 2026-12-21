@@ -84,6 +84,7 @@ from sqlalchemy.dialects.postgresql import Insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.dml import ReturningInsert
 
 from packages.identity.audit import AuditRecord
 from packages.risk_gate.killswitch import (
@@ -386,12 +387,16 @@ def _upsert_values(row: KillSwitchRow) -> dict[str, object]:
 
 
 def engage_state_statement(row: KillSwitchRow) -> Insert:
-    """Оператор включения: `INSERT … ON CONFLICT (id) DO UPDATE`, где `SET` собран
-    `KILL_SWITCH_BODY_COLUMNS`, а `WHERE` держит `KILL_SWITCH_ENGAGE_PREDICATE_TEXT`.
+    """Оператор включения: `INSERT … ON CONFLICT (id) DO UPDATE … RETURNING kill_switch_state.id`,
+    где `SET` собран `KILL_SWITCH_BODY_COLUMNS`, а `WHERE` держит
+    `KILL_SWITCH_ENGAGE_PREDICATE_TEXT`.
 
     Предикат перехода в `WHERE` — второй независимый счёт гонки: проигравшее включение не
     перезаписывает победившее, а получает ноль строк оператора (слово
-    `KILL_SWITCH_WRITE_COUNT_DIVERGED`, `ADR-127` п. 5).
+    `KILL_SWITCH_WRITE_COUNT_DIVERGED`, `ADR-127` п. 5). Счёт строк читается из `RETURNING`
+    (приём `ADR-105`/`ADR-114`: `INSERT` без `RETURNING` на psycopg3 не возвращает строк,
+    и `fetchall()` отказывает `ResourceClosedError` — находка второго живого прогона,
+    `ADR-127` п. 13).
     """
     statement = pg_insert(KillSwitchState)
     return statement.on_conflict_do_update(
@@ -402,7 +407,8 @@ def engage_state_statement(row: KillSwitchRow) -> Insert:
 
 
 def release_state_statement(row: KillSwitchRow) -> Insert:
-    """Оператор снятия: тот же `DO UPDATE`, но `WHERE` держит `KILL_SWITCH_RELEASE_PREDICATE_TEXT`."""
+    """Оператор снятия: тот же `DO UPDATE … RETURNING kill_switch_state.id`, но `WHERE` держит
+    `KILL_SWITCH_RELEASE_PREDICATE_TEXT`."""
     statement = pg_insert(KillSwitchState)
     return statement.on_conflict_do_update(
         index_elements=["id"],
@@ -477,7 +483,15 @@ def engage_kill_switch_state(
         actor_account=actor_account,
         moment=moment,
     )
-    _write(session, new_row, engage_state_statement(new_row), "включения")
+    _write(
+        session,
+        new_row,
+        # `.returning()` навешивает исполнитель, а сборщик оператора остаётся сверяемым
+        # (приём `packages/storage/candles.py`; счёт перехода — из `RETURNING`, не из
+        # `Result.rowcount`, приём `ADR-105`/`ADR-114`).
+        engage_state_statement(new_row).returning(KillSwitchState.id),
+        "включения",
+    )
     return KillSwitchStateWrite(
         verdict=KILL_SWITCH_ENGAGEMENT_PUBLISHED,
         row=new_row,
@@ -527,7 +541,15 @@ def release_kill_switch_state(
         actor_account=actor_account,
         moment=moment,
     )
-    _write(session, new_row, release_state_statement(new_row), "снятия")
+    _write(
+        session,
+        new_row,
+        # `.returning()` навешивает исполнитель, а сборщик оператора остаётся сверяемым
+        # (приём `packages/storage/candles.py`; счёт перехода — из `RETURNING`, не из
+        # `Result.rowcount`, приём `ADR-105`/`ADR-114`).
+        release_state_statement(new_row).returning(KillSwitchState.id),
+        "снятия",
+    )
     return KillSwitchStateWrite(
         verdict=KILL_SWITCH_RELEASE_PUBLISHED,
         row=new_row,
@@ -592,7 +614,12 @@ def _append_transition(
     return append_audit_record(session, record)
 
 
-def _write(session: Session, row: KillSwitchRow, statement: Insert, label: str) -> None:
+def _write(
+    session: Session,
+    row: KillSwitchRow,
+    statement: ReturningInsert[tuple[int]],
+    label: str,
+) -> None:
     """Оператор → счётчик строк → перечитка с `populate_existing` → сверка семи колонок тела."""
     before_body = _body(row)
     try:

@@ -129,12 +129,12 @@ MIN_KS_STORE_LAYER_WORDS: Final = 8
 MIN_KS_STORE_GUARD_PAIRS: Final = 4
 MIN_KS_STORE_RAISES: Final = 18
 MIN_KS_UNIT_TESTS: Final = 27
-MIN_KS_UNIT_ASSERTS: Final = 106
+MIN_KS_UNIT_ASSERTS: Final = 108
 MIN_KS_LIVE_TESTS: Final = 15
 MIN_KS_CONTROL_VALUES: Final = 3
 MIN_KS_AUDIT_ACTIONS: Final = 43
 MIN_KS_GATE_CHECKS: Final = 14
-MIN_KS_GATE_ASSERTS: Final = 61
+MIN_KS_GATE_ASSERTS: Final = 62
 
 FLOOR_NAMES_127: Final = (
     "MIN_KS_SLICE_FILES",
@@ -369,11 +369,11 @@ def test_перечни_слов_носителя_заперты_составо�
     for const_name, expected in (
         (
             "KILL_SWITCH_ENGAGE_PREDICATE_TEXT",
-            f"{ks_store.KILL_SWITCH_STATE_RELATION_NAME}.engaged IS NOT TRUE",
+            f"{ks_names.KILL_SWITCH_STATE_RELATION_NAME}.engaged IS NOT TRUE",
         ),
         (
             "KILL_SWITCH_RELEASE_PREDICATE_TEXT",
-            f"{ks_store.KILL_SWITCH_STATE_RELATION_NAME}.engaged IS TRUE",
+            f"{ks_names.KILL_SWITCH_STATE_RELATION_NAME}.engaged IS TRUE",
         ),
     ):
         value = getattr(ks_store, const_name)
@@ -394,6 +394,12 @@ def test_перечни_слов_носителя_заперты_составо�
             "живую половину `42702`, а оффлайн его не видит — запрещённая форма "
             "(`ADR-127` п. 12)"
         )
+    assert source.count(".returning(KillSwitchState.id)") == 2, (
+        "счёт перехода держат **оба** оператора `RETURNING kill_switch_state.id`: `INSERT` без "
+        "`RETURNING` на psycopg3 не возвращает строк, и `fetchall()` отказывает "
+        "`ResourceClosedError` — находка второго живого прогона (`ADR-127` п. 13; приём "
+        "`ADR-105`/`ADR-114`: счётчик берётся из `RETURNING`, а не из `Result.rowcount`)"
+    )
 
 
 def test_слои_рубильника_не_произносят_имя_журнала_и_снятое_слово_не_вернулось() -> None:
