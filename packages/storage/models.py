@@ -2379,10 +2379,15 @@ class KillSwitchState(Base):
 
     id: Mapped[int] = mapped_column(
         primary_key=True,
+        autoincrement=False,
         comment=(
             "Единственный идентификатор `id int pk check (id = 1)` из эскиза `§4.8`: строка "
             "рубильника одна, и вторую строку база отвергает (`ck_kill_switch_state_id_one`) "
-            "— «состояние рубильника» не бывает двух (`ADR-127` п. 2)."
+            "— «состояние рубильника» не бывает двух (`ADR-127` п. 2). Заводского значения "
+            "нет: `autoincrement=False` снимает `SERIAL`/`nextval` — значение подаёт слой "
+            "(`KILL_SWITCH_LEVEL_UNIQUE_ID`), и живая проверка формы требует пустого "
+            "заводского значения у **всех** колонок (§2.7, находка `ADR-127` п. 12: без "
+            "этого флаг `int` первичного ключа сам заводит `nextval`)."
         ),
     )
     engaged: Mapped[bool] = mapped_column(

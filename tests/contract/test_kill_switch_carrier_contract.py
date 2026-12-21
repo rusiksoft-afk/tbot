@@ -129,12 +129,12 @@ MIN_KS_STORE_LAYER_WORDS: Final = 8
 MIN_KS_STORE_GUARD_PAIRS: Final = 4
 MIN_KS_STORE_RAISES: Final = 18
 MIN_KS_UNIT_TESTS: Final = 27
-MIN_KS_UNIT_ASSERTS: Final = 102
+MIN_KS_UNIT_ASSERTS: Final = 106
 MIN_KS_LIVE_TESTS: Final = 15
 MIN_KS_CONTROL_VALUES: Final = 3
 MIN_KS_AUDIT_ACTIONS: Final = 43
 MIN_KS_GATE_CHECKS: Final = 14
-MIN_KS_GATE_ASSERTS: Final = 59
+MIN_KS_GATE_ASSERTS: Final = 61
 
 FLOOR_NAMES_127: Final = (
     "MIN_KS_SLICE_FILES",
@@ -366,13 +366,33 @@ def test_перечни_слов_носителя_заперты_составо�
         f"точек `raise` в носителе {raises} при замере {MIN_KS_STORE_RAISES}: снятая ветвь "
         "отказа остаётся зелёной в пробах, но меняет число гейта"
     )
-    for predicate in (
-        ks_store.KILL_SWITCH_ENGAGE_PREDICATE_TEXT,
-        ks_store.KILL_SWITCH_RELEASE_PREDICATE_TEXT,
+    for const_name, expected in (
+        (
+            "KILL_SWITCH_ENGAGE_PREDICATE_TEXT",
+            f"{ks_store.KILL_SWITCH_STATE_RELATION_NAME}.engaged IS NOT TRUE",
+        ),
+        (
+            "KILL_SWITCH_RELEASE_PREDICATE_TEXT",
+            f"{ks_store.KILL_SWITCH_STATE_RELATION_NAME}.engaged IS TRUE",
+        ),
     ):
-        assert source.count(predicate) >= 2, (
-            f"предикат {predicate!r} не парный (константа и оператор): оффлайн и исполнитель "
-            "видят разные тексты (приём `ADR-098` п. 15)"
+        value = getattr(ks_store, const_name)
+        assert value == expected, (
+            f"предикат {const_name} разошёлся с квалифицированным написанием {expected!r}: "
+            "голая колонка в `ON CONFLICT DO UPDATE … WHERE` отказывает "
+            '`42702 column reference "engaged" is ambiguous` — находка первого живого '
+            "прогона (`ADR-127` п. 12; прецедент квалификации `candles.py`, `ADR-098` п. 15)"
+        )
+        assert source.count(f"where=text({const_name})") == 1, (
+            f"оператор не держит `where=text({const_name})` ровно один раз: предикат "
+            "переписывается литералом, и оффлайн с исполнителем видят разные тексты "
+            "(приём `ADR-098` п. 15)"
+        )
+    for forbidden in ('= "engaged IS NOT TRUE"', '= "engaged IS TRUE"'):
+        assert forbidden not in source, (
+            f"в носителе стоит голое написание предиката ({forbidden}): оно красит "
+            "живую половину `42702`, а оффлайн его не видит — запрещённая форма "
+            "(`ADR-127` п. 12)"
         )
 
 

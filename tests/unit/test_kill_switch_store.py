@@ -395,11 +395,17 @@ def test_тексты_обоих_операторов_держат_свои_пр
     engage_text = engage_session.calls[engage_session.index_of("ON CONFLICT (id)")]
     assert KILL_SWITCH_ENGAGE_PREDICATE_TEXT in engage_text
     assert KILL_SWITCH_RELEASE_PREDICATE_TEXT not in engage_text
+    # Находка живого прогона (`ADR-127` п. 12): в `DO UPDATE … WHERE` голое имя колонки база
+    # отвергает `42702` — предикат обязан быть квалифицирован именем отношения.
+    assert "WHERE kill_switch_state.engaged IS NOT TRUE" in engage_text
+    assert "WHERE engaged IS NOT TRUE" not in engage_text
 
     release_session = _green_release()
     release_text = release_session.calls[release_session.index_of("ON CONFLICT (id)")]
     assert KILL_SWITCH_RELEASE_PREDICATE_TEXT in release_text
     assert KILL_SWITCH_ENGAGE_PREDICATE_TEXT not in release_text
+    assert "WHERE kill_switch_state.engaged IS TRUE" in release_text
+    assert "WHERE engaged IS TRUE" not in release_text
 
 
 # --- счёт строк и перечитка ----------------------------------------------------------------------

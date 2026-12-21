@@ -225,10 +225,16 @@ KILL_SWITCH_ROW_EVIDENCE_MISSING: Final = "KILL_SWITCH_ROW_EVIDENCE_MISSING"
 #: Оператор включения меняет строку, только пока рубильник **не** включён: гонка двух
 #: включений доходит до базы вторым счётом, а не перезаписью (`ADR-127` п. 5). Текст печатает
 #: и живой файл (сверка текста оператора), и гейт (сверка предиката с носителем).
-KILL_SWITCH_ENGAGE_PREDICATE_TEXT: Final = "engaged IS NOT TRUE"
+#: Колонка **квалифицирована именем отношения**: в `ON CONFLICT DO UPDATE … WHERE` в зоне
+#: видимости стоят и целевая таблица, и `excluded`, и голое `engaged IS NOT TRUE` база
+#: отвергает `42702 column reference "engaged" is ambiguous` — находка первого живого прогона
+#: `ADR-127` п. 12; в `packages/storage/candles.py` предикат тоже квалифицирован именем
+#: таблицы (прецедент `ADR-098` п. 15 «один текст у оффлайна и исполнителя»). Голое написание
+#: запрещено закрытым перечнем запрещённых форм гейта.
+KILL_SWITCH_ENGAGE_PREDICATE_TEXT: Final = f"{KILL_SWITCH_STATE_RELATION_NAME}.engaged IS NOT TRUE"
 
 #: Оператор снятия меняет строку, только пока рубильник включён.
-KILL_SWITCH_RELEASE_PREDICATE_TEXT: Final = "engaged IS TRUE"
+KILL_SWITCH_RELEASE_PREDICATE_TEXT: Final = f"{KILL_SWITCH_STATE_RELATION_NAME}.engaged IS TRUE"
 
 #: Колонок тела ровно семь — табличная половина эскиза `§4.8` без `id`: сверка «счёт до /
 #: счёт после» идёт по этому кортежу, а не по отдельному полю, и тот же кортеж собирает `SET`

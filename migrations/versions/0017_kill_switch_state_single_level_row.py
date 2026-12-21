@@ -81,6 +81,7 @@ def upgrade() -> None:
         sa.Column(
             "id",
             sa.Integer(),
+            autoincrement=False,
             nullable=False,
             comment=(
                 "Единственный идентификатор `id int pk check (id = 1)` из эскиза `§4.8`: строка "
