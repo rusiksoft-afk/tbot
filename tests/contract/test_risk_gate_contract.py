@@ -55,7 +55,7 @@ ADR_101_PATH = (
 MIN_LAYER_FILES = 5
 MIN_SLICE_TEST_FILES = 5
 MIN_SLICE_UNIT_TESTS = 223
-MIN_GATE_CHECKS = 55
+MIN_GATE_CHECKS = 58
 MIN_RULE_CODES = 35
 MIN_TZ_RULE_ITEMS = 35
 MIN_TZ_LIMIT_ROWS = 15
@@ -90,6 +90,67 @@ MIN_KILL_SWITCH_AUTOMATIC_CODES = 3
 MIN_KILL_SWITCH_INTENT_VERDICTS = 3
 MIN_KILL_SWITCH_REACTION_VERDICTS = 2
 MIN_KILL_SWITCH_ENGAGEMENT_MAX_SECONDS = 2
+
+# ─────────── держатели среза `ADR-128` (матрица подмен рубильника) ───────────
+
+#: Написания каждого слова модуля рубильника: пара «имя константы = значение литерала».
+#: Прооба слова реестром не ловила подмену написания на месте (`S0177`…`S0185` матрицы
+#: `ADR-128`: `allowed` → `разрешено` меняло договор с вызывающим слоем, а батарея и гейт
+#: оставались зелёными, потому что сверяли имена и состав, а не написание).
+KILL_SWITCH_LAYER_WORD_VALUES_128 = (
+    ("RISK_KILL_SWITCH_LEVEL_UNKNOWN", "RISK_KILL_SWITCH_LEVEL_UNKNOWN"),
+    ("RISK_KILL_SWITCH_ACTOR_TEXT_REQUIRED", "RISK_KILL_SWITCH_ACTOR_TEXT_REQUIRED"),
+    ("RISK_KILL_SWITCH_REASON_REQUIRED", "RISK_KILL_SWITCH_REASON_REQUIRED"),
+    ("RISK_KILL_SWITCH_TOTP_REQUIRED", "RISK_KILL_SWITCH_TOTP_REQUIRED"),
+    ("RISK_KILL_SWITCH_SECOND_FACTOR_REQUIRED", "RISK_KILL_SWITCH_SECOND_FACTOR_REQUIRED"),
+    ("RISK_KILL_SWITCH_FACTOR_UNKNOWN", "RISK_KILL_SWITCH_FACTOR_UNKNOWN"),
+    ("RISK_KILL_SWITCH_LEVEL_ALREADY_ENGAGED", "RISK_KILL_SWITCH_LEVEL_ALREADY_ENGAGED"),
+    ("RISK_KILL_SWITCH_LEVEL_NOT_ENGAGED", "RISK_KILL_SWITCH_LEVEL_NOT_ENGAGED"),
+    ("RISK_KILL_SWITCH_TRIGGER_NONE", "RISK_KILL_SWITCH_TRIGGER_NONE"),
+    ("RISK_KILL_SWITCH_TRIGGER_CODE_UNKNOWN", "RISK_KILL_SWITCH_TRIGGER_CODE_UNKNOWN"),
+    ("RISK_KILL_SWITCH_TRIGGER_NOT_AUTOMATIC", "RISK_KILL_SWITCH_TRIGGER_NOT_AUTOMATIC"),
+    ("RISK_KILL_SWITCH_ACTION_UNKNOWN", "RISK_KILL_SWITCH_ACTION_UNKNOWN"),
+    (
+        "RISK_KILL_SWITCH_ACTION_CONFIRMATION_REQUIRED",
+        "RISK_KILL_SWITCH_ACTION_CONFIRMATION_REQUIRED",
+    ),
+    ("RISK_KILL_SWITCH_SCOPE_UNKNOWN", "RISK_KILL_SWITCH_SCOPE_UNKNOWN"),
+    ("RISK_KILL_SWITCH_SCOPE_NOT_IN_LEVEL", "RISK_KILL_SWITCH_SCOPE_NOT_IN_LEVEL"),
+    ("RISK_KILL_SWITCH_ROW_FORM", "RISK_KILL_SWITCH_ROW_FORM"),
+    ("RISK_KILL_SWITCH_REACTION_ORDER", "RISK_KILL_SWITCH_REACTION_ORDER"),
+    ("RISK_KILL_SWITCH_ROW_MISSING", "RISK_KILL_SWITCH_ROW_MISSING"),
+    ("KILL_SWITCH_ACTION_CANCEL_ORDERS", "cancel_active_orders"),
+    ("KILL_SWITCH_ACTION_CLOSE_POSITIONS", "close_positions"),
+    ("KILL_SWITCH_AUTOMATIC_TRIGGER_TZ_FORM", "R22/R23/R19"),
+    ("KILL_SWITCH_FACTOR_TOTP", "TOTP"),
+    ("KILL_SWITCH_FACTOR_SECOND_ADMIN", "второй админ-фактор"),
+    ("KILL_SWITCH_INTENT_ALLOWED", "allowed"),
+    ("KILL_SWITCH_INTENT_BLOCKED", "blocked"),
+    ("KILL_SWITCH_INTENT_UNMEASURED", "unmeasured"),
+    ("KILL_SWITCH_REACTION_WITHIN", "within_budget"),
+    ("KILL_SWITCH_REACTION_OVER", "over_budget"),
+)
+MIN_KS_LAYER_WORD_VALUES_128 = 28
+
+#: Числа батареи рубильника и этого гейта — держатели знаком равенства (приём `ADR-118`):
+#: оглушённое или снятое высказывание красит гейт, а не снижает границу.
+MIN_KS_BATTERY_TESTS_128 = 29
+MIN_KS_BATTERY_ASSERTS_128 = 104
+MIN_RISK_GATE_CHECKS_128 = 58
+MIN_RISK_GATE_ASSERTS_128 = 316
+
+#: Пофамильные имена держателей этих чисел: пропажа проверки красит второй счёт.
+RISK_GATE_KS_COUNTER_NAMES_128 = (
+    "test_батарея_рубильника_держит_числа_проб_и_утверждений_128",
+    "test_этот_гейт_держит_число_своих_проверок_и_утверждений_128",
+)
+RISK_GATE_KS_FLOOR_NAMES_128 = (
+    "MIN_KS_BATTERY_TESTS_128",
+    "MIN_KS_BATTERY_ASSERTS_128",
+    "MIN_RISK_GATE_CHECKS_128",
+    "MIN_RISK_GATE_ASSERTS_128",
+)
+KILLSWITCH_BATTERY_FILE = "tests/unit/test_risk_gate_killswitch.py"
 MIN_KILLSWITCH_MODULE_LINES = 700
 MIN_INIT_PACKAGE_NAMES = 334
 MIN_BARREL_EXPORTS = 334
@@ -669,6 +730,10 @@ def _constants(module: str) -> dict[str, str]:
                 if isinstance(target, ast.Name):
                     found[target.id] = value.value
     return found
+
+
+def _py_tree(relative: str) -> ast.Module:
+    return ast.parse((ROOT / relative).read_text("utf-8"))
 
 
 def _raise_arms(module: str) -> list[str]:
@@ -1729,3 +1794,76 @@ def test_метки_рубрики_рубильника_стоят_в_теле_�
         if isinstance(node, ast.If)
     }
     assert conditions == {mark for module, mark in GUARD_MARKS if module == "killswitch"}
+
+
+def test_написания_слов_модуля_рубильника_заперты_закрытым_перечнем_128() -> None:
+    """Срез `ADR-128` (ряды `S0177`…`S0185`). Реестр имён слов и закрытый перечень состава
+    (`ADR-126`) написания не сверяли: подмена `allowed` → `разрешено` на месте проходила
+    зелёной и в батарее, и в гейте, хотя это меняет договор с вызывающим слоем. Держатель —
+    закрытый перечень пар «имя константы = значение литерала», сверяемый с деревом модуля."""
+    registry = dict(KILL_SWITCH_LAYER_WORD_VALUES_128)
+    assert len(KILL_SWITCH_LAYER_WORD_VALUES_128) == MIN_KS_LAYER_WORD_VALUES_128, (
+        f"перечень написаний слов рубильника {len(KILL_SWITCH_LAYER_WORD_VALUES_128)} "
+        f"при замере {MIN_KS_LAYER_WORD_VALUES_128}: снятая пара теряет держателя написания"
+    )
+    assert len(registry) == len(KILL_SWITCH_LAYER_WORD_VALUES_128), "дубль имени в перечне"
+    produced = {
+        name: value for name, value in _constants("killswitch").items() if "KILL_SWITCH" in name
+    }
+    assert produced == registry, sorted(produced.keys() ^ registry.keys())
+    for name, value in KILL_SWITCH_LAYER_WORD_VALUES_128:
+        assert produced.get(name) == value, (name, produced.get(name), value)
+
+
+def test_батарея_рубильника_держит_числа_проб_и_утверждений_128() -> None:
+    """Срез `ADR-128` (приём `ADR-118`/`ADR-123`): числа оффлайн-половины рубильника —
+    держатели знаком равенства, а пофамильные имена держателей и имён границ перечислены
+    замкнутым реестром: пропажа проверки или оглушённое высказывание красит гейт, а не
+    снижает границу."""
+    tree = _py_tree(KILLSWITCH_BATTERY_FILE)
+    defs = [
+        node.name
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+        and node.name.startswith("test_")
+    ]
+    asserts = sum(1 for node in ast.walk(tree) if isinstance(node, ast.Assert))
+    assert len(defs) == MIN_KS_BATTERY_TESTS_128, (
+        f"проб батареи рубильника {len(defs)} при замере {MIN_KS_BATTERY_TESTS_128}: "
+        "снятая проба красит гейт, а не снижает границу (приём `ADR-105`)"
+    )
+    assert asserts == MIN_KS_BATTERY_ASSERTS_128, (
+        f"утверждений в батарее рубильника {asserts} при замере {MIN_KS_BATTERY_ASSERTS_128}: "
+        "оглушённое или снятое высказывание теряет держателя (ряды семей `A`/`N` матрицы)"
+    )
+
+
+def test_этот_гейт_держит_число_своих_проверок_и_утверждений_128() -> None:
+    """Срез `ADR-128` (приём `ADR-117`/`ADR-122`): собственные числа гейта замкнуты равенством,
+    а держатели этих чисел и имена границ — закрытыми перечнями. В волне 1 снятая целиком
+    проверка счётчика (`Q0961`) и её оглушённое высказывание (`A0784`) проходили зелёными:
+    держатель не ловил собственного снятия, и счётчик красноты исчезал молча."""
+    own_tree = ast.parse(Path(__file__).read_text("utf-8"))
+    names = {
+        node.name
+        for node in own_tree.body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+        and node.name.startswith("test_")
+    }
+    own_asserts = sum(1 for node in ast.walk(own_tree) if isinstance(node, ast.Assert))
+    assert len(names) == MIN_RISK_GATE_CHECKS_128, (
+        f"проверок этого гейта {len(names)} при замере {MIN_RISK_GATE_CHECKS_128}: снятая "
+        "проверка не может покраснеть, поэтому держатель обязан стоять числом"
+    )
+    assert own_asserts == MIN_RISK_GATE_ASSERTS_128, (
+        f"утверждений в этом гейте {own_asserts} при замере {MIN_RISK_GATE_ASSERTS_128}: "
+        "оглушённое высказывание снимает держателя числа (приём `ADR-122`)"
+    )
+    for name in RISK_GATE_KS_COUNTER_NAMES_128:
+        assert name in names, f"держателя чисел рубильника `{name}` нет в этом гейте"
+    for floor_name in RISK_GATE_KS_FLOOR_NAMES_128:
+        value = globals().get(floor_name)
+        assert isinstance(value, int), f"границы `{floor_name}` нет в гейте"
+        assert value > 0, floor_name
+    assert len(RISK_GATE_KS_COUNTER_NAMES_128) == 2
+    assert len(RISK_GATE_KS_FLOOR_NAMES_128) == 4

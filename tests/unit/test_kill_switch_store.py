@@ -724,6 +724,100 @@ def test_известные_имена_охран_разбираются_сво�
 # --- входные грамматики глаголов ------------------------------------------------------------------
 
 
+def test_номер_строки_журнала_один_принят_а_ноль_назван_разрывом_пары() -> None:
+    """Граница «номер строки журнала не меньше единицы» измеряется на самой границе.
+
+    Находка матрицы `ADR-128` (ряд `K0003`): ослабление `journal_row_id < 1` до `<= 1` проходило
+    молча: зелёные прогоны глаголов подавали номер `77`, а пробы с `journal_row_id=1` отваливались
+    на более ранней охране вердикта или формы ряда и до границы не доходили (приём `ADR-120`
+    `K0132`: ряд ровно на границе обязан быть принят, а не «проверен косвенно»). Ноль при этом
+    обязан называться разрывом пары «ряд ↔ событие», а не формой ряда.
+    """
+    good_row = KillSwitchRow(
+        engaged=True,
+        level=KILL_SWITCH_LEVEL_USER,
+        reason=_REASON,
+        engaged_by=LOGIN,
+        engaged_at=MOMENT,
+    )
+    written = KillSwitchStateWrite(
+        verdict=KILL_SWITCH_ENGAGEMENT_PUBLISHED, row=good_row, journal_row_id=1
+    )
+    assert written.journal_row_id == 1, "единица — законное начало нумерации журнала (§2.7)"
+    for bad_journal in (0, -1):
+        with pytest.raises(KillSwitchStoreSetupError) as caught:
+            KillSwitchStateWrite(
+                verdict=KILL_SWITCH_ENGAGEMENT_PUBLISHED, row=good_row, journal_row_id=bad_journal
+            )
+        assert KILL_SWITCH_JOURNAL_NOT_LINKED in str(caught.value), str(caught.value)
+
+
+def test_отказ_чтения_учётной_записи_актора_называется_словом_чтения_и_ролью_актора() -> None:
+    """Ветвь `users` отказывает раньше чтения ряда: отказ обязан назваться словом чтения.
+
+    Находка матрицы `ADR-128` (ряд `X0077`): снятие вызова разбора отказа базы в
+    `_account_login` не красило ничего — отказа на этом чтении никто не подавал, а две прежние
+    пробы ставили отказ на чтении ряда и на перечитке (тот же род, что находка `ADR-105` п. 5.1
+    «счёт до держался объектом, а не значениями»: свидетель был не в той ветви).
+    """
+    failure = db_failure("database", "42P01", 'relation "users" does not exist')
+    session = _ScriptedSession([_Result(failure=failure)])
+    with pytest.raises(KillSwitchStoreDataError) as caught:
+        engage_kill_switch_state(as_session(session), _engagement(), actor_account=ACTOR, at=MOMENT)
+    message = str(caught.value)
+    assert KILL_SWITCH_READ_FAILED in message, message
+    assert (
+        KILL_SWITCH_WRITE_FAILED not in message
+    ), "отказ чтения актора не обязан прятаться за словом оператора"
+    assert (
+        "учётной записи актора" in message
+    ), "отказ чтения актора отличается от отказа чтения ряда — иначе пустой актор выглядел бы отсутствием ряда"
+    assert (
+        session.remaining == 0
+    ), "после отказа акторный глагол не делает ни одного лишнего обращения"
+
+
+def test_пустое_имя_ограничения_и_код_с_оригинала_названы_текстом() -> None:
+    """Две половины разбора отказа базы, раньше не читавшиеся оффлайном: «имени нет» и «код у оригинала».
+
+    Находки матрицы `ADR-128` (`B0027`, `B0024`): `constraint or "без имени"` и
+    `getattr(diag, "sqlstate", None) or getattr(orig, "sqlstate", None)` — перевод `or` в `and`
+    не менял ни вердикта, ни числа обращений, потому что пробы всегда подавали и имя охраны, и код
+    у диагностики. Первый отказ: имя пустое, код у диагностики есть. Второй: у диагностики кода нет
+    вовсе — код обязан дочитаться с оригинала драйвера.
+    """
+    failure = db_failure("database", "23505", "duplicate key value violates unique constraint")
+    session = _ScriptedSession([_Result(scalar=LOGIN), _Result(failure=failure)])
+    with pytest.raises(KillSwitchStoreDataError) as caught:
+        engage_kill_switch_state(as_session(session), _engagement(), actor_account=ACTOR, at=MOMENT)
+    message = str(caught.value)
+    assert "без имени" in message, f"пустое имя охраны обязано быть названо словом: {message}"
+    assert "код 23505" in message, message
+
+    class _OrigWithoutDiagSqlstate(Exception):
+        def __init__(self) -> None:
+            super().__init__("permission denied for table kill_switch_state")
+            self.sqlstate = "42501"
+            self.diag = SimpleNamespace(
+                message_default="permission denied for table kill_switch_state",
+                constraint_name=None,
+            )
+
+    failure2 = DatabaseError(
+        "permission denied for table kill_switch_state", {}, _OrigWithoutDiagSqlstate()
+    )
+    session2 = _ScriptedSession([_Result(scalar=LOGIN), _Result(failure=failure2)])
+    with pytest.raises(KillSwitchStoreDataError) as caught2:
+        engage_kill_switch_state(
+            as_session(session2), _engagement(), actor_account=ACTOR, at=MOMENT
+        )
+    message2 = str(caught2.value)
+    assert (
+        "код 42501" in message2
+    ), f"код состояния обязан дочитываться с оригинала, когда у диагностики его нет: {message2}"
+    assert KILL_SWITCH_READ_FAILED in message2, message2
+
+
 def test_оба_глагола_отверяют_чужую_форму_запроса_до_базы() -> None:
     empty = _ScriptedSession([])
     for verb, word in (

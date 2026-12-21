@@ -203,7 +203,7 @@ TOTP-подтверждение (`RISK_RELAX_TOTP_MISSING`) и запись в `
 | `MIN_LAYER_FILES` | 5 |
 | `MIN_SLICE_TEST_FILES` | 5 |
 | `MIN_SLICE_UNIT_TESTS` | 223 |
-| `MIN_GATE_CHECKS` | 55 |
+| `MIN_GATE_CHECKS` | 58 |
 | `MIN_RULE_CODES` | 35 |
 | `MIN_TZ_RULE_ITEMS` | 35 |
 | `MIN_TZ_LIMIT_ROWS` | 15 |
@@ -230,6 +230,11 @@ TOTP-подтверждение (`RISK_RELAX_TOTP_MISSING`) и запись в `
 | `MIN_KILL_SWITCH_INTENT_VERDICTS` | 3 |
 | `MIN_KILL_SWITCH_REACTION_VERDICTS` | 2 |
 | `MIN_KILL_SWITCH_ENGAGEMENT_MAX_SECONDS` | 2 |
+| `MIN_KS_LAYER_WORD_VALUES_128` | 28 | закрытый перечень пар «имя = значение» слов модуля `killswitch` (срез `ADR-128`, ряды `S0177`…`S0185`) |
+| `MIN_KS_BATTERY_TESTS_128` | 29 | пробы батареи рубильника — держатель равенством (срез `ADR-128`) |
+| `MIN_KS_BATTERY_ASSERTS_128` | 104 | высказывания батареи рубильника — держатель равенством (ряды семей `A`/`N`) |
+| `MIN_RISK_GATE_CHECKS_128` | 58 | проверки этого гейта — держатель равенством (ряд `Q0961`-рода: снятая проверка счётчика) |
+| `MIN_RISK_GATE_ASSERTS_128` | 316 | высказывания этого гейта — держатель равенством (приём `ADR-122`) |
 | `MIN_KILLSWITCH_ROW_CONSTRUCTIONS` | 2 |
 | `MIN_KILLSWITCH_MODULE_LINES` | 700 |
 

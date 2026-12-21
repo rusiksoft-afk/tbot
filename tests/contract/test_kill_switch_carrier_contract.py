@@ -128,13 +128,72 @@ MIN_KS_STORE_OWN_REFUSALS: Final = 13
 MIN_KS_STORE_LAYER_WORDS: Final = 8
 MIN_KS_STORE_GUARD_PAIRS: Final = 4
 MIN_KS_STORE_RAISES: Final = 18
-MIN_KS_UNIT_TESTS: Final = 27
-MIN_KS_UNIT_ASSERTS: Final = 108
+MIN_KS_UNIT_TESTS: Final = 30
+MIN_KS_UNIT_ASSERTS: Final = 118
 MIN_KS_LIVE_TESTS: Final = 15
 MIN_KS_CONTROL_VALUES: Final = 3
 MIN_KS_AUDIT_ACTIONS: Final = 43
-MIN_KS_GATE_CHECKS: Final = 14
-MIN_KS_GATE_ASSERTS: Final = 62
+MIN_KS_GATE_CHECKS: Final = 19
+MIN_KS_GATE_ASSERTS: Final = 75
+
+#: Находки матрицы подмен `ADR-128`: обмен написаний собственных слов отказа проходил молча,
+#: потому что батарея и гейт сверяют слова **именами констант**, а не написаниями (приём
+#: `DATASET_LOCKED_WORDS` у `ADR-089`, `MODEL_ROW_REFUSAL_ENUM` у `ADR-120`). Состав заперт
+#: знаком равенства с закрытым перечнем носителя, поэтому снятие имени красит и этот реестр.
+KS_STORE_WORD_VALUES_128: Final = (
+    ("KILL_SWITCH_ARG_ENGAGEMENT_FORM", "KILL_SWITCH_ARG_ENGAGEMENT_FORM"),
+    ("KILL_SWITCH_ARG_DISCHARGE_FORM", "KILL_SWITCH_ARG_DISCHARGE_FORM"),
+    ("KILL_SWITCH_ARG_ACCOUNT_FORM", "KILL_SWITCH_ARG_ACCOUNT_FORM"),
+    ("KILL_SWITCH_ACCOUNT_UNKNOWN", "KILL_SWITCH_ACCOUNT_UNKNOWN"),
+    ("KILL_SWITCH_ACCOUNT_LOGIN_DIVERGED", "KILL_SWITCH_ACCOUNT_LOGIN_DIVERGED"),
+    ("KILL_SWITCH_ROW_VANISHED", "KILL_SWITCH_ROW_VANISHED"),
+    ("KILL_SWITCH_WRITE_COUNT_DIVERGED", "KILL_SWITCH_WRITE_COUNT_DIVERGED"),
+    ("KILL_SWITCH_BODY_DIVERGED", "KILL_SWITCH_BODY_DIVERGED"),
+    ("KILL_SWITCH_JOURNAL_NOT_LINKED", "KILL_SWITCH_JOURNAL_NOT_LINKED"),
+    ("KILL_SWITCH_CONSTRAINT_UNRECOGNIZED", "KILL_SWITCH_CONSTRAINT_UNRECOGNIZED"),
+    ("KILL_SWITCH_ROW_EVIDENCE_MISSING", "KILL_SWITCH_ROW_EVIDENCE_MISSING"),
+    ("KILL_SWITCH_WRITE_FAILED", "KILL_SWITCH_WRITE_FAILED"),
+    ("KILL_SWITCH_READ_FAILED", "KILL_SWITCH_READ_FAILED"),
+)
+#: Вердикты глаголов — написания, а не имена констант: обмен значений двух вердиктов рядов
+#: `S0145`/`S0146` проходил молча, потому что и батарея, и гейт берут значения из тех же констант.
+KS_STORE_VERDICT_VALUES_128: Final = (
+    ("KILL_SWITCH_ENGAGEMENT_PUBLISHED", "engaged_published"),
+    ("KILL_SWITCH_RELEASE_PUBLISHED", "release_published"),
+)
+#: Колонок тела ровно семь, и они названы поимённо в том же порядке, что собирает `SET`
+#: (приём `ADR-098` п. 15: оффлайн и исполнитель видят один набор). Находки `T0091`/`T0092`:
+#: снятие элемента кортежа проходило молча — прежняя граница держила только число.
+KS_BODY_COLUMN_NAMES_128: Final = (
+    "engaged",
+    "level",
+    "reason",
+    "engaged_by",
+    "engaged_at",
+    "released_by",
+    "released_at",
+)
+#: Знаки сравнений в трёх чтениях ряда и учётной записи: находки `K0004`/`K0010`/`K0014` —
+#: `==` → `!=` в `where` проходило молча, потому что подставной сеанс отвечает очередью и текст
+#: predicата чтения не перечитывается оффлайном (тексты операторов заперты для двух глаголов,
+#: но не для трёх чтений).
+KS_READ_SIGNS_128: Final = (
+    ("kill_switch_state_row", "KillSwitchState.id", "Eq"),
+    ("_account_login", "User.id", "Eq"),
+    ("_read_after_write", "KillSwitchState.id", "Eq"),
+)
+#: Два независимых счётчика собственных границ: счётчик не ловит собственного снятия (находки
+#: `Q0961` и зелёный ряд `N` счётчика утверждений) — приём «второго независимого счёта» `ADR-111`.
+KS_GATE_COUNTER_NAMES_128: Final = (
+    "test_этот_гейт_держит_число_своих_проверок_и_утверждений",
+    "test_число_проверок_и_утверждений_гейта_сверяется_вторым_счётом_128",
+)
+
+MIN_KS_STORE_WORD_VALUES_128: Final = 13
+MIN_KS_STORE_VERDICT_VALUES_128: Final = 2
+MIN_KS_BODY_COLUMNS_128: Final = 7
+MIN_KS_READ_SIGNS_128: Final = 3
+MIN_KS_GATE_COUNTERS_128: Final = 2
 
 FLOOR_NAMES_127: Final = (
     "MIN_KS_SLICE_FILES",
@@ -151,6 +210,11 @@ FLOOR_NAMES_127: Final = (
     "MIN_KS_AUDIT_ACTIONS",
     "MIN_KS_GATE_CHECKS",
     "MIN_KS_GATE_ASSERTS",
+    "MIN_KS_STORE_WORD_VALUES_128",
+    "MIN_KS_STORE_VERDICT_VALUES_128",
+    "MIN_KS_BODY_COLUMNS_128",
+    "MIN_KS_READ_SIGNS_128",
+    "MIN_KS_GATE_COUNTERS_128",
 )
 
 # --- помощники ----------------------------------------------------------------------------------
@@ -194,6 +258,21 @@ def _step_index(steps: list[dict[str, Any]], marker: str) -> int:
         if marker in str(step.get("name", "")) or marker in str(step.get("run", "")):
             return index
     raise AssertionError(f"в job'е миграций нет шага с маркером {marker!r}")
+
+
+def _attribute_comparisons(rel: str, func: str) -> list[tuple[str, str]]:
+    """Пары «атрибут слева ↔ знак сравнения» одного чтения: знак держится деревом, а не прозой."""
+    tree = _tree(rel)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == func:
+            found: list[tuple[str, str]] = []
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Compare) and len(sub.ops) == 1:
+                    left = sub.left
+                    if isinstance(left, ast.Attribute) and isinstance(left.value, ast.Name):
+                        found.append((f"{left.value.id}.{left.attr}", type(sub.ops[0]).__name__))
+            return found
+    raise AssertionError(f"функции {func} в носителе нет — перечень знаков устарел")
 
 
 def _gate_floor(name: str) -> int:
@@ -585,6 +664,92 @@ def test_таблица_границ_adr_127_сверяется_с_конста�
         if name not in FLOOR_NAMES_127:
             problems.append(f"строка `{name}` есть в документе, но не в перечне гейта")
     assert not problems, "сверка границ разошлась: " + "; ".join(problems)
+
+
+def test_собственные_слова_носителя_заперты_написаниями_128() -> None:
+    """Находки `S0132`…`S0141`, `S0144`: обмен написаний двух слов не менял ни одного вердикта.
+
+    Батарея и гейт сверяют слова **именами** констант (`KILL_SWITCH_ROW_VANISHED in message`),
+    поэтому подмена `KILL_SWITCH_ROW_VANISHED = KILL_SWITCH_WRITE_COUNT_DIVERGED` оставалась
+    зелёной: потребитель, который различает слова текстом, молчал бы. Заперты и написания, и
+    состав: закрытый перечень гейта обязан сойтись с перечнем носителя в обе стороны.
+    """
+    assert len(KS_STORE_WORD_VALUES_128) == MIN_KS_STORE_WORD_VALUES_128
+    registry = dict(KS_STORE_WORD_VALUES_128)
+    assert set(registry) == set(
+        ks_store.KILL_SWITCH_STORE_OWN_REFUSALS
+    ), "закрытый перечень написаний разошёлся с перечнем собственных слов носителя"
+    for name, value in KS_STORE_WORD_VALUES_128:
+        assert (
+            getattr(ks_store, name) == value
+        ), f"{name}: гейт утверждает {value!r}, носитель — {getattr(ks_store, name)!r}"
+
+
+def test_вердикты_глаголов_заперты_написаниями_128() -> None:
+    """Находки `S0145`/`S0146`: обмен значений двух вердиктов рядов не красил ничего."""
+    assert len(KS_STORE_VERDICT_VALUES_128) == MIN_KS_STORE_VERDICT_VALUES_128
+    for name, value in KS_STORE_VERDICT_VALUES_128:
+        assert (
+            getattr(ks_store, name) == value
+        ), f"{name}: гейт утверждает {value!r}, носитель — {getattr(ks_store, name)!r}"
+    assert tuple(ks_store.KILL_SWITCH_STATE_VERDICTS) == tuple(
+        value for _, value in KS_STORE_VERDICT_VALUES_128
+    ), "порядок и состав вердиктов глаголов обязан совпасть с закрытым перечнем написаний"
+
+
+def test_колонок_тела_семь_и_они_названы_поимённо_128() -> None:
+    """Находки `T0091`/`T0092`: снятие элемента кортежа семи колонок проходило молча.
+
+    Прежняя половина держала только предикаты двух глаголов, а сверка «счёт до / счёт после»
+    идёт по этому кортежу: выпавшая колонка (`engaged_by`, `engaged_at`) означала бы, что
+    перечитка сверяет шесть колонок вместо семи, и расхождение тела молчало бы.
+    """
+    assert len(KS_BODY_COLUMN_NAMES_128) == MIN_KS_BODY_COLUMNS_128
+    assert (
+        tuple(ks_store.KILL_SWITCH_BODY_COLUMNS) == KS_BODY_COLUMN_NAMES_128
+    ), "состав или порядок колонок тела разошёлся с закрытым перечнем гейта"
+
+
+def test_знаки_сравнений_трёх_чтений_заперты_реестром_128() -> None:
+    """Находки `K0004`/`K0010`/`K0014`: `==` → `!=` в `where` чтения проходило молча.
+
+    Предикаты двух **операторов** заперты текстами (`KILL_SWITCH_ENGAGE_PREDICATE_TEXT`,
+    `KILL_SWITCH_RELEASE_PREDICATE_TEXT`), а предикаты трёх чтений — нет: подставной сеанс
+    отвечает очередью независимо от текста запроса. Знаки читаются деревом носителя и сверяются
+    закрытым перечнем (приём реестра знаков `ADR-105` п. 15, `ADR-120`).
+    """
+    rel = "packages/storage/kill_switch_store.py"
+    measured: list[tuple[str, str, str]] = []
+    for func, _, _ in KS_READ_SIGNS_128:
+        for attribute, sign in _attribute_comparisons(rel, func):
+            measured.append((func, attribute, sign))
+    assert (
+        sorted(measured) == sorted(KS_READ_SIGNS_128)
+    ), f"знаки сравнений чтений разошлись: {sorted(measured)} при замере {sorted(KS_READ_SIGNS_128)}"
+    assert len(KS_READ_SIGNS_128) == MIN_KS_READ_SIGNS_128
+
+
+def test_число_проверок_и_утверждений_гейта_сверяется_вторым_счётом_128() -> None:
+    """Счётчик не ловит собственного снятия (находка `Q0961`): держателей должно быть два.
+
+    Снятие единственной проверки, которая сверяет число проверок и число утверждений самого
+    гейта, проходило молча: исчезал сам держатель. Второй независимый счёт читает те же два
+    числа и закрытый перечень имён держателей (приём второго счёта `ADR-111`, перечня держателей
+    `ADR-118`).
+    """
+    rel = "tests/contract/test_kill_switch_carrier_contract.py"
+    defs = _test_defs(rel)
+    assert (
+        len(defs) == MIN_KS_GATE_CHECKS
+    ), f"проверок гейта {len(defs)} при замере {MIN_KS_GATE_CHECKS}"
+    asserts = _assert_count(rel)
+    assert (
+        asserts == MIN_KS_GATE_ASSERTS
+    ), f"утверждений гейта {asserts} при замере {MIN_KS_GATE_ASSERTS}"
+    holders = [name for name in KS_GATE_COUNTER_NAMES_128 if name in defs]
+    assert (
+        len(holders) == MIN_KS_GATE_COUNTERS_128
+    ), f"счётчиков границ гейта {holders} при замере {MIN_KS_GATE_COUNTERS_128}"
 
 
 def test_этот_гейт_держит_число_своих_проверок_и_утверждений() -> None:
