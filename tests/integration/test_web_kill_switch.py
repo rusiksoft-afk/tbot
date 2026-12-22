@@ -77,11 +77,13 @@ from apps.web.ui_labels import (
     KILL_SWITCH_STATE_CSS_CLASSES,
     KILL_SWITCH_STATE_CSS_UNKNOWN,
     KILL_SWITCH_STATE_ENGAGED,
+    KILL_SWITCH_STATE_HINTS,
     KILL_SWITCH_STATE_LABELS,
     KILL_SWITCH_STATE_RELEASED,
     KILL_SWITCH_STATE_UNREAD,
     KILL_SWITCH_STATES,
     human_moment,
+    kill_switch_state_css_class,
     kill_switch_state_hint,
     kill_switch_state_label,
 )
@@ -90,12 +92,19 @@ from packages.common.crypto import KeyRing, load_key_ring
 from packages.identity.totp import TOTP_MAX_FAILED_CODES, totp_code
 from packages.identity.totp_enrollment import new_enrollment
 from packages.risk_gate.killswitch import (
+    RISK_KILL_SWITCH_LEVEL_NOT_ENGAGED,
     RISK_KILL_SWITCH_LEVEL_UNKNOWN,
+    RISK_KILL_SWITCH_ROW_MISSING,
     RISK_KILL_SWITCH_SECOND_FACTOR_REQUIRED,
 )
 from packages.risk_gate.model import KILL_SWITCH_LEVEL_GLOBAL, KILL_SWITCH_LEVEL_USER
 from packages.storage.audit_store import JournalRow
 from packages.storage.kill_switch_names import KILL_SWITCH_JOURNAL_ACTION
+from packages.storage.kill_switch_store import (
+    KILL_SWITCH_ACCOUNT_LOGIN_DIVERGED,
+    KILL_SWITCH_ACCOUNT_UNKNOWN,
+    KILL_SWITCH_READ_FAILED,
+)
 from tests.integration.web_support import (
     MemoryStore,
     build_client,
@@ -514,6 +523,131 @@ def test_значения_слов_карточки_и_формы_заперты
     )
 
 
+def test_функции_слоя_произносят_карточку_значениями_а_не_своим_словарём() -> None:
+    """Метка, пояснение и класс проверяются вызовом функции слоя против значения словаря.
+
+    Ряд `B0005` матрицы веб-плоскости рубильника: проба карточки собирает ожидаемую клетку
+    той же функцией (`_span` зовёт `kill_switch_state_label`), поэтому перевод `or` → `and`
+    внутри самой функции зелён в поведении — ожидаемое и получаемое меняются одинаково.
+    Здесь ожидание — значение закрытого словаря, а факт — вызов функции на закрытом
+    состоянии; для значения вне набора держатся оба слова запасной ветви (приём `ADR-128`
+    `KS_STORE_WORD_VALUES_128`: написания слов запираются значениями).
+    """
+    for состояние in ("engaged", "released", "absent", "unread"):
+        assert kill_switch_state_label(состояние) == KILL_SWITCH_STATE_LABELS[состояние]
+        assert kill_switch_state_hint(состояние) == KILL_SWITCH_STATE_HINTS[состояние]
+        assert kill_switch_state_css_class(состояние) == KILL_SWITCH_STATE_CSS_CLASSES[состояние]
+    assert kill_switch_state_label("вне-набора") == "вне описанного набора: вне-набора"
+    assert kill_switch_state_hint("вне-набора") == ("Состояние «вне-набора» вне описанного набора.")
+    assert kill_switch_state_css_class("вне-набора") == KILL_SWITCH_STATE_CSS_UNKNOWN
+
+
+def test_отказ_чтения_ряда_в_глаголе_сохраняет_своё_слово_а_пустоту_называет_словом(
+    store: Store,
+) -> None:
+    """Глагол снятия называет слово отказа чтения рядом, а пустое значение — слово чтения.
+
+    Ряд `B0008` матрицы: в запасной ветви памяти-зеркала перевод `or` → `and` зелён на
+    штатном посеве — посеянное слово совпадает со словом запасной ветви, и ожидание из той
+    же константы не различает их. Пробa подаёт два разных значения: чужое слово обязано
+    сохраниться, пустое — быть названным `KILL_SWITCH_READ_FAILED`; переход при этом не
+    совершается (состояние остаётся нечитаемым).
+    """
+    store.make_kill_switch_unreadable(refusal="ЧУЖОЕ_СЛОВО_ОТКАЗА_ЧТЕНИЯ")
+    исход = store.disable_kill_switch(
+        account=ADMIN_ID,
+        actor_login=ADMIN_LOGIN,
+        level=KILL_SWITCH_LEVEL_USER,
+        reason=REASON,
+        totp_confirmed=True,
+        second_factor_confirmed=True,
+        at=FROZEN,
+    )
+    assert исход.published is False, "нечитаемый ряд снят"
+    assert исход.refusal == "ЧУЖОЕ_СЛОВО_ОТКАЗА_ЧТЕНИЯ", "слово отказа чтения заменено домыслом"
+    store.make_kill_switch_unreadable(refusal="")
+    пустой = store.disable_kill_switch(
+        account=ADMIN_ID,
+        actor_login=ADMIN_LOGIN,
+        level=KILL_SWITCH_LEVEL_USER,
+        reason=REASON,
+        totp_confirmed=True,
+        second_factor_confirmed=True,
+        at=FROZEN,
+    )
+    assert пустой.published is False, "нечитаемый ряд снят"
+    assert пустой.refusal == KILL_SWITCH_READ_FAILED, "пустое слово отказа не названо словом чтения"
+    прочитано = store.kill_switch_view()
+    assert прочитано is not None, "состояние пропало без перехода"
+    assert прочитано.readable is False, "состояние сдвинулось без перехода"
+
+
+def test_глагол_зеркала_отсекает_чужого_оператора_ряд_без_перехода_и_пустоту_своими_словами(
+    store: Store,
+) -> None:
+    """Прямой вызов глагола: охраны «нет актора», «не включён» и «ряда нет» — свои слова.
+
+    Ряды `I0014`–`I0018` матрицы веб-плоскости рубильника: снятие тела охранной ветви
+    глагола памяти-зеркала оставалось зелёным — обработчик раздела отвергает эти случаи до
+    глагола (пробы порядка охраны и «повтор снятия не плодит второго ряда»), а прямого
+    вызова глагола у проб не было. Пробa зовёт глагол прямо и проверяет три слова отказа,
+    пустой номер журнала и отсутствие перехода (приём `ADR-127`: порядок слов у зеркала
+    повторяет носителя — охрана состояния до перехода).
+    """
+    нет_актора = store.disable_kill_switch(
+        account=UUID(int=0),
+        actor_login=ADMIN_LOGIN,
+        level=KILL_SWITCH_LEVEL_USER,
+        reason=REASON,
+        totp_confirmed=True,
+        second_factor_confirmed=True,
+        at=FROZEN,
+    )
+    assert нет_актора.published is False, "снял ряд актор, которого нет"
+    assert нет_актора.refusal == KILL_SWITCH_ACCOUNT_UNKNOWN, "отказ актора без учётки не назван"
+    assert нет_актора.journal_row_id is None, "отказ актора без учётки записал номер журнала"
+    store.seed_kill_switch(
+        engaged=False,
+        level=KILL_SWITCH_LEVEL_USER,
+        reason=SEEDED_REASON,
+        engaged_by=OPERATOR_LOGIN,
+        engaged_at=FROZEN - timedelta(hours=2),
+    )
+    снят = store.disable_kill_switch(
+        account=ADMIN_ID,
+        actor_login=ADMIN_LOGIN,
+        level=KILL_SWITCH_LEVEL_USER,
+        reason=REASON,
+        totp_confirmed=True,
+        second_factor_confirmed=True,
+        at=FROZEN,
+    )
+    assert снят.refusal == RISK_KILL_SWITCH_LEVEL_NOT_ENGAGED, "снятие снятого ряда не названо"
+    store.drop_kill_switch()
+    пусто = store.disable_kill_switch(
+        account=ADMIN_ID,
+        actor_login=ADMIN_LOGIN,
+        level=KILL_SWITCH_LEVEL_USER,
+        reason=REASON,
+        totp_confirmed=True,
+        second_factor_confirmed=True,
+        at=FROZEN,
+    )
+    assert пусто.published is False, "пустота стала снятым рядом"
+    assert пусто.refusal == RISK_KILL_SWITCH_ROW_MISSING, "отказа «ряда нет» в глаголе не слышно"
+    чужой = store.disable_kill_switch(
+        account=ADMIN_ID,
+        actor_login="не-этот-оператор",
+        level=KILL_SWITCH_LEVEL_USER,
+        reason=REASON,
+        totp_confirmed=True,
+        second_factor_confirmed=True,
+        at=FROZEN,
+    )
+    assert чужой.refusal == KILL_SWITCH_ACCOUNT_LOGIN_DIVERGED, "чужой оператор глаголу безразличен"
+    assert store.kill_switch_view() is None, "ряд вернулся из-за попытки снятия"
+
+
 def test_карточка_печатает_подписи_строк_кнопку_и_токен_формы_литералами(
     client: TestClient, store: Store
 ) -> None:
@@ -559,17 +693,25 @@ def test_карточка_без_отметки_не_печатает_служе
 
 
 def test_классы_состояний_рубильника_описаны_в_дизайн_слое() -> None:
-    """Каждый класс состояния имеет правило в `tbot.css`: имена из словаря и файл сходятся.
+    """Каждый класс состояния имеет правило в `tbot.css` вне комментария: два вхождения.
 
     Ряды `L0002`–`L0005` матрицы: снятое css-правило не меняло ни одного текста страницы,
-    поэтому держатель — литеральный селектор этого файла (приём `ADR-044`: файл слоя —
-    второй счёт имён классов).
+    а одиночная проверка «имя встречается в файле» зелёна и после снятия правила — имя
+    остаётся в базовом правиле и в пояснительном комментарии (базовое правило перечисляет
+    все селекторы). Второй счёт — число вхождений вне блока комментария: у каждого класса
+    состояния их два (базовое правило состояний + своё правило), у `ks-unknown` — одно, и
+    он в перечень не входит. Пояснительный комментарий слоя (ряд `L0001`) вторым счётчиком
+    не держится намеренно: цвет объясняет проза, а клетку держит правило.
     """
     слой = (Path(__file__).resolve().parents[2] / "apps" / "web" / "static" / "tbot.css").read_text(
         encoding="utf-8"
     )
+    без_комментариев = re.sub(r"/\*.*?\*/", "", слой, flags=re.S)
     for селектор in CARD_CSS_CLASSES_131:
-        assert селектор in слой, f"класс {селектор} не описан дизайн-слоем"
+        assert без_комментариев.count(селектор) >= 2, (
+            f"класс {селектор} не описан правилом дизайн-слоя: вхождений вне комментария"
+            f" {без_комментариев.count(селектор)} при ожидаемых двух (базовое + своё правило)"
+        )
 
 
 def test_отказ_кода_totp_при_испорченном_фильтре_журнала_печатается_без_снятия(

@@ -1151,7 +1151,6 @@ def _kill_switch_context(store: Store, note: str) -> dict[str, object]:
     state = _state_of(view)
     visible = state == KILL_SWITCH_STATE_ENGAGED
     return {
-        "kill_switch_state": state,
         "ks_label": kill_switch_state_label(state),
         "ks_hint": kill_switch_state_hint(state),
         "ks_class": kill_switch_state_css_class(state),
