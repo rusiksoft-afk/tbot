@@ -1,8 +1,13 @@
-"""Раздел администрирования `GET /admin/security` — половина `TZ` §9.3 п. 7: журнал аудита.
+"""Раздел администрирования `GET /admin/security` — половины `TZ` §9.3 п. 7: журнал аудита
+и состояние рубильника с операторским снятием.
 
-Пункт 7 называет пять позиций. Этим срезом (`T-111` `R5`) исполнена одна — «журнал аудита
-(фильтры по действию/актору/периоду, выгрузка)». Остальные четыре названы на странице словами
-«нет» с основанием, а не пропущены молча: раздел, который умалчивает о половине пункта,
+Пункт 7 называет пять позиций. Журнал исполнен срезом `T-111` `R5`; карточка состояния
+рубильника и его операторское снятие — срезом `T-304` `R3` (`ADR-130`): отношение
+`kill_switch_state` и глаголы перехода заведены `ADR-127`, страница читает состояние только
+глаголом `kill_switch_state_row`, а снятие исполняет только `release_kill_switch_state` —
+собственной выборки и собственной записи в журнал у раздела нет (ни одного обращения
+к примитивам записи). Оставшиеся позиции названы на странице
+словами «нет» с основанием, а не пропущены молча: раздел, который умалчивает о половине пункта,
 выглядит готовым, а по нему администратор судит о том, что уже защищено (`ADR-046` и `ADR-047`
 завели тот же образец честных границ в соседних разделах).
 
@@ -24,7 +29,9 @@
 
 **Стоимость страницы — ровно два обращения к журналу** (перечень и последняя строка ежедневной
 проверки целостности) плюс не больше одного обращения к таблице учётных записей, когда задан
-фильтр по актору. Границы закрыты константами: `JOURNAL_PAGE_ROWS`, `JOURNAL_DEFAULT_DAYS`,
+фильтр по актору, плюс ровно одно обращение к единственному ряду рубильника — карточка
+состояния читается на каждом ответе раздела (`ADR-130`; ряд один, второго чтения нет: ни
+формы, ни отказа не переводятся в повторный `SELECT`). Границы закрыты константами: `JOURNAL_PAGE_ROWS`, `JOURNAL_DEFAULT_DAYS`,
 `JOURNAL_MAX_INTERVAL_DAYS`, `JOURNAL_INTEGRITY_ROWS`. Интервал обязателен всегда — с дефолтом,
 если администратор его не задал: фильтры по действию и актору идут без индекса по `action`
 (в схеме есть `ix_audit_log_at` и `ix_audit_log_actor_at`, индекса по `action` нет), и «прочитать
@@ -33,9 +40,13 @@
 
 **Чего здесь сознательно нет.**
 
-* **IP-allowlist, глобальный kill-switch, состояние egress-политики.** `T-110` и `T-714` открыты:
+* **IP-allowlist, состояние egress-политики.** `T-110` и `T-714` открыты:
   носителя значения нет ни в схеме, ни в механизме процесса, поэтому показывать нечего, а форма
   ввода создала бы видимость управляющего органа. Позиции названы текстом на странице.
+  Рубильник (§6.3) носителя получил отдельным срезом (`ADR-127`: отношение ревизией `0017`,
+  переход — глаголами носителя), и этот срез показывает его состояние и операторское снятие;
+  форма включения рубильника не взята, а второго админ-фактора для снятия `глобального` уровня
+  у консоли нет — обе границы перечислены в списке «чего в разделе нет».
 * **Кнопка «проверить целостность».** Запуск проверки — мутация: своё окно частоты (§10.1,
   `ADR-007`), своя страница подтверждения с причиной (§9.1) и своё событие журнала (§8.7 —
   ручной запуск неотличим от ежедневного). Это объём без решения заказчика, и он не подставлен.
@@ -53,9 +64,14 @@
   просмотра разошёлся бы с первым.
 
 **Формы.** Фильтры — `GET` без тела, поэтому CSRF-токен не нужен (`ADR-008`: токен обязателен
-мутирующим методам), и мутаций у раздела нет вовсе. Значение извлекает общий слой `apps/web/query_params.py` (срез `R6` задачи `T-111`), а допустимость значения решает этот модуль, а не валидатор параметров маршрута: на неразбираемом значении FastAPI отвечает `422` с перечнем полей, и «ввели мусор» отличался бы от «такого значения нет», а раздел начал бы рассказывать про внутренности своей схемы параметров (`ADR-017` п. 4, тот же приём, что у `_uuid_or_none` в
+мутирующим методам). Единственная мутация раздела — `POST` снятия рубильника (`ADR-130`): форма
+держит токен формы, счётчик частоты и полный шаг `'full'` (цепочка `FullMutation`, приём
+`ADR-116`), а код TOTP оператора проверяется до перехода — §6.3 («снятие только вручную, с TOTP»).
+Значения фильтров извлекает общий слой `apps/web/query_params.py` (срез `R6` задачи `T-111`), а допустимость значения решает этот модуль, а не валидатор параметров маршрута: на неразбираемом значении FastAPI отвечает `422` с перечнем полей, и «ввели мусор» отличался бы от «такого значения нет», а раздел начал бы рассказывать про внутренности своей схемы параметров (`ADR-017` п. 4, тот же приём, что у `_uuid_or_none` в
 `routes/admin_users.py`). Разбор один на страницу и на выгрузку, и он заканчивается **до**
-обращения к базе: фильтр, который не приняли, не должен порождать запрос.
+обращения к журналу: фильтр, который не приняли, не должен порождать запрос к журналу
+(обращение к ряду рубильника — отдельное фиксированное чтение карточки, оно не зависит от
+фильтра).
 
 **Допуск** — роль `admin` (§9.3 п. 6–10): без живого сеанса страница уходит на `/login`, сеанс
 человека без роли отвечает `403` телом `DENIAL_BODY` без имён ролей и без объяснения причины
@@ -75,20 +91,48 @@ from urllib.parse import urlencode
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
+from apps.web.forms import form_fields
 from apps.web.query_params import (
     REPEATED_PARAM_REASON,
     refusal_text,
     single_query_param,
 )
-from apps.web.security.authorization import require_admin_role
-from apps.web.security.csrf import csrf_context
-from apps.web.security.sessions import Principal, StoreDep
-from apps.web.store import Store
-from apps.web.ui_labels import NO_DATA_LABEL, human_moment
+from apps.web.routes.sessions import FullMutation
+from apps.web.routes.totp import FIELD_CODE, confirm_second_factor
+from apps.web.security.authorization import (
+    enforce_role,
+    object_gone_response,
+    require_admin_role,
+)
+from apps.web.security.csrf import CSRF_FORM_FIELD, csrf_context
+from apps.web.security.keys import request_key_ring
+from apps.web.security.sessions import Principal, StoreDep, session_ip
+from apps.web.store import KILL_SWITCH_REFUSAL_UNNAMED, KillSwitchView, Store
+from apps.web.ui_labels import (
+    KILL_SWITCH_STATE_ABSENT,
+    KILL_SWITCH_STATE_ENGAGED,
+    KILL_SWITCH_STATE_RELEASED,
+    KILL_SWITCH_STATE_UNREAD,
+    NO_DATA_LABEL,
+    human_moment,
+    kill_switch_state_css_class,
+    kill_switch_state_hint,
+    kill_switch_state_label,
+)
 from packages.common.clock import MSK_TZ, to_msk, to_utc, utc_now
 from packages.identity.audit import AUDIT_ACTIONS, canonical_at, is_denied_detail_key
+from packages.identity.authorization import ADMIN_TIER
+from packages.risk_gate.killswitch import (
+    RISK_KILL_SWITCH_LEVEL_NOT_ENGAGED,
+    RISK_KILL_SWITCH_LEVEL_UNKNOWN,
+    RISK_KILL_SWITCH_REASON_REQUIRED,
+    RISK_KILL_SWITCH_ROW_FORM,
+    RISK_KILL_SWITCH_ROW_MISSING,
+    RISK_KILL_SWITCH_SECOND_FACTOR_REQUIRED,
+)
+from packages.risk_gate.model import KILL_SWITCH_LEVEL_GLOBAL
 from packages.storage.audit_store import JournalRow
 
 router = APIRouter()
@@ -104,9 +148,33 @@ ADMIN_SECURITY_PATH: Final = "/admin/security"
 #: «открыл раздел» и «скачал файл» — и в матрице допуска, и в учёте обращений §12.2.
 ADMIN_JOURNAL_EXPORT_PATH: Final = f"{ADMIN_SECURITY_PATH}/journal.csv"
 
-#: Зависимость раздела: живой сеанс полного входа + роль `admin`. Мутационной версии нет
-#: намеренно: раздел не меняет ничего (`ADR-008`).
+#: Адрес операторского снятия рубильника (`ADR-130`). Отдельный адрес под `POST`, а не
+#: параметр страницы: мутация обязана быть различима в матрице допуска и в учёте обращений —
+#: тот же порядок, что у выгрузки журнала и у закрытия предупреждений (`ADR-116`).
+ADMIN_KILL_SWITCH_PATH: Final = f"{ADMIN_SECURITY_PATH}/kill-switch"
+
+#: Зависимость чтения раздела: живой сеанс полного входа + роль `admin`. Мутационная версия —
+#: отдельная зависимость ниже (`require_admin_role_mutation`), не эта: у мутаций своя цепочка
+#: «токен → счётчик → шаг → роль» (`ADR-008`, `ADR-007`, `ADR-015`, `ADR-017`), и два обращения
+#: к строке сеанса могли бы увидеть разное состояние (отзыв другим входом между ними).
 AdminSession = Annotated[Principal, Depends(require_admin_role)]
+
+
+def require_admin_role_mutation(principal: FullMutation, store: StoreDep) -> Principal:
+    """Мутация раздела: токен формы + счётчик частоты + шаг `'full'` + роль `admin`.
+
+    Отдельная зависимость, а не `require_admin_role` рядом с `FullMutation`: иначе живой сеанс
+    проверялся бы дважды (два обращения в базу на один запрос), и два обращения могли бы
+    увидеть разное состояние сеанса (тот же порядок, что у `require_full_mutation` в
+    `routes/sessions.py` и у снятия 2FA в `routes/admin_users.py`).
+    """
+    enforce_role(store, principal, required=ADMIN_TIER)
+    return principal
+
+
+#: Снятие рубильника — мутация администратора: форма с токеном, лимит частоты, полный вход
+#: и роль (§9.3 п. 7, §8.8, §8.3, `ADR-130`; приём `ADR-116`).
+AdminMutation = Annotated[Principal, Depends(require_admin_role_mutation)]
 
 # ─── имена параметров фильтра ────────────────────────────────────────────────────────────────
 
@@ -172,9 +240,18 @@ NOT_IMPLEMENTED: Final[tuple[tuple[str, str], ...]] = (
         "пока их нет, показывать нечего, а форма ввода выдала бы видимость управляющего органа.",
     ),
     (
-        "Глобальный kill-switch (§6.3) с формой причины",
-        "нет ни отношения состояния, ни исполнителя в процессе: остановку контура описывает "
-        "`T-110`, а событие `risk.kill_switch_changed` из реестра §8.7 производителя не имеет.",
+        "Включение рубильника (§6.3) формой консоли",
+        "носитель состояния и глагол включения есть (`ADR-127`), но форма включения в этом срезе "
+        "не взята: страница показывает состояние и операторское снятие, а циеремония включения "
+        "(уровень, причина, автор) — отдельный срез `T-304`; включённым рубильник сегодня делает "
+        "только оператор вне консоли, и страница это не скрывает.",
+    ),
+    (
+        "Снятие `глобального` рубильника из консоли",
+        "носитель требует второго админ-фактора помимо TOTP оператора "
+        "(`RISK_KILL_SWITCH_SECOND_FACTOR_REQUIRED`, `§6.3` и `docs/tz/10` про `off`), а второго "
+        "фактора для циеремонии у консоли нет: страница назовет отказ словом, а не домыслом. "
+        "Циеремония второго фактора — зона решения заказчика.",
     ),
     (
         "Состояние egress-политики",
@@ -347,6 +424,126 @@ DETAILS_NESTED: Final = "структура"
 
 #: Разделитель пар в текстовом виде `details` на странице и в выгрузке — один на обоих ответах.
 DETAILS_SEPARATOR: Final = "; "
+
+# ─── рубильник: имена формы и отметки исхода (`ADR-130`) ─────────────────────────────────
+
+#: Имена полей формы снятия. Имя токена — общее имя слоя `apps/web/security/csrf.CSRF_FORM_FIELD`,
+#: второй копии имени в разделе нет; имена поля причины и кода те же в разметке и в обработчике:
+#: вторые копии разошлись бы при первой правке (приём `QUERY_PARAMS` этого раздела).
+FIELD_REASON: Final = "reason"
+
+#: Отметка в адресе после `POST`: страница отвечает `303` и перечитывает состояние,
+#: поэтому исход отказа доходит до человека чтением носителя, а не текстом из формы
+#: (приём `ADR-116`). Текст браузера в ответ не печатается — значима только отметка
+#: из закрытого перечня ниже.
+NOTE_QUERY: Final = "kill_switch_note"
+
+#: Закрытый перечень отметок исхода. Каждую производит какой-то исход обработчика или
+#: переназначенного отказа; незнакомое значение в адресе сворачивается в `NOTE_UNPARSED`,
+#: а не печатается эхом (`ADR-116`, `NOTE_UNPARSED_TEXT` — тот же приём).
+NOTE_PUBLISHED: Final = "switch_off_published"
+NOTE_ALREADY_OFF: Final = "switch_off_already"
+NOTE_ABSENT: Final = "switch_off_no_row"
+NOTE_UNREADABLE: Final = "switch_off_unreadable"
+NOTE_REASON_MISSING: Final = "switch_off_reason_missing"
+NOTE_SECOND_FACTOR: Final = "switch_off_second_factor"
+NOTE_LEVEL_UNKNOWN: Final = "switch_off_level_unknown"
+NOTE_REFUSED: Final = "switch_off_refused"
+NOTE_UNNAMED: Final = "switch_off_unnamed"
+NOTE_UNPARSED: Final = "switch_off_unparsed"
+NOTE_CODES: Final[tuple[str, ...]] = (
+    NOTE_PUBLISHED,
+    NOTE_ALREADY_OFF,
+    NOTE_ABSENT,
+    NOTE_UNREADABLE,
+    NOTE_REASON_MISSING,
+    NOTE_SECOND_FACTOR,
+    NOTE_LEVEL_UNKNOWN,
+    NOTE_REFUSED,
+    NOTE_UNNAMED,
+    NOTE_UNPARSED,
+)
+
+#: Тексты отметок. Слово носителя называется именем из закрытого перечня, а не прозой
+#: исключения (`ADR-127`, `ADR-110`; тексты прозы отказа в ответ браузера не уезжают —
+#: `ADR-019`).
+NOTE_TEXTS: Final[dict[str, str]] = {
+    NOTE_PUBLISHED: (
+        "Рубильник снят: ряд перехода и строка журнала `risk.kill_switch_changed` опубликованы "
+        "одним вызовом носителя; перечитанное состояние ниже — уже снятое (§6.3, `ADR-127`)."
+    ),
+    NOTE_ALREADY_OFF: (
+        "Ряд уже снят: нового ряда и новой строки журнала нет — повтор снятия не плодит "
+        "доказательств (§6.3, носитель отвергает словом `RISK_KILL_SWITCH_LEVEL_NOT_ENGAGED`)."
+    ),
+    NOTE_ABSENT: (
+        "Единственного ряда состояния нет: это «не измерено», а не «разрешено»; что делает "
+        "снятие при отсутствующем ряде, решает носитель словом `RISK_KILL_SWITCH_ROW_MISSING` (§6.3, `ADR-127`)."
+    ),
+    NOTE_UNREADABLE: (
+        "Носитель состояния отказался отвечать: снятие не исполнялось, пока состояние не "
+        "прочитано, — «снят» и «не прочитано» разные утверждения (§6.3, `ADR-130`)."
+    ),
+    NOTE_REASON_MISSING: (
+        "Причина снятия не названа: §6.3 требует названной причины, снятие не исполнялось "
+        "(слово носителя `RISK_KILL_SWITCH_REASON_REQUIRED`)."
+    ),
+    NOTE_SECOND_FACTOR: (
+        "Снятие `глобального` уровня требует второго админ-фактора помимо TOTP оператора — "
+        "у консоли такого фактора нет, состояние не менялось "
+        "(слово носителя `RISK_KILL_SWITCH_SECOND_FACTOR_REQUIRED`)."
+    ),
+    NOTE_LEVEL_UNKNOWN: (
+        "Уровень ряда вне перечня §6.3 — состояние испорчено, снятие не исполнялось "
+        "(слова носителя `RISK_KILL_SWITCH_LEVEL_UNKNOWN`)."
+    ),
+    NOTE_REFUSED: (
+        "Носитель отверг переход; основание названо словом состояния выше или в списке "
+        "«чего в разделе нет», состояние не менялось (§6.3, `ADR-127`)."
+    ),
+    NOTE_UNNAMED: (
+        "Носитель назвал отказ, которого нет в закрытом перечне веб-половины: это находка, "
+        "она называется отдельной отметкой, а текст носителя в ответ не попадает (§6.3, `ADR-130`)."
+    ),
+    NOTE_UNPARSED: (
+        "Отметка в адресе не из закрытого перечня: она не печатается, исход не утверждается (§9.4)."
+    ),
+}
+
+#: Слово отказа носителя → отметка страницы. Слова зовутся константами тех модулей, которые
+#: их выставляют: перевод на свой словарь веб-слой не заводит (реестр
+#: `apps/web/store:KILL_SWITCH_WEB_REFUSAL_WORDS` — тот же перечень).
+REFUSAL_TO_NOTE: Final[dict[str, str]] = {
+    RISK_KILL_SWITCH_SECOND_FACTOR_REQUIRED: NOTE_SECOND_FACTOR,
+    RISK_KILL_SWITCH_REASON_REQUIRED: NOTE_REASON_MISSING,
+    RISK_KILL_SWITCH_ROW_MISSING: NOTE_ABSENT,
+    RISK_KILL_SWITCH_LEVEL_NOT_ENGAGED: NOTE_ALREADY_OFF,
+    RISK_KILL_SWITCH_LEVEL_UNKNOWN: NOTE_LEVEL_UNKNOWN,
+    RISK_KILL_SWITCH_ROW_FORM: NOTE_REFUSED,
+}
+
+#: Пояснение у формы: что форма делает и чего она не обещает.
+KILL_SWITCH_FORM_HINT: Final = (
+    "Снятие — только вручную и с кодом TOTP оператора (§6.3); автор, момент и причина "
+    "попадают в ряд перехода и в строку журнала `risk.kill_switch_changed` одной операцией "
+    "носителя (`ADR-127`). Отключение не снимает включение автоматически заведённых ограничений — "
+    "уровень и причина читаются из прочитанного ряда, а не из формы."
+)
+
+#: Граница, печатаемая у включённого `глобального` уровня: форма покажет отказ словом, а не "
+#: промолчит.
+KILL_SWITCH_GLOBAL_BOUNDARY: Final = (
+    "Уровень ряда — `глобальный`: его снятие требует второго админ-фактора, которого у "
+    "консоли нет; попытка снятия из консоли будет отвергнута словом "
+    "`RISK_KILL_SWITCH_SECOND_FACTOR_REQUIRED`, состояние не изменится (§6.3, `ADR-127`)."
+)
+
+#: Отметка вместо формы, когда она не показывается (состояние не читается, ряда нет, или рубильник снят).
+KILL_SWITCH_FORM_ABSENT_NOTE: Final = (
+    "Формы снятия нет: она имеет смысл только у прочитанного включённого ряда — при "
+    "«не прочитано», при отсутствующем ряде и у снятого ряда форма обещала бы действие, "
+    "которое нечего исполнять (§9.4)."
+)
 
 #: Подсказка под формой фильтра: числа, которые администратор обязан видеть до запроса.
 FILTER_HINT: Final = (
@@ -753,6 +950,7 @@ def _render(
     rows: tuple[JournalRow, ...],
     truncated: bool,
     integrity: JournalRow | None,
+    kill_switch: dict[str, object],
     *,
     status_code: int,
 ) -> HTMLResponse:
@@ -762,53 +960,59 @@ def _render(
     значениями и объяснение, а не «пустой раздел». Таблица при отказе не показывается вовсе —
     набор по непринятому фильтру был бы неправдой (§9.4).
     """
-    context = {
-        "page_title": "Безопасность: журнал аудита",
-        "section_note": SECTION_NOTE,
-        "detail": detail,
-        "filters_shown": _filter_summary(filters) if filters is not None else "",
-        "table_caption": TABLE_CAPTION,
-        "subject_note": SUBJECT_NOTE,
-        "details_note": DETAILS_NOTE,
-        "chain_note": CHAIN_NOTE,
-        "empty_note": EMPTY_NOTE,
-        "truncated_note": (
-            f"Список усечён: в выбранном периоде больше {JOURNAL_PAGE_ROWS} подходящих строк, "
-            f"показаны последние {JOURNAL_PAGE_ROWS}. Сузьте период; полный набор читает "
-            "`make audit-verify`."
-            if truncated
-            else ""
-        ),
-        "rows": [{"row_id": str(row.id), "cells": journal_cells(row)} for row in rows],
-        "id_header": JOURNAL_ID_HEADER,
-        "cell_headers": JOURNAL_CELL_HEADERS,
-        "filter_form_url": ADMIN_SECURITY_PATH,
-        "export_url": _export_url(filters) if filters is not None else ADMIN_JOURNAL_EXPORT_PATH,
-        "action_options": ACTION_CHOICES,
-        "action_value": presented.action,
-        "actor_value": presented.actor,
-        "from_value": filters.from_value if filters is not None else presented.from_value,
-        "to_value": filters.to_value if filters is not None else presented.to_value,
-        "filter_hint": FILTER_HINT,
-        "limits_note": (
-            f"Потолок показа — {JOURNAL_PAGE_ROWS} строк, период по умолчанию — "
-            f"{JOURNAL_DEFAULT_DAYS} дней, наибольший — {JOURNAL_MAX_INTERVAL_DAYS} дней."
-        ),
-        "integrity_title": INTEGRITY_TITLE,
-        "integrity_note": INTEGRITY_SECTION_NOTE,
-        "integrity_caption": INTEGRITY_CAPTION,
-        "integrity_missing_note": INTEGRITY_MISSING_NOTE,
-        "integrity_row": (
-            {"row_id": str(integrity.id), "cells": journal_cells(integrity)}
-            if integrity is not None
-            else None
-        ),
-        "not_implemented": NOT_IMPLEMENTED,
-        "field_action": QUERY_ACTION,
-        "field_actor": QUERY_ACTOR,
-        "field_from": QUERY_FROM,
-        "field_to": QUERY_TO,
-    } | csrf_context(principal)
+    context = (
+        {
+            "page_title": "Безопасность: журнал аудита",
+            "section_note": SECTION_NOTE,
+            "detail": detail,
+            "filters_shown": _filter_summary(filters) if filters is not None else "",
+            "table_caption": TABLE_CAPTION,
+            "subject_note": SUBJECT_NOTE,
+            "details_note": DETAILS_NOTE,
+            "chain_note": CHAIN_NOTE,
+            "empty_note": EMPTY_NOTE,
+            "truncated_note": (
+                f"Список усечён: в выбранном периоде больше {JOURNAL_PAGE_ROWS} подходящих строк, "
+                f"показаны последние {JOURNAL_PAGE_ROWS}. Сузьте период; полный набор читает "
+                "`make audit-verify`."
+                if truncated
+                else ""
+            ),
+            "rows": [{"row_id": str(row.id), "cells": journal_cells(row)} for row in rows],
+            "id_header": JOURNAL_ID_HEADER,
+            "cell_headers": JOURNAL_CELL_HEADERS,
+            "filter_form_url": ADMIN_SECURITY_PATH,
+            "export_url": _export_url(filters)
+            if filters is not None
+            else ADMIN_JOURNAL_EXPORT_PATH,
+            "action_options": ACTION_CHOICES,
+            "action_value": presented.action,
+            "actor_value": presented.actor,
+            "from_value": filters.from_value if filters is not None else presented.from_value,
+            "to_value": filters.to_value if filters is not None else presented.to_value,
+            "filter_hint": FILTER_HINT,
+            "limits_note": (
+                f"Потолок показа — {JOURNAL_PAGE_ROWS} строк, период по умолчанию — "
+                f"{JOURNAL_DEFAULT_DAYS} дней, наибольший — {JOURNAL_MAX_INTERVAL_DAYS} дней."
+            ),
+            "integrity_title": INTEGRITY_TITLE,
+            "integrity_note": INTEGRITY_SECTION_NOTE,
+            "integrity_caption": INTEGRITY_CAPTION,
+            "integrity_missing_note": INTEGRITY_MISSING_NOTE,
+            "integrity_row": (
+                {"row_id": str(integrity.id), "cells": journal_cells(integrity)}
+                if integrity is not None
+                else None
+            ),
+            "not_implemented": NOT_IMPLEMENTED,
+            "field_action": QUERY_ACTION,
+            "field_actor": QUERY_ACTOR,
+            "field_from": QUERY_FROM,
+            "field_to": QUERY_TO,
+        }
+        | kill_switch
+        | csrf_context(principal)
+    )
     response: HTMLResponse = request.app.state.templates.TemplateResponse(
         request, "admin_security.html", context, status_code=status_code
     )
@@ -821,7 +1025,8 @@ def security_page(
     principal: AdminSession,
     store: StoreDep,
 ) -> HTMLResponse:
-    """Перечень журнала аудита с фильтрами — только чтение (`GET`, форм на мутации нет).
+    """Перечень журнала аудита с фильтрами и карточка состояния рубильника (`GET`;
+    мутирующая форма — на отдельном адресе `POST`, `kill_switch_disable` ниже).
 
     Разбор фильтра предшествует обращению к базе: при непринятом значении запрос к журналу не
     исполняется вовсе, а страница отвечает `400` той же разметкой с объяснением.
@@ -837,6 +1042,7 @@ def security_page(
             (),
             False,
             None,
+            _kill_switch_context(store, _note_from_request(request)),
             status_code=400,
         )
     rows, truncated = journal_rows_of(store, filters)
@@ -850,6 +1056,7 @@ def security_page(
         rows,
         truncated,
         integrity,
+        _kill_switch_context(store, _note_from_request(request)),
         status_code=200,
     )
 
@@ -884,3 +1091,198 @@ def journal_export(
         media_type=CSV_MEDIA_TYPE,
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+# ─── рубильник: карточка состояния и операторское снятие (`ADR-130`) ──────────────────────
+
+#: Значение `audit_stage` для строк `totp.verifier_denied` этой циеремонии (`ADR-017` §10.2 п. 4).
+#: Раздел называет мутацию, а не «totp» вообще: разбор отказа входа и разбор отказа снятия
+#: рубильника различимы в журнале (прецедент `TOTP_RESET_STAGE` раздела `admin_users`).
+KILL_SWITCH_TOTP_STAGE: Final = "admin_kill_switch"
+
+
+def _state_of(view: KillSwitchView) -> str:
+    """Одно выведение состояния из пары флагов чтения: разметка не оперирует двумя
+    флагами напрямую.
+
+    «Не прочитано» стоит раньше «ряда нет»: при отказе носителя признак ряда не значит
+    ничего, и ряд мог просто не доехать до ответа (позиция `ADR-130`).
+    """
+    if not view.readable:
+        return KILL_SWITCH_STATE_UNREAD
+    if not view.present:
+        return KILL_SWITCH_STATE_ABSENT
+    return KILL_SWITCH_STATE_ENGAGED if view.engaged else KILL_SWITCH_STATE_RELEASED
+
+
+def _note_from_request(request: Request) -> str:
+    """Отметка исхода из адреса после `303` — только из закрытого перечня.
+
+    Текст браузера не печатается никогда: значима отметка, остальное сворачивается в
+    `NOTE_UNPARSED` (приём `ADR-116`).
+    """
+    raw = request.query_params.getlist(NOTE_QUERY)
+    if not raw:
+        return ""
+    value = raw[0] if len(raw) == 1 else ""
+    if value in NOTE_TEXTS:
+        return NOTE_TEXTS[value]
+    return NOTE_TEXTS[NOTE_UNPARSED]
+
+
+def _kill_switch_redirect(note: str) -> RedirectResponse:
+    """`303` на страницу раздела: исход доходит перечитанным состоянием, а не текстом формы.
+
+    Адрес редиректа — сама страница `ADMIN_SECURITY_PATH`, а не адрес мутации: отметку читает
+    `_note_from_request` страницы раздела, а GET у адреса мутации не заведён намеренно
+    (мутация — только `POST`, `ADR-008`; приём `ADR-116` с закрытием предупреждения).
+    """
+    return RedirectResponse(url=f"{ADMIN_SECURITY_PATH}?{NOTE_QUERY}={note}", status_code=303)
+
+
+def _kill_switch_context(store: Store, note: str) -> dict[str, object]:
+    """Карточка состояния и видимость формы — из одного прочитанного ряда.
+
+    Отказ носителя на этом пути назван словом `refusal` и состоянием «не прочитано»:
+    страница не решает, что означают флаги ряда, — её вопрос (той же карточкой) остаётся
+    «какое состояние прочитано» (`ADR-127`, `ADR-130`).
+    """
+    view = store.kill_switch_state()
+    state = _state_of(view)
+    visible = state == KILL_SWITCH_STATE_ENGAGED
+    return {
+        "kill_switch_state": state,
+        "ks_label": kill_switch_state_label(state),
+        "ks_hint": kill_switch_state_hint(state),
+        "ks_class": kill_switch_state_css_class(state),
+        "ks_level": view.level if view.readable else NO_DATA_LABEL,
+        "ks_reason": view.reason if view.readable and view.reason else NO_DATA_LABEL,
+        "ks_engaged_by": (view.engaged_by if view.readable and view.engaged_by else NO_DATA_LABEL),
+        "ks_engaged_at": human_moment(view.engaged_at) if view.readable else NO_DATA_LABEL,
+        "ks_released_by": (
+            view.released_by if view.readable and view.released_by else NO_DATA_LABEL
+        ),
+        "ks_released_at": (human_moment(view.released_at) if view.readable else NO_DATA_LABEL),
+        "ks_refusal": view.refusal if view.refusal else "",
+        "ks_form_visible": visible,
+        "ks_global_boundary": (
+            KILL_SWITCH_GLOBAL_BOUNDARY
+            if visible and view.level == KILL_SWITCH_LEVEL_GLOBAL
+            else ""
+        ),
+        "ks_form_absent_note": "" if visible else KILL_SWITCH_FORM_ABSENT_NOTE,
+        "ks_address": ADMIN_KILL_SWITCH_PATH,
+        "ks_field_token": CSRF_FORM_FIELD,
+        "ks_field_reason": FIELD_REASON,
+        "ks_field_code": FIELD_CODE,
+        "ks_form_hint": KILL_SWITCH_FORM_HINT,
+        "ks_note": note,
+    }
+
+
+def _post_refusal_response(
+    request: Request,
+    principal: Principal,
+    store: Store,
+    detail: str,
+    status_code: int,
+) -> HTMLResponse:
+    """Перепечатка раздела при непройденной проверке TOTP: карточка состояния не меняется,
+    журнал печатается текущим представлением, отказ назван деталью."""
+    filters, presented, filter_detail = _filters_of(request, store, now=utc_now())
+    combined = filter_detail if filters is None else detail
+    rows, truncated = ((), False) if filters is None else journal_rows_of(store, filters)
+    integrity = None if filters is None else last_integrity_row(store, filters)
+    return _render(
+        request,
+        principal,
+        filters,
+        presented,
+        combined,
+        rows,
+        truncated,
+        integrity,
+        _kill_switch_context(store, ""),
+        status_code=status_code,
+    )
+
+
+@router.post(ADMIN_KILL_SWITCH_PATH)
+async def kill_switch_disable(
+    request: Request,
+    principal: AdminMutation,
+    store: StoreDep,
+) -> Response:
+    """Операторское снятие рубильника (`TZ` §6.3, §9.3 п. 7; носитель — `ADR-127`).
+
+    Порядок решения заперт: состояние читается до всякого перехода и до TOTP — при
+    «не прочитано» и при отсутствующем ряде форма не имеет предмета, и отказ называется
+    отметкой без обращения к циеремонии; затем названная причина (§6.3 требует её); затем
+    код TOTP оператора (`confirm_second_factor` той же точки, что у сброса 2FA у
+    администратора, — второй реализации верификатора в веб-слое нет); и только потом
+    переход исполняет один вызов `release_kill_switch_state`, который пишет ряд и строку
+    `risk.kill_switch_changed` одной операцией. Веб-слой не решает, что такое «повтор»
+    или «нет ряда»: исход называется словами носителя через закрытый перевод
+    `REFUSAL_TO_NOTE` (`ADR-127` п. 4, приём `ADR-116`).
+
+    Ответ — `303` с отметкой: страница перечитывает носителя, поэтому «снят» человек видит
+    состоянием карточки, а не обещанием из формы. Тексты браузера (причина, отметки) в
+    ответ не печатаются — эхом выводится только содержимое закрытых перечней.
+
+    Поля формы читаются общим разбором `apps/web/forms.form_fields` (`application/x-www-form-urlencoded`,
+    `T-102`): `Form(...)` из FastAPI требует `python-multipart` — новую зависимость runtime-слоя,
+    а это стоп-точка `TZ` §15; та же граница, что у закрытия предупреждения (`ADR-116`
+    п. 4 «`multipart` не заводился»). Имена полей — константы раздела: `FIELD_REASON` и
+    `FIELD_CODE` из `routes/totp.py` (одна точка для поля кода — второй копии имени не должно быть).
+    """
+    fields = await form_fields(request)
+    reason = fields.get(FIELD_REASON, "").strip()
+    code = fields.get(FIELD_CODE, "").strip()
+    view = store.kill_switch_state()
+    if not view.readable:
+        return _kill_switch_redirect(NOTE_UNREADABLE)
+    if not view.present:
+        return _kill_switch_redirect(NOTE_ABSENT)
+    if not view.engaged:
+        return _kill_switch_redirect(NOTE_ALREADY_OFF)
+    if not reason.strip():
+        return _kill_switch_redirect(NOTE_REASON_MISSING)
+    actor = store.user_of_id(principal.session.user_id)
+    if actor is None:
+        # Строка администратора есть всегда: §4.1 не удаляет записи, а сеанс живёт ровно
+        # столько, сколько его учётная запись. Отсутствующая строка — испорченные данные, и
+        # отвечать на них исполнением действия нельзя (прецедент `ADR-027`, `admin_users`).
+        return object_gone_response()
+    moment = utc_now()
+    denial = confirm_second_factor(
+        store,
+        actor,
+        session_ip(request),
+        code,
+        ring=request_key_ring(request),
+        moment=moment,
+        audit_stage=KILL_SWITCH_TOTP_STAGE,
+        render=lambda detail_, status_: _post_refusal_response(
+            request, principal, store, detail_, status_
+        ),
+        denied=lambda detail_, _until, _reason: _post_refusal_response(
+            request, principal, store, detail_, 403
+        ),
+    )
+    if denial is not None:
+        return denial
+    outcome = store.disable_kill_switch(
+        account=actor.id,
+        actor_login=actor.login,
+        level=view.level,
+        reason=reason,
+        totp_confirmed=True,
+        second_factor_confirmed=False,
+        at=moment,
+    )
+    if outcome.published:
+        return _kill_switch_redirect(NOTE_PUBLISHED)
+    note = REFUSAL_TO_NOTE.get(outcome.refusal)
+    if note is None:
+        note = NOTE_UNNAMED if outcome.refusal == KILL_SWITCH_REFUSAL_UNNAMED else NOTE_REFUSED
+    return _kill_switch_redirect(note)

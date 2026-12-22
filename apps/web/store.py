@@ -89,6 +89,27 @@ from packages.identity.notify import (
 )
 from packages.identity.passwords import hash_password, verify_password
 from packages.identity.users import CONSOLE_STATE
+from packages.risk_gate.killswitch import (
+    RISK_KILL_SWITCH_ACTOR_TEXT_REQUIRED,
+    RISK_KILL_SWITCH_LEVEL_NOT_ENGAGED,
+    RISK_KILL_SWITCH_LEVEL_UNKNOWN,
+    RISK_KILL_SWITCH_REASON_REQUIRED,
+    RISK_KILL_SWITCH_ROW_FORM,
+    RISK_KILL_SWITCH_ROW_MISSING,
+    RISK_KILL_SWITCH_SECOND_FACTOR_REQUIRED,
+    RISK_KILL_SWITCH_TOTP_REQUIRED,
+    kill_switch_discharge,
+)
+from packages.risk_gate.model import (
+    RISK_ARG_MOMENT_AS_TEXT,
+    RISK_ARG_MOMENT_NOT_AWARE,
+    RISK_ARG_MOMENT_NOT_DATETIME,
+    RISK_ROW_MOMENT_AS_TEXT,
+    RISK_ROW_MOMENT_NOT_AWARE,
+    RISK_ROW_MOMENT_NOT_DATETIME,
+    RiskDataError,
+    RiskSetupError,
+)
 from packages.storage.audit_store import (
     JournalRow,
     NotifyDecisionRow,
@@ -98,6 +119,21 @@ from packages.storage.audit_store import (
     read_last_login_moments,
     read_login_notice_state,
     read_notify_decisions,
+)
+from packages.storage.kill_switch_store import (
+    KILL_SWITCH_ACCOUNT_LOGIN_DIVERGED,
+    KILL_SWITCH_ACCOUNT_UNKNOWN,
+    KILL_SWITCH_ARG_DISCHARGE_FORM,
+    KILL_SWITCH_CONSTRAINT_UNRECOGNIZED,
+    KILL_SWITCH_JOURNAL_NOT_LINKED,
+    KILL_SWITCH_READ_FAILED,
+    KILL_SWITCH_ROW_EVIDENCE_MISSING,
+    KILL_SWITCH_ROW_VANISHED,
+    KILL_SWITCH_WRITE_COUNT_DIVERGED,
+    KILL_SWITCH_WRITE_FAILED,
+    KillSwitchStoreError,
+    kill_switch_state_row,
+    release_kill_switch_state,
 )
 from packages.storage.models import (
     BackupCode,
@@ -836,6 +872,42 @@ class Store(Protocol):
         запись (`ADR-025` п. 6): изменение и событие о нём не бывают разделены.
         """
 
+    def kill_switch_state(self) -> KillSwitchView:
+        """Прочитать состояние рубильника (§6.3, `ADR-127`, `ADR-130`).
+
+        Делегирование полное: читает `packages.storage.kill_switch_store:kill_switch_state_row`
+        (`ADR-127`), а не местный `SELECT`: у ряда рубильника одна точка чтения и один смысл
+        состояний, и второй путь в веб-слое означал бы «страница показала одно, а носитель думает
+        другое». Отказ чтения называется состоянием `readable=False`, а не пустым рядом: «не
+        прочитано» неотлично от «снято».
+        """
+
+    def disable_kill_switch(
+        self,
+        *,
+        account: UUID,
+        actor_login: str,
+        level: str,
+        reason: str,
+        totp_confirmed: bool,
+        second_factor_confirmed: bool,
+        at: datetime,
+    ) -> KillSwitchDischargeOutcome:
+        """Отключить рубильник глаголом носителя — ряд plus строка `risk.kill_switch_changed`.
+
+        Реализация обязана собрать `KillSwitchDischarge` слоем `packages.risk_gate.killswitch`
+        (`§6.3`: снятие — только ручное, фактор — TOTP, для `global` — плюс второй админ-фактор)
+        и исполнить `release_kill_switch_state` (`ADR-127`): переход и строка журнала — один
+        вызов глагола, ряд без строки журнала носитель отвергает словом
+        `KILL_SWITCH_JOURNAL_NOT_LINKED`. Веб-слой не имеет права ни писать отношение напрямую,
+        ни добавлять свой `append_audit` рядом.
+
+        Отказ — вердикт со словом, а не исключение: «ряда нет», «не включён», «нужен второй
+        админ-фактор» — это состояние рубильника и ограничения консоли, и страница печатает их
+        словами закрытого перечня (`ADR-116` п. 5 для подтверждения предупреждений — тот же
+        приём).
+        """
+
     def flush(self) -> None:
         """Отправить накопленное в базу, не фиксируя транзакцию.
 
@@ -861,6 +933,58 @@ class Store(Protocol):
 
 
 @dataclass(frozen=True)
+class KillSwitchView:
+    """Состояние рубильника в том виде, в каком его показывает раздел (§6.3, `ADR-130`).
+
+    Четыре состояния различаются и перечислены закрыто: ряда нет (`present=False`) — это
+    «не измерено», а **не** «разрешено» (слово носителя `RISK_KILL_SWITCH_ROW_MISSING`,
+    `ADR-127`); ряд есть и снят; ряд есть и включён (тогда `level` — одно из трёх слов
+    единственного перечня `packages.risk_gate/model:KILL_SWITCH_LEVELS` — «глобальный»,
+    «пользовательский», «автоматический» — прочитанного из того же ряда, а не из
+    формы); чтение не удалось (`readable=False`) — состояние
+    отдельное, как «не прочитано» у закрытия предупреждений (`ADR-116`): молчание или
+    «снято» при испорченном ряде выдали бы рубильник за снятый.
+
+    Значение берётся только носителем `packages/storage/kill_switch_store.py`; веб-слой не
+    строит свой `SELECT` и не решает о переходе.
+    """
+
+    readable: bool
+    present: bool
+    engaged: bool
+    level: str
+    # Доказательство перехода читается теми же полями ряда (`ADR-127` п. 4:
+    # `ck_kill_switch_state_engaged_has_evidence` и пара снятия): страница называет, **кто**
+    # и **когда** включил и снял рубильник, а не пересказывает журнал (`ADR-048` п. 2 —
+    # второй выборки к журналу у веб-слоя нет).
+    reason: str = ""
+    engaged_by: str = ""
+    engaged_at: datetime | None = None
+    released_by: str = ""
+    released_at: datetime | None = None
+    # Слово отказа чтения — из закрытого `KILL_SWITCH_WEB_REFUSAL_WORDS` (пустое, когда
+    # чтение удалось). «Не прочитано» обязано называть основание, а не только факт
+    # (приём `ADR-107` для нечитаемого состояния закрытия).
+    refusal: str = ""
+
+
+@dataclass(frozen=True)
+class KillSwitchDischargeOutcome:
+    """Исход операторского отключения рубильника: вердикт или названное слово отказа.
+
+    Отказ носителя — исключение, но страница обязана назвать его словом, а не текстом
+    исключения и не статусом `500`: тот же приём, что у `ClosureWrite` (`ADR-114`) и у
+    отметок закрытия (`ADR-116`). `refusal` — слово из закрытого реестра
+    `KILL_SWITCH_WEB_REFUSAL_WORDS`; незнакомое слово сворачивается в
+    `KILL_SWITCH_REFUSAL_UNNAMED`, и текст носителя в ответ браузера не попадает.
+    """
+
+    published: bool
+    refusal: str
+    journal_row_id: int | None
+
+
+@dataclass(frozen=True)
 class BucketWindow:
     """Окно счётчика частоты в том виде, в каком его читает механизм лимитов (`ADR-007`).
 
@@ -873,6 +997,63 @@ class BucketWindow:
     window_start: datetime
     window_seconds: int
     attempts: int
+
+
+#: Слово для отказа, которого нет в закрытом реестре: текст носителя в ответ браузера не
+#: уезжает, а находка называется отдельным именем (`ADR-130`, приём `ADR-116` с
+#: `NOTE_UNPARSED_TEXT`).
+KILL_SWITCH_REFUSAL_UNNAMED: Final = "KILL_SWITCH_REFUSAL_UNNAMED"
+
+#: Закрытый реестр слов отказа, которые веб-половина готова назвать страницей. Состав —
+#: **имена констант того модуля, который эти слова и выставляет** (`packages.risk_gate.killswitch`
+#: для факторов и обращения, `packages.storage.kill_switch_store` для перехода и базы, слова
+#: момента — `packages.risk_gate.model`, `ADR-110`): веб-слой не переводит отказы на свой
+#: словарь, а перечисляет уже названные слова. Любое новое слово носителя обязано попасть
+#: в этот реестр и в страницу — иначе оно свернётся в `KILL_SWITCH_REFUSAL_UNNAMED`, и проба
+#: назовёт это находкой, а не молчанием.
+KILL_SWITCH_WEB_REFUSAL_WORDS: Final[frozenset[str]] = frozenset(
+    {
+        # --- слой рубильника: factors и обращение к глаголу (`ADR-126` п. 4) ---
+        RISK_KILL_SWITCH_LEVEL_UNKNOWN,
+        RISK_KILL_SWITCH_ACTOR_TEXT_REQUIRED,
+        RISK_KILL_SWITCH_REASON_REQUIRED,
+        RISK_KILL_SWITCH_TOTP_REQUIRED,
+        RISK_KILL_SWITCH_SECOND_FACTOR_REQUIRED,
+        # --- носитель: переход, актор, журнал, база (`ADR-127`) ---
+        KILL_SWITCH_ARG_DISCHARGE_FORM,
+        RISK_KILL_SWITCH_ROW_MISSING,
+        RISK_KILL_SWITCH_LEVEL_NOT_ENGAGED,
+        RISK_KILL_SWITCH_ROW_FORM,
+        KILL_SWITCH_ACCOUNT_UNKNOWN,
+        KILL_SWITCH_ACCOUNT_LOGIN_DIVERGED,
+        KILL_SWITCH_JOURNAL_NOT_LINKED,
+        KILL_SWITCH_READ_FAILED,
+        KILL_SWITCH_WRITE_FAILED,
+        KILL_SWITCH_WRITE_COUNT_DIVERGED,
+        KILL_SWITCH_ROW_VANISHED,
+        KILL_SWITCH_ROW_EVIDENCE_MISSING,
+        KILL_SWITCH_CONSTRAINT_UNRECOGNIZED,
+        # --- момента нет/не той природы (`ADR-110`, охрана аргумента глагола) ---
+        RISK_ROW_MOMENT_AS_TEXT,
+        RISK_ROW_MOMENT_NOT_AWARE,
+        RISK_ROW_MOMENT_NOT_DATETIME,
+        RISK_ARG_MOMENT_AS_TEXT,
+        RISK_ARG_MOMENT_NOT_AWARE,
+        RISK_ARG_MOMENT_NOT_DATETIME,
+    }
+)
+
+
+def _kill_switch_refusal_word(error: BaseException) -> str:
+    """Извлечь слово отказа из текста исключения носителя.
+
+    Носители пишут `{СЛОВО}: {проза}` (`ADR-098` п. 15, `ADR-127`), поэтому разбором держится
+    и чужое слово, и непереведённая проза; в ответ браузера проза не попадает — страница
+    печатает только имя из закрытого перечня отметок. Незнакомое имя — отдельное слово,
+    а не первое попавшееся: молчаливый перенос неизвестной прозы нарушил бы `ADR-019`.
+    """
+    head = str(error).split(":", 1)[0].strip()
+    return head if head in KILL_SWITCH_WEB_REFUSAL_WORDS else KILL_SWITCH_REFUSAL_UNNAMED
 
 
 def _open_invitation_conditions() -> tuple[ColumnElement[bool], ...]:
@@ -1307,6 +1488,77 @@ class SqlStore:
             confirmed_by=confirmed_by,
             confirmed_at=confirmed_at,
             reason=reason,
+        )
+
+    def kill_switch_state(self) -> KillSwitchView:
+        try:
+            row = kill_switch_state_row(self._session)
+        except KillSwitchStoreError as error:
+            # «не прочитано» — отдельное состояние: пустой ряд означал бы «снято» при
+            # испорченном ряде или недоступной базе (`ADR-130`, приём `ADR-116`). Слово
+            # отказа — из закрытого реестра; текст носителя в поле не попадает.
+            # `present=False` здесь не утверждает, что ряда нет: при `readable=False`
+            # поля ряда не значимы, а состояние вычисляется только по флагу чтения.
+            return KillSwitchView(
+                readable=False,
+                present=False,
+                engaged=False,
+                level="",
+                refusal=_kill_switch_refusal_word(error),
+            )
+        if row is None:
+            return KillSwitchView(readable=True, present=False, engaged=False, level="")
+        return KillSwitchView(
+            readable=True,
+            present=True,
+            engaged=row.engaged,
+            level=row.level,
+            reason=row.reason or "",
+            engaged_by=row.engaged_by or "",
+            engaged_at=row.engaged_at,
+            released_by=row.released_by or "",
+            released_at=row.released_at,
+        )
+
+    def disable_kill_switch(
+        self,
+        *,
+        account: UUID,
+        actor_login: str,
+        level: str,
+        reason: str,
+        totp_confirmed: bool,
+        second_factor_confirmed: bool,
+        at: datetime,
+    ) -> KillSwitchDischargeOutcome:
+        try:
+            discharge = kill_switch_discharge(
+                level,
+                actor=actor_login,
+                reason=reason,
+                totp_confirmed=totp_confirmed,
+                second_factor_confirmed=second_factor_confirmed,
+            )
+            write = release_kill_switch_state(
+                self._session,
+                discharge,
+                actor_account=account,
+                at=at,
+            )
+        except (KillSwitchStoreError, RiskSetupError, RiskDataError) as error:
+            return KillSwitchDischargeOutcome(
+                published=False,
+                refusal=_kill_switch_refusal_word(error),
+                journal_row_id=None,
+            )
+        # Глагол носителя закрывает переход единственным вердиктом `release_published`
+        # (`ADR-127`: «повтор», «ряда нет» и «нет второго фактора» — отказ словом, а не
+        # вторым вердиктом), поэтому неопубликованного успеха у этой точки нет: публикация
+        # обязана закрыть транзакцию той же операцией, что записала ряд и строку журнала
+        # (`ADR-025` п. 6, приём `ADR-116` п. 6).
+        self.commit()
+        return KillSwitchDischargeOutcome(
+            published=True, refusal="", journal_row_id=write.journal_row_id
         )
 
     def flush(self) -> None:

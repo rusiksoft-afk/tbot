@@ -478,6 +478,81 @@ def warning_close_state_css_class(state: str) -> str:
     return WARNING_CLOSE_STATE_CSS_CLASSES.get(state) or WARNING_CLOSE_STATE_CSS_UNKNOWN
 
 
+# ─── состояние рубильника (§6.3, `ADR-130`) ─────────────────────────────────────────────────
+# Семья своя, префикс `ks-`: `state-` держит доступ учётной записи (§8.1, `ADR-044`), как и
+# `close-`/`mfa-`/`codes-` у соседних разделов. Слова здесь — представление: правило перехода
+# и домен уровня держат носитель `packages/storage/kill_switch_store.py` и единственный перечень
+# `packages/risk_gate/model:KILL_SWITCH_LEVELS`; веб-слой только подписывает прочитанное.
+# Четыре состояния различаются закрыто: «ряда нет» — не «разрешено» (слово носителя
+# `RISK_KILL_SWITCH_ROW_MISSING`, `ADR-127`), а «не прочитано» — не «снято» (приём
+# `WARNING_CLOSE_STATE_UNREADABLE`, `ADR-116`).
+
+KILL_SWITCH_STATE_ENGAGED: Final = "engaged"
+KILL_SWITCH_STATE_RELEASED: Final = "released"
+KILL_SWITCH_STATE_ABSENT: Final = "absent"
+KILL_SWITCH_STATE_UNREAD: Final = "unread"
+KILL_SWITCH_STATES: Final[tuple[str, ...]] = (
+    KILL_SWITCH_STATE_ENGAGED,
+    KILL_SWITCH_STATE_RELEASED,
+    KILL_SWITCH_STATE_ABSENT,
+    KILL_SWITCH_STATE_UNREAD,
+)
+
+#: Подписи состояний. «Включён» и «снят» — слова §6.3 о рубильнике; «не измерено» у отсутствующего
+#: ряда — слово `ADR-126`: «разрешено» произносит только прочитанный снятый ряд.
+KILL_SWITCH_STATE_LABELS: Final[dict[str, str]] = {
+    KILL_SWITCH_STATE_ENGAGED: "включён",
+    KILL_SWITCH_STATE_RELEASED: "снят",
+    KILL_SWITCH_STATE_ABSENT: "не измерено: ряда состояния нет",
+    KILL_SWITCH_STATE_UNREAD: "состояние не прочитано",
+}
+
+KILL_SWITCH_STATE_HINTS: Final[dict[str, str]] = {
+    KILL_SWITCH_STATE_ENGAGED: (
+        "торговля остановлена на этом уровне; снятие — только вручную, с TOTP оператора (§6.3)"
+    ),
+    KILL_SWITCH_STATE_RELEASED: (
+        "разрешение произносит прочитанный снятый ряд: рядом названы автор, время перехода и "
+        "причина; состояние держит один ряд отношения и его ограничения (`ADR-127`)"
+    ),
+    KILL_SWITCH_STATE_ABSENT: (
+        "единственного ряда `kill_switch_state` нет: это «не измерено», а не «разрешено» — "
+        "«разрешено» произносит только прочитанный снятый ряд (`RISK_KILL_SWITCH_ROW_MISSING`)"
+    ),
+    KILL_SWITCH_STATE_UNREAD: (
+        "носитель состояния отказался отвечать: «снят» и «не прочитано» — разные утверждения, "
+        "и свести их к одному значило бы показать «торговля идёт» там, где мы ничего не знаем"
+    ),
+}
+
+#: Классы сигнатурной пары состояния (§9.2 «смысл не зависит от цвета»): имя называет состояние.
+#: `ks-engaged` — предупреждающий токен (остановка), `ks-released` — токен «чисто», пустота и
+#: нечитаемость — нейтральные: страница не красит выдуманным цветом то, о чём не знает.
+KILL_SWITCH_STATE_CSS_CLASSES: Final[dict[str, str]] = {
+    KILL_SWITCH_STATE_ENGAGED: "ks-engaged",
+    KILL_SWITCH_STATE_RELEASED: "ks-released",
+    KILL_SWITCH_STATE_ABSENT: "ks-absent",
+    KILL_SWITCH_STATE_UNREAD: "ks-unread",
+}
+KILL_SWITCH_STATE_CSS_UNKNOWN: Final = "ks-unknown"
+
+
+def kill_switch_state_label(state: str) -> str:
+    """Метка состояния рубильника; значение вне набора печатается как есть, а не подписывается домыслом."""
+    return KILL_SWITCH_STATE_LABELS.get(state) or f"вне описанного набора: {state}"
+
+
+def kill_switch_state_hint(state: str) -> str:
+    """Объяснение состояния рубильника; для значения вне набора объяснения нет намеренно."""
+    hint = KILL_SWITCH_STATE_HINTS.get(state)
+    return hint if hint is not None else f"Состояние «{state}» вне описанного набора."
+
+
+def kill_switch_state_css_class(state: str) -> str:
+    """Класс пары состояния рубильника; значение вне набора получает нейтральный класс."""
+    return KILL_SWITCH_STATE_CSS_CLASSES.get(state) or KILL_SWITCH_STATE_CSS_UNKNOWN
+
+
 def human_moment(moment: datetime | None) -> str:
     """Мгновение для человека: `ДД.ММ.ГГГГ ЧЧ:ММ` и подпись часового пояса (§9.1).
 

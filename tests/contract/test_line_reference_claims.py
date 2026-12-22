@@ -4329,7 +4329,7 @@ CLAIM_WINDOWS: Final[tuple[ClaimWindow, ...]] = (
         "tests/integration/test_web_role_matrix.py",
         268,
         390,
-        25,
+        26,
         "ответ заказчика 2026-12-06, ask 248c0fab-1e7a-41b0-a8bc-9d44ff641153 (окно 267\u2013373), "
         "переснято ответом заказчика 2026-12-13, ask 89a9c4d5-f8c1-428c-8916-6a4498bfb6ca: окно "
         "268\u2013390 "
@@ -4337,7 +4337,11 @@ CLAIM_WINDOWS: Final[tuple[ClaimWindow, ...]] = (
         "допущений того же файла-мишени; число 25 переснято срезом `ADR-116` 2026-12-17 ответом "
         "заказчика `recount_only` (ask 789551b0-6a5d-45f8-a762-32b9eedf2b69): матрица допущений "
         "файла-мишени выросла на строку допуска раздела \u00a79.3 п. 19, границы окна 268\u2013390 "
-        "не тронуты",
+        "не тронуты; число 26 переснято срезом `ADR-130` 2026-12-22 ответом заказчика "
+        "`recount_caps` (ask 4c16bef3-2f91-4ab7-be71-37a82f805b53): та же матрица выросла "
+        "ещё на одну строку допуска \u2014 мутация страницы рубильника ниже обоих окон, "
+        "границы 268\u2013390 и 161\u2013211 снова не тронуты, а потолок наружных вхождений "
+        "поднят вместе с замером",
     ),
     ClaimWindow(
         "TIER_CEREMONY",
@@ -4423,7 +4427,7 @@ MIN_NAMED_PAIRS: Final = 4
 MIN_NAMED_SOURCES: Final = 3
 MIN_NAMED_DRIFT_CLAIMS: Final = 2
 MIN_WINDOW_OCCURRENCES_INSIDE: Final = 4
-MAX_WINDOW_OCCURRENCES_OUTSIDE: Final = 6  # переснят срезом `ADR-116`: замер худшего окна — 6
+MAX_WINDOW_OCCURRENCES_OUTSIDE: Final = 7  # переснят срезом `ADR-130`: замер худшего окна — 7
 MAX_WINDOW_FOREIGN_OCCURRENCES: Final = 0
 MAX_WINDOW_CLAIM_OVERLAP: Final = 0
 MIN_THRESHOLD_HEADROOM: Final = 1
@@ -5056,7 +5060,7 @@ MAX_WINDOW_FORM_SPAN_OVERLAP: Final = 0
 MAX_WINDOW_RECORDS_PER_PAIR: Final = 1
 MAX_WINDOW_NEW_DOMAIN_SOURCES: Final = 2
 MAX_WINDOW_WINDOW_SPANS: Final = 2
-MAX_WINDOW_OUTSIDE_TOTAL: Final = 16
+MAX_WINDOW_OUTSIDE_TOTAL: Final = 17  # переснят срезом `ADR-130`: сумма снаружи 7 + 4 + 4 + 2 = 17
 
 FLOOR_FORMS_076: Final[tuple[tuple[str, int], ...]] = (
     ("MIN_WINDOW_RECORDS", MIN_WINDOW_RECORDS),

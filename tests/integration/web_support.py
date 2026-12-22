@@ -42,7 +42,10 @@ from apps.web.store import (
     ACCOUNTS_LIST_LIMIT,
     AccountTotals,
     BucketWindow,
+    KillSwitchDischargeOutcome,
+    KillSwitchView,
     Store,
+    _kill_switch_refusal_word,
     get_store,
 )
 from packages.backtest.run_catalog import RunRecord
@@ -64,7 +67,22 @@ from packages.identity.notify import (
 )
 from packages.identity.sessions import IssuedSession, token_hash_of
 from packages.identity.users import CONSOLE_STATE, new_user
+from packages.risk_gate.killswitch import (
+    RISK_KILL_SWITCH_LEVEL_NOT_ENGAGED,
+    RISK_KILL_SWITCH_ROW_MISSING,
+    kill_switch_discharge,
+)
+from packages.risk_gate.model import RiskDataError, RiskSetupError
 from packages.storage.audit_store import LAST_LOGIN_ACTION, JournalRow, NotifyDecisionRow
+from packages.storage.kill_switch_names import (
+    KILL_SWITCH_ACTION_RELEASE,
+    KILL_SWITCH_JOURNAL_ACTION,
+)
+from packages.storage.kill_switch_store import (
+    KILL_SWITCH_ACCOUNT_LOGIN_DIVERGED,
+    KILL_SWITCH_ACCOUNT_UNKNOWN,
+    KILL_SWITCH_READ_FAILED,
+)
 from packages.storage.models import (
     AuditLogEntry,
     BackupCode,
@@ -122,6 +140,9 @@ class MemoryStore:
         self._backup_codes: list[BackupCode] = []
         self._invitations: list[Invitation] = []
         self._closures: list[ClosureRow] = []
+        # Рубильник (§6.3, `ADR-127`, `ADR-130`): состояние держится тем же представлением, что
+        # отдаёт глагол протокола, — отдельной «тестовой» формы у рубильника нет.
+        self._kill_switch: KillSwitchView | None = None
         self.audit_rows: list[AuditLogEntry] = []
         self.notify_rows: list[NotifyDecisionRow] = []
         # Ключи деидентификации решений держатся отдельным списком: `NotifyDecisionRow` —
@@ -808,6 +829,149 @@ class MemoryStore:
     def closure_rows(self) -> tuple[ClosureRow, ...]:
         """Прочитать ряды подтверждения памяти — для сверок проверок, не для слоя входа."""
         return tuple(self._closures)
+
+    # ─── рубильник (§6.3, `ADR-127`, `ADR-130`) ───────────────────────────────────────
+    #
+    # Зеркало `SqlStore`: тот же порядок слов, что у носителя (`kill_switch_discharge` слоя
+    # заводит факт с факторами, `release_kill_switch_state` исполняет переход и журнал одним
+    # вызовом), те же слова отказа и та же отметка журнала `risk.kill_switch_changed`. Чего
+    # память доказать не может и переносить сюда нельзя: единственный ряд и его `CHECK`-охраны
+    # (`ck_kill_switch_state_id_one`, домен уровня, доказательство включения, пара снятия),
+    # предикат `engaged IS TRUE` у оператора снятия, `42501` у роли приложения на `DELETE`
+    # и счёт перехода из `RETURNING`. Это держит живой файл
+    # `tests/integration/test_kill_switch_db.py` (job `миграции`).
+
+    def seed_kill_switch(
+        self,
+        *,
+        engaged: bool,
+        level: str,
+        reason: str = "",
+        engaged_by: str = "",
+        engaged_at: datetime | None = None,
+        released_by: str = "",
+        released_at: datetime | None = None,
+    ) -> None:
+        """Завести единственный ряд рубильника — состоянием, а не строкой модели.
+
+        Прямых `INSERT` в памяти нет намеренно: единственный ряд заводит носитель, а проверка
+        раздела работает с состоянием, которое возвращает глагол `kill_switch_state`.
+        """
+        self._kill_switch = KillSwitchView(
+            readable=True,
+            present=True,
+            engaged=engaged,
+            level=level,
+            reason=reason,
+            engaged_by=engaged_by,
+            engaged_at=engaged_at,
+            released_by=released_by,
+            released_at=released_at,
+        )
+
+    def drop_kill_switch(self) -> None:
+        """Снять единственный ряд: состояние «ряда нет» (`RISK_KILL_SWITCH_ROW_MISSING`)."""
+        self._kill_switch = None
+
+    def make_kill_switch_unreadable(self, refusal: str = KILL_SWITCH_READ_FAILED) -> None:
+        """Сломать чтение: «не прочитано» обязано отличаться и от «ряда нет», и от «снято»."""
+        self._kill_switch = KillSwitchView(
+            readable=False, present=False, engaged=False, level="", refusal=refusal
+        )
+
+    def kill_switch_view(self) -> KillSwitchView | None:
+        """Прочитать состояние памяти — для сверок проверок, не для слоя входа."""
+        return self._kill_switch
+
+    def kill_switch_state(self) -> KillSwitchView:
+        if self._kill_switch is None:
+            return KillSwitchView(readable=True, present=False, engaged=False, level="")
+        return self._kill_switch
+
+    def disable_kill_switch(
+        self,
+        *,
+        account: UUID,
+        actor_login: str,
+        level: str,
+        reason: str,
+        totp_confirmed: bool,
+        second_factor_confirmed: bool,
+        at: datetime,
+    ) -> KillSwitchDischargeOutcome:
+        """Факт слоя, затем переход глагола; отказ — вердикт со словом, не исключение.
+
+        Порядок слов повторяет носителя: сначала факторы `kill_switch_discharge` (уровень,
+        актор, причина, TOTP, второй админ-фактор), затем чтение актора и сверка логина,
+        затем состояние ряда («не прочитано» → «ряда нет» → «не включён»), и только потом
+        переход с одной строкой `risk.kill_switch_changed` до записи состояния (`ADR-127` п. 5).
+        """
+        try:
+            discharge = kill_switch_discharge(
+                level,
+                actor=actor_login,
+                reason=reason,
+                totp_confirmed=totp_confirmed,
+                second_factor_confirmed=second_factor_confirmed,
+            )
+        except (RiskSetupError, RiskDataError) as error:
+            return KillSwitchDischargeOutcome(
+                published=False, refusal=_kill_switch_refusal_word(error), journal_row_id=None
+            )
+        user = self.user_of_id(account)
+        if user is None:
+            return KillSwitchDischargeOutcome(
+                published=False,
+                refusal=KILL_SWITCH_ACCOUNT_UNKNOWN,
+                journal_row_id=None,
+            )
+        if user.login != discharge.actor:
+            return KillSwitchDischargeOutcome(
+                published=False,
+                refusal=KILL_SWITCH_ACCOUNT_LOGIN_DIVERGED,
+                journal_row_id=None,
+            )
+        if self._kill_switch is not None and not self._kill_switch.readable:
+            return KillSwitchDischargeOutcome(
+                published=False,
+                refusal=self._kill_switch.refusal or KILL_SWITCH_READ_FAILED,
+                journal_row_id=None,
+            )
+        if self._kill_switch is None:
+            return KillSwitchDischargeOutcome(
+                published=False,
+                refusal=RISK_KILL_SWITCH_ROW_MISSING,
+                journal_row_id=None,
+            )
+        if not self._kill_switch.engaged:
+            return KillSwitchDischargeOutcome(
+                published=False,
+                refusal=RISK_KILL_SWITCH_LEVEL_NOT_ENGAGED,
+                journal_row_id=None,
+            )
+        row = self._kill_switch
+        journal_row_id = self.append_audit(
+            action=KILL_SWITCH_JOURNAL_ACTION,
+            at=at,
+            actor=account,
+            details={
+                "action": KILL_SWITCH_ACTION_RELEASE,
+                "level": row.level,
+                "reason": row.reason,
+            },
+        )
+        # Пара снятия при неизменной причине и уровне ряда (`kill_switch_row_released`,
+        # `ADR-127` п. 4): рубильник показывает, на каком уровне он стоял и почему его поднимали.
+        self._kill_switch = replace(
+            row,
+            engaged=False,
+            released_by=discharge.actor,
+            released_at=at,
+        )
+        self.commit()
+        return KillSwitchDischargeOutcome(
+            published=True, refusal="", journal_row_id=journal_row_id
+        )
 
     def _dedup_key_seen(self, key: str) -> bool:
         return any(seen == key for seen in self.notify_keys)

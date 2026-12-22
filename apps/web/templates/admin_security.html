@@ -1,5 +1,7 @@
 {% extends "base.html" %}
-{# Раздел администрирования: журнал аудита (§9.3 п. 7, `T-111` срез `R5`, `ADR-048`).
+{# Раздел администрирования: журнал аудита (§9.3 п. 7, `T-111` срез `R5`, `ADR-048`) и
+   карточка состояния рубильника с формой его операторского снятия (§6.3, `T-304` срез `R3`,
+   `ADR-130`).
 
    Разметка ничего не считает: момент подписан часами площадки обработчиком (§9.1), клетки
    «нет значения» обозначены общим знаком пустоты, а набор колонок задан кодом (`JOURNAL_ID_HEADER`
@@ -10,10 +12,12 @@
    (`id`), то есть то, что передают тому, кто запускает `make audit-verify`. Тот же приём у
    колонки «Строка журнала» в `/admin/notifications` (`ADR-028` п. 2).
 
-   Раздел ничего не меняет: форм на мутации нет, поэтому и скрытого поля токена в разметке нет
-   (`ADR-008`: токен нужен мутирующим методам). Позиции пункта 7, у которых нет носителя значения,
-   перечислены словами «нет» с основанием, а не пропущены молча: по разделу администратор судит о
-   том, что уже защищено. #}
+   Единственная мутирующая форма раздела — снятие рубильника (`POST`, `ADR-130`): она держит
+   скрытое поле токена (`ADR-008`: токен нужен мутирующим методам), а подпись состояния и класс
+   приходят из кода по закрытым отображениям `apps/web/ui_labels.KILL_SWITCH_STATE_*` — здесь нет
+   ни литералов классов, ни решений о том, что значит «не прочитано». Позиции пункта 7, у которых
+   нет носителя значения, перечислены словами «нет» с основанием, а не пропущены молча: по
+   разделу администратор судит о том, что уже защищено. #}
 {% block content %}
 <h1>{{ page_title }}</h1>
 <p>{{ section_note }}</p>
@@ -115,6 +119,48 @@
 <h2>Выгрузка этого же набора</h2>
 <p><a class="button button-secondary" href="{{ export_url }}">Выгрузить CSV</a></p>
 <p>{{ limits_note }}</p>
+
+<h2>Рубильник (§6.3)</h2>
+{% if ks_note %}
+<p role="status">{{ ks_note }}</p>
+{% endif %}
+<p><span class="{{ ks_class }}">{{ ks_label }}</span> — {{ ks_hint }}</p>
+<table>
+  <caption>Прочитанное состояние: один ряд отношения `kill_switch_state` (`ADR-127`); значения
+    печатает код, разметка ничего не решает</caption>
+  <tbody>
+    <tr><th scope="row">Уровень</th><td>{{ ks_level }}</td></tr>
+    <tr><th scope="row">Причина перехода</th><td>{{ ks_reason }}</td></tr>
+    <tr><th scope="row">Кто включил</th><td>{{ ks_engaged_by }}</td></tr>
+    <tr><th scope="row">Момент включения</th><td>{{ ks_engaged_at }}</td></tr>
+    <tr><th scope="row">Кто снял</th><td>{{ ks_released_by }}</td></tr>
+    <tr><th scope="row">Момент снятия</th><td>{{ ks_released_at }}</td></tr>
+  </tbody>
+</table>
+{% if ks_refusal %}
+<p role="status">Слово отказа носителя: {{ ks_refusal }}</p>
+{% endif %}
+{% if ks_global_boundary %}
+<p>{{ ks_global_boundary }}</p>
+{% endif %}
+{% if ks_form_visible %}
+<form method="post" action="{{ ks_address }}">
+  <input type="hidden" name="{{ ks_field_token }}" value="{{ csrf_token }}">
+  <p>
+    <label for="kill-switch-reason">Причина снятия (§6.3)</label>
+    <input id="kill-switch-reason" name="{{ ks_field_reason }}" type="text" autocomplete="off" required>
+  </p>
+  <p>
+    <label for="kill-switch-code">Код TOTP оператора</label>
+    <input id="kill-switch-code" name="{{ ks_field_code }}" type="text" inputmode="numeric"
+           autocomplete="one-time-code" maxlength="8" required>
+  </p>
+  <p><button type="submit">Снять рубильник</button></p>
+  <p class="field-hint">{{ ks_form_hint }}</p>
+</form>
+{% else %}
+<p>{{ ks_form_absent_note }}</p>
+{% endif %}
 
 <h2>Чего в разделе нет</h2>
 <ul>
