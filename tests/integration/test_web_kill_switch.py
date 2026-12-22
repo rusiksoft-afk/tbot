@@ -65,6 +65,7 @@ from apps.web.routes.totp import FIELD_CODE
 from apps.web.security import rate_limit as rate_limit_module
 from apps.web.security import sessions as security_sessions
 from apps.web.security.csrf import CSRF_FORM_FIELD
+from apps.web.security.rate_limit import IP_BAN_THRESHOLD
 from apps.web.security.sessions import PROFILE_PATH
 from apps.web.store import (
     KILL_SWITCH_REFUSAL_UNNAMED,
@@ -83,7 +84,7 @@ from apps.web.ui_labels import (
 )
 from packages.common.config import Settings
 from packages.common.crypto import KeyRing, load_key_ring
-from packages.identity.totp import totp_code
+from packages.identity.totp import TOTP_MAX_FAILED_CODES, totp_code
 from packages.identity.totp_enrollment import new_enrollment
 from packages.risk_gate.killswitch import (
     RISK_KILL_SWITCH_LEVEL_UNKNOWN,
@@ -593,6 +594,58 @@ def test_непройденный_код_totp_не_снимает_и_двига�
     assert _span(KILL_SWITCH_STATE_ENGAGED) in page_main(
         ответ_чужой.text
     ), "перепечатанная страница раздела потеряла карточку состояния"
+
+
+def test_серия_чужих_кодов_закрывает_окно_и_отвечает_ровно_403(
+    kek: Path, settings: Settings, clock: Clock
+) -> None:
+    """Серия чужих кодов: неудачи — `401`, закрытое окно адреса — ровно `403` (приём `ADR-118`).
+
+    Литерал `403` в колбэке `denied` у `kill_switch_disable` — единственный кодовый
+    ответ раздела при бане окна или закрытии учётной записи. Очередь отказов
+    замерена: §8.2 закрывает окно адреса раньше учётной записи
+    (`IP_BAN_THRESHOLD` неудач меньше `TOTP_MAX_FAILED_CODES`), поэтому попыток
+    ровно `IP_BAN_THRESHOLD`: первые — `401` (ветвь `render` в `totp.py`), последняя
+    — `403`. Без этой прозы подмена `403 → 404` в `admin_security` была бы нечем
+    не покрашена: чужой код без бана отвечает `401` другой ветвью, а отказ
+    `привязки нет` держит `403` своей прозой у `totp.py` (ряд `W0004` матрицы
+    веб-плоскости рубильника). Перепечатка отказа держит и карточку,
+    и строки ленты попыток: `rows`/`truncated` в `_post_refusal_response` подменой
+    не должны терять их (ряды `C0020`/`C0021`).
+    """
+    secret_box: dict[UUID, str] = {}
+    memory = Store(secret_box)
+    _учётка(memory, ADMIN_LOGIN, role="admin", user_id=ADMIN_ID)
+    _привязать(memory, load_key_ring(kek), ADMIN_ID, secret_box)
+    memory.seed_kill_switch(engaged=True, level=KILL_SWITCH_LEVEL_USER, reason=SEEDED_REASON)
+    with build_client(memory, settings) as test_client:
+        set_kek_file(test_client, kek)
+        _войти_до_full(test_client, memory, ADMIN_LOGIN)
+        assert clock.now == FROZEN, "тестовое время не заморожено"
+        for attempt in range(1, IP_BAN_THRESHOLD):
+            отказ = _снять(test_client, code="000000")
+            assert (
+                отказ.status_code == 401
+            ), f"попытка {attempt}: чужой код ответил {отказ.status_code}"
+        закрыт = _снять(test_client, code="000000")
+        assert закрыт.status_code == 403, f"закрытое окно адреса ответило {закрыт.status_code}"
+        содержимое = page_main(закрыт.text)
+        assert (
+            _span(KILL_SWITCH_STATE_ENGAGED) in содержимое
+        ), "отказ-бан потерял карточку состояния"
+        assert (
+            "totp.verify_failed" in содержимое
+        ), "перепечатка отказа потеряла строки ленты попыток"
+        assert "auth.address_banned" in содержимое, "перепечатка отказа потеряла строку бана окна"
+    assert IP_BAN_THRESHOLD < TOTP_MAX_FAILED_CODES, (
+        "окно адреса закрывается не раньше учётной записи " "— очередь отказов в тесте иная"
+    )
+    assert len(_журнал(memory, "totp.verify_failed")) == IP_BAN_THRESHOLD
+    assert len(_журнал(memory, "auth.address_banned")) == 1, "бан окна назван не ровно один раз"
+    view = memory.kill_switch_view()
+    assert view is not None, "отказ TOTP потерял состояние рубильника"
+    assert view.engaged is True, "отказ TOTP сдвинул состояние рубильника"
+    assert _журнал(memory, KILL_SWITCH_JOURNAL_ACTION) == ()
 
 
 def test_у_оператора_без_привязки_снятия_нет_и_лента_не_двигается(

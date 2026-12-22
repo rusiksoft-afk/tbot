@@ -1307,8 +1307,8 @@ def test_параметры_адреса_раздела_разбираются_�
 WEB_KS_OFFLINE_FILE_131: Final = _ROOT / "tests" / "integration" / "test_web_kill_switch.py"
 
 #: Замер головы среза `T-304` `R3`: 22 проверки и 124 утверждения модуля.
-MIN_KS_WEB_PAGE_CHECKS_131: Final = 22
-MIN_KS_WEB_PAGE_ASSERTS_131: Final = 124
+MIN_KS_WEB_PAGE_CHECKS_131: Final = 23
+MIN_KS_WEB_PAGE_ASSERTS_131: Final = 136
 
 #: Число проверок этого гейта с отметкой `_131` (помощник-счётчик в счёт не идёт).
 MIN_KS_WEB_GATE_MARKS_131: Final = 2
