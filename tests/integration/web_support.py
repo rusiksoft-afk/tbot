@@ -969,9 +969,7 @@ class MemoryStore:
             released_at=at,
         )
         self.commit()
-        return KillSwitchDischargeOutcome(
-            published=True, refusal="", journal_row_id=journal_row_id
-        )
+        return KillSwitchDischargeOutcome(published=True, refusal="", journal_row_id=journal_row_id)
 
     def _dedup_key_seen(self, key: str) -> bool:
         return any(seen == key for seen in self.notify_keys)
