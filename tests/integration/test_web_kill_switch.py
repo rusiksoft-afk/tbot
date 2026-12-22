@@ -75,10 +75,13 @@ from apps.web.store import (
 from apps.web.ui_labels import (
     KILL_SWITCH_STATE_ABSENT,
     KILL_SWITCH_STATE_CSS_CLASSES,
+    KILL_SWITCH_STATE_CSS_UNKNOWN,
     KILL_SWITCH_STATE_ENGAGED,
     KILL_SWITCH_STATE_LABELS,
     KILL_SWITCH_STATE_RELEASED,
     KILL_SWITCH_STATE_UNREAD,
+    KILL_SWITCH_STATES,
+    human_moment,
     kill_switch_state_hint,
     kill_switch_state_label,
 )
@@ -420,6 +423,183 @@ def test_уровень_глобальный_печатает_границу_а_
     assert KILL_SWITCH_GLOBAL_BOUNDARY in page_main(_страница(client).text)
     store.seed_kill_switch(engaged=True, level=KILL_SWITCH_LEVEL_USER, reason=SEEDED_REASON)
     assert KILL_SWITCH_GLOBAL_BOUNDARY not in page_main(_страница(client).text)
+
+
+# ─── второй независимый счёт: слова карточки и формы заперты литералами (матрица `ADR-131`) ──
+
+#: Литеральные копии значений карточки. Второй счёт против констант слоя: матрица подмен
+#: веб-плоскости (`ADR-131`) показала, что пробы, сравнивающие константу с той же
+#: константой, зелёные на подмене значения (ряда `M0001`, `M0012`–`M0020`, `T0004`–`T0006`:
+#: имена переходят по коду вместе с значением). Литерал живёт только здесь и ни в каком
+#: другом месте сверяемого дерева — тот же приём, что `KS_STORE_WORD_VALUES_128` и
+#: `LINK_TEXTS_111`.
+CARD_STATE_VALUES_131: Final = {
+    "engaged": "включён",
+    "released": "снят",
+    "absent": "не измерено: ряда состояния нет",
+    "unread": "состояние не прочитано",
+}
+
+#: Подписи строк таблицы карточки — буквы разметки, а не код: их срезает ряд `H0004`–`H0012`
+#: матрицы (снятая строка таблицы остаётся зелёной, пока проверка читает только значения).
+CARD_ROW_CAPTIONS_131: Final = (
+    '<tr><th scope="row">Уровень</th>',
+    '<tr><th scope="row">Причина перехода</th>',
+    '<tr><th scope="row">Кто включил</th>',
+    '<tr><th scope="row">Момент включения</th>',
+    '<tr><th scope="row">Кто снял</th>',
+    '<tr><th scope="row">Момент снятия</th>',
+)
+
+#: Классы состояний, которые обязан описывать дизайн-слой: срез любого из них — ряды `L`
+#: матрицы (правило css вторым счётчиком не держалось).
+CARD_CSS_CLASSES_131: Final = (".ks-engaged", ".ks-released", ".ks-absent", ".ks-unread")
+
+
+def test_значения_слов_карточки_и_формы_заперты_литералами() -> None:
+    """Каждое слово карточки, формы и отметок названо здесь литеральной копией, а не константой.
+
+    Держатель рядов `M0001`, `M0012`–`M0020` и `T0004`–`T0006` матрицы веб-плоскости:
+    подмена значения константы (`"reason#подмена"`, `"engaged#подмена"`, снятый элемент
+    `KILL_SWITCH_STATES`) не меняет поведения, пока и разметка, и проба зовут ту же
+    константу, — поэтому второй счёт обязан быть литералом этого файла (приём `ADR-128`
+    `KS_STORE_WORD_VALUES_128`, `ADR-111` `LINK_TEXTS_111`).
+    """
+    assert KILL_SWITCH_STATES == ("engaged", "released", "absent", "unread")
+    assert KILL_SWITCH_STATE_ENGAGED == "engaged"
+    assert KILL_SWITCH_STATE_RELEASED == "released"
+    assert KILL_SWITCH_STATE_ABSENT == "absent"
+    assert KILL_SWITCH_STATE_UNREAD == "unread"
+    assert KILL_SWITCH_STATE_LABELS == CARD_STATE_VALUES_131
+    assert KILL_SWITCH_STATE_CSS_CLASSES == {
+        "engaged": "ks-engaged",
+        "released": "ks-released",
+        "absent": "ks-absent",
+        "unread": "ks-unread",
+    }
+    assert KILL_SWITCH_STATE_CSS_UNKNOWN == "ks-unknown"
+    assert security_routes.FIELD_REASON == "reason"
+    # Имя поля кода — одна точка `apps/web/routes/totp.py:FIELD_CODE` (раздел лишь импортирует
+    # её, второй копии имени нет — `ADR-130`), поэтому второй счёт — на этом же имени.
+    assert FIELD_CODE == "code"
+    assert CSRF_FORM_FIELD == "csrf_token"
+    assert NOTE_UNPARSED == "switch_off_unparsed"
+    assert set(NOTE_CODES) == {
+        "switch_off_published",
+        "switch_off_already",
+        "switch_off_no_row",
+        "switch_off_unreadable",
+        "switch_off_reason_missing",
+        "switch_off_second_factor",
+        "switch_off_level_unknown",
+        "switch_off_refused",
+        "switch_off_unnamed",
+        "switch_off_unparsed",
+    }
+    assert KILL_SWITCH_FORM_HINT == (
+        "Снятие — только вручную и с кодом TOTP оператора (§6.3); автор, момент и причина "
+        "попадают в ряд перехода и в строку журнала `risk.kill_switch_changed` одной операцией "
+        "носителя (`ADR-127`). Отключение не снимает включение автоматически заведённых "
+        "ограничений — уровень и причина читаются из прочитанного ряда, а не из формы."
+    )
+    assert KILL_SWITCH_FORM_ABSENT_NOTE == (
+        "Формы снятия нет: она имеет смысл только у прочитанного включённого ряда — при "
+        "«не прочитано», при отсутствующем ряде и у снятого ряда форма обещала бы действие, "
+        "которое нечего исполнять (§9.4)."
+    )
+    assert KILL_SWITCH_GLOBAL_BOUNDARY == (
+        "Уровень ряда — `глобальный`: его снятие требует второго админ-фактора, которого у "
+        "консоли нет; попытка снятия из консоли будет отвергнута словом "
+        "`RISK_KILL_SWITCH_SECOND_FACTOR_REQUIRED`, состояние не изменится (§6.3, `ADR-127`)."
+    )
+
+
+def test_карточка_печатает_подписи_строк_кнопку_и_токен_формы_литералами(
+    client: TestClient, store: Store
+) -> None:
+    """Разметка карточки держится текстом страницы: подписи строк, скрытый токен, кнопка.
+
+    Ряды `H0004`–`H0009`, `H0013`, `H0016` матрицы: снятая строка таблицы или скрытое поле
+    токена не меняют ни одно значение, которое проверялось раньше, — клетка держится
+    буквальною подписью строки и атрибутом поля (`ADR-130` п. 4: форма — токен+два поля).
+    """
+    store.seed_kill_switch(
+        engaged=True,
+        level=KILL_SWITCH_LEVEL_USER,
+        reason=SEEDED_REASON,
+        engaged_by=OPERATOR_LOGIN,
+        engaged_at=FROZEN - timedelta(hours=2),
+    )
+    _войти_до_full(client, store, ADMIN_LOGIN)
+    содержимое = page_main(_страница(client).text)
+    for подпись in CARD_ROW_CAPTIONS_131:
+        assert подпись in содержимое, f"строка карточки напечатана не своей подписью: {подпись!r}"
+    assert human_moment(FROZEN - timedelta(hours=2)) in содержимое, "момент не подписан часами"
+    assert 'type="hidden" name="csrf_token"' in содержимое, "скрытое поле токена пропало"
+    assert '<button type="submit">Снять рубильник</button>' in содержимое
+    assert 'name="reason"' in содержимое, "поле причины пропало из формы"
+    assert 'name="code"' in содержимое, "поле кода пропало из формы"
+
+
+def test_карточка_без_отметки_не_печатает_служебные_абзацы(
+    client: TestClient, store: Store
+) -> None:
+    """Пустые ветви разметки печатаются молчанием: абзац отметки, отказа и границы скрыты.
+
+    Ряды `H0019`–`H0021` матрицы: подмена `{% if %}` на безусловную ветвь печатает пустой
+    служебный абзац («отметки нет», «слова отказа нет», «границы нет»), и до второй счётки
+    это было нечем покрашено.
+    """
+    store.seed_kill_switch(engaged=True, level=KILL_SWITCH_LEVEL_USER, reason=SEEDED_REASON)
+    _войти_до_full(client, store, ADMIN_LOGIN)
+    содержимое = page_main(_страница(client).text)
+    assert 'role="status"' not in содержимое, "абзац отметки напечатан без отметки"
+    assert "Слово отказа носителя" not in содержимое, "абзац отказа напечатан без отказа"
+    assert "<p></p>" not in содержимое, "абзац границы напечатан без границы"
+
+
+def test_классы_состояний_рубильника_описаны_в_дизайн_слое() -> None:
+    """Каждый класс состояния имеет правило в `tbot.css`: имена из словаря и файл сходятся.
+
+    Ряды `L0002`–`L0005` матрицы: снятое css-правило не меняло ни одного текста страницы,
+    поэтому держатель — литеральный селектор этого файла (приём `ADR-044`: файл слоя —
+    второй счёт имён классов).
+    """
+    слой = (Path(__file__).resolve().parents[2] / "apps" / "web" / "static" / "tbot.css").read_text(
+        encoding="utf-8"
+    )
+    for селектор in CARD_CSS_CLASSES_131:
+        assert селектор in слой, f"класс {селектор} не описан дизайн-слоем"
+
+
+def test_отказ_кода_totp_при_испорченном_фильтре_журнала_печатается_без_снятия(
+    client: TestClient, store: Store
+) -> None:
+    """Отказ ветви «фильтр не принят» в перепечатке отказа TOTP — тоже состояние, а не 500.
+
+    Ряды `C0020`/`C0021` матрицы: пара `((), False)` при `filters is None` распаковывается
+    двумя именами; снятие любого элемента превращает перепечатку отказа в `ValueError`, и
+    ни одна прежняя проба этот путь не проходила (у GET-отказа фильтра свой ответ `400`).
+    """
+    store.seed_kill_switch(engaged=True, level=KILL_SWITCH_LEVEL_USER, reason=SEEDED_REASON)
+    _войти_до_full(client, store, ADMIN_LOGIN)
+    ответ = client.post(
+        f"{ADMIN_KILL_SWITCH_PATH}?action=no-such-action",
+        data={FIELD_REASON: REASON, FIELD_CODE: "000000", CSRF_FORM_FIELD: _токен(client)},
+        headers=_заголовки(),
+        follow_redirects=False,
+    )
+    assert ответ.status_code == 401, (
+        f"перепечатка отказа при испорченном фильтре ответа {ответ.status_code}: распаковка "
+        "пустого представления журнала сломана (непройденный код ниже порога ответа — `401`, "
+        "тот же порядок, что у серии отказов выше)"
+    )
+    содержимое = page_main(ответ.text)
+    assert _span(KILL_SWITCH_STATE_ENGAGED) in содержимое, "карточка пропала при отказе"
+    view = store.kill_switch_view()
+    assert view is not None, "отказ фильтра сдвинул состояние"
+    assert view.engaged is True, "отказ фильтра сдвинул состояние"
+    assert _журнал(store, KILL_SWITCH_JOURNAL_ACTION) == ()
 
 
 # ─── отметки итога: закрытый перечень и запрет эха ───────────────────────────────────────────
