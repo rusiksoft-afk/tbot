@@ -32,6 +32,7 @@ from httpx import Response
 
 from apps.web.routes import market as market_routes
 from apps.web.routes.market import (
+    ADD_HINT,
     CELL_HEADERS,
     FIELD_UID,
     FORMS_ABSENT_NOTE,
@@ -71,6 +72,7 @@ from apps.web.store import (
 from apps.web.ui_labels import (
     NO_DATA_LABEL,
     WATCH_STATE_EMPTY,
+    WATCH_STATE_READ,
     WATCH_STATE_UNREAD,
     human_moment,
     watch_state_css_class,
@@ -277,6 +279,7 @@ def test_сеанс_без_полного_входа_не_видит_стран�
     assert получено.status_code == 302
     assert получено.headers["location"].startswith(TOTP_CODE_PATH)
 
+    проверено = 0
     for путь in (MARKET_ADD_PATH, MARKET_REMOVE_PATH):
         ответ = _post(client, путь, {FIELD_UID: UID_FIRST})
         # `require_csrf` аутентифицирует сеанс до охранки шага: сеанс на шаге
@@ -284,6 +287,8 @@ def test_сеанс_без_полного_входа_не_видит_стран�
         # и мутации не происходит — ни один глагол носителя не исполняется.
         assert ответ.status_code == 302
         assert ответ.headers["location"].startswith(LOGIN_PATH)
+        проверено += 1
+    assert проверено == 2  # второй счётчик: тело цикла не пустое (волна 1 I20001)
     assert store.watchlist_rows_memory(user_id=_holder(store)) == ()
 
 
@@ -306,6 +311,120 @@ def test_пустой_набор_назван_пустым(
     assert "<tbody>" not in main
     assert WATCHLIST_READ_FAILED not in main
     assert SECTION_NOTE in main
+    # чистая страница не печатает ни чужую отметку, ни строку усечения (волна 1, I0001/K0005):
+    assert NOTE_TEXTS[NOTE_UNPARSED] not in main
+    assert TRUNCATION_HEAD not in main
+    # подпись пустого состояния — литералом (волна 1, M0023): порча значения `WATCH_STATE_EMPTY`
+    # иначе проходила бы зелёной, пока проба читает подпись именем состояния.
+    assert "набор пуст" in main
+
+
+def test_расхождение_строк_и_счёта_не_сводит_страницу_к_пустому(
+    client: TestClient,
+    store: MemoryStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Пустые строки при ненулевом счёте — не «пустой набор» (волна 1, B0001).
+
+    Состояние произносит вердикт носителя, а не пара `entries`/`total`: страница на
+    расходящейся паре обязана остаться в читаемом состоянии, иначе снятая охрана
+    «сначала читаемость» сводила бы дефект носителя к законной пустоте.
+    """
+
+    def расхождение(*, user_id: UUID, limit: int) -> WatchlistPage:
+        # страница всегда зовёт носителя парой «владелец + окно»: подмена значений
+        # не читает, но сам вызов обязан быть законным — иначе проба меряет тишину
+        assert user_id is not None, "страница зовёт носителя без владельца"
+        assert limit > 0, "страница зовёт носителя с пустым окном"
+        return WatchlistPage(readable=True, entries=(), total=1, refusal="")
+
+    monkeypatch.setattr(store, "watchlist_page", расхождение)
+    _войти_полностью(client, store)
+    main = _страница(client)
+    assert watch_state_label(WATCH_STATE_READ) in main
+    assert watch_state_hint(WATCH_STATE_READ) in main
+    assert watch_state_label(WATCH_STATE_EMPTY) not in main
+    assert watch_state_hint(WATCH_STATE_EMPTY) not in main
+    assert f'action="{MARKET_ADD_PATH}"' in main
+
+
+def test_значение_состояния_вне_набора_названо_словом() -> None:
+    """Значение вне домена не сворачивается в законное состояние (§9.4, волна 1 B0003/B0004).
+
+    Прецедент карточки рубильника (`ADR-130`): подпись и подсказка печатают само
+    нечитаемое значение, класс — запасной `watch-unknown`, и это держится литералами.
+    """
+    assert watch_state_label("no-such") == "вне описанного набора: no-such"
+    assert watch_state_hint("no-such") == "Состояние «no-such» вне описанного набора."
+    assert watch_state_css_class("no-such") == "watch-unknown"
+    # посылка названных эквивалентностей `B0003`/`B0004` (приём `ADR-118`): перевод `and`
+    # в `or` в запасной ветви неразличим ровно потому, что каждое законное значение
+    # состояния даёт непустую подпись и непустую подсказку — иначе запасная ветвь
+    # печаталась бы и на законных состояниях.
+    assert all(
+        watch_state_label(состояние) and watch_state_hint(состояние)
+        for состояние in (WATCH_STATE_READ, WATCH_STATE_EMPTY, WATCH_STATE_UNREAD)
+    )
+
+
+def test_числа_адреса_и_имена_полей_заперты_литералами() -> None:
+    """Окно, адреса, имя поля и имя токена формы — литералы проверок (волна 1 M0002/M0003).
+
+    Слой печатает эти значения своими константами; без второй сверки литералом порча
+    константы оставалась бы зелёной — матрица волны 1 показала ровно это.
+    """
+    assert MARKET_ROWS_WINDOW == 50
+    assert MARKET_PATH == "/market"
+    assert MARKET_ADD_PATH == "/market/add"
+    assert MARKET_REMOVE_PATH == "/market/remove"
+    assert FIELD_UID == "uid"
+    assert NOTE_QUERY == "watch_note"
+    assert CSRF_FORM_FIELD == "csrf_token"
+
+
+def test_коды_отметок_заперты_литералами() -> None:
+    """Закрытый перечень кодов держится буквальными написаниями (волна 1 M0014)."""
+    assert set(NOTE_CODES) == {
+        "watch_added",
+        "watch_kept",
+        "watch_kept_moment",
+        "watch_removed",
+        "watch_no_row",
+        "watch_uid_blank",
+        "watch_refused",
+        "watch_refusal_unnamed",
+        "watch_unparsed",
+    }
+    assert len(NOTE_CODES) == len(set(NOTE_CODES)) == 9
+
+
+def test_пояснения_страницы_заперты_текстом() -> None:
+    """Подпись таблицы, подсказки и слова усечения — текст проверок, а не только константы.
+
+    Константы слоя читает сама страница; равенство литералу держит порчу значения
+    (волна 1 M0015…M0021), иначе перепечатанная константа проходила бы зелёной.
+    """
+    assert TABLE_CAPTION == (
+        "Прочитанный набор: строки отношения `watchlist` (`ADR-132`); порядок и окно задаёт "
+        "носитель, разметка ничего не считает"
+    )
+    assert ADD_HINT == (
+        "идентификатор — брокерский uid инструмента (§4.3); пустое значение называет отказом "
+        "носитель, страница его не угадывает и не правит"
+    )
+    assert SECTION_NOTE == (
+        "Набор наблюдения учитывается построчно (`ADR-132`): строку держит пара «учётная запись + "
+        "идентификатор», и второй строки той же пары не бывает. Полевым данным инструмента "
+        "страница ставит «нет данных» с основанием, а не правдоподобной заглушкой (§9.3 п. 18)."
+    )
+    assert FORMS_ABSENT_NOTE == (
+        "Формы внесения и снятия не напечатаны: чтение набора не удалось, и форма вела бы к "
+        "заведомому отказу; страница не делает вид, что набор доступен"
+    )
+    assert TRUNCATION_HEAD == "показаны первые"
+    assert TRUNCATION_TAIL == "строк из"
+    assert TRUNCATION_WINDOW == "; окно страницы —"
+    assert CELL_HEADERS == ("Инструмент", "Добавлен", "Действие")
 
 
 def test_строки_перечислены_у_каждой_своя_форма_снятия(
@@ -320,8 +439,11 @@ def test_строки_перечислены_у_каждой_своя_форма
     main = _страница(client)
     assert watch_state_label("read") in main
     assert TABLE_CAPTION in main
+    посчитано_подписей = 0
     for подпись in CELL_HEADERS:
         assert f'<th scope="col">{подпись}</th>' in main
+        посчитано_подписей += 1
+    assert посчитано_подписей == 3  # волна 1 I20005: цикл не пустой
     assert UID_FIRST in main
     assert UID_SECOND in main
     assert human_moment(FROZEN) in main
@@ -331,6 +453,17 @@ def test_строки_перечислены_у_каждой_своя_форма
     assert main.count(f'action="{MARKET_REMOVE_PATH}"') == 2
     assert sorted(_REMOVE_UID_RE.findall(main)) == sorted([UID_FIRST, UID_SECOND])
     assert main.count(f'name="{CSRF_FORM_FIELD}"') == 3  # две формы снятия + форма внесения
+    assert main.count('name="uid"') == 3  # поле строки и поля формы внесения (волна 1 M0002)
+    # uid строки напечатан дважды: клетка перечня и скрытое поле снятия (волна 1, H0008 —
+    # снятая клетка оставляла значение только в скрытом поле, и проба этого не видела):
+    assert main.count(UID_FIRST) == 2
+    assert main.count(UID_SECOND) == 2
+    # заголовки разделов и подписи кнопок — литералами (волна 1, H0013/H0016/H0020):
+    assert "<h2>Набор наблюдения</h2>" in main
+    assert "<h2>Внести инструмент</h2>" in main
+    assert '<button type="submit">Снять наблюдение</button>' in main
+    assert '<button type="submit">Добавить в набор наблюдения</button>' in main
+    assert '<label for="watch-uid">Идентификатор инструмента</label>' in main
 
 
 def test_чужие_строки_не_протекают(
@@ -365,10 +498,16 @@ def test_чтение_отказало_набор_не_прочитан_и_фо�
     assert FORMS_ABSENT_NOTE in main
     assert f'action="{MARKET_ADD_PATH}"' not in main
     assert watch_state_label(WATCH_STATE_EMPTY) not in main
+    assert TRUNCATION_HEAD not in main  # нечитаемый набор не «усечён» (волна 1 I0006/B0002)
+    assert "набор не прочитан" in main  # литералом (волна 1, M0024)
 
     ответ = _post(client, MARKET_ADD_PATH, {FIELD_UID: UID_FIRST})
     assert ответ.status_code == 303
     assert f"{NOTE_QUERY}={NOTE_REFUSED}" in ответ.headers["location"]
+    # снятие при нечитаемом наборе — тот же отказ, а не «снято» (волна 1 I0018):
+    снято = _post(client, MARKET_REMOVE_PATH, {FIELD_UID: UID_FIRST})
+    assert снято.status_code == 303
+    assert f"{NOTE_QUERY}={NOTE_REFUSED}" in снято.headers["location"]
     assert store.watchlist_rows_memory(user_id=_holder(store)) == ()
 
 
@@ -589,6 +728,19 @@ def test_адрес_редиректа_несёт_только_коды_из_з�
         assert добыча.group(1) in NOTE_CODES, локация
         assert BROWSER_TEXT not in локация
     assert NOTE_TEXTS[NOTE_UID_BLANK] not in "".join(локации)
+    # каждый исход назван своим кодом по порядку вызовов (волна 1 I0019): снятый
+    # отказ «пары нет» давал бы отметку «снято» вместо «снимать нечего»:
+    коды: list[str] = []
+    for локация in локации:
+        добыча = _NOTE_RE.search(локация)
+        assert добыча is not None, локация
+        коды.append(добыча.group(1))
+    assert коды == [
+        NOTE_ADDED,
+        NOTE_KEPT,
+        NOTE_REMOVED,
+        NOTE_ABSENT,
+    ]
 
 
 def test_чужая_или_повторная_отметка_сворачивается_в_нераспознанную(
@@ -679,6 +831,12 @@ def test_окно_страницы_ниже_потолка_носителя_а_�
     assert TRUNCATION_WINDOW in main
     assert f"{TRUNCATION_TAIL} {MARKET_ROWS_WINDOW + 1}" in main
     assert f"T{MARKET_ROWS_WINDOW:03d}" not in main  # 51-я строка за окном — не напечатана
+    # числа и подписи — буквальными написаниями, а не пересказом констант (волна 1 M0018…M0020):
+    assert "показаны первые 50 строк из 51" in main
+    assert "; окно страницы — 50" in main
+    assert '<th scope="col">Инструмент</th>' in main
+    assert '<th scope="col">Добавлен</th>' in main
+    assert '<th scope="col">Действие</th>' in main
 
 
 def test_честные_нет_полей_напечатаны_позициями_с_основаниями(
@@ -695,10 +853,13 @@ def test_честные_нет_полей_напечатаны_позициям�
     _войти_полностью(client, store)
     main = _страница(client)
     assert "Чего в разделе нет" in main
+    посчитано_позиций = 0
     for позиция, основание in NOT_IMPLEMENTED:
         assert f"<strong>{позиция}</strong>" in main, позиция
         assert NO_DATA_LABEL in main
         assert основание[:48] in main, позиция
+        посчитано_позиций += 1
+    assert посчитано_позиций == 5  # волна 1 I20009: цикл не пустой
     for основание_документа in ("`ADR-054`", "`ADR-098`", "`ADR-100`", "`ADR-109`", "OQ-7"):
         assert основание_документа in main
     assert "скоро" not in main  # страница не обещает действие, носителя которого нет
@@ -720,6 +881,14 @@ def test_имена_вердиктов_причин_и_отказов_совпа
     assert законные_пары == set(VERDICT_REASON_TO_NOTE)
     assert set(VERDICT_REASON_TO_NOTE.values()) <= set(NOTE_CODES)
     assert set(REFUSAL_TO_NOTE) <= set(WATCHLIST_ALL_REFUSALS)
+    # посылки названных эквивалентностей (`ADR-118` приём): включение строгое —
+    # коды шире пар перевода, а слов отказа носителя шире, чем переведённых:
+    assert set(VERDICT_REASON_TO_NOTE.values()) < set(NOTE_CODES)
+    assert set(REFUSAL_TO_NOTE) < set(WATCHLIST_ALL_REFUSALS)
+    # строгость заперта числом с равенством (волна 1, K0091/K0092: ослабление `<` на `<=`
+    # в посылке зелёно, пока строгость не названа вторым независимым числом):
+    assert len(NOTE_CODES) == len(set(VERDICT_REASON_TO_NOTE.values())) + 4
+    assert len(set(WATCHLIST_ALL_REFUSALS)) == len(REFUSAL_TO_NOTE) + 23
     assert WATCHLIST_ARG_UID_BLANK in REFUSAL_TO_NOTE
     assert set(NOTE_TEXTS) == set(NOTE_CODES)
     assert WATCHLIST_ABSENT_PAIR_NO_ROW in {
@@ -745,6 +914,7 @@ def test_оформление_среза_существует_и_называе�
     """
     assert _ADR.exists(), "оформление среза потерялось"
     текст = _ADR.read_text(encoding="utf-8")
-    assert 'MARKET_PATH: Final = "/market"' in текст or '"/market"' in текст
+    assert '"/market"' in текст
+    assert "MARKET_PATH" in текст
     assert "`ADR-132`" in текст
     assert "AUDIT_ACTIONS" in текст

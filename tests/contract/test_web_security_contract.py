@@ -1518,3 +1518,318 @@ def test_ключи_контекста_карточки_совпадают_с_п
         f"ключей контекста карточки {len(ключи)} при замере {MIN_KS_CARD_CONTEXT_KEYS_131}:"
         " снятый или добавленный ключ обязан пройти через разметку и этот замер"
     )
+
+
+# ─── набор наблюдения `ADR-133`: держатели веб-плоскости (`ADR-134`, приём `ADR-131`) ───
+
+#: Оффлайн-половина веб-плоскости набора: перечень, внесение, снятие.
+WEB_MARKET_OFFLINE_FILE_134: Final = _ROOT / "tests" / "integration" / "test_web_market.py"
+
+#: Замер головы после закрытия рядов волны 1 текстовыми держателями этого среза
+#: (литералы подписей, счёт вхождений `uid`, числовые посылки строгости перечней).
+MIN_WEB_MARKET_PAGE_CHECKS_134: Final = 28
+MIN_WEB_MARKET_PAGE_ASSERTS_134: Final = 174
+
+#: Число проверок этого гейта с отметкой `_134` (помощники в счёт не идут).
+MIN_WEB_MARKET_GATE_MARKS_134: Final = 7
+
+#: Сравнений с числами полов набора в проверке держателей — ровно два, знаком `Eq`.
+MIN_WEB_MARKET_FLOOR_COMPARISONS_134: Final = 2
+
+#: Число состояний карточки чтения набора: `read` / `empty` / `unread` (`TZ §9.3` п. 18).
+MIN_WATCH_STATE_MEMBERS_134: Final = 3
+
+#: Три законных имени состояний —Literалом, снятое имя красит реестр (ряд `L` волны 1):
+WATCH_STATE_NAMES_134: Final = frozenset({"read", "empty", "unread"})
+
+#: Подписи трёх состояний — закрытый текстовый эталон (ряды `M0023`/`M0024`/`M0025` волны 1:
+#: пробы, читающие подписи именем состояния, оставались зелёными при порче значения).
+WATCH_STATE_LABEL_TEXTS_134: Final = frozenset(
+    {"набор прочитан", "набор пуст", "набор не прочитан"}
+)
+
+#: Классы css состояний набора — ровно эти четыре написания (ряды `L0004`–`L0007` волны 1:
+#: перекладка имён в css остаётся зелёной до тех пор, пока имена не сведены с отображением):
+WATCH_STATE_CLASS_TEXTS_134: Final = frozenset(
+    {"watch-read", "watch-empty", "watch-unread", "watch-unknown"}
+)
+
+#: Число вхождений этих селекторов в css вне комментариев и число различных имён (ряды
+#: `L0001`–`L0003`: снятое правило или снятый селектор красятся числом, комментарий — род).
+WATCH_STATE_SELECTOR_OCCURRENCES_134: Final = 8
+WATCH_STATE_SELECTOR_DISTINCT_134: Final = 4
+
+#: Пять честных «нет» раздела (`ADR-133` п. 5): позиции — текстом, причины — токеном
+#: оформляющего документа (ряд `T0003`/`T0004`: порча причины или строки позиции зелёна, пока
+#: значение не названо литералом и токен документа не заперт закрытым перечнем).
+MIN_NOT_IMPLEMENTED_ROWS_134: Final = 5
+MARKET_HONEST_NO_LABELS_134: Final = frozenset(
+    {
+        "свечи наблюдаемых инструментов",
+        "торговый статус инструмента",
+        "расписание торгов",
+        "спред инструмента",
+        "лента отказов",
+    }
+)
+MARKET_DOC_TOKENS_134: Final = frozenset({"ADR-054", "ADR-098", "ADR-100", "ADR-109", "OQ-7"})
+
+#: Ключи словаря `_market_context`, ключи, зовущиеся разметкой, и закрытый перечень мёртвых
+#: (ряды `C0002`/`C0012` волны 1: из словаря можно было снять ключ, который разметка не
+#: зовёт, и проба оставалась зелёной). Мёртвые ключи названы, а не сняты молча: значения
+#: «сколько всего/сколько показано» страница печатает полями `rows` и строкой усечения, а
+#: поле `state` — внутреннее имя до перекладки в `state_*`, его снятие меняло бы маршрут.
+MARKET_CONTEXT_KEYS_134: Final = 22
+MARKET_CONTEXT_CALLED_134: Final = 18
+MARKET_DEAD_KEYS_134: Final = 4
+MARKET_DEAD_CONTEXT_KEYS_134: Final = frozenset({"state", "total", "shown", "window"})
+
+MARKET_FLOOR_NAMES_134: Final = (
+    "MIN_WEB_MARKET_PAGE_CHECKS_134",
+    "MIN_WEB_MARKET_PAGE_ASSERTS_134",
+    "MIN_WEB_MARKET_GATE_MARKS_134",
+    "MIN_WEB_MARKET_FLOOR_COMPARISONS_134",
+    "MIN_WATCH_STATE_MEMBERS_134",
+    "WATCH_STATE_SELECTOR_OCCURRENCES_134",
+    "WATCH_STATE_SELECTOR_DISTINCT_134",
+    "MIN_NOT_IMPLEMENTED_ROWS_134",
+    "MARKET_CONTEXT_KEYS_134",
+    "MARKET_CONTEXT_CALLED_134",
+    "MARKET_DEAD_KEYS_134",
+)
+
+
+def _ключи_контекста_набора_134() -> frozenset[str]:
+    """Ключи возвращаемого словаря `_market_context` — из дерева маршрута."""
+    дерево = ast.parse(
+        (_ROOT / "apps" / "web" / "routes" / "market.py").read_text(encoding="utf-8")
+    )
+    функция = next(
+        узел
+        for узел in дерево.body
+        if isinstance(узел, ast.FunctionDef | ast.AsyncFunctionDef)
+        and узел.name == "_market_context"
+    )
+    возврат = next(узел for узел in reversed(функция.body) if isinstance(узел, ast.Return))
+    assert isinstance(возврат.value, ast.Dict), "контекст набора строится не словарным литералом"
+    return frozenset(ключ.value for ключ in возврат.value.keys if isinstance(ключ, ast.Constant))
+
+
+def _плейсхолдеры_набора_134() -> frozenset[str]:
+    """Имена контекста, которые зовёт разметка, — из jinja-блоков шаблона раздела."""
+    текст = (_TEMPLATES / "market.html").read_text(encoding="utf-8")
+    имена: set[str] = set()
+    for блок in re.finditer(r"\{\{.*?\}\}|\{%.*?%\}", текст, flags=re.S):
+        имена.update(re.findall(r"\b[a-z][a-z_]+\b", блок.group(0)))
+    return frozenset(имена)
+
+
+def test_оффлайн_половина_набора_держит_числа_проверок_и_утверждений_134() -> None:
+    """Числа проверок и утверждений оффлайн-половины набора — закрытые границы гейта.
+
+    Остаток `ADR-133` п. 10 закрыт матрицей веб-плоскости набора; роды `A`/`N`/`Y`/`Q`
+    (оглушённое высказывание и снятая проба) держатся равёнством двух счётцов файла
+    (приём `ADR-131`, помощник тот же).
+    """
+    проверки, утверждения = _offline_half_counts_131(
+        WEB_MARKET_OFFLINE_FILE_134.read_text(encoding="utf-8")
+    )
+    assert проверки == MIN_WEB_MARKET_PAGE_CHECKS_134, (
+        f"в оффлайн-половине набора {проверки} проверок при замере"
+        f" {MIN_WEB_MARKET_PAGE_CHECKS_134}: снятая проба исчезает молча"
+    )
+    assert утверждения == MIN_WEB_MARKET_PAGE_ASSERTS_134, (
+        f"в оффлайн-половине набора {утверждения} утверждений при замере"
+        f" {MIN_WEB_MARKET_PAGE_ASSERTS_134}: снятое или оглушённое высказывание"
+        " меняет число — держатель рядов `N`/`Q`/`Y`/`A` матрицы"
+    )
+
+
+def test_число_держателей_набора_заперто_закрытым_реестром_134() -> None:
+    """Отметок `_134` в гейте — ровно семь, а сравнения полов набора — равенства.
+
+    Внешний свидетель для снятой проверки держателя (приём `ADR-131`): собственный
+    счётчик проверки смотрит на чужой файл, а не на себя.
+    """
+    дерево = ast.parse(pathlib.Path(__file__).resolve().read_text(encoding="utf-8"))
+    отметки = [
+        узел.name
+        for узел in дерево.body
+        if isinstance(узел, ast.FunctionDef | ast.AsyncFunctionDef)
+        and узел.name.startswith("test_")
+        and узел.name.endswith("_134")
+    ]
+    assert len(отметки) == MIN_WEB_MARKET_GATE_MARKS_134, (
+        f"проверок с отметкой `_134` в гейте {len(отметки)} при замере"
+        f" {MIN_WEB_MARKET_GATE_MARKS_134}: снятая проверка держателей исчезает молча"
+        f" — состав: {sorted(отметки)}"
+    )
+    пола = {"MIN_WEB_MARKET_PAGE_CHECKS_134", "MIN_WEB_MARKET_PAGE_ASSERTS_134"}
+    присваивания = {
+        цель.id
+        for узел in дерево.body
+        if isinstance(узел, ast.Assign | ast.AnnAssign)
+        for цель in ([узел.target] if isinstance(узел, ast.AnnAssign) else узел.targets)
+        if isinstance(цель, ast.Name)
+        and цель.id.startswith("MIN_WEB_MARKET_PAGE_")
+        and цель.id.endswith("_134")
+    }
+    assert пола == присваивания, (
+        f"реестр держателей полов набора ({sorted(пола)}) разошёлся с присваиваниями"
+        f" гейта ({sorted(присваивания)})"
+    )
+    смягчённые: list[str] = []
+    сравнений = 0
+    for узел in ast.walk(дерево):
+        if not isinstance(узел, ast.Compare):
+            continue
+        участники = [узел.left, *узел.comparators]
+        if not any(isinstance(уч, ast.Name) and уч.id in пола for уч in участники):
+            continue
+        сравнений += 1
+        for знак in узел.ops:
+            if not isinstance(знак, ast.Eq):
+                смягчённые.append(type(знак).__name__)
+    assert сравнений == MIN_WEB_MARKET_FLOOR_COMPARISONS_134, (
+        f"сравнений с числами полов набора {сравнений} при замере"
+        f" {MIN_WEB_MARKET_FLOOR_COMPARISONS_134}: оглушённый или снятый цикл сканка"
+        " превращает страж равенства в `not []`"
+    )
+    assert not смягчённые, (
+        f"сравнение чисел оффлайн-половины набора ослаблено с `==` на"
+        f" {sorted(set(смягчённые))}: пол «ровно на замере» превращается в «не меньше»"
+    )
+
+
+def test_подписи_состояний_набора_заперты_литералами_134() -> None:
+    """Состояния, подписи и классы `ADR-132`/`ADR-133` — закрытым текстовым эталоном.
+
+    Волна 1 матрицы: пробы, читающие подписи именем состояния (`watch_state_label(
+    WATCH_STATE_EMPTY) not in main`), оставались зелёными при порче значения подписи
+    (ряды `M0023`–`M0025`), а перекладка имён в css — зелёной при сверке числом
+    (ряды `L0004`–`L0007`). Здесь держатель — равенство значений дерева литеральному
+    эталону гейта.
+    """
+    from apps.web import ui_labels
+
+    assert (
+        set(ui_labels.WATCH_STATES) == WATCH_STATE_NAMES_134
+    ), f"имена состояний набора разошлись с эталоном: дерево {set(ui_labels.WATCH_STATES)}"
+    assert len(ui_labels.WATCH_STATES) == MIN_WATCH_STATE_MEMBERS_134
+    assert set(ui_labels.WATCH_STATE_LABELS.values()) == WATCH_STATE_LABEL_TEXTS_134, (
+        f"подписи состояний разошлись с текстовым эталоном гейта"
+        f": дерево {set(ui_labels.WATCH_STATE_LABELS.values())}"
+    )
+    assert (
+        set(ui_labels.WATCH_STATE_CSS_CLASSES.values()) | {ui_labels.WATCH_STATE_CSS_UNKNOWN}
+        == WATCH_STATE_CLASS_TEXTS_134
+    ), (
+        "классы css состояний разошлись с эталоном гейта: дерево"
+        f" {set(ui_labels.WATCH_STATE_CSS_CLASSES.values()) | {ui_labels.WATCH_STATE_CSS_UNKNOWN}}"
+    )
+
+
+def test_классы_состояний_набора_мерятся_двумя_счётами_134() -> None:
+    """Селекторы `watch-*` в css: число вхождений и состав — обоими счётами.
+
+    Ряды `L0001`–`L0003` волны 1: снятое правило рамок или снятый селектор из общего
+    правила оставляли пробы зелёными, пока css не мерился; комментарии не считаются
+    (род `L0002` — комментарий, названная граница приёма, прецедент `ADR-131`).
+    """
+    текст = (_ROOT / "apps" / "web" / "static" / "tbot.css").read_text(encoding="utf-8")
+    без_комментариев = re.sub(r"/\*.*?\*/", "", текст, flags=re.S)
+    вхождения = re.findall(r"\.watch-[a-z]+", без_комментариев)
+    assert len(вхождения) == WATCH_STATE_SELECTOR_OCCURRENCES_134, (
+        f"селекторов `watch-*` вне комментариев {len(вхождения)} при замере"
+        f" {WATCH_STATE_SELECTOR_OCCURRENCES_134}: снятое правило или снятый селектор"
+        " красятся числом"
+    )
+    assert len(set(вхождения)) == WATCH_STATE_SELECTOR_DISTINCT_134, (
+        f"различных селекторов `watch-*` {len(set(вхождения))} при замере"
+        f" {WATCH_STATE_SELECTOR_DISTINCT_134}"
+    )
+    assert frozenset(вхождения) == frozenset(
+        "." + c for c in WATCH_STATE_CLASS_TEXTS_134
+    ), f"имена селекторов css разошлись с отображением слоёв: css {sorted(set(вхождения))}"
+
+
+def test_позиции_честных_нет_заперты_текстом_а_не_числом_134() -> None:
+    """Пять честных «нет» (`ADR-133` п. 5): позиции — литералом, причины — токеном документа.
+
+    Ряд `T0003`/`T0004` волны 1: порча текста причины в носителе зелёна, пока проба
+    сверяет причину токеном, а не числом; список позиций запер множеством подписей.
+    """
+    from apps.web.routes.market import NOT_IMPLEMENTED
+
+    assert len(NOT_IMPLEMENTED) == MIN_NOT_IMPLEMENTED_ROWS_134, (
+        f"строк честных «нет» {len(NOT_IMPLEMENTED)} при замере"
+        f" {MIN_NOT_IMPLEMENTED_ROWS_134}: снятая или добавленная позиция красит здесь"
+    )
+    assert frozenset(строка[0] for строка in NOT_IMPLEMENTED) == MARKET_HONEST_NO_LABELS_134, (
+        f"позиции честных «нет» разошлись с эталоном: дерево"
+        f" {sorted(строка[0] for строка in NOT_IMPLEMENTED)}"
+    )
+    for строка in NOT_IMPLEMENTED:
+        assert any(токен in строка[1] for токен in MARKET_DOC_TOKENS_134), (
+            f"причина честного «нет» для {строка[0]!r} не называет токена оформляющего"
+            " документа — основание позиции теряется (причина обязана ссылаться на ADR/OQ)"
+        )
+
+
+def test_ключи_контекста_страницы_набора_сведены_с_разметкой_двумя_счётами_134() -> None:
+    """Ключ контекста без плейсхолдера — только из закрытого перечня мёртвых (ряд `C0002`).
+
+    Ряды `C0002`/`C0012` волны 1: из словаря `_market_context` снимались ключи `state`
+    и `total`, которые разметка не зовёт, и страница оставалась зелёной. Приём
+    `ADR-131`: оба счётчика сведены равёнством с закрытым перечнем исключений; мёртвые
+    ключи названы, состав перечня заперт (снятие элемента перечня красит расхождением,
+    прецедент `ADR-117` `EMPTY_WATCH_NAMES_117`).
+    """
+    ключи = _ключи_контекста_набора_134()
+    плейсхолдеры = _плейсхолдеры_набора_134()
+    мёртвые = ключи - плейсхолдеры
+    assert мёртвые == MARKET_DEAD_CONTEXT_KEYS_134, (
+        f"мёртвые ключи контекста набора разошлись с закрытым перечнем: дерево"
+        f" {sorted(мёртвые)}, реестр {sorted(MARKET_DEAD_CONTEXT_KEYS_134)}:"
+        " новый мёртвый ключ — находка, снятие элемента реестра — ослабление держателя"
+    )
+    assert (
+        len(мёртвые) == MARKET_DEAD_KEYS_134
+    ), f"мёртвых ключей {len(мёртвые)} при замере {MARKET_DEAD_KEYS_134}"
+    assert (
+        len(ключи) == MARKET_CONTEXT_KEYS_134
+    ), f"ключей контекста {len(ключи)} при замере {MARKET_CONTEXT_KEYS_134}"
+    assert len(ключи & плейсхолдеры) == MARKET_CONTEXT_CALLED_134, (
+        f"ключей, зовущихся разметкой, {len(ключи & плейсхолдеры)} при замере"
+        f" {MARKET_CONTEXT_CALLED_134}: снятая клетка разметки или снятый ключ"
+        " уводит это число (ряды `C0013`–`C0022` красны поведением)"
+    )
+
+
+def test_таблица_границ_adr_134_читается_из_констант_гейта_134() -> None:
+    """Числа раздела границ `ADR-134` сходятся с константами гейта в обе стороны.
+
+    Приём `ADR-094`/`ADR-118`: документ, опередивший код или отставший от него, красит
+    CI; имена держателей перечислены закрытым кортежом, литералы чисел в теле запрещены.
+    """
+    adr = (
+        _ROOT
+        / "docs"
+        / "adr"
+        / "ADR-134-market-web-plane-substitution-matrix-and-honest-label-holders-gate.md"
+    )
+    assert adr.is_file(), f"оформление среза не найдено: {adr}"
+    текст = adr.read_text(encoding="utf-8")
+    числа = {
+        имя: int(значение) for имя, значение in re.findall(r"`([A-Z0-9_]+_134)` \| (\d+) \|", текст)
+    }
+    расхождения: list[str] = []
+    for имя in MARKET_FLOOR_NAMES_134:
+        if имя not in числа:
+            расхождения.append(f"{имя}: числа в таблице границ нет")
+            continue
+        if числа[имя] != globals()[имя]:
+            расхождения.append(f"{имя}: документ {числа[имя]}, гейт {globals()[имя]}")
+    лишние = sorted(set(числа) - set(MARKET_FLOOR_NAMES_134))
+    assert not расхождения, f"числа границ разошлись: {расхождения}"
+    assert not лишние, f"в таблице границ есть имена вне закрытого перечня держателей: {лишние}"
