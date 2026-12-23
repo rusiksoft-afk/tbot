@@ -150,6 +150,16 @@ from packages.storage.warning_closure_store import (
     record_warning_closure,
     warning_closure_rows,
 )
+from packages.storage.watchlist_store import (
+    WATCHLIST_ALL_REFUSALS,
+    WatchlistDataError,
+    WatchlistEntry,
+    WatchlistSetupError,
+    add_watchlist_entry,
+    count_watchlist_rows,
+    remove_watchlist_entry,
+    watchlist_rows,
+)
 
 #: Верхняя граница длины `user_agent`: значение приходит из заголовка, которое контролирует клиент,
 #: а колонка `sessions.user_agent` — `TEXT` без CHECK (при этом §8.3 показывает её пользователю в
@@ -908,6 +918,32 @@ class Store(Protocol):
         приём).
         """
 
+    def watchlist_page(self, *, user_id: UUID, limit: int) -> WatchlistPage:
+        """Набор наблюдения учётной записи — глаголами чтения носителя `ADR-132`.
+
+        Реализация обязана звать `watchlist_rows` и `count_watchlist_rows` того же носителя:
+        порядок, окно и потолок принадлежат носителю, у страницы нет своей сортировки и своего
+        числа (приём `ADR-049`). Отказ чтения — вердикт «не прочитано» со словом носителя,
+        а не пустой список: пустой набор и «мы не смогли прочитать» — разные состояния
+        (§9.2 строка «Состояния»; приём карточки рубильника `ADR-130`).
+        """
+
+    def watchlist_add(self, *, user_id: UUID, uid: str, at: datetime) -> WatchlistOutcome:
+        """Внести инструмент в набор наблюдения глаголом `add_watchlist_entry` (`ADR-132`).
+
+        Момент выставляет вызывающий слой (у носителя нет источника времени, §2.7), а исход
+        («внесён», «уже есть», «момент не стали переписывать») называется вердиктом носителя:
+        веб-слой не решает, что такое повтор — повтор держит ограничение пары базой.
+        """
+
+    def watchlist_remove(self, *, user_id: UUID, uid: str) -> WatchlistOutcome:
+        """Снять наблюдение глаголом `remove_watchlist_entry` (`ADR-132`).
+
+        «Снимать нечего» — вердикт носителя с причиной `WATCHLIST_ABSENT_PAIR_NO_ROW`, а не
+        молчание и не ошибка: повтор снятия неотличим от снятия уже удалённого, и страница
+        называет это отметкой исхода (приём `ADR-116` п. 5).
+        """
+
     def flush(self) -> None:
         """Отправить накопленное в базу, не фиксируя транзакцию.
 
@@ -1054,6 +1090,65 @@ def _kill_switch_refusal_word(error: BaseException) -> str:
     """
     head = str(error).split(":", 1)[0].strip()
     return head if head in KILL_SWITCH_WEB_REFUSAL_WORDS else KILL_SWITCH_REFUSAL_UNNAMED
+
+
+# ─── набор наблюдения (`TZ` §9.3 п. 18, носитель — `ADR-132`) ──────────────────────────────
+
+
+@dataclass(frozen=True)
+class WatchlistPage:
+    """Набор наблюдения учётной записи в том виде, в каком его показывает страница.
+
+    «Прочитано» и «пусто» разделены намеренно: пустой прочитанный набор — состояние человека
+    (он ничего не наблюдает), а непрочитанный — состояние системы (§9.2 строка «Состояния»,
+    приём `KillSwitchView` `ADR-130`). У нечитаемой страницы нет ни строк, ни числа: второй
+    счётчик с тем же отказом выдал бы ноль, который выглядел бы «набором из нуля строк»
+    (прецедент `ADR-126` п. 5 «не измерено отличается от разрешено»).
+    """
+
+    readable: bool
+    entries: tuple[WatchlistEntry, ...]
+    total: int
+    refusal: str
+
+
+@dataclass(frozen=True)
+class WatchlistOutcome:
+    """Исход глагола записи: вердикт с причиной либо отказ со словом.
+
+    Вердикт (`WATCHLIST_ENTRY_ADDED`/`WATCHLIST_ENTRY_KEPT`/`WATCHLIST_ROW_REMOVED`/
+    `WATCHLIST_ROW_ABSENT`) приходит вердиктом носителя и обязан быть неразрывен с причиной
+    из `WATCHLIST_VERDICT_REASONS` — пара заперта конструктором самого носителя
+    (`WATCHLIST_WRITE_OUTCOME_FORM`), веб-слой её не дублирует и не ослабляет. Отказ — одно
+    слово из перечня чтения/записи (`ADR-132` п. 9): страница переводит его в отметку, а не
+    печатает прозу исключения (`ADR-019`).
+    """
+
+    verdict: str
+    reason: str
+    refusal: str
+
+
+#: Запасное слово для отказа носителя, чьего имени нет в реестре. Тот же приём, что
+#: `KILL_SWITCH_REFUSAL_UNNAMED` (`ADR-130`): непереведённая проза в ответ браузера не уезжает,
+#: а молчаливое «отказа нет» превратило бы дефект разбора в успех операции.
+WATCHLIST_REFUSAL_UNNAMED: Final = "WATCHLIST_REFUSAL_UNNAMED"
+
+#: Реестр различимых слов отказа. Выведен из полного перечня носителя знаком равенства с
+#: `frozenset`, а не переписан руками: второй перечень тех же слов разошёлся бы при первом
+#: же добавлении слова в носителе (находка `ADR-120` `T0022`/`T0029` про дедуплицированное
+#: объединение). Названное отступление от приёма `ADR-130` (там реестр перечислен именами):
+#: у рубильника реестр держал ещё и границы ветвей перевода, а у наблюдения страница переводит
+#: только производимые через HTTP слова, остальные сворачиваются в `NOTE_REFUSED`; вывод
+#: сверяется с носителем оффлайн-половиной раздела (проверка
+#: `test_имена_вердиктов_причин_и_отказов_совпадают_с_носителем_а_не_литералом`).
+WATCHLIST_WEB_REFUSAL_WORDS: Final[frozenset[str]] = frozenset(WATCHLIST_ALL_REFUSALS)
+
+
+def _watchlist_refusal_word(error: BaseException) -> str:
+    """Извлечь слово отказа из текста исключения носителя (приём `_kill_switch_refusal_word`)."""
+    head = str(error).split(":", 1)[0].strip()
+    return head if head in WATCHLIST_WEB_REFUSAL_WORDS else WATCHLIST_REFUSAL_UNNAMED
 
 
 def _open_invitation_conditions() -> tuple[ColumnElement[bool], ...]:
@@ -1560,6 +1655,36 @@ class SqlStore:
         return KillSwitchDischargeOutcome(
             published=True, refusal="", journal_row_id=write.journal_row_id
         )
+
+    def watchlist_page(self, *, user_id: UUID, limit: int) -> WatchlistPage:
+        try:
+            entries = watchlist_rows(self._session, user_id=user_id, limit=limit)
+            total = count_watchlist_rows(self._session, user_id=user_id)
+        except (WatchlistDataError, WatchlistSetupError) as error:
+            return WatchlistPage(
+                readable=False, entries=(), total=0, refusal=_watchlist_refusal_word(error)
+            )
+        return WatchlistPage(readable=True, entries=tuple(entries), total=total, refusal="")
+
+    def watchlist_add(self, *, user_id: UUID, uid: str, at: datetime) -> WatchlistOutcome:
+        try:
+            write = add_watchlist_entry(self._session, user_id=user_id, uid=uid, added_at=at)
+        except (WatchlistDataError, WatchlistSetupError) as error:
+            return WatchlistOutcome(verdict="", reason="", refusal=_watchlist_refusal_word(error))
+        # Любой вердикт носителя закрывает операцию: при «внесён» ряд обязан пережить запрос,
+        # а при «уже есть» оператор `ON CONFLICT` уже исполнен и транзакцию надо закрыть
+        # той же точкой, что начала её (`ADR-025` п. 6, приём `ADR-116` п. 6: публикация
+        # следует за глаголом, а не за догадкой слоя о том, был ли ряд записан).
+        self.commit()
+        return WatchlistOutcome(verdict=write.verdict, reason=write.reason, refusal="")
+
+    def watchlist_remove(self, *, user_id: UUID, uid: str) -> WatchlistOutcome:
+        try:
+            write = remove_watchlist_entry(self._session, user_id=user_id, uid=uid)
+        except (WatchlistDataError, WatchlistSetupError) as error:
+            return WatchlistOutcome(verdict="", reason="", refusal=_watchlist_refusal_word(error))
+        self.commit()
+        return WatchlistOutcome(verdict=write.verdict, reason=write.reason, refusal="")
 
     def flush(self) -> None:
         self._session.flush()

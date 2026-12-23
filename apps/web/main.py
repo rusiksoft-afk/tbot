@@ -53,6 +53,7 @@ from apps.web.routes import admin_users as admin_routes
 from apps.web.routes import backtests as backtests_routes
 from apps.web.routes import invitations as invitation_routes
 from apps.web.routes import login as login_routes
+from apps.web.routes import market as market_routes
 from apps.web.routes import notifications as notification_routes
 from apps.web.routes import profile as profile_routes
 from apps.web.routes import sessions as session_routes
@@ -226,6 +227,7 @@ def create_app(settings: Settings) -> FastAPI:
     app.include_router(admin_security_routes.router)
     app.include_router(notification_routes.router)
     app.include_router(backtests_routes.router)
+    app.include_router(market_routes.router)
 
     @app.middleware("http")
     async def _trace_middleware(request: Any, call_next: Any) -> Any:

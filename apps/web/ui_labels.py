@@ -553,6 +553,70 @@ def kill_switch_state_css_class(state: str) -> str:
     return KILL_SWITCH_STATE_CSS_CLASSES.get(state) or KILL_SWITCH_STATE_CSS_UNKNOWN
 
 
+# ─── состояние набора наблюдения (`TZ` §9.3 п. 18, `ADR-133`) ───────────────────────
+
+#: Три состояния чтения набора: прочитанный непустой, прочитанный пустой, нечитаемый.
+#: «Пуст» и «не прочитано» разделены намеренно (§9.2 строка «Состояния», приём `ADR-126`
+#: «не измерено отличается от разрешено» и `ADR-130` про карточку рубильника): пустой набор
+#: — состояние человека, а нечитаемый — состояние системы; одна подпись на оба выдала бы
+#: «у вас ничего нет» там, где страница ничего не знает.
+WATCH_STATE_READ: Final = "read"
+WATCH_STATE_EMPTY: Final = "empty"
+WATCH_STATE_UNREAD: Final = "unread"
+WATCH_STATES: Final[tuple[str, ...]] = (
+    WATCH_STATE_READ,
+    WATCH_STATE_EMPTY,
+    WATCH_STATE_UNREAD,
+)
+
+WATCH_STATE_LABELS: Final[dict[str, str]] = {
+    WATCH_STATE_READ: "набор прочитан",
+    WATCH_STATE_EMPTY: "набор пуст",
+    WATCH_STATE_UNREAD: "набор не прочитан",
+}
+
+WATCH_STATE_HINTS: Final[dict[str, str]] = {
+    WATCH_STATE_READ: (
+        "строки перечислены глаголами чтения носителя (`ADR-132`): порядок и окно принадлежат "
+        "носителю, у страницы своей сортировки нет"
+    ),
+    WATCH_STATE_EMPTY: (
+        "наблюдение прочитано, и строк нет: это «добавьте инструмент», а не «инструментов не "
+        "существует» и не сбой чтения"
+    ),
+    WATCH_STATE_UNREAD: (
+        "носитель наблюдения отказал отвечать: пустой список выглядел бы «набором из нуля "
+        "строк», поэтому состояние названо отдельно, а слово отказа печатается именем"
+    ),
+}
+
+#: Классы сигнатурной пары (§9.2 «смысл не зависит от цвета»): имя называет состояние чтения,
+#: а не цвет; пустота и нечитаемость — нейтральные, страница не красит выдуманным цветом то,
+#: о чём не знает (приём `ks-*`).
+WATCH_STATE_CSS_CLASSES: Final[dict[str, str]] = {
+    WATCH_STATE_READ: "watch-read",
+    WATCH_STATE_EMPTY: "watch-empty",
+    WATCH_STATE_UNREAD: "watch-unread",
+}
+WATCH_STATE_CSS_UNKNOWN: Final = "watch-unknown"
+
+
+def watch_state_label(state: str) -> str:
+    """Метка состояния чтения набора; значение вне набора печатается как есть."""
+    return WATCH_STATE_LABELS.get(state) or f"вне описанного набора: {state}"
+
+
+def watch_state_hint(state: str) -> str:
+    """Объяснение состояния чтения; для значения вне набора объяснения нет намеренно."""
+    hint = WATCH_STATE_HINTS.get(state)
+    return hint if hint is not None else f"Состояние «{state}» вне описанного набора."
+
+
+def watch_state_css_class(state: str) -> str:
+    """Класс пары состояния чтения набора; вне набора — нейтральный класс."""
+    return WATCH_STATE_CSS_CLASSES.get(state) or WATCH_STATE_CSS_UNKNOWN
+
+
 def human_moment(moment: datetime | None) -> str:
     """Мгновение для человека: `ДД.ММ.ГГГГ ЧЧ:ММ` и подпись часового пояса (§9.1).
 

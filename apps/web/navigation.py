@@ -34,6 +34,7 @@ from typing import Final
 from apps.web.routes.admin_security import ADMIN_SECURITY_PATH
 from apps.web.routes.admin_users import ADMIN_USERS_PATH
 from apps.web.routes.backtests import BACKTESTS_PATH
+from apps.web.routes.market import MARKET_PATH
 from apps.web.routes.notifications import ADMIN_NOTIFICATIONS_PATH
 from apps.web.security.sessions import PROFILE_PATH, SECURITY_PATH
 
@@ -89,6 +90,10 @@ CONSOLE_SECTIONS: Final[tuple[ConsoleSection, ...]] = (
         label="Безопасность",
     ),
     ConsoleSection(
+        address=MARKET_PATH,
+        label="Инструменты",
+    ),
+    ConsoleSection(
         address=BACKTESTS_PATH,
         label="Прогоны",
     ),
@@ -112,7 +117,6 @@ NAVIGATION_UNBUILT_ADDRESSES: Final[tuple[str, ...]] = (
     "/orders",
     "/portfolio",
     "/operations",
-    "/market",
     "/reports",
     "/alerts",
     "/help",
@@ -123,7 +127,7 @@ NAVIGATION_UNBUILT_ADDRESSES: Final[tuple[str, ...]] = (
 #: странице, а §9.2 держит формально-деловую тональность и короткие технические подсказки.
 #: Это объяснение, а не обещание действия: правки, выпускающей несделанный раздел, здесь нет.
 NAVIGATION_BOUNDARY_NOTES: Final[tuple[str, ...]] = (
-    "Разделы торговли, отчётности и настройки консоли (§9.3 пп. 8–13, 15–18, 20–22) ещё "
+    "Разделы торговли, отчётности и настройки консоли (§9.3 пп. 8–13, 15–17, 20–22) ещё "
     "не построены: "
     "перехода на страницу, маршрута которой нет, каркас не печатает.",
     "Граница названа словами, а не ссылкой: ссылка вела бы на отсутствующую страницу.",

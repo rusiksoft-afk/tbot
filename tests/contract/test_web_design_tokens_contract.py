@@ -70,6 +70,7 @@ from apps.web.navigation import (
 from apps.web.routes.admin_security import ADMIN_SECURITY_PATH
 from apps.web.routes.admin_users import ADMIN_USERS_PATH
 from apps.web.routes.backtests import BACKTESTS_PATH
+from apps.web.routes.market import MARKET_PATH
 from apps.web.routes.notifications import ADMIN_NOTIFICATIONS_PATH
 from apps.web.security.headers import CSP_POLICY
 from apps.web.security.sessions import (
@@ -159,12 +160,21 @@ _FRAGMENT_HOSTS: Final = ("profile.html", "sessions.html")
 _NAV_PY: Final = _APPS_DIR / "web" / "navigation.py"
 _ADR_053: Final = _ROOT / "docs" / "adr" / "ADR-053-console-navigation-in-frame.md"
 
-#: Разделы §9.3 пп. 4–7 и п. 19: каждый обязан быть переходом карты. Пропажа ссылки — это
+#: Разделы §9.3 пп. 4–7, 18–19: каждый обязан быть переходом карты. Пропажа ссылки — это
 #: несуществующий явный путь к разделу, а не «меньше ссылок на одну». `/backtests` стоит здесь с
 #: среза `T-506` `R2` (`ADR-097`): страница построена, и перечень непостроенных адресов обязан
 #: был её лишиться в том же коммите — иначе «раздел есть, а перехода нет» выглядел бы готовым.
+#: `/market` — та же история с среза `T-208` `R2` (`ADR-133`): п. 18 построен, и карта обязана
+#: принять его переходом, а перечень непостроенных — лишиться.
 NAV_SECTION_ADDRESSES: Final[frozenset[str]] = frozenset(
-    {PROFILE_PATH, SECURITY_PATH, ADMIN_USERS_PATH, ADMIN_SECURITY_PATH, BACKTESTS_PATH}
+    {
+        PROFILE_PATH,
+        SECURITY_PATH,
+        ADMIN_USERS_PATH,
+        ADMIN_SECURITY_PATH,
+        MARKET_PATH,
+        BACKTESTS_PATH,
+    }
 )
 
 #: Единственное исключение из карты §9.3: страница построена (`ADR-028`, `T-116`), но в карте ТЗ её
@@ -196,7 +206,7 @@ NAV_CSS_CLASSES: Final[frozenset[str]] = frozenset(
 )
 
 #: Числа карты: переходов, подсказок и длины подсказки (§9.2 «подсказки короткие и технические»).
-_NAV_SECTIONS_LIMIT: Final = 6
+_NAV_SECTIONS_LIMIT: Final = 7
 _NAV_NOTES_LIMIT: Final = 3
 _NAV_NOTE_MAX_CHARS: Final = 240
 #: Реестр действий каркаса (срез `logout_frame`, `ADR-079`; находка п. 2 приёмки `T-106`). Как и

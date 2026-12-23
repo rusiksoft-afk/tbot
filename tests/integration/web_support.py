@@ -45,6 +45,8 @@ from apps.web.store import (
     KillSwitchDischargeOutcome,
     KillSwitchView,
     Store,
+    WatchlistOutcome,
+    WatchlistPage,
     _kill_switch_refusal_word,
     get_store,
 )
@@ -111,11 +113,49 @@ from packages.storage.warning_closure_store import (
     WarningClosureDataError,
     WarningClosureSetupError,
 )
+from packages.storage.watchlist_store import (
+    WATCHLIST_ABSENT_PAIR_NO_ROW,
+    WATCHLIST_ADDED_NEW_ROW,
+    WATCHLIST_ARG_MOMENT_MISSING,
+    WATCHLIST_ARG_MOMENT_NOT_AWARE,
+    WATCHLIST_ARG_MOMENT_NOT_DATETIME,
+    WATCHLIST_ARG_UID_BLANK,
+    WATCHLIST_ARG_UID_FORM,
+    WATCHLIST_ENTRY_ADDED,
+    WATCHLIST_ENTRY_KEPT,
+    WATCHLIST_KEPT_MOMENT_NOT_REWRITTEN,
+    WATCHLIST_KEPT_SAME_BODY,
+    WATCHLIST_READ_FAILED,
+    WATCHLIST_REMOVED_EXISTING_ROW,
+    WATCHLIST_ROW_ABSENT,
+    WATCHLIST_ROW_REMOVED,
+    WatchlistEntry,
+)
 
 #: Пароль тестовой учётной записи: проходит §8.1 (длина, словарь, «пароль = логин/домен»), иначе
 #: `new_user` откажется создавать запись и проверка дойдёт до входа уже с другим пользователем.
 TEST_PASSWORD: Final = "Разработческий-пароль-2026"
 TEST_LOGIN: Final = "op.srez-r3"
+
+
+def _watchlist_uid_shape_refusal(uid: object) -> str:
+    """Проверка формы `uid`: то же слово и тот же порядок, что у носителя (`ADR-132` п. 6)."""
+    if not isinstance(uid, str):
+        return WATCHLIST_ARG_UID_FORM
+    if not uid.strip():
+        return WATCHLIST_ARG_UID_BLANK
+    return ""
+
+
+def _watchlist_moment_shape_refusal(at: object) -> str:
+    """Проверка момента: нет значения → не `datetime` → нет пояса; порядок носителя (§2.7)."""
+    if at is None:
+        return WATCHLIST_ARG_MOMENT_MISSING
+    if not isinstance(at, datetime):
+        return WATCHLIST_ARG_MOMENT_NOT_DATETIME
+    if at.tzinfo is None or at.tzinfo.utcoffset(at) is None:
+        return WATCHLIST_ARG_MOMENT_NOT_AWARE
+    return ""
 
 
 class MemoryStore:
@@ -143,6 +183,11 @@ class MemoryStore:
         # Рубильник (§6.3, `ADR-127`, `ADR-130`): состояние держится тем же представлением, что
         # отдаёт глагол протокола, — отдельной «тестовой» формы у рубильника нет.
         self._kill_switch: KillSwitchView | None = None
+        # Набор наблюдения (§9.3 п. 18, `ADR-132`): ряд пары «учётная запись + идентификатор»
+        # держится словарём по той же паре — ограничение пары в памяти повторяет
+        # `uq_watchlist_user_id_uid` и не даёт завестись второму ряду той же пары.
+        self._watchlist: dict[tuple[UUID, str], WatchlistEntry] = {}
+        self._watchlist_unreadable: str = ""
         self.audit_rows: list[AuditLogEntry] = []
         self.notify_rows: list[NotifyDecisionRow] = []
         # Ключи деидентификации решений держатся отдельным списком: `NotifyDecisionRow` —
@@ -970,6 +1015,84 @@ class MemoryStore:
         )
         self.commit()
         return KillSwitchDischargeOutcome(published=True, refusal="", journal_row_id=journal_row_id)
+
+    # ─── набор наблюдения (`TZ` §9.3 п. 18, носитель — `ADR-132`) ──────────────────────
+    #
+    # Зеркало повторяет порядок слов и переходов носителя (`add_watchlist_entry`/
+    # `remove_watchlist_entry`/`watchlist_rows`+`count_watchlist_rows`) и не подменяет живую
+    # половину: живые пробы носителя — `tests/integration/test_watchlist_db.py` (job
+    # `миграции`). Охраны пары здесь — сам ключ словаря: второй ряд пары физически невозможен.
+
+    def make_watchlist_unreadable(self, refusal: str = WATCHLIST_READ_FAILED) -> None:
+        """Сломать чтение набора: «не прочитано» обязано отличаться и от пустого, и от нуля."""
+        self._watchlist_unreadable = refusal
+
+    def seed_watchlist(self, *, user_id: UUID, uid: str, added_at: datetime) -> None:
+        """Положить ряд пары напрямую — для проверок состояния страницы без форм."""
+        self._watchlist[(user_id, uid)] = WatchlistEntry(
+            id=uuid7(), user_id=user_id, uid=uid, added_at=added_at
+        )
+
+    def watchlist_rows_memory(self, *, user_id: UUID) -> tuple[WatchlistEntry, ...]:
+        """Прочитать память — для сверок проверок, не для слоя входа."""
+        rows = [entry for (owner, _), entry in self._watchlist.items() if owner == user_id]
+        return tuple(sorted(rows, key=lambda entry: (entry.added_at, str(entry.id))))
+
+    def watchlist_page(self, *, user_id: UUID, limit: int) -> WatchlistPage:
+        if self._watchlist_unreadable:
+            return WatchlistPage(
+                readable=False, entries=(), total=0, refusal=self._watchlist_unreadable
+            )
+        rows = self.watchlist_rows_memory(user_id=user_id)
+        return WatchlistPage(readable=True, entries=rows[:limit], total=len(rows), refusal="")
+
+    def watchlist_add(self, *, user_id: UUID, uid: str, at: datetime) -> WatchlistOutcome:
+        """Внести ряд пары: проверки аргументов, затем чтение пары, затем вставка.
+
+        Порядок слов повторяет носителя (`ADR-132` п. 6): отказ аргумента — до всякого
+        состояния, повтор той же пары с другим моментом оставляет хранимый момент нетронутым
+        и называется отдельной причиной (§2.7), а не молчанием и не новым рядом.
+        """
+        if self._watchlist_unreadable:
+            return WatchlistOutcome(verdict="", reason="", refusal=self._watchlist_unreadable)
+        uid_refusal = _watchlist_uid_shape_refusal(uid)
+        if uid_refusal:
+            return WatchlistOutcome(verdict="", reason="", refusal=uid_refusal)
+        moment_refusal = _watchlist_moment_shape_refusal(at)
+        if moment_refusal:
+            return WatchlistOutcome(verdict="", reason="", refusal=moment_refusal)
+        pair = (user_id, uid)
+        before = self._watchlist.get(pair)
+        if before is not None:
+            return WatchlistOutcome(
+                verdict=WATCHLIST_ENTRY_KEPT,
+                reason=(
+                    WATCHLIST_KEPT_SAME_BODY
+                    if before.added_at == at
+                    else WATCHLIST_KEPT_MOMENT_NOT_REWRITTEN
+                ),
+                refusal="",
+            )
+        self._watchlist[pair] = WatchlistEntry(id=uuid7(), user_id=user_id, uid=uid, added_at=at)
+        return WatchlistOutcome(
+            verdict=WATCHLIST_ENTRY_ADDED, reason=WATCHLIST_ADDED_NEW_ROW, refusal=""
+        )
+
+    def watchlist_remove(self, *, user_id: UUID, uid: str) -> WatchlistOutcome:
+        """Снять ряд пары: «снимать нечего» — вердикт с причиной, а не ошибка (приём `ADR-116`)."""
+        if self._watchlist_unreadable:
+            return WatchlistOutcome(verdict="", reason="", refusal=self._watchlist_unreadable)
+        uid_refusal = _watchlist_uid_shape_refusal(uid)
+        if uid_refusal:
+            return WatchlistOutcome(verdict="", reason="", refusal=uid_refusal)
+        if self._watchlist.pop((user_id, uid), None) is None:
+            return WatchlistOutcome(
+                verdict=WATCHLIST_ROW_ABSENT, reason=WATCHLIST_ABSENT_PAIR_NO_ROW, refusal=""
+            )
+        self.commit()
+        return WatchlistOutcome(
+            verdict=WATCHLIST_ROW_REMOVED, reason=WATCHLIST_REMOVED_EXISTING_ROW, refusal=""
+        )
 
     def _dedup_key_seen(self, key: str) -> bool:
         return any(seen == key for seen in self.notify_keys)

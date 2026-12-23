@@ -1,0 +1,750 @@
+"""Страница `/market` — набор наблюдения учётной записи (`TZ` §9.3 п. 18, `T-208` срез `R2`).
+
+Доказательство офлайн-половины раздела: карточка состояния четырьмя словами («прочитан»,
+«пуст», «не прочитан» и пустота без отказного слова — разные утверждения, приём карточки
+рубильника `ADR-130`), перечень строками носителя `ADR-132` без второй выборки, две формы
+`POST` на отдельных адресах с токеном (`ADR-008`), лимит частоты мутаций (§8.3), исход —
+кодом отметки в адресе `303`, а не текстом браузера (приёмы `ADR-116` п. 5 и `ADR-130` п. 6),
+и честные «нет» полей инструмента без носителя значения (§9.3 п. 18: «нет данных» с основанием,
+а не заглушка).
+
+Живая половина у веб-половины не заводится намеренно: носитель строк покрыт 23 живыми
+пробами `tests/integration/test_watchlist_db.py` (job `миграции`), новых отношений и прав
+срез не добавлял (приём `ADR-116`: веб-половина при покрытом носителе второй живой половины
+не требует). Матрица «маршрут × роль» — в `tests/integration/test_web_role_matrix.py`
+(ярус `CONSOLE_TIER`, не `TIER_ADMIN`), здесь поведение, а не роль.
+
+Оформление решений среза — `docs/adr/ADR-133-market-page-watchlist-list-add-remove-forms-honest-no-data-gate.md`.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Final
+from uuid import UUID, uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from httpx import Response
+
+from apps.web.routes import market as market_routes
+from apps.web.routes.market import (
+    CELL_HEADERS,
+    FIELD_UID,
+    FORMS_ABSENT_NOTE,
+    MARKET_ADD_PATH,
+    MARKET_PATH,
+    MARKET_REMOVE_PATH,
+    MARKET_ROWS_WINDOW,
+    NOT_IMPLEMENTED,
+    NOTE_ABSENT,
+    NOTE_ADDED,
+    NOTE_CODES,
+    NOTE_KEPT,
+    NOTE_KEPT_MOMENT,
+    NOTE_QUERY,
+    NOTE_REFUSED,
+    NOTE_REMOVED,
+    NOTE_TEXTS,
+    NOTE_UID_BLANK,
+    NOTE_UNNAMED,
+    NOTE_UNPARSED,
+    REFUSAL_TO_NOTE,
+    SECTION_NOTE,
+    TABLE_CAPTION,
+    TRUNCATION_HEAD,
+    TRUNCATION_TAIL,
+    TRUNCATION_WINDOW,
+    VERDICT_REASON_TO_NOTE,
+)
+from apps.web.security.csrf import CSRF_FORM_FIELD, csrf_token_for
+from apps.web.security.rate_limit import MUTATION_USER_SCOPE, RATE_LIMITS
+from apps.web.security.sessions import LOGIN_PATH, TOTP_CODE_PATH
+from apps.web.store import (
+    WATCHLIST_REFUSAL_UNNAMED,
+    WatchlistOutcome,
+    WatchlistPage,
+)
+from apps.web.ui_labels import (
+    NO_DATA_LABEL,
+    WATCH_STATE_EMPTY,
+    WATCH_STATE_UNREAD,
+    human_moment,
+    watch_state_css_class,
+    watch_state_hint,
+    watch_state_label,
+)
+from packages.common.config import Settings
+from packages.storage.models import UserSession
+from packages.storage.watchlist_store import (
+    WATCHLIST_ABSENT_PAIR_NO_ROW,
+    WATCHLIST_ADDED_NEW_ROW,
+    WATCHLIST_ALL_REFUSALS,
+    WATCHLIST_ARG_UID_BLANK,
+    WATCHLIST_ENTRY_ADDED,
+    WATCHLIST_ENTRY_KEPT,
+    WATCHLIST_KEPT_MOMENT_NOT_REWRITTEN,
+    WATCHLIST_KEPT_SAME_BODY,
+    WATCHLIST_READ_FAILED,
+    WATCHLIST_REMOVED_EXISTING_ROW,
+    WATCHLIST_ROW_ABSENT,
+    WATCHLIST_ROW_REMOVED,
+    WATCHLIST_ROWS_LIMIT_MAX,
+    WATCHLIST_VERDICT_REASONS,
+    WATCHLIST_WRITE_VERDICTS,
+)
+from tests.integration.web_support import (
+    TEST_PASSWORD,
+    MemoryStore,
+    build_client,
+    login,
+    page_main,
+    session_cookie,
+)
+
+_ROOT: Final = Path(__file__).resolve().parents[2]
+_ADR: Final = (
+    _ROOT
+    / "docs"
+    / "adr"
+    / ("ADR-133-market-page-watchlist-list-add-remove-forms-honest-no-data-gate.md")
+)
+
+#: Тестовое время заморожено (§2.2 «тестовое время только через инъекцию»): момент ряда,
+#: подпись клетки и повторная доставка читаются одним числом без ожидания.
+FROZEN: Final = datetime(2026, 11, 24, 12, 0, 0, tzinfo=UTC)
+
+OWNER_LOGIN: Final = "owner.market-r2"
+OTHER_LOGIN: Final = "other.market-r2"
+
+#: Брокерские uid из примеров §4.3 — проверки не выдумывают собственные идентификаторы.
+UID_FIRST: Final = "XOMFG0"
+UID_SECOND: Final = "GAZPROMK"
+UID_FOREIGN: Final = "LKOH0"
+
+#: Значение, которое не имеет права появиться в адресе редиректа (приём `ADR-116` п. 5:
+#: итог отказа не печатает то, что прислал браузер).
+BROWSER_TEXT: Final = "ican't-be-echoed"
+
+#: Разбор отметки из адреса редиректа: код после `watch_note=`.
+_NOTE_RE: Final = re.compile(rf"{NOTE_QUERY}=([a-z_]+)")
+
+#: Скрытое поле формы: `name="uid" value="…"` — снятие печатается на строку перечня.
+_REMOVE_UID_RE: Final = re.compile(rf'name="{FIELD_UID}" value="([^"]*)"')
+
+
+def _headers() -> dict[str, str]:
+    return {"Origin": "https://testserver", "User-Agent": "market-r2-test"}
+
+
+@pytest.fixture
+def store() -> MemoryStore:
+    """Две активные учётные записи: хозяйка набора и чужая (проверка непротекания).
+
+    Идентификаторы учётных записей проставляет тест (`user.id = uuid4()`): в памяти их
+    не проставляет ни `seed_user`, ни `add` (приём `test_audit_mutations_web.py` — «в
+    памяти идентификатор проставляет только тест»), а пара носителя `(user_id, uid)`
+    различает хозяев именно идентификатором: две записи с `id=None` слились бы в одного
+    хозяина, и проверка непротекания проверяла бы одну учётную запись.
+    """
+    memory = MemoryStore()
+    хозяйка = memory.seed_user(login=OWNER_LOGIN, password=TEST_PASSWORD, role="operator")
+    чужая = memory.seed_user(login=OTHER_LOGIN, password=TEST_PASSWORD, role="viewer")
+    хозяйка.id = uuid4()
+    чужая.id = uuid4()
+    return memory
+
+
+@pytest.fixture
+def client(store: MemoryStore, settings: Settings) -> Iterator[TestClient]:
+    with build_client(store, settings) as test_client:
+        yield test_client
+
+
+def _войти(client: TestClient, login_value: str = OWNER_LOGIN) -> Response:
+    ответ = login(client, login_value=login_value, password=TEST_PASSWORD)
+    assert ответ.status_code == 302, ответ.text[:300]
+    return ответ
+
+
+def _сеанс(client: TestClient, store: MemoryStore) -> UserSession:
+    запись = store.find_by_secret(session_cookie(client))
+    assert запись is not None, "сеанс не найден — вход не состоялся"
+    return запись
+
+
+def _поднять_до_full(client: TestClient, store: MemoryStore) -> None:
+    """Полный шаг входа без TOTP-церемонии (приём матрицы ролей; церемонию держат другие файлы)."""
+    запись = _сеанс(client, store)
+    assert запись.auth_step != "full", "шаг уже полный — приём проверки теряет смысл"
+    запись.auth_step = "full"
+
+
+def _войти_полностью(
+    client: TestClient,
+    store: MemoryStore,
+    login_value: str = OWNER_LOGIN,
+) -> UserSession:
+    _войти(client, login_value)
+    _поднять_до_full(client, store)
+    return _сеанс(client, store)
+
+
+def _токен(client: TestClient, store: MemoryStore) -> str:
+    return csrf_token_for(session_cookie(client), _сеанс(client, store).id)
+
+
+def _post(
+    client: TestClient,
+    path: str,
+    fields: dict[str, str] | None = None,
+    *,
+    token: str | None = "",
+) -> Response:
+    """`POST` формы как браузер: `urlencoded`, токен формы отдельным полем (`ADR-008`).
+
+    `token=None` снимает поле токена вовсе; `token=""` (значение по умолчанию) кладёт токен
+    текущего сеанса. `follow_redirects=False`: ответ мутации — само решение слоя (`303` с
+    кодом), а не перечитанная страница.
+    """
+    data: dict[str, str] = dict(fields or {})
+    if token is not None:
+        data[CSRF_FORM_FIELD] = token or csrf_token_for(
+            session_cookie(client),
+            _сеанс(client, _app_store(client)).id,
+        )
+    ответ: Response = client.post(path, data=data, headers=_headers(), follow_redirects=False)
+    return ответ
+
+
+def _app_store(client: TestClient) -> MemoryStore:
+    store_obj = getattr(client, "_market_store", None)
+    assert isinstance(store_obj, MemoryStore), "репозиторий клиента не подменён"
+    return store_obj
+
+
+@pytest.fixture(autouse=True)
+def bind_store(
+    client: TestClient,
+    store: MemoryStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> MemoryStore:
+    """Репозиторий клиента доступен `_post` для токена без лишней передачи аргументов.
+
+    `monkeypatch.setattr(..., raising=False)`: подавление `type: ignore` сюда не ставится —
+    база подавлений переснята (19), и рост её ловит job `quality / suppress-growth`.
+    """
+    monkeypatch.setattr(client, "_market_store", store, raising=False)
+    return store
+
+
+def _страница(client: TestClient, query: str = "") -> str:
+    ответ = client.get(f"{MARKET_PATH}{query}", headers=_headers())
+    assert ответ.status_code == 200, ответ.text[:300]
+    return page_main(ответ.text)
+
+
+def _holder(store: MemoryStore, login_value: str = OWNER_LOGIN) -> UUID:
+    account = store.user_by_login(login_value)
+    assert account is not None
+    return account.id
+
+
+# ─── допуск: раздел личный, не административный ──────────────────────────────────────────
+
+
+def test_без_сеанса_страница_отправляет_на_вход(client: TestClient) -> None:
+    ответ = client.get(MARKET_PATH, headers=_headers(), follow_redirects=False)
+    assert ответ.status_code == 302
+    assert ответ.headers["location"].startswith(LOGIN_PATH)
+
+
+def test_сеанс_без_полного_входа_не_видит_страницу_и_не_мутит(
+    client: TestClient,
+    store: MemoryStore,
+) -> None:
+    """Шаг `'password'` — не полный вход (§8.2): и страница, и обе мутации уходят на код.
+
+    Порядок «шаг раньше мутации» держится здесь поведением: пока сеанс не поднят, ни один
+    глагол носителя не исполняется (память пуста после двух `POST`), и отказ шага отличается
+    от отказа роли адресом `TOTP_CODE_PATH`, а не `403` (матрица ролей — `TIER_ANY_ROLE`).
+    """
+    _войти(client)
+    получено = client.get(MARKET_PATH, headers=_headers(), follow_redirects=False)
+    assert получено.status_code == 302
+    assert получено.headers["location"].startswith(TOTP_CODE_PATH)
+
+    for путь in (MARKET_ADD_PATH, MARKET_REMOVE_PATH):
+        ответ = _post(client, путь, {FIELD_UID: UID_FIRST})
+        # `require_csrf` аутентифицирует сеанс до охранки шага: сеанс на шаге
+        # пароля получает редирект на страницу входа, а не на страницу кода,
+        # и мутации не происходит — ни один глагол носителя не исполняется.
+        assert ответ.status_code == 302
+        assert ответ.headers["location"].startswith(LOGIN_PATH)
+    assert store.watchlist_rows_memory(user_id=_holder(store)) == ()
+
+
+# ─── карточка состояния: «пусто», «прочитано» и «не прочитано» — разные слова ─────────
+
+
+def test_пустой_набор_назван_пустым(
+    client: TestClient,
+    store: MemoryStore,
+) -> None:
+    """Пустой набор — состояние человека («добавьте»), а не ноль строк и не сбой (§9.2)."""
+    _войти_полностью(client, store)
+    main = _страница(client)
+    assert watch_state_label(WATCH_STATE_EMPTY) in main
+    assert watch_state_css_class(WATCH_STATE_EMPTY) in main
+    assert watch_state_hint(WATCH_STATE_EMPTY) in main
+    assert "Добавить в набор наблюдения" in main
+    assert f'action="{MARKET_ADD_PATH}"' in main
+    # пустота — не таблица из нуля строк и не отказное слово:
+    assert "<tbody>" not in main
+    assert WATCHLIST_READ_FAILED not in main
+    assert SECTION_NOTE in main
+
+
+def test_строки_перечислены_у_каждой_своя_форма_снятия(
+    client: TestClient,
+    store: MemoryStore,
+) -> None:
+    _войти_полностью(client, store)
+    хозяйка = _holder(store)
+    store.seed_watchlist(user_id=хозяйка, uid=UID_FIRST, added_at=FROZEN)
+    store.seed_watchlist(user_id=хозяйка, uid=UID_SECOND, added_at=FROZEN + timedelta(days=1))
+
+    main = _страница(client)
+    assert watch_state_label("read") in main
+    assert TABLE_CAPTION in main
+    for подпись in CELL_HEADERS:
+        assert f'<th scope="col">{подпись}</th>' in main
+    assert UID_FIRST in main
+    assert UID_SECOND in main
+    assert human_moment(FROZEN) in main
+    assert human_moment(FROZEN + timedelta(days=1)) in main
+
+    # снятие — форма строки, а не ссылка (мутация — только POST, ADR-008):
+    assert main.count(f'action="{MARKET_REMOVE_PATH}"') == 2
+    assert sorted(_REMOVE_UID_RE.findall(main)) == sorted([UID_FIRST, UID_SECOND])
+    assert main.count(f'name="{CSRF_FORM_FIELD}"') == 3  # две формы снятия + форма внесения
+
+
+def test_чужие_строки_не_протекают(
+    client: TestClient,
+    store: MemoryStore,
+) -> None:
+    """Хозяина ряда решает пара `(user_id, uid)`: у глаголов нет параметра «чей ряд»."""
+    _войти_полностью(client, store)
+    store.seed_watchlist(user_id=_holder(store, OTHER_LOGIN), uid=UID_FOREIGN, added_at=FROZEN)
+    main = _страница(client)
+    assert UID_FOREIGN not in main
+    assert watch_state_label(WATCH_STATE_EMPTY) in main
+    assert store.watchlist_rows_memory(user_id=_holder(store)) == ()
+
+
+def test_чтение_отказало_набор_не_прочитан_и_формы_не_печатает(
+    client: TestClient,
+    store: MemoryStore,
+) -> None:
+    """Нечитаемое состояние — отдельное слово и отдельная плашка (§9.2, приём `ADR-130`).
+
+    Пустой список при отказе чтения выглядел бы «набором из нуля строк»; форма внесения при
+    этом вела бы к заведомому отказу и выглядела работающим контролем. Слово отказа печатается
+    именем: человек отличает дефект носителя от выдуманного «нет».
+    """
+    _войти_полностью(client, store)
+    store.make_watchlist_unreadable(WATCHLIST_READ_FAILED)
+    main = _страница(client)
+    assert watch_state_label(WATCH_STATE_UNREAD) in main
+    assert watch_state_css_class(WATCH_STATE_UNREAD) in main
+    assert WATCHLIST_READ_FAILED in main
+    assert FORMS_ABSENT_NOTE in main
+    assert f'action="{MARKET_ADD_PATH}"' not in main
+    assert watch_state_label(WATCH_STATE_EMPTY) not in main
+
+    ответ = _post(client, MARKET_ADD_PATH, {FIELD_UID: UID_FIRST})
+    assert ответ.status_code == 303
+    assert f"{NOTE_QUERY}={NOTE_REFUSED}" in ответ.headers["location"]
+    assert store.watchlist_rows_memory(user_id=_holder(store)) == ()
+
+
+# ─── мутации: публикация, повтор, момент, пустой uid, снятие ─────────────────────
+
+
+def test_внесение_публикует_ряд_и_закрывает_303_кодом(
+    client: TestClient,
+    store: MemoryStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(market_routes, "utc_now", lambda: FROZEN)
+    _войти_полностью(client, store)
+
+    ответ = _post(client, MARKET_ADD_PATH, {FIELD_UID: UID_FIRST})
+    assert ответ.status_code == 303
+    location = ответ.headers["location"]
+    assert location == f"{MARKET_PATH}?{NOTE_QUERY}={NOTE_ADDED}"
+
+    ряды = store.watchlist_rows_memory(user_id=_holder(store))
+    assert tuple(ряд.uid for ряд in ряды) == (UID_FIRST,)
+    assert ряды[0].added_at == FROZEN  # момент выставил слой, у носителя его источника нет
+
+    перечитано = _страница(client, f"?{NOTE_QUERY}={NOTE_ADDED}")
+    assert NOTE_TEXTS[NOTE_ADDED] in перечитано
+    assert UID_FIRST in перечитано
+
+
+def test_повтор_того_же_uid_не_плодит_второй_ряд(
+    client: TestClient,
+    store: MemoryStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(market_routes, "utc_now", lambda: FROZEN)
+    _войти_полностью(client, store)
+    первый = _post(client, MARKET_ADD_PATH, {FIELD_UID: UID_FIRST})
+    второй = _post(client, MARKET_ADD_PATH, {FIELD_UID: UID_FIRST})
+    assert первый.status_code == 303
+    assert f"{NOTE_QUERY}={NOTE_KEPT}" in второй.headers["location"]
+    ряды = store.watchlist_rows_memory(user_id=_holder(store))
+    assert len(ряды) == 1
+    assert NOTE_TEXTS[NOTE_KEPT] in _страница(client, f"?{NOTE_QUERY}={NOTE_KEPT}")
+
+
+def test_хранимый_момент_ряда_не_переписывается(
+    client: TestClient,
+    store: MemoryStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Повтор доставки с другим моментом: пара уже есть — хранимый `added_at` не трогается.
+
+    Отметка обязана называть причину (§2.7: «момент добавления» — момент первого внесения),
+    а не прятать повтор за общей «уже было».
+    """
+    _войти_полностью(client, store)
+    store.seed_watchlist(user_id=_holder(store), uid=UID_FIRST, added_at=FROZEN)
+    monkeypatch.setattr(market_routes, "utc_now", lambda: FROZEN + timedelta(days=1))
+    ответ = _post(client, MARKET_ADD_PATH, {FIELD_UID: UID_FIRST})
+    assert f"{NOTE_QUERY}={NOTE_KEPT_MOMENT}" in ответ.headers["location"]
+    ряды = store.watchlist_rows_memory(user_id=_holder(store))
+    assert len(ряды) == 1
+    assert ряды[0].added_at == FROZEN
+
+
+def test_пустой_идентификатор_называет_носитель_а_не_страница(
+    client: TestClient,
+    store: MemoryStore,
+) -> None:
+    """У страницы нет предпроверки `uid`: пустоту и пробельность называет носитель словом.
+
+    Значение с непустым содержимым проходит как есть — страница не правит и не стрижёт uid
+    (§4.3: это брокерский идентификатор, право решать его форму у носителя и источника).
+    """
+    _войти_полностью(client, store)
+    for поле in ({}, {FIELD_UID: ""}, {FIELD_UID: "   "}):
+        ответ = _post(client, MARKET_ADD_PATH, поле)
+        assert ответ.status_code == 303
+        assert f"{NOTE_QUERY}={NOTE_UID_BLANK}" in ответ.headers["location"]
+    assert store.watchlist_rows_memory(user_id=_holder(store)) == ()
+
+    ответ = _post(client, MARKET_ADD_PATH, {FIELD_UID: f" {UID_FIRST} "})
+    assert f"{NOTE_QUERY}={NOTE_ADDED}" in ответ.headers["location"]
+    ряды = store.watchlist_rows_memory(user_id=_holder(store))
+    assert tuple(ряд.uid for ряд in ряды) == (f" {UID_FIRST} ",)
+
+
+def test_снятие_существующего_ряда_публикуется_одним_вызовом(
+    client: TestClient,
+    store: MemoryStore,
+) -> None:
+    _войти_полностью(client, store)
+    store.seed_watchlist(user_id=_holder(store), uid=UID_FIRST, added_at=FROZEN)
+    ответ = _post(client, MARKET_REMOVE_PATH, {FIELD_UID: UID_FIRST})
+    assert ответ.status_code == 303
+    assert ответ.headers["location"] == f"{MARKET_PATH}?{NOTE_QUERY}={NOTE_REMOVED}"
+    assert store.watchlist_rows_memory(user_id=_holder(store)) == ()
+    assert NOTE_TEXTS[NOTE_REMOVED] in _страница(client, f"?{NOTE_QUERY}={NOTE_REMOVED}")
+
+
+def test_снятие_несуществующей_пары_названо_отметкой_а_не_тишиной(
+    client: TestClient,
+    store: MemoryStore,
+) -> None:
+    """«Снимать нечего» — вердикт носителя с причиной (приём `ADR-116` п. 5), не ошибка."""
+    _войти_полностью(client, store)
+    ответ = _post(client, MARKET_REMOVE_PATH, {FIELD_UID: UID_SECOND})
+    assert f"{NOTE_QUERY}={NOTE_ABSENT}" in ответ.headers["location"]
+    assert store.watchlist_rows_memory(user_id=_holder(store)) == ()
+    assert NOTE_TEXTS[NOTE_ABSENT] in _страница(client, f"?{NOTE_QUERY}={NOTE_ABSENT}")
+
+
+# ─── охраны мутации: токен формы и лимит частоты ────────────────────────────────
+
+
+def test_мутация_без_токена_формы_отвергнута_и_не_пишет(
+    client: TestClient,
+    store: MemoryStore,
+) -> None:
+    """Форма без токена — `403` (§8.3, `ADR-008`); ни одна мутация не исполняется."""
+    _войти_полностью(client, store)
+    for путь in (MARKET_ADD_PATH, MARKET_REMOVE_PATH):
+        ответ = _post(client, путь, {FIELD_UID: UID_FIRST}, token=None)
+        assert ответ.status_code == 403, путь
+    assert store.watchlist_rows_memory(user_id=_holder(store)) == ()
+
+
+def test_чужой_токен_формы_отвергнут(
+    client: TestClient,
+    store: MemoryStore,
+) -> None:
+    """Токен выводится из куки и `id` сеанса: значение чужого сеанса не принимается."""
+    _войти_полностью(client, store)
+    чужой_сеанс = uuid4()
+    response = _post(
+        client,
+        MARKET_ADD_PATH,
+        {FIELD_UID: UID_FIRST},
+        token=csrf_token_for(session_cookie(client), чужой_сеанс),
+    )
+    assert response.status_code == 403
+    assert store.watchlist_rows_memory(user_id=_holder(store)) == ()
+
+
+def test_предел_частоты_мутаций_не_пишет_лишний_ряд(
+    client: TestClient,
+    store: MemoryStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """§8.3: мутаций на учётную запись не больше предела окна; отказ лимита — `429` без ряда.
+
+    Чтение берётся из `RATE_LIMITS[MUTATION_USER_SCOPE]`, а не литералом: переснятый предел
+    обязан передвигать и границу пробы (приём `ADR-084`: одно число у двух держателей).
+    """
+    monkeypatch.setattr(market_routes, "utc_now", lambda: FROZEN)
+    _войти_полностью(client, store)
+    предел = RATE_LIMITS[MUTATION_USER_SCOPE]
+    for _ in range(предел):
+        ответ = _post(client, MARKET_ADD_PATH, {FIELD_UID: UID_FIRST})
+        assert ответ.status_code == 303, "штатные мутации внутри предела не должны отказывать"
+    отказ = _post(client, MARKET_ADD_PATH, {FIELD_UID: UID_FIRST})
+    assert отказ.status_code == 429
+    ряды = store.watchlist_rows_memory(user_id=_holder(store))
+    assert len(ряды) == 1
+
+
+# ─── цена страницы и адрес отметки ──────────────────────────────────────────────
+
+
+def test_страница_обращается_к_набору_один_раз_без_второй_выборки(
+    client: TestClient,
+    store: MemoryStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Цена GET — ровно одно обращение к перечню (`ADR-048` п. 2: второй выборки нет).
+
+    Перечень и счётчик внутри одного обращения — два глагола носителя; у раздела нет своего
+    `SELECT`, своего порядка и своего числа (приём `ADR-049`).
+    """
+    _войти_полностью(client, store)
+    обращения: list[str] = []
+    настоящая = store.watchlist_page
+
+    def запись(*, user_id: UUID, limit: int) -> WatchlistPage:
+        обращения.append("page")
+        return настоящая(user_id=user_id, limit=limit)
+
+    monkeypatch.setattr(store, "watchlist_page", запись)
+    monkeypatch.setattr(
+        store,
+        "watchlist_add",
+        lambda **_kw: pytest.fail("GET не имеет права звать глагол записи"),
+    )
+    monkeypatch.setattr(
+        store,
+        "watchlist_remove",
+        lambda **_kw: pytest.fail("GET не имеет права звать глагол снятия"),
+    )
+    _страница(client)
+    assert обращения == ["page"]
+
+
+def test_адрес_редиректа_несёт_только_коды_из_закрытого_перечня(
+    client: TestClient,
+    store: MemoryStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ни один исход не печатает в адресе прозу браузера или текст отказа (`ADR-019`)."""
+    monkeypatch.setattr(market_routes, "utc_now", lambda: FROZEN)
+    _войти_полностью(client, store)
+    локации: list[str] = []
+    локации.append(_post(client, MARKET_ADD_PATH, {FIELD_UID: BROWSER_TEXT}).headers["location"])
+    локации.append(_post(client, MARKET_ADD_PATH, {FIELD_UID: BROWSER_TEXT}).headers["location"])
+    локации.append(_post(client, MARKET_REMOVE_PATH, {FIELD_UID: BROWSER_TEXT}).headers["location"])
+    локации.append(_post(client, MARKET_REMOVE_PATH, {FIELD_UID: "нет-такого"}).headers["location"])
+    for локация in локации:
+        добыча = _NOTE_RE.search(локация)
+        assert добыча is not None, локация
+        assert добыча.group(1) in NOTE_CODES, локация
+        assert BROWSER_TEXT not in локация
+    assert NOTE_TEXTS[NOTE_UID_BLANK] not in "".join(локации)
+
+
+def test_чужая_или_повторная_отметка_сворачивается_в_нераспознанную(
+    client: TestClient,
+    store: MemoryStore,
+) -> None:
+    """Страница печатает текст своего кода, а не то, что пришло в адресе (§8.3, `ADR-130`)."""
+    _войти_полностью(client, store)
+    main = _страница(client, f"?{NOTE_QUERY}={NOTE_ADDED}")
+    assert NOTE_TEXTS[NOTE_ADDED] in main
+
+    main = _страница(client, f"?{NOTE_QUERY}={BROWSER_TEXT}")
+    assert NOTE_TEXTS[NOTE_UNPARSED] in main
+    assert BROWSER_TEXT not in main
+
+    main = _страница(client, f"?{NOTE_QUERY}={NOTE_ADDED}&{NOTE_QUERY}={NOTE_REMOVED}")
+    assert NOTE_TEXTS[NOTE_UNPARSED] in main
+
+
+def test_непереведённое_слово_отказа_произносит_запасную_отметку(
+    client: TestClient,
+    store: MemoryStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Два состояния различаются двумя отметками: «носитель отказал» и «мы не поняли отказ».
+
+    Слово `WATCHLIST_REFUSAL_UNNAMED` производит сам веб-слой при чужом имени отказа
+    (`apps/web/store.py`), а неизвестная пара вердикта — запасную отметку `NOTE_REFUSED`;
+    подмена возвращаемого исхода here — способ подать эти состояния через HTTP.
+    """
+    _войти_полностью(client, store)
+    monkeypatch.setattr(
+        store,
+        "watchlist_add",
+        lambda **_kw: WatchlistOutcome(verdict="", reason="", refusal=WATCHLIST_REFUSAL_UNNAMED),
+    )
+    ответ = _post(client, MARKET_ADD_PATH, {FIELD_UID: UID_FIRST})
+    assert f"{NOTE_QUERY}={NOTE_UNNAMED}" in ответ.headers["location"]
+
+    monkeypatch.setattr(
+        store,
+        "watchlist_add",
+        lambda **_kw: WatchlistOutcome(verdict="", reason="", refusal="ЧУЖОЕ_СЛОВО"),
+    )
+    ответ = _post(client, MARKET_ADD_PATH, {FIELD_UID: UID_FIRST})
+    assert f"{NOTE_QUERY}={NOTE_REFUSED}" in ответ.headers["location"]
+
+    monkeypatch.setattr(
+        store,
+        "watchlist_add",
+        lambda **_kw: WatchlistOutcome(
+            verdict=WATCHLIST_ENTRY_ADDED,
+            reason=WATCHLIST_REMOVED_EXISTING_ROW,
+            refusal="",
+        ),
+    )
+    ответ = _post(client, MARKET_ADD_PATH, {FIELD_UID: UID_FIRST})
+    assert f"{NOTE_QUERY}={NOTE_REFUSED}" in ответ.headers["location"]
+    assert store.watchlist_rows_memory(user_id=_holder(store)) == ()
+
+
+# ─── окно перечня, честные «нет» и сверка имён с носителем ───────────────────
+
+
+def test_окно_страницы_ниже_потолка_носителя_а_усечение_названо_числами(
+    client: TestClient,
+    store: MemoryStore,
+) -> None:
+    """Число страницы меньше потолка носителя, а усечение названо числами в обе стороны.
+
+    Разметка не считает ничего сама: строку усечения собирает код из прочитанного`total`
+    и длины окна (приём `ADR-049`); молчаливое усечение перечня выглядело бы «набором из
+    пятидесяти строк».
+    """
+    assert 1 <= MARKET_ROWS_WINDOW < WATCHLIST_ROWS_LIMIT_MAX
+    _войти_полностью(client, store)
+    хозяйка = _holder(store)
+    for индекс in range(MARKET_ROWS_WINDOW + 1):
+        store.seed_watchlist(
+            user_id=хозяйка,
+            uid=f"T{индекс:03d}",
+            added_at=FROZEN + timedelta(minutes=индекс),
+        )
+    main = _страница(client)
+    assert main.count(f'action="{MARKET_REMOVE_PATH}"') == MARKET_ROWS_WINDOW
+    assert TRUNCATION_HEAD in main
+    assert TRUNCATION_TAIL in main
+    assert TRUNCATION_WINDOW in main
+    assert f"{TRUNCATION_TAIL} {MARKET_ROWS_WINDOW + 1}" in main
+    assert f"T{MARKET_ROWS_WINDOW:03d}" not in main  # 51-я строка за окном — не напечатана
+
+
+def test_честные_нет_полей_напечатаны_позициями_с_основаниями(
+    client: TestClient,
+    store: MemoryStore,
+) -> None:
+    """§9.3 п. 18: полевые данные без носителя значения — «нет данных» с основанием.
+
+    Каждое основание называет принятый ADR или открытую позицию и не обещает действия,
+    которого нет (приёмы `ADR-046`/`ADR-047`); заглушки правдоподобными значениями срез
+    не заводит, а молчаливое отсутствие колонки хуже названного «нет».
+    """
+    assert len(NOT_IMPLEMENTED) == 5
+    _войти_полностью(client, store)
+    main = _страница(client)
+    assert "Чего в разделе нет" in main
+    for позиция, основание in NOT_IMPLEMENTED:
+        assert f"<strong>{позиция}</strong>" in main, позиция
+        assert NO_DATA_LABEL in main
+        assert основание[:48] in main, позиция
+    for основание_документа in ("`ADR-054`", "`ADR-098`", "`ADR-100`", "`ADR-109`", "OQ-7"):
+        assert основание_документа in main
+    assert "скоро" not in main  # страница не обещает действие, носителя которого нет
+
+
+def test_имена_вердиктов_причин_и_отказов_совпадают_с_носителем_а_не_литералом() -> None:
+    """Словарь перевода — отображение законных пар носителя, а не выдуманный второй перечень.
+
+    Равенство множеств «законная пара носителя» ↔ «переведённая пара слоя» держит обе
+    стороны: новая причина у носителя красит проверку (иначе её проглотила бы запасная
+    отметка), а выдуманная пара слоя красит проверку (иначе страница переводила бы то, чего
+    носитель не производит).
+    """
+    законные_пары = {
+        (вердикт, причина)
+        for вердикт in WATCHLIST_WRITE_VERDICTS
+        for причина in WATCHLIST_VERDICT_REASONS[вердикт]
+    }
+    assert законные_пары == set(VERDICT_REASON_TO_NOTE)
+    assert set(VERDICT_REASON_TO_NOTE.values()) <= set(NOTE_CODES)
+    assert set(REFUSAL_TO_NOTE) <= set(WATCHLIST_ALL_REFUSALS)
+    assert WATCHLIST_ARG_UID_BLANK in REFUSAL_TO_NOTE
+    assert set(NOTE_TEXTS) == set(NOTE_CODES)
+    assert WATCHLIST_ABSENT_PAIR_NO_ROW in {
+        пара[1] for пара in VERDICT_REASON_TO_NOTE if пара[0] == WATCHLIST_ROW_ABSENT
+    }
+    # имена, которыми оперирует слой, — константы носителя (литералы в слое запрещены
+    # сверкой значений: слой импортирует, а не переписывает регистр автора):
+    assert VERDICT_REASON_TO_NOTE[(WATCHLIST_ENTRY_ADDED, WATCHLIST_ADDED_NEW_ROW)] == NOTE_ADDED
+    assert VERDICT_REASON_TO_NOTE[(WATCHLIST_ENTRY_KEPT, WATCHLIST_KEPT_SAME_BODY)] == NOTE_KEPT
+    assert (
+        VERDICT_REASON_TO_NOTE[(WATCHLIST_ENTRY_KEPT, WATCHLIST_KEPT_MOMENT_NOT_REWRITTEN)]
+        == NOTE_KEPT_MOMENT
+    )
+    assert (
+        VERDICT_REASON_TO_NOTE[(WATCHLIST_ROW_REMOVED, WATCHLIST_REMOVED_EXISTING_ROW)]
+        == NOTE_REMOVED
+    )
+
+
+def test_оформление_среза_существует_и_называет_раздел_и_носитель() -> None:
+    """`ADR-133` — оформление решений среза: адрес раздела, ссылка на носитель `ADR-132`
+    и названные границы (срез не заводил имени `§8.7`, страницы листания и живой половины).
+    """
+    assert _ADR.exists(), "оформление среза потерялось"
+    текст = _ADR.read_text(encoding="utf-8")
+    assert 'MARKET_PATH: Final = "/market"' in текст or '"/market"' in текст
+    assert "`ADR-132`" in текст
+    assert "AUDIT_ACTIONS" in текст

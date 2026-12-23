@@ -1,0 +1,85 @@
+{% extends "base.html" %}
+{# Раздел «Инструменты»: набор наблюдения учётной записи (§9.3 п. 18, `T-208` срез `R2`,
+   `ADR-133`).
+
+   Разметка ничего не считает: момент подписан часами площадки обработчиком (§9.1), строки и их
+   число приходят из кода (`rows`, `total`, `shown`, `window`), подписи колонок заданы кодом
+   (`CELL_HEADERS`) — таблица, у которой подписи написаны здесь, разошлась бы с кодом, который
+   её собирает (приём `ADR-048`/`ADR-049`). Усечение перечня называется числами в обе стороны
+   (`truncated_note`), а не молчанием.
+
+   Состояние набора произносит код закрытыми словами `apps/web/ui_labels.WATCH_STATE_*`:
+   «набор пуст» и «набор не прочитан» — разные утверждения, и разметка не решает, какое из них
+   напечатать (приём карточки рубильника `ADR-130`). Формы внесения и снятия напечатаны только
+   у читаемого набора; обе держат скрытое поле токена (`ADR-008`), мутируют `POST`-ом на
+   отдельных адресах, а поле `uid` страница передаёт носителю как есть (§9.3 п. 18, `ADR-132`).
+
+   Позиции полей без носителя значения перечислены словами «нет» с основанием и без обещания
+   действия: по разделу человек судит о том, какие данные уже защищены носителем, а какие ждут
+   клиента брокера (`ADR-054`, `OQ-7`). #}
+{% block content %}
+<h1>{{ page_title }}</h1>
+<p>{{ section_note }}</p>
+
+{% if note_text %}
+<p role="status">{{ note_text }}</p>
+{% endif %}
+
+<h2>Набор наблюдения</h2>
+<p><span class="{{ state_css }}">{{ state_label }}</span> — {{ state_hint }}</p>
+{% if refusal_word %}
+<p role="status">Слово отказа носителя: {{ refusal_word }}</p>
+{% endif %}
+{% if truncated_note %}
+<p role="status">{{ truncated_note }}</p>
+{% endif %}
+{% if rows %}
+<table>
+  <caption>{{ table_caption }}</caption>
+  <thead>
+    <tr>
+      {% for header in cell_headers %}
+      <th scope="col">{{ header }}</th>
+      {% endfor %}
+    </tr>
+  </thead>
+  <tbody>
+    {% for row in rows %}
+    <tr>
+      <th scope="row">{{ row.uid }}</th>
+      <td>{{ row.added_at }}</td>
+      <td>
+        <form method="post" action="{{ remove_path }}">
+          <input type="hidden" name="{{ field_token }}" value="{{ csrf_token }}">
+          <input type="hidden" name="{{ field_uid }}" value="{{ row.uid }}">
+          <button type="submit">Снять наблюдение</button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
+{% if forms_visible %}
+<h2>Внести инструмент</h2>
+<form method="post" action="{{ add_path }}">
+  <input type="hidden" name="{{ field_token }}" value="{{ csrf_token }}">
+  <p>
+    <label for="watch-uid">Идентификатор инструмента</label>
+    <input id="watch-uid" name="{{ field_uid }}" type="text" autocomplete="off" required>
+  </p>
+  <p><button type="submit">Добавить в набор наблюдения</button></p>
+  <p class="field-hint">{{ add_hint }}</p>
+</form>
+{% else %}
+<p>{{ forms_absent_note }}</p>
+{% endif %}
+
+<h2>Чего в разделе нет</h2>
+<ul>
+  {% for position in not_implemented %}
+  <li><strong>{{ position[0] }}</strong> — {{ position[1] }}</li>
+  {% endfor %}
+</ul>
+{% endblock %}
