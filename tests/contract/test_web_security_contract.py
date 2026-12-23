@@ -1528,7 +1528,7 @@ WEB_MARKET_OFFLINE_FILE_134: Final = _ROOT / "tests" / "integration" / "test_web
 #: Замер головы после закрытия рядов волны 1 текстовыми держателями этого среза
 #: (литералы подписей, счёт вхождений `uid`, числовые посылки строгости перечней).
 MIN_WEB_MARKET_PAGE_CHECKS_134: Final = 28
-MIN_WEB_MARKET_PAGE_ASSERTS_134: Final = 174
+MIN_WEB_MARKET_PAGE_ASSERTS_134: Final = 176
 
 #: Число проверок этого гейта с отметкой `_134` (помощники в счёт не идут).
 MIN_WEB_MARKET_GATE_MARKS_134: Final = 7
