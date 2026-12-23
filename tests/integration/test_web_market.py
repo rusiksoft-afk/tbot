@@ -30,6 +30,7 @@ import pytest
 from fastapi.testclient import TestClient
 from httpx import Response
 
+import apps.web.security.rate_limit as rate_limit_module
 from apps.web.routes import market as market_routes
 from apps.web.routes.market import (
     ADD_HINT,
@@ -748,8 +749,15 @@ def test_предел_частоты_мутаций_не_пишет_лишний
 
     Чтение берётся из `RATE_LIMITS[MUTATION_USER_SCOPE]`, а не литералом: переснятый предел
     обязан передвигать и границу пробы (приём `ADR-084`: одно число у двух держателей).
+
+    Замораживаются оба часовых пояса пробы: и `utc_now()` маршрута, и `utc_now()` механизма
+    лимитов. Прежняя проба морозила только маршрут, а `enforce_scope` выравнивает окно по
+    **своим** часам: реальная минутная граница, попавшая внутрь теста, обнуляла счётчик —
+    и 61-й запрос законно отвечал `303` вместо `429` (разовый флейк CI `51324856326` на
+    docs-голове; приём фикстуры `clock` из `tests/integration/test_web_rate_limit.py`).
     """
     monkeypatch.setattr(market_routes, "utc_now", lambda: FROZEN)
+    monkeypatch.setattr(rate_limit_module, "utc_now", lambda: FROZEN)
     _войти_полностью(client, store)
     предел = RATE_LIMITS[MUTATION_USER_SCOPE]
     for _ in range(предел):
