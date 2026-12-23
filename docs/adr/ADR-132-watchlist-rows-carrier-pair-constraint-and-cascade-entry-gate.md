@@ -273,8 +273,8 @@ TOTAL 95 %) и `Image 51219999744`. Датированный замер перв
 | `MIN_WL_STORE_LINES` | 985 | строк файла носителя (снятая ветвь красит) |
 | `MIN_WL_LIVE_TESTS` | 23 | проб живой половины |
 | `MIN_WL_LIVE_ASSERTS` | 108 | утверждений живой половины |
-| `MIN_WL_UNIT_TESTS` | 45 | оффлайн-проб носителя |
-| `MIN_WL_UNIT_ASSERTS` | 147 | утверждений оффлайн-половины |
+| `MIN_WL_UNIT_TESTS` | 50 | оффлайн-проб носителя |
+| `MIN_WL_UNIT_ASSERTS` | 167 | утверждений оффлайн-половины |
 | `MIN_WL_LIVE_MARK_NAMES` | 13 | знаков живой половины (составом) |
 | `MIN_WL_UNIT_MARKS` | 12 | знаков оффлайн-половины (составом) |
 | `MIN_WL_STEP_NAME_MARKS` | 3 | отметок имени шага job'а |
@@ -287,8 +287,8 @@ TOTAL 95 %) и `Image 51219999744`. Датированный замер перв
 | `MIN_WL_AUDIT_ACTIONS` | 43 | имён журнала `§8.7` (срез новых не заводил) |
 | `MIN_WL_APPEND_ONLY_NAMES` | 6 | имён append-only (`watchlist` в них **не** входит) |
 | `MIN_WL_GATE_COUNTER_NAMES` | 2 | имени собственных счётцев гейта |
-| `MIN_WL_GATE_CHECKS` | 21 | проверок этого гейта (equality) |
-| `MIN_WL_GATE_ASSERTS` | 215 | утверждений этого гейта (equality, приём `ADR-112`) |
+| `MIN_WL_GATE_CHECKS` | 22 | проверок этого гейта (equality) |
+| `MIN_WL_GATE_ASSERTS` | 222 | утверждений этого гейта (equality, приём `ADR-112`) |
 
 ## 13. Названные состояния и очередь
 

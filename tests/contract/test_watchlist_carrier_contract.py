@@ -276,6 +276,44 @@ WL_VERBS_132: Final[tuple[str, ...]] = (
     "remove_watchlist_entry",
     "watchlist_rows",
 )
+WL_BUILDER_CALLERS_135: Final[dict[str, tuple[str, ...]]] = {
+    "watchlist_insert_statement": ("add_watchlist_entry",),
+    "watchlist_pair_count_statement": ("_pair_row_count",),
+    "watchlist_pair_statement": ("_read_pair",),
+    "watchlist_remove_statement": ("remove_watchlist_entry",),
+    "watchlist_rows_statement": ("count_watchlist_rows", "watchlist_rows"),
+}
+#: Тексты `where`/`order_by`/`limit`/`values`/`on_conflict`/`returning`
+#: сборщиков — второй независимый счёт через
+#: `ast.unparse` (приём `LINK_TEXTS_111` из `ADR-111`): перестановка
+#: операндов и переворот знака внутри предикатов
+#: красят состав (ряды `Z0002`…`Z0012`, `K0012`…`K0015`, `K0027`
+#: матрицы `ADR-135`).
+WL_PREDICATE_TEXTS_135: Final[tuple[str, ...]] = (
+    "watchlist_insert_statement|on_conflict_do_nothing|",
+    "watchlist_insert_statement|returning|WatchlistRecord.id",
+    "watchlist_insert_statement|values|",
+    "watchlist_pair_count_statement|where|WatchlistRecord.user_id == user_id,WatchlistRecord.uid == uid",
+    "watchlist_pair_statement|where|WatchlistRecord.user_id == user_id,WatchlistRecord.uid == uid",
+    "watchlist_remove_statement|returning|WatchlistRecord.id",
+    "watchlist_remove_statement|where|WatchlistRecord.user_id == user_id,WatchlistRecord.uid == uid",
+    "watchlist_rows_statement|limit|limit",
+    "watchlist_rows_statement|order_by|WatchlistRecord.added_at.asc(),WatchlistRecord.id.asc()",
+    "watchlist_rows_statement|where|WatchlistRecord.user_id == user_id",
+)
+#: Порядок и состав охран ревизии `0018`, как их
+#: печатает разбор (ряд `X0002`).
+WL_DDL_ORDER_135: Final[tuple[str, ...]] = (
+    "pk_watchlist",
+    "uq_watchlist_user_id_uid",
+    "fk_watchlist_user_id_users",
+    "ck_watchlist_uid_not_blank",
+)
+#: Числа границы окна чтения — второй счёт
+#: литералом из дерева (ряды `M0001`/`M0003`).
+WL_ROWS_LIMIT_VALUES_135: Final[tuple[int, int]] = (200, 1)
+
+
 MIN_WL_BUILDERS: Final = 5
 MIN_WL_VERBS: Final = 4
 MIN_WL_CONSTRAINT_FALLBACK_WORDS: Final = 2
@@ -348,8 +386,8 @@ LIVE_PROBE_NAMES_132: Final[tuple[str, ...]] = (
 )
 MIN_WL_LIVE_TESTS: Final = 23
 MIN_WL_LIVE_ASSERTS: Final = 108
-MIN_WL_UNIT_TESTS: Final = 45
-MIN_WL_UNIT_ASSERTS: Final = 147
+MIN_WL_UNIT_TESTS: Final = 50
+MIN_WL_UNIT_ASSERTS: Final = 167
 
 WL_LIVE_MARKS_132: Final[dict[str, int]] = {
     "SET ROLE": 4,
@@ -436,8 +474,8 @@ WL_GATE_COUNTER_NAMES_132: Final[tuple[str, ...]] = (
     "MIN_WL_GATE_ASSERTS",
 )
 MIN_WL_GATE_COUNTER_NAMES: Final = 2
-MIN_WL_GATE_CHECKS: Final = 21
-MIN_WL_GATE_ASSERTS: Final = 215
+MIN_WL_GATE_CHECKS: Final = 22
+MIN_WL_GATE_ASSERTS: Final = 222
 
 # --- таблица границ оформления ---------------------------------------------------
 
@@ -741,8 +779,23 @@ def test_файлы_среза_перечислены_и_лежат_на_дис�
 
     text = _src(ADR_132_FILE)
     assert (
-        len(ADR_132_MARKERS_132) >= MIN_ADR_132_MARKERS
+        len(ADR_132_MARKERS_132) == MIN_ADR_132_MARKERS
     ), f"отметок оформления меньше {MIN_ADR_132_MARKERS}: {len(ADR_132_MARKERS_132)}"
+    assert (
+        ADR_132_MARKERS_132
+        == (
+            "packages/storage/watchlist_names.py",
+            "packages/storage/watchlist_store.py",
+            "migrations/versions/0018_watchlist_rows.py",
+            "deploy/postgres/roles.sql",
+            "deploy/backup/control_queries.toml",
+            ".github/workflows/ci.yml",
+            "uq_watchlist_user_id_uid",
+            "ON DELETE CASCADE",
+            "ix_watchlist_user_id_added_at",
+            "WATCHLIST_ENTRY_KEPT",
+        )
+    ), "состав закрытого перечня отметок разошёлся с литералом гейта: снятие элемента красит ряды `C0177`…`C0181` матрицы `ADR-135`"
     for marker in ADR_132_MARKERS_132:
         assert marker in text, f"оформление не называет {marker}"
     assert (
@@ -1104,7 +1157,7 @@ def test_номера_рядов_возвращает_база_а_не_счёт�
     ), "сборщик снятия не один: снятие ряда пары стало бы выбором по порядку"
     tree = _tree("packages/storage/watchlist_store.py")
     callers = _builder_callers(tree)
-    assert len(WL_BUILDERS_132) >= MIN_WL_BUILDERS, "реестр сборщиков текста усёкся"
+    assert len(WL_BUILDERS_132) == MIN_WL_BUILDERS, "реестр сборщиков текста усёкся"
     assert len(WL_VERBS_132) >= MIN_WL_VERBS, "реестр глаголов носителя усёкся"
     assert set(callers) == set(
         WL_BUILDERS_132
@@ -1117,6 +1170,10 @@ def test_номера_рядов_возвращает_база_а_не_счёт�
             "_read_pair",
             "_pair_row_count",
         }, f"сборщик {builder} зовётся не из глагола носителя: {sorted(called_by)}"
+        assert tuple(sorted(called_by)) == WL_BUILDER_CALLERS_135[builder], (
+            f"кто вызывает сборщик {builder}, разошёлся с закрытым реестром: "
+            f"{sorted(called_by)} — ряд `I0057` матрицы `ADR-135`"
+        )
     assert (
         "add_watchlist_entry" in callers["watchlist_insert_statement"]
     ), "добавление строит оператор вставки само: оффлайн и исполнитель видят разный текст"
@@ -1512,7 +1569,7 @@ def test_срез_не_заводит_имён_журнала_а_реестр_о
 def test_таблица_границ_оформления_сверяется_с_константами_гейта_в_обе_стороны() -> None:
     pairs = _adr132_floor_pairs()
     assert (
-        len(pairs) >= MIN_WL_FLOOR_ROWS
+        len(pairs) == MIN_WL_FLOOR_ROWS
     ), f"строк таблицы границ меньше {MIN_WL_FLOOR_ROWS}: {len(pairs)}"
     names = [name for name, _value in pairs]
     assert len(set(names)) == len(names), f"в таблице границ дубли имён: {names}"
@@ -1597,3 +1654,100 @@ def test_второй_счёт_собственных_чисел_гейта_ве
     ), f"полов объявлено меньше {MIN_WL_FLOOR_ROWS}: {len(declared)}"
     for name in WL_GATE_COUNTER_NAMES_132:
         assert name in declared, f"собственный счётец {name} не объявлен константой"
+
+
+def test_тексты_предикатов_граница_окна_и_порядок_охран_заперты_вторым_счётом() -> None:
+    """Второй независимый счёт против зелёных рядов матрицы `ADR-135`.
+
+    Перестановка операндов (`Z0002`…`Z0012`) и переворот
+    знака (`K0012`…`K0015`, `K0027`) внутри предикатов
+    сборщиков на оффлайн-ногах зелёные: текст
+    компилируется по-разному, но поведение
+    подставного сеанса то же. Здесь тексты
+    `where`/`order_by`/`limit`/`values`/`on_conflict`/`returning`
+    собираются вторым счётом через `ast.unparse` и
+    сверяются с закрытым эталоном (приём `LINK_TEXTS_111`
+    из `ADR-111`). Числа границы окна чтения
+    (`M0001`/`M0003`) читаются литералом из дерева,
+    а не только константой. Порядок охран ревизии
+    (`X0002`) и форма объявления ревизии (предпосылка
+    ряда `K0389`: запасная ветвь `_revision_assignment`
+    недостижима, пока `revision`/`down_revision` — `AnnAssign`)
+    читаются тем же деревом.
+    """
+    tree = _tree("packages/storage/watchlist_store.py")
+    found: list[str] = []
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef) or node.name not in WL_BUILDERS_132:
+            continue
+        for sub in ast.walk(node):
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr
+                in {
+                    "where",
+                    "order_by",
+                    "limit",
+                    "values",
+                    "on_conflict_do_nothing",
+                    "returning",
+                }
+            ):
+                found.append(
+                    f"{node.name}|{sub.func.attr}|"
+                    + ",".join(ast.unparse(argument) for argument in sub.args)
+                )
+    assert tuple(sorted(found)) == WL_PREDICATE_TEXTS_135, (
+        "тексты предикатов сборщиков "
+        "разошлись с эталоном: " + str(sorted(set(found) ^ set(WL_PREDICATE_TEXTS_135)))
+    )
+    limits: dict[str, int] = {}
+    for node in tree.body:
+        if (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id in {"WATCHLIST_ROWS_LIMIT_MAX", "WATCHLIST_ROWS_LIMIT_MIN"}
+            and isinstance(node.value, ast.Constant)
+        ):
+            limits[node.target.id] = int(node.value.value)
+    assert (
+        limits["WATCHLIST_ROWS_LIMIT_MAX"],
+        limits["WATCHLIST_ROWS_LIMIT_MIN"],
+    ) == WL_ROWS_LIMIT_VALUES_135, (
+        "числа границы окна в дереве носителя " "разошлись с замером: " + str(limits)
+    )
+    revision_tree = _tree("migrations/versions/0018_watchlist_rows.py")
+    assert tuple(_ddl_guard_names(revision_tree)) == WL_DDL_ORDER_135, (
+        "порядок или состав охран ревизии "
+        "разошёлся с закрытым перечнем — "
+        "разбор отказа носителем привязан "
+        "к этим же именам (ряд `X0002` матрицы `ADR-135`)"
+    )
+    declared = {
+        node.targets[0].id
+        for node in revision_tree.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id in {"revision", "down_revision"}
+    }
+    annotated = {
+        node.target.id
+        for node in revision_tree.body
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id in {"revision", "down_revision"}
+    }
+    assert declared == {"revision", "down_revision"}, (
+        "ревизия перестала объявлять "
+        "`revision`/`down_revision` простым `Assign`: "
+        "разбор носителя и `_revision_assignment` теряют имя"
+    )
+    assert annotated == set(), (
+        "запертая посылка ряда `K0389` матрицы `ADR-135`: "
+        "на нынешнем дереве ревизия объявляет имена простым "
+        "`Assign`, поэтому ветвь `AnnAssign` в "
+        "`_revision_assignment` недостижима — её снятие "
+        "инертно ровно пока пуст этот набор"
+    )

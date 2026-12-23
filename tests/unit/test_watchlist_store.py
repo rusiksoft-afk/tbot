@@ -562,6 +562,7 @@ def test_дубль_идентификатора_ряда_называется_�
     with pytest.raises(WatchlistDataError) as caught:
         _add(fake)
     assert _word(caught) == WATCHLIST_ROW_ID_CONFLICT
+    assert fake.rollbacks == 1, "отказ базы обязан откатывать попытку (ряды X матрицы ADR-135)"
     assert "набор не изменился" not in str(caught.value)
 
 
@@ -599,6 +600,7 @@ def test_чужое_имя_охраны_не_подменяется_знаком
     with pytest.raises(WatchlistDataError) as caught:
         _add(fake)
     assert _word(caught) == WATCHLIST_CONSTRAINT_UNRECOGNIZED
+    assert fake.rollbacks == 1, "отказ базы обязан откатывать попытку (ряды X матрицы ADR-135)"
     assert "watchlist_other_key" in str(caught.value)
     assert WATCHLIST_PAIR_CONFLICT_AT_OPERATOR not in str(caught.value)
 
@@ -610,6 +612,7 @@ def test_отказ_базы_без_охраны_называет_операто
     with pytest.raises(WatchlistDataError) as caught:
         _add(fake)
     assert _word(caught) == WATCHLIST_WRITE_FAILED
+    assert fake.rollbacks == 1, "отказ базы обязан откатывать попытку (ряды X матрицы ADR-135)"
     assert WATCHLIST_READ_FAILED not in str(caught.value)
 
 
@@ -620,6 +623,10 @@ def test_отказ_чтения_не_подменяется_словом_опе
     with pytest.raises(WatchlistDataError) as caught:
         _add(fake)
     assert _word(caught) == WATCHLIST_READ_FAILED
+    assert fake.rollbacks == 0, (
+        "отказ чтения/счётчика не производит откат на стороне носителя:"
+        " чтение ничего не меняет, а контур закрывает внешний слой — названо `ADR-135`"
+    )
     assert WATCHLIST_WRITE_FAILED not in str(caught.value)
 
 
@@ -635,6 +642,10 @@ def test_отказ_счётчика_рядов_тоже_называется_ч
     with pytest.raises(WatchlistDataError) as caught:
         _add(fake)
     assert _word(caught) == WATCHLIST_READ_FAILED
+    assert fake.rollbacks == 0, (
+        "отказ чтения/счётчика не производит откат на стороне носителя:"
+        " чтение ничего не меняет, а контур закрывает внешний слой — названо `ADR-135`"
+    )
 
 
 def test_отказ_базы_несёт_текст_диагностики_а_не_кортеж_аргументов() -> None:
@@ -665,6 +676,7 @@ def test_снятие_не_подставляет_знакомое_слово_ч
     with pytest.raises(WatchlistDataError) as caught:
         _remove(fake)
     assert _word(caught) == WATCHLIST_CONSTRAINT_UNRECOGNIZED
+    assert fake.rollbacks == 1, "отказ базы обязан откатывать попытку (ряды X матрицы ADR-135)"
     assert "fk_future_reference" in str(caught.value)
 
 
@@ -700,6 +712,101 @@ def test_аргументы_не_той_формы_отказываются_св
         _remove(fake, user_id=None)
     assert _word(caught) == WATCHLIST_ARG_ACCOUNT_FORM
     assert fake.calls == []
+
+
+def test_снятие_охраны_называется_словом_этой_охраны_и_откатывает_попытку() -> None:
+    # Матрица `ADR-135`: в `remove_watchlist_entry` снятые
+    # вызовы разбора (`X0037`) и элементы кортежа
+    # `word, name, text = _db_error_words(...)` (`C0028`…`C0030`) проходили молча,
+    # потому что у отказа «нарушение охраны» в снятии
+    # не было пробы на слове самой охраны.
+    fake = _ScriptedSession(
+        [
+            _Result(rows=(_rec(),)),
+            _Result(
+                failure=_failure(
+                    "integrity",
+                    "23514",
+                    'new row violates check constraint "watchlist_uid_not_blank"',
+                    WATCHLIST_UID_CHECK_NAME,
+                )
+            ),
+        ]
+    )
+    with pytest.raises(WatchlistDataError) as caught:
+        _remove(fake)
+    assert _word(caught) == WATCHLIST_ROW_UID_BLANK
+    assert fake.rollbacks == 1
+
+
+def test_отказ_базы_при_чтении_перечня_рядов_называется_словом_чтения() -> None:
+    # Глагол `watchlist_rows` не был ни в одной пробе с отказом
+    # базы: снятие его `except` (`X0038`) и элементов разбора
+    # (`C0031`…`C0033`) не красили оффлайн.
+    fake = _ScriptedSession(
+        [_Result(failure=_failure("db", "42P01", 'relation "watchlist" does not exist'))]
+    )
+    with pytest.raises(WatchlistDataError) as caught:
+        watchlist_rows(_session(fake), user_id=USER)
+    assert _word(caught) == WATCHLIST_READ_FAILED
+    assert fake.rollbacks == 0, (
+        "отказ чтения/счётчика не производит откат на стороне носителя:"
+        " чтение ничего не меняет, а контур закрывает внешний слой — названо `ADR-135`"
+    )
+
+
+def test_отказ_базы_при_подсчёте_строк_называется_словом_чтения() -> None:
+    # То же для глагола-счётчика (`X0039`).
+    fake = _ScriptedSession(
+        [_Result(failure=_failure("db", "42P01", 'relation "watchlist" does not exist'))]
+    )
+    with pytest.raises(WatchlistDataError) as caught:
+        count_watchlist_rows(_session(fake), user_id=USER)
+    assert _word(caught) == WATCHLIST_READ_FAILED
+    assert fake.rollbacks == 0, (
+        "отказ чтения/счётчика не производит откат на стороне носителя:"
+        " чтение ничего не меняет, а контур закрывает внешний слой — названо `ADR-135`"
+    )
+
+
+def test_два_идентификатора_возвращённые_вставкой_это_расхождение_счёта() -> None:
+    # Граница `len(inserted) > 1` (ряд `W0001`): сдвиг числа на
+    # два превращал «вставка вернула два ряда» в штатный
+    # путь — второй ряд просто терялся.
+    fake = _ScriptedSession(
+        [
+            _Result(),
+            _Result(rows=(ROW_ID, OTHER_ROW_ID)),
+            _Result(rows=(_rec(),)),
+            _Result(scalar=1),
+        ]
+    )
+    with pytest.raises(WatchlistDataError) as caught:
+        _add(fake)
+    assert _word(caught) == WATCHLIST_WRITE_COUNT_DIVERGED
+    assert fake.rollbacks == 1
+
+
+def test_нарушение_без_имени_охраны_сохраняет_адрес_в_причине() -> None:
+    # Страховка `constraint or "без имени"` (ряды
+    # `X0011`/`X0012`) и предпосылка разбора слова (ряд
+    # `W0046`): текст отказа имеет вид `SЛОВО: причина`,
+    # поэтому ни в одном слове носителя двоеточия нет.
+    fake = _ScriptedSession(
+        [
+            _Result(),
+            _Result(failure=_failure("integrity", "23514", "violates check constraint", "")),
+        ]
+    )
+    with pytest.raises(WatchlistDataError) as caught:
+        _add(fake)
+    assert _word(caught) == WATCHLIST_CONSTRAINT_UNRECOGNIZED
+    assert "без имени" in str(caught.value)
+    assert all(
+        ":" not in value
+        for name, value in vars(store).items()
+        if name.startswith("WATCHLIST_") and isinstance(value, str)
+    )
 
 
 def test_момент_текстом_отсекается_раньше_ветви_не_datetime() -> None:
@@ -786,6 +893,9 @@ def test_число_строк_набора_мерится_агрегатом_б
     assert count_watchlist_rows(_session(fake), user_id=USER) == 3
     assert fake.kinds() == ["count"]
     assert "count(*)" in fake.calls[0]
+    assert (
+        fake.calls[0].count("WHERE") == 1
+    ), "предпосылка: в счётчике ровно один WHERE — иначе срез [1] прикрывает сдвиг границы (ряд `W0045` матрицы `ADR-135`)"
     assert "uid" not in fake.calls[0].split("WHERE", 1)[1]
     assert fake.params_of("count(")["user_id_1"] == USER
 
@@ -913,6 +1023,36 @@ def test_ряд_исхода_со_снятием_пары_законен_и_те
     assert outcome.uid == UID
 
 
+WL_SQL_SCAN_MODULES: Final[frozenset[str]] = frozenset(
+    {"sqlalchemy", "sqlalchemy.dialects.postgresql"}
+)
+#: Поспевные имена этих двух модулей у носителя — закрытый состав: снятие элемента из
+#: просмотра красит равенство состава (ряды `C0167`/`C0168` матрицы `ADR-135`).
+WL_SQL_SCAN_ALIASES: Final[frozenset[str]] = frozenset(
+    {"Select", "delete", "func", "insert", "select"}
+)
+#: Все модули, которые импортирует носитель, — закрытый перечень (приём `ADR-128`/`ADR-131`:
+#: инертный скан запрещён; снятие ветви `ast.Import` или условия `is not None` красит
+#: равенство состава — ряды `I0035`/`I20006` матрицы `ADR-135`).
+WL_CARRIER_IMPORT_MODULES: Final[frozenset[str]] = frozenset(
+    {
+        "__future__",
+        "dataclasses",
+        "datetime",
+        "packages.common.ids",
+        "packages.storage.models",
+        "packages.storage.watchlist_names",
+        "sqlalchemy",
+        "sqlalchemy.dialects.postgresql",
+        "sqlalchemy.exc",
+        "sqlalchemy.orm",
+        "sqlalchemy.sql.dml",
+        "typing",
+        "uuid",
+    }
+)
+
+
 def test_у_носителя_нет_оператора_правки_строки() -> None:
     """Повтор доставки читается вердиктом, а не `UPDATE` (`ADR-132` п. 6).
 
@@ -923,12 +1063,22 @@ def test_у_носителя_нет_оператора_правки_строки
     source = Path(store.__file__).read_text(encoding="utf-8")
     tree = ast.parse(source)
     imported: set[str] = set()
+    carrier_modules: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module in {
-            "sqlalchemy",
-            "sqlalchemy.dialects.postgresql",
-        }:
-            imported.update(alias.name for alias in node.names)
+        if isinstance(node, ast.ImportFrom) and node.module is not None:
+            carrier_modules.add(node.module)
+            if node.module in WL_SQL_SCAN_MODULES:
+                imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.Import):
+            carrier_modules.update(alias.name for alias in node.names)
+    assert carrier_modules == WL_CARRIER_IMPORT_MODULES, (
+        "набор модулей-импортов носителя разошёлся с закрытым перечнем: "
+        + str(sorted(carrier_modules ^ WL_CARRIER_IMPORT_MODULES))
+    )
+    assert imported == WL_SQL_SCAN_ALIASES, (
+        "имена sqlalchemy, просматриваемые на `update`, разошлись с перечнем: "
+        + str(sorted(imported ^ WL_SQL_SCAN_ALIASES))
+    )
     assert "update" not in imported
     assert "on_conflict_do_update" not in source
     assert "UPDATE watchlist" not in source
