@@ -630,9 +630,10 @@ MIN_WL_FLOOR_ROWS_136: Final = 9
 #: пустой список расхождений не делает форму проверяемой, и снятый элемент кортежа
 #: проходил молча (ряды `C` матрицы этой проверки; приём `ADR-118` `K248` — стража
 #: переведена с «не меньше» на «ровно», и `ADR-112` — граница держится равенством).
-#: Само поле «расходящиеся» выбирается из тех же кортежей сравнением `row[1] != row[2]`,
-#: поэтому второй счёт числа расхождений не заведён намеренно (таблица обязана совпасть
-#: целиком, и это держит `MIN_WL_FLOOR_ROWS` / `MIN_WL_FLOOR_ROWS_136`).
+#: Само поле «расходящиеся» выбирается из тех же кортежей **имённой раскладкой**
+#: (`for _name, doc_value, gate_value in reported`), а не подстрочным номером: сдвиг
+#: номера (`row[1]` → `row[2]`) обессмыслил бы сравнение, оставив ряд зелёным — этот
+#: пробел закрыт раскладкой (тот же род находки, что `ADR-115` `K065` и `ADR-122` `W1046`).
 MIN_WL_FLOOR_REPORT_FIELDS: Final = 3
 
 #: Именованных целых границ этого гейта. Счётцев два: отображение `globals()` и
@@ -1709,8 +1710,12 @@ def test_таблица_границ_оформления_сверяется_с_
         "список пустой, поэтому форма сверяется по всем строкам таблицы, "
         "а не по расходящимся (приём `ADR-118` `K248`)"
     )
-    mismatches = [row for row in reported if row[1] != row[2]]
-    assert not mismatches, f"число в таблице границ не равно константе гейта: {mismatches}"
+    diverged = [
+        (doc_value, gate_value)
+        for _name, doc_value, gate_value in reported
+        if doc_value != gate_value
+    ]
+    assert not diverged, f"число в таблице границ не равно константе гейта: {diverged}"
     declared = sorted(
         node.target.id
         for node in _tree("tests/contract/test_watchlist_carrier_contract.py").body
@@ -1757,8 +1762,12 @@ def test_таблица_границ_оформления_сверяется_с_
         "список пустой, поэтому форма сверяется по всем строкам таблицы, "
         "а не по расходящимся (приём `ADR-118` `K248`)"
     )
-    mismatches_136 = [row for row in reported_136 if row[1] != row[2]]
-    assert not mismatches_136, f"число в таблице границ не равно константе гейта: {mismatches_136}"
+    diverged_136 = [
+        (doc_value, gate_value)
+        for _name, doc_value, gate_value in reported_136
+        if doc_value != gate_value
+    ]
+    assert not diverged_136, f"число в таблице границ не равно константе гейта: {diverged_136}"
     missing_136 = sorted(name for name in FLOOR_FORMS_136 if name not in declared)
     assert not missing_136, f"граница названа таблицей, но не объявлена константой: {missing_136}"
     assert len(gate_values) == len(declared) == MIN_WL_GATE_FLOOR_VALUES, (
