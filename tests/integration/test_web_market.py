@@ -21,9 +21,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -85,7 +85,11 @@ from packages.storage.watchlist_store import (
     WATCHLIST_ABSENT_PAIR_NO_ROW,
     WATCHLIST_ADDED_NEW_ROW,
     WATCHLIST_ALL_REFUSALS,
+    WATCHLIST_ARG_MOMENT_MISSING,
+    WATCHLIST_ARG_MOMENT_NOT_AWARE,
+    WATCHLIST_ARG_MOMENT_NOT_DATETIME,
     WATCHLIST_ARG_UID_BLANK,
+    WATCHLIST_ARG_UID_FORM,
     WATCHLIST_ENTRY_ADDED,
     WATCHLIST_ENTRY_KEPT,
     WATCHLIST_KEPT_MOMENT_NOT_REWRITTEN,
@@ -340,7 +344,7 @@ def test_расхождение_строк_и_счёта_не_сводит_ст�
         # страница всегда зовёт носителя парой «владелец + окно»: подмена значений
         # не читает, но сам вызов обязан быть законным — иначе проба меряет тишину
         assert user_id is not None, "страница зовёт носителя без владельца"
-        assert limit > 0, "страница зовёт носителя с пустым окном"
+        assert limit == MARKET_ROWS_WINDOW, "страница зовёт носителя не своим окном"
         return WatchlistPage(readable=True, entries=(), total=1, refusal="")
 
     monkeypatch.setattr(store, "watchlist_page", расхождение)
@@ -362,14 +366,17 @@ def test_значение_состояния_вне_набора_названо_
     assert watch_state_label("no-such") == "вне описанного набора: no-such"
     assert watch_state_hint("no-such") == "Состояние «no-such» вне описанного набора."
     assert watch_state_css_class("no-such") == "watch-unknown"
-    # посылка названных эквивалентностей `B0003`/`B0004` (приём `ADR-118`): перевод `and`
-    # в `or` в запасной ветви неразличим ровно потому, что каждое законное значение
-    # состояния даёт непустую подпись и непустую подсказку — иначе запасная ветвь
-    # печаталась бы и на законных состояниях.
-    assert all(
-        watch_state_label(состояние) and watch_state_hint(состояние)
-        for состояние in (WATCH_STATE_READ, WATCH_STATE_EMPTY, WATCH_STATE_UNREAD)
-    )
+    # посылка названных эквивалентностей `B0003`/`B0004` (приём `ADR-118`): в волне 2
+    # она держалась связкой `and` внутри `all(...)` по кортежу состояний, и снятие
+    # элемента кортежа (`C0075`–`C0077`) оставало зелёным, а перевод `and` в `or`
+    # (`B0008`) — названной эквивалентностью. Здесь посылка держится счётчиком:
+    # каждое состояние проверяется отдельно, а снятый элемент кортежа красит счёт.
+    состояний_проверено = 0
+    for состояние in (WATCH_STATE_READ, WATCH_STATE_EMPTY, WATCH_STATE_UNREAD):
+        assert watch_state_label(состояние), состояние
+        assert watch_state_hint(состояние), состояние
+        состояний_проверено += 1
+    assert состояний_проверено == 3  # волна 2: кортеж-эталон не усекается молча
 
 
 def test_числа_адреса_и_имена_полей_заперты_литералами() -> None:
@@ -587,16 +594,89 @@ def test_пустой_идентификатор_называет_носител
     (§4.3: это брокерский идентификатор, право решать его форму у носителя и источника).
     """
     _войти_полностью(client, store)
+    вариантов = 0
     for поле in ({}, {FIELD_UID: ""}, {FIELD_UID: "   "}):
         ответ = _post(client, MARKET_ADD_PATH, поле)
         assert ответ.status_code == 303
         assert f"{NOTE_QUERY}={NOTE_UID_BLANK}" in ответ.headers["location"]
+        вариантов += 1
+    assert вариантов == 3  # волна 2 `C0035`–`C0037`: снятый вариант красит счёт
     assert store.watchlist_rows_memory(user_id=_holder(store)) == ()
 
     ответ = _post(client, MARKET_ADD_PATH, {FIELD_UID: f" {UID_FIRST} "})
     assert f"{NOTE_QUERY}={NOTE_ADDED}" in ответ.headers["location"]
     ряды = store.watchlist_rows_memory(user_id=_holder(store))
     assert tuple(ряд.uid for ряд in ряды) == (f" {UID_FIRST} ",)
+
+
+class _OffsetlessZone(tzinfo):
+    """Пояс с заданным `tzinfo`, но без ответа `utcoffset()` — приём `ADR-111`.
+
+    Только такой пояс различает datetime-домены в охране момента: наивный момент
+    отвергали обе половины связки, а пояс без смещения ловит снятую половину
+    `at.tzinfo.utcoffset(at) is None` (ряд `B0005` волны 2/3).
+    """
+
+    def utcoffset(self, dt: datetime | None) -> timedelta | None:
+        return None
+
+    def tzname(self, dt: datetime | None) -> str:
+        return "без-смещения"
+
+    def dst(self, dt: datetime | None) -> timedelta | None:
+        return None
+
+
+def test_память_зеркало_называет_отказы_носителя_до_всякого_состояния(
+    store: MemoryStore,
+) -> None:
+    """Зеркало повторяет слова и порядок отказов носителя (ряды `I0008`, `I0010`–`I0012`,
+    `I0016`, `I0019`, `B0005` волн 2–3: снятая ветвь отказа в памяти оставалась зелёной,
+    потому что ни одна проба не звала память плохим аргументом).
+
+    Веб-страница передаёт носителю `uid` из формы и момент из `utc_now()`; живая
+    половина носителя (job `миграции`) держит настоящие ограничения базы, а зеркало
+    обязано отказывать теми же словами и в том же порядке, иначе проба страницы и
+    отказ носителя разойдутся — и страница переводит в отметку только слова носителя.
+    """
+    хозяйка = uuid4()
+    варианты_идентификатора: tuple[tuple[object, str], ...] = (
+        (123, WATCHLIST_ARG_UID_FORM),
+        (None, WATCHLIST_ARG_UID_FORM),
+        ("", WATCHLIST_ARG_UID_BLANK),
+        ("   ", WATCHLIST_ARG_UID_BLANK),
+    )
+    for плохой_идентификатор, слово in варианты_идентификатора:
+        исход = store.watchlist_add(user_id=хозяйка, uid=cast(str, плохой_идентификатор), at=FROZEN)
+        assert исход.refusal == слово, плохой_идентификатор
+        assert исход.verdict == "", плохой_идентификатор
+        assert исход.reason == "", плохой_идентификатор
+        снятие = store.watchlist_remove(user_id=хозяйка, uid=cast(str, плохой_идентификатор))
+        assert снятие.refusal == слово, плохой_идентификатор
+        assert store.watchlist_rows_memory(user_id=хозяйка) == ()
+
+    # порядок ветвей момента: отказ `uid` стоит раньше отказа момента (приём
+    # `ADR-132` п. 6) — проба обязана это видеть, а не подразумевать.
+    смешанный = store.watchlist_add(user_id=хозяйка, uid=cast(str, 123), at=cast(datetime, None))
+    assert смешанный.refusal == WATCHLIST_ARG_UID_FORM
+
+    варианты_момента: tuple[tuple[object, str], ...] = (
+        (None, WATCHLIST_ARG_MOMENT_MISSING),
+        ("2026-12-15T00:00:00+00:00", WATCHLIST_ARG_MOMENT_NOT_DATETIME),
+        (FROZEN.replace(tzinfo=None), WATCHLIST_ARG_MOMENT_NOT_AWARE),
+        (
+            FROZEN.replace(tzinfo=_OffsetlessZone()),
+            WATCHLIST_ARG_MOMENT_NOT_AWARE,
+        ),
+    )
+    for плохой_момент, слово in варианты_момента:
+        исход = store.watchlist_add(
+            user_id=хозяйка, uid=UID_FIRST, at=cast(datetime, плохой_момент)
+        )
+        assert исход.refusal == слово, плохой_момент
+        assert исход.verdict == "", плохой_момент
+        assert исход.reason == "", плохой_момент
+        assert store.watchlist_rows_memory(user_id=хозяйка) == ()
 
 
 def test_снятие_существующего_ряда_публикуется_одним_вызовом(
@@ -633,9 +713,12 @@ def test_мутация_без_токена_формы_отвергнута_и_�
 ) -> None:
     """Форма без токена — `403` (§8.3, `ADR-008`); ни одна мутация не исполняется."""
     _войти_полностью(client, store)
+    путей = 0
     for путь in (MARKET_ADD_PATH, MARKET_REMOVE_PATH):
         ответ = _post(client, путь, {FIELD_UID: UID_FIRST}, token=None)
         assert ответ.status_code == 403, путь
+        путей += 1
+    assert путей == 2  # волна 2 `C0038`/`C0039`: снятый адрес красит счёт
     assert store.watchlist_rows_memory(user_id=_holder(store)) == ()
 
 
@@ -865,8 +948,11 @@ def test_честные_нет_полей_напечатаны_позициям�
         assert основание[:48] in main, позиция
         посчитано_позиций += 1
     assert посчитано_позиций == 5  # волна 1 I20009: цикл не пустой
+    токенов_проверено = 0
     for основание_документа in ("`ADR-054`", "`ADR-098`", "`ADR-100`", "`ADR-109`", "OQ-7"):
         assert основание_документа in main
+        токенов_проверено += 1
+    assert токенов_проверено == 5  # волна 2 `C0042`–`C0046`: снятый токен красит счёт
     assert "скоро" not in main  # страница не обещает действие, носителя которого нет
 
 
