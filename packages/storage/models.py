@@ -93,6 +93,13 @@ from packages.storage.base import Base
 from packages.storage.kill_switch_names import (
     KILL_SWITCH_STATE_RELATION_NAME,
 )
+from packages.storage.watchlist_names import (
+    WATCHLIST_ADDED_AT_INDEX_NAME,
+    WATCHLIST_PAIR_UNIQUE_NAME,
+    WATCHLIST_RELATION_NAME,
+    WATCHLIST_UID_CHECK_TEXT,
+    WATCHLIST_USER_FK_NAME,
+)
 
 # Везде timestamptz (TZ §4 «общие правила»); время в базе — UTC (TZ §2.7, `time_basis` из 0001).
 TIMESTAMPTZ: Final = DateTime(timezone=True)
@@ -2459,4 +2466,122 @@ class KillSwitchState(Base):
             f"<KillSwitchState id={self.id!r} engaged={self.engaged!r} level={self.level!r} "
             f"engaged_by={self.engaged_by!r} engaged_at={self.engaged_at!r} "
             f"released_by={self.released_by!r} released_at={self.released_at!r}>"
+        )
+
+
+class WatchlistRecord(Base):
+    """Наблюдаемый инструмент учётной записи (`watchlist`, эскиз `§4.3`, `§9.3` п. 18, `ADR-132`).
+
+    Строка отвечает на вопрос «следит ли эта учётная запись за этим инструментом» и больше ни
+    на какой: очереди сигналов этой строкой не заводится (`ADR-132` п. 1).
+
+    - **двух наблюдений одного инструмента одной учётной записью не бывает** —
+      `uq_watchlist_user_id_uid`: пара `user_id` + `uid` уникальна, и повторное добавление
+      читается исходом «набор не изменился», а не вторым рядом (`ADR-132` п. 3; приём
+      `uq_backtest_warning_closures_run_uid_warning_code`, `ADR-114` п. 3). Без ограничения
+      одна подписка печаталась бы на странице дважды, а порядок набора («кто добавлен
+      последним») перестал бы быть свёрнутым;
+    - **учётная запись обязана существовать** — `fk_watchlist_user_id_users` с
+      `ON DELETE CASCADE`. Эскиз `§4.3` говорит «FK на users» и о поведении удаления молчит,
+      поэтому выбор `CASCADE` — **названное отступление** от `ADR-114`, где ряды ссылаются
+      `RESTRICT`: там ряд — доказательство согласия оператора, и удалить его, оставив
+      состояние, нельзя; здесь ряд — рабочее состояние пользователя, и снятая учётная запись
+      (`state archived`, `ADR-020`) не имеет права оставлять наблюдение без владельца
+      (`ADR-132` п. 4);
+    - **`uid` не может быть пустым** — `ck_watchlist_uid_not_blank`, тем же текстом, что у
+      `candles`, `history_jobs` и `instrument_snapshots`: пустой опознаватель отвечает на
+      вопрос «какой инструмент» так же, как его отсутствие, а более строгая охрана только у
+      наблюдения означала бы, что один и тот же `uid` проходит в каталог и не проходит в
+      набор (`ADR-132` п. 5);
+    - **внешнего ключа на `instruments.uid` нет** — и это названо, а не забыто: порядок
+      рождения каталога и строк наблюдения замером не известен (`ADR-107` п. 3), клиента
+      брокера, который каталог наполняет, нет (`ADR-054`), а наблюдение за инструментом,
+      которого в каталоге ещё нет, — законное состояние страницы `§9.3` п. 18, а не дефект.
+      Компенсируется тем, что носитель отсекает пустой `uid` до обращения к базе, и тем, что
+      страница читает набор вместе с каталогом, а не вместо него;
+    - **`added_at` — без заводского `now()`** (`§2.7`): момент выставляет вызывающий слой; тот
+      же разбор, что `ADR-114` про `confirmed_at` и `ADR-107` про `captured_at` — заводское
+      значение держало бы состояние временем, а порядок набора читается этой колонкой;
+    - **`deleted_at` нет** — эскиз `§4.3` её не называет (в отличие от `instruments`): снятие
+      наблюдения удаляет ряд, потому что «было и снято» странице показывать нечего, а журнал
+      `§8.7` остаётся носителем факта действия.
+
+    Отношение **не** входит в `APPEND_ONLY_TABLES`: правка и удаление ряда — законные операции
+    пользовательского набора (`ADR-132` п. 7), права выдаёт `deploy/postgres/roles.sql` п. 3.7.
+    """
+
+    __tablename__ = WATCHLIST_RELATION_NAME
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id",
+            "uid",
+            name=WATCHLIST_PAIR_UNIQUE_NAME,
+        ),
+        ForeignKeyConstraint(
+            ["user_id"],
+            ["users.id"],
+            name=WATCHLIST_USER_FK_NAME,
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(WATCHLIST_UID_CHECK_TEXT, name="uid_not_blank"),
+        Index(WATCHLIST_ADDED_AT_INDEX_NAME, "user_id", "added_at"),
+        {
+            "comment": (
+                "Наблюдаемые инструменты учётной записи (TZ §4.3, §9.3 п. 18, T-208 срез R1, "
+                "ADR-132). Пара (user_id, uid) уникальна (`uq_watchlist_user_id_uid`), ряд "
+                "принадлежит учётной записи (`fk_watchlist_user_id_users` с ON DELETE CASCADE), "
+                "пустой `uid` отвергает `ck_watchlist_uid_not_blank`, `added_at` выставлен "
+                "приложением (заводского `now()` нет, §2.7). Отношение не append-only: снятие "
+                "наблюдения — DELETE (deploy/postgres/roles.sql п. 3.7)."
+            )
+        },
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        primary_key=True,
+        default=_new_uuid,
+        comment=(
+            "Идентификатор ряда (`id` новых отношений выдаёт приложение, `uuid7`, `§2.7`; "
+            "прецеденты `credentials.id`, `history_jobs.id`, `risk_limits.id`, "
+            "`backtest_warning_closures.id`). Пара «учётная запись + инструмент» держится "
+            "отдельным `UNIQUE`, а не первичным ключом (`ADR-132` п. 3): страница приходит к "
+            "ряду по паре, а не по идентификатору."
+        ),
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        nullable=False,
+        comment=(
+            "Учётная запись — владелец наблюдения (`user_id uuid not null` + `fk` из эскиза "
+            "`§4.3`). При архивации учётной записи наблюдение снимается каскадом (названное "
+            "отступление от `RESTRICT` у доказательств `ADR-114`, `ADR-132` п. 4)."
+        ),
+    )
+    uid: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        comment=(
+            "Опознаватель инструмента у поставщика (`uid text not null` из `§4.3`; тот же "
+            "опознаватель, что у `candles.uid` и `instruments.uid`). Внешнего ключа на "
+            "`instruments` нет намеренно: каталог наполняется клиентом, которого нет "
+            "(`ADR-054`), и порядок рождения строк замером не известен (`ADR-107` п. 3). Пустое "
+            "значение отвергает `ck_watchlist_uid_not_blank`."
+        ),
+    )
+    added_at: Mapped[datetime] = mapped_column(
+        TIMESTAMPTZ,
+        nullable=False,
+        comment=(
+            "Момент добавления (`added_at timestamptz` из `§4.3`): выставляет приложение, "
+            "заводского `now()` нет (`§2.7`). По этой колонке строится порядок списка "
+            "наблюдения (`ix_watchlist_user_id_added_at`), и повторное добавление того же "
+            "инструмента её не переписывает (`ADR-132` п. 5)."
+        ),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<WatchlistRecord id={self.id!r} user_id={self.user_id!r} uid={self.uid!r} "
+            f"added_at={self.added_at!r}>"
         )

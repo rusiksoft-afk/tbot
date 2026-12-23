@@ -146,6 +146,14 @@ _OPERATIONAL_TABLES: Final[dict[str, str]] = {
     "kill_switch_state": (
         "docs/adr/ADR-127-kill-switch-single-row-carrier-level-column-and-journal-linked-writer-gate.md"
     ),
+    # `watchlist` — из §4.3 («Каталог инструментов и расписания», эскиз набора наблюдения) и
+    # п. 18 §9.3, а не из §4.1: сверка с §4.1 идёт строго по `IDENTITY_TABLES`, поэтому
+    # отношение набора наблюдения попадает сюда как «не из §4.1» и обязано быть обосновано ADR
+    # (`T-208` срез `R1`; слот `0018` — `ADR-132` п. 2, номер открыт тем же разрешением заказчика
+    # ask `6a1fb57e-cdd0-43ae-a3dd-987ab7be8bd5` — «следующий свободный и далее»). Пара
+    # (`user_id`, `uid`) в тексте §4.3 не названа ограничением — это названное расхождение,
+    # закрытое `ADR-132` п. 2 (прецедент пары `ADR-114`).
+    "watchlist": "docs/adr/ADR-132-watchlist-rows-carrier-pair-constraint-and-cascade-entry-gate.md",
 }
 
 # Колонки, добавленные ревизиями к уже существующей таблице: «таблица.колонка» → файл обоснования.
@@ -171,6 +179,11 @@ _FAKE_DB_URL = "postgresql+psycopg://tbot@127.0.0.1:5432/tbot_offline"
 
 _CREATE_TABLE_RE = re.compile(r"^CREATE TABLE (?P<name>\w+) \($")
 _CONSTRAINT_RE = re.compile(r"^CONSTRAINT (?P<name>\w+) ")
+# Имя ограничения (строка DDL начинается с `CONSTRAINT <имя> `) — для перечня каскадных ключей.
+_CONSTRAINT_NAME_RE = re.compile(r"^CONSTRAINT (?P<name>\w+) ")
+# Внешние ключи с `ON DELETE CASCADE` — закрытый перечень названных исключений из §4
+# «общие правила» (п. 4 `ADR-132`: набор наблюдения — рабочее состояние, а не доказательство).
+_FK_CASCADE_ALLOWED: Final[frozenset[str]] = frozenset({"fk_watchlist_user_id_users"})
 # Ограничение, добавленное к уже существующей таблице (ревизия `0003` так добавляет CHECK формата
 # `sessions.token_hash`): в офлайн-SQL это отдельная строка `ALTER TABLE … ADD CONSTRAINT …`,
 # внутри блока `CREATE TABLE` её нет.
@@ -297,7 +310,7 @@ def test_цепочка_ревизий_линейна_и_без_развилок
     """
     script = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
     heads = script.get_heads()
-    assert heads == ["0017"], f"ожидалась одна линия истории, получено: {heads}"
+    assert heads == ["0018"], f"ожидалась одна линия истории, получено: {heads}"
     walked = [rev.revision for rev in script.walk_revisions()]
     assert set(walked) == {
         "0001",
@@ -314,6 +327,7 @@ def test_цепочка_ревизий_линейна_и_без_развилок
         "0015",
         "0016",
         "0017",
+        "0018",
     }, f"состав ревизий изменился: {walked}"
 
     # Имя файла и id ревизии обязан сходиться: слот цепи — договорённость, зафиксированная в ADR
@@ -441,6 +455,16 @@ def test_цепочка_ревизий_линейна_и_без_развилок
     assert parents["0017"] == "0016", (
         f"ревизия 0017 обязана следовать прямо за 0016 (голова истории одна, `ADR-022`), "
         f"получено: down_revision = {parents['0017']!r}"
+    )
+
+    # `0018` — наблюдаемые инструменты учётной записи (`watchlist`, `T-208` срез `R1`,
+    # `ADR-132` п. 2): следующий свободный слот после головы `0017` по тому же разрешению
+    # `take_0011` («следующий свободный и далее»); брони `0009`/`0010` (`ADR-051`) не сняты.
+    # Вставка `0018` в середину опубликованной цепи красит проверку по своей паре
+    # (`ADR-040` поправка 4).
+    assert parents["0018"] == "0017", (
+        f"ревизия 0018 обязана следовать прямо за 0017 (голова истории одна, `ADR-022`), "
+        f"получено: down_revision = {parents['0018']!r}"
     )
 
 
@@ -667,14 +691,48 @@ def test_время_везде_с_часовым_поясом(upgrade_sql: str) 
 
 
 def test_внешние_ключи_запрещают_каскадное_удаление(upgrade_sql: str) -> None:
-    """§4 «общие правила»: FK с `ON DELETE RESTRICT` — удаление только архивированием."""
+    """§4 «общие правила»: FK с `ON DELETE RESTRICT` — удаление только архивированием.
+
+    Исключение записано закрытым перечнем и обязано быть снятым вместе с ревизией: каскад
+    держит ровно один ключ — `fk_watchlist_user_id_users` (`ADR-132` п. 4). Набор наблюдения —
+    рабочее состояние пользователя, а не доказательство: учётная запись снимается архивированием
+    (`state = archived`, §1.2), а при законном удалении строки `users` её набор наблюдения не
+    должен оставаться сиротой и не должен блокировать удаление. Подтверждения оператора
+    (`ADR-114` п. 4) держат `RESTRICT` именно потому, что являются доказательством, — разница
+    названа текстом, а не молчанием грамматики. Снять каскад, не сняв запись перечня, нельзя:
+    перечень сверяется множеством ключей с `CASCADE`.
+    """
     fk_lines = [
         line.strip()
         for line in upgrade_sql.splitlines()
         if line.strip().startswith("CONSTRAINT fk_")
     ]
     assert fk_lines, "во всей ревизии нет ни одного внешнего ключа — подозрительно"
-    broken = [line for line in fk_lines if "ON DELETE RESTRICT" not in line]
+    named = {}
+    for line in fk_lines:
+        match = _CONSTRAINT_NAME_RE.match(line)
+        assert match is not None, f"внешний ключ без читаемого имени: {line}"
+        named[match.group(1)] = line
+    cascaded = {
+        name
+        for name, line in named.items()
+        if "ON DELETE CASCADE" in name or "ON DELETE CASCADE" in line
+    }
+    assert cascaded == set(_FK_CASCADE_ALLOWED), (
+        "набор внешних ключей с каскадным удалением разошёлся с закрытым перечнем: "
+        f"в DDL — {sorted(cascaded)}, в перечне — {sorted(_FK_CASCADE_ALLOWED)}"
+    )
+    for name in sorted(_FK_CASCADE_ALLOWED):
+        assert name in named, f"перечень называет ключ, которого в DDL нет: {name}"
+        assert "ON DELETE CASCADE" in named[name], (
+            f"{name}: перечислен как каскадный, а в DDL каскада нет — снимайте запись перечня "
+            "вместе с ревизией"
+        )
+    broken = [
+        line
+        for name, line in sorted(named.items())
+        if "ON DELETE RESTRICT" not in line and name not in _FK_CASCADE_ALLOWED
+    ]
     assert not broken, "FK без ON DELETE RESTRICT: " + "; ".join(broken)
 
 

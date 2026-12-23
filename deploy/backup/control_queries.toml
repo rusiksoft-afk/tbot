@@ -432,3 +432,51 @@ tier = "advisory"
 # доказательство перехода держит строка журнала `risk.kill_switch_changed` в самом дампе
 # (приём `warning_closures_codes`: значение читается из строк, второго перечня нет).
 sql = "select coalesce(level || ':' || engaged::text, '-') from kill_switch_state"
+
+# --- набор наблюдения (`watchlist`, эскиз TZ §4.3, страница §9.3 п. 18, `T-208` срез `R1`,
+#     `ADR-132`, ревизия `0018`) -----------------------------------------------
+#
+# Новая таблица без контрольного значения — это «дамп восстановился, таблицы нет»
+# (`test_реестр_накрывает_все_таблицы_схемы_и_оба_яруса`). У наблюдения нет ни журнала, ни
+# цепочки хэшей, поэтому жёсткий ярус держит **форму** отношения: пару, три охраны и индекс
+# чтения; содержание набора — обычная advisory-позиция (приём `warning_closures_*`, `ADR-114`
+# п. 9, `kill_switch_state_*`, `ADR-127` п. 10).
+[[query]]
+name = "watchlist_pair_key"
+tier = "hard"
+# Натуральный ключ пары «учётная запись + инструмент» (`ADR-132` п. 3): без него вторая доставка
+# того же инструмента создала бы второй ряд, и «что я наблюдаю» отвечалось бы двумя строками,
+# а повторное снятие снимало бы только одну из них.
+sql = "select count(*) from pg_constraint where contype = 'u' and conname = 'uq_watchlist_user_id_uid'"
+
+[[query]]
+name = "watchlist_checks"
+tier = "hard"
+# Первичный ключ ряда, ссылка на учётную запись с `ON DELETE CASCADE` и `CHECK` непустого
+# опознавателя. Имена — тот же закрытый перечень, что `packages/storage/watchlist_names.py`
+# (`ADR-132` п. 8): второго перечня имён охран здесь заводить нельзя, и контракт сверяет оба.
+sql = "select count(*) from pg_constraint where conname in ('pk_watchlist', 'fk_watchlist_user_id_users', 'ck_watchlist_uid_not_blank')"
+
+[[query]]
+name = "watchlist_read_index"
+tier = "hard"
+# Индекс окна чтения (`user_id`, `added_at`): страница раздела печатает набор по этому порядку,
+# и его пропажа — не «чтение стало медленнее», а «порядок набора поехал», поэтому ярус жёсткий
+# (приём `chain_guard_indexes`).
+sql = "select count(*) from pg_indexes where schemaname = 'public' and indexname = 'ix_watchlist_user_id_added_at'"
+
+# Счётчик и позиция — `advisory`: между дампом и снятием значений пользователь мог законно
+# добавить или снять инструмент (та же причина, что у `warning_closures_count`,
+# `instruments_count` и `kill_switch_state_count`).
+[[query]]
+name = "watchlist_count"
+tier = "advisory"
+sql = "select count(*) from watchlist"
+
+[[query]]
+name = "watchlist_last_moment"
+tier = "advisory"
+# Час самого свежего добавления (`-` когда набора нет): момент добавления выставлен приложением и
+# переснять его нельзя, поэтому сверяется позиция, а не содержание рядов (`ADR-132` п. 6; приём
+# `instrument_snapshots_last_moment`, `risk_events_last_moment`).
+sql = "select coalesce(max(added_at)::text, '-') from watchlist"
