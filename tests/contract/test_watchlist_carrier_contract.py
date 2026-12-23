@@ -386,8 +386,8 @@ LIVE_PROBE_NAMES_132: Final[tuple[str, ...]] = (
 )
 MIN_WL_LIVE_TESTS: Final = 23
 MIN_WL_LIVE_ASSERTS: Final = 108
-MIN_WL_UNIT_TESTS: Final = 50
-MIN_WL_UNIT_ASSERTS: Final = 167
+MIN_WL_UNIT_TESTS: Final = 51
+MIN_WL_UNIT_ASSERTS: Final = 178
 
 WL_LIVE_MARKS_132: Final[dict[str, int]] = {
     "SET ROLE": 4,
@@ -421,6 +421,75 @@ WL_UNIT_MARKS_132: Final[dict[str, int]] = {
     "added_at": 30,
 }
 MIN_WL_UNIT_MARKS: Final = 12
+
+# --- ряды матрицы `ADR-135`, закрытые срезом `ADR-136` ----------------------------
+#
+# Остаток `ADR-135` п. 10 называл одиннадцать зелёных рядов самого носителя: оба
+# `except`-блока глагола снятия и ассерт отката в ветви расхождения счётчиков вставки.
+# Срез закрывает семь из них оффлайн-пробами и держателями; носитель при этом не
+# правился (запасные написания имени охраны живы и держатся пробами, а не сняты).
+
+#: Пары «файл проверок ↔ имя пробы», закрывающей названный ряд матрицы `ADR-135`
+#: (приём `LINK_PROBE_SITES_111` `ADR-111`, `ADR-115`): пропажа пробы красит контракт.
+WL_FINDING_PROBE_SITES_136: Final[tuple[tuple[str, str], ...]] = (
+    (
+        "tests/unit/test_watchlist_store.py",
+        "test_отказ_базы_при_снятии_разбирается_той_же_точкой_и_откатывает_попытку",
+    ),
+    (
+        "tests/unit/test_watchlist_store.py",
+        "test_счётчик_говорит_ряд_есть_а_перечитка_показала_пустоту",
+    ),
+    (
+        "tests/unit/test_watchlist_store.py",
+        "test_отказ_базы_без_охраны_называет_оператор_а_не_чтение",
+    ),
+)
+MIN_WL_FINDING_PROBE_SITES: Final = 3
+
+#: Какое слово носителя обязана произносить каждая названная проба: ряд закрыт только
+#: тогда, когда проба читает именно это слово (иначе краснеет любой отказ другого рода).
+WL_FINDING_WORD_CLAIMS_136: Final[tuple[tuple[str, str], ...]] = (
+    (
+        "test_отказ_базы_при_снятии_разбирается_той_же_точкой_и_откатывает_попытку",
+        "WATCHLIST_ACCOUNT_ROW_ABSENT",
+    ),
+    ("test_счётчик_говорит_ряд_есть_а_перечитка_показала_пустоту", "WATCHLIST_ROW_VANISHED"),
+    ("test_отказ_базы_без_охраны_называет_оператор_а_не_чтение", "WATCHLIST_WRITE_FAILED"),
+)
+MIN_WL_FINDING_WORD_CLAIMS: Final = 3
+
+#: Сколько свидетелей отката (`rollbacks == 1`) обязано стоять внутри названных проб:
+#: ровно три — по одному на каждую пробу, которая держит снятый `session.rollback()`
+#: (ряды `X0020` и `X0036` матрицы `ADR-135` плюс соседняя ветвь отказа базы у вставки).
+MIN_WL_FINDING_ROLLBACK_WITNESSES: Final = 3
+
+#: Предпосылка названной эквивалентности ряда `B0007` (перевод `and` → `or` в предикате
+#: «охрана знакома и у неё есть слово»): перечни имён охран и имён их слов совпадают,
+#: поэтому второй операнд связки не может отсечь ничего. Перевод любого из двух множеств
+#: красит и этот держатель, и матрицу.
+MIN_WL_GUARD_NAME_SETS: Final = 2
+
+#: Разбор отказа базы обязаны вызывать оба `except` глагола снятия (по имени охраны и по
+#: коду состояния), а не один: иначе снятый вызов в ветви `DBAPIError` (ряд `X0037`)
+#: оставался бы нечем не измерен. Реестр мест вызова держит шесть функций и восемь точек
+#: (замер дерева носителя).
+WL_DB_ERROR_CALL_SITES_136: Final[tuple[tuple[str, int], ...]] = (
+    ("_pair_row_count", 1),
+    ("add_watchlist_entry", 2),
+    ("remove_watchlist_entry", 2),
+    ("watchlist_rows", 1),
+    ("count_watchlist_rows", 1),
+    ("_read_pair", 1),
+)
+MIN_WL_DB_ERROR_CALL_FUNCTIONS: Final = 6
+MIN_WL_DB_ERROR_CALLS: Final = 8
+
+#: Оба запасных написания пустого имени охраны обязаны остаться в носителе (замер — две
+#: точки: ветвь известного кода состояния и запасная ветвь): снятая клетка имени (ряд
+#: `B0012`) обязана красить и оффлайн-пробу, и этот держатель.
+WL_CONSTRAINT_FALLBACK_TEXT_136: Final = "без имени"
+MIN_WL_CONSTRAINT_FALLBACK_SITES: Final = 2
 
 # --- шаг job'а «миграции» --------------------------------------------------------
 
@@ -474,8 +543,8 @@ WL_GATE_COUNTER_NAMES_132: Final[tuple[str, ...]] = (
     "MIN_WL_GATE_ASSERTS",
 )
 MIN_WL_GATE_COUNTER_NAMES: Final = 2
-MIN_WL_GATE_CHECKS: Final = 22
-MIN_WL_GATE_ASSERTS: Final = 222
+MIN_WL_GATE_CHECKS: Final = 23
+MIN_WL_GATE_ASSERTS: Final = 239
 
 # --- таблица границ оформления ---------------------------------------------------
 
@@ -534,6 +603,25 @@ FLOOR_FORMS_132: Final[frozenset[str]] = frozenset(
     }
 )
 MIN_WL_FLOOR_ROWS: Final = 50
+
+#: Границы, введённые этим срезом: их держатель читает таблицу оформления `ADR-136`,
+#: а не таблицу `ADR-132` (приём `_doc_floor_mismatches_118` `ADR-118` — один гейт
+#: читает таблицы двух оформлений).
+ADR_136_FILE: Final = (
+    "docs/adr/ADR-136-watchlist-carrier-green-row-closure-and-fallback-name-holder-gate.md"
+)
+FLOOR_FORMS_136: Final[frozenset[str]] = frozenset(
+    {
+        "MIN_WL_FINDING_PROBE_SITES",
+        "MIN_WL_FINDING_WORD_CLAIMS",
+        "MIN_WL_FINDING_ROLLBACK_WITNESSES",
+        "MIN_WL_GUARD_NAME_SETS",
+        "MIN_WL_DB_ERROR_CALL_FUNCTIONS",
+        "MIN_WL_DB_ERROR_CALLS",
+        "MIN_WL_CONSTRAINT_FALLBACK_SITES",
+    }
+)
+MIN_WL_FLOOR_ROWS_136: Final = 7
 
 # --- помощники разбора -----------------------------------------------------------
 
@@ -754,8 +842,17 @@ def _builder_callers(tree: ast.Module) -> dict[str, set[str]]:
 
 def _adr132_floor_pairs() -> list[tuple[str, int]]:
     """Строки таблицы границ оформления вида `| \\`ИМЯ\\` | число | ...`."""
+    return _floor_pairs(ADR_132_FILE)
+
+
+def _adr136_floor_pairs() -> list[tuple[str, int]]:
+    """Строки таблицы границ оформления `ADR-136` (тот же разбор, другой документ)."""
+    return _floor_pairs(ADR_136_FILE)
+
+
+def _floor_pairs(rel: str) -> list[tuple[str, int]]:
     pairs: list[tuple[str, int]] = []
-    for line in _src(ADR_132_FILE).splitlines():
+    for line in _src(rel).splitlines():
         match = re.match(r"^\|\s*`([A-Z][A-Z_0-9]+)`\s*\|\s*(\d+)\s*\|", line)
         if match:
             pairs.append((match.group(1), int(match.group(2))))
@@ -1599,6 +1696,36 @@ def test_таблица_границ_оформления_сверяется_с_
     missing = sorted(name for name in FLOOR_FORMS_132 if name not in declared)
     assert not missing, f"граница названа таблицей, но не объявлена константой: {missing}"
 
+    pairs_136 = _adr136_floor_pairs()
+    assert len(pairs_136) == MIN_WL_FLOOR_ROWS_136, (
+        f"строк таблицы границ `ADR-136` должно быть ровно {MIN_WL_FLOOR_ROWS_136}: "
+        f"{len(pairs_136)} — снятая строка обнуляет держатель новой границы"
+    )
+    names_136 = [name for name, _value in pairs_136]
+    assert len(set(names_136)) == len(names_136), f"в таблице границ дубли имён: {names_136}"
+    assert set(names_136) == set(FLOOR_FORMS_136), (
+        "строки таблицы границ `ADR-136` разошлись с реестром гейта: "
+        f"{sorted(set(names_136) ^ set(FLOOR_FORMS_136))}"
+    )
+    assert not set(names_136) & set(
+        FLOOR_FORMS_132
+    ), "одна граница названа таблицами двух оформлений — переснять придётся не то число"
+    gate_values = {
+        name: value
+        for name, value in globals().items()
+        if name.startswith("MIN_") and isinstance(value, int) and not isinstance(value, bool)
+    }
+    unknown_136 = sorted(name for name in names_136 if name not in gate_values)
+    assert (
+        not unknown_136
+    ), f"строки таблицы ссылаются на несуществующие константы гейта: {unknown_136}"
+    mismatches_136 = [
+        (name, value, gate_values[name]) for name, value in pairs_136 if gate_values[name] != value
+    ]
+    assert not mismatches_136, f"число в таблице границ не равно константе гейта: {mismatches_136}"
+    missing_136 = sorted(name for name in FLOOR_FORMS_136 if name not in declared)
+    assert not missing_136, f"граница названа таблицей, но не объявлена константой: {missing_136}"
+
 
 def test_этот_гейт_держит_число_своих_проверок_и_утверждений() -> None:
     checks, asserts = _offline_counts("tests/contract/test_watchlist_carrier_contract.py")
@@ -1750,4 +1877,99 @@ def test_тексты_предикатов_граница_окна_и_поряд
         "`Assign`, поэтому ветвь `AnnAssign` в "
         "`_revision_assignment` недостижима — её снятие "
         "инертно ровно пока пуст этот набор"
+    )
+
+
+def test_остаток_матрицы_135_закрыт_пробами_а_эквивалентность_заперта_посылкой() -> None:
+    # Названный остаток `ADR-135` п. 10: одиннадцать зелёных рядов самого носителя.
+    # Семь закрываются пробами оффлайн-половины (оба `except` глагола снятия, ассерт
+    # отката в ветви расхождения счётчиков, запасное имя охраны при отказе до разбора);
+    # четыре остаются зелёными названными эквивалентностями, и одна из них держится
+    # запертой посылкой о совпадении перечней имён охран.
+    unit_tree = _tree("tests/unit/test_watchlist_store.py")
+    bodies = {
+        node.name: node
+        for node in unit_tree.body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+        and node.name.startswith("test_")
+    }
+    sites = WL_FINDING_PROBE_SITES_136
+    assert (
+        len(sites) == MIN_WL_FINDING_PROBE_SITES
+    ), f"пар «файл проверок ↔ проба» меньше {MIN_WL_FINDING_PROBE_SITES}: {sites}"
+    for rel, name in sites:
+        assert name in bodies, f"проба, закрывающая ряд матрицы `ADR-135`, пропала из {rel}: {name}"
+    claims = WL_FINDING_WORD_CLAIMS_136
+    assert {name for name, _word in claims} == {
+        name for _rel, name in sites
+    }, "реестр слов и реестр проб закрытых рядов разошлись составом"
+    witnesses = 0
+    for name, word in claims:
+        body = bodies[name]
+        read_word = [
+            node
+            for node in ast.walk(body)
+            if isinstance(node, ast.Compare)
+            and isinstance(node.left, ast.Call)
+            and getattr(node.left.func, "id", None) == "_word"
+            and any(isinstance(item, ast.Name) and item.id == word for item in node.comparators)
+        ]
+        assert read_word, (
+            f"проба {name} не читает слово носителя {word}: закрытие ряда матрицы "
+            "`ADR-135` ничем не держится"
+        )
+        witnesses += sum(
+            1
+            for node in ast.walk(body)
+            if isinstance(node, ast.Compare)
+            and isinstance(node.left, ast.Attribute)
+            and node.left.attr == "rollbacks"
+            and any(isinstance(item, ast.Constant) and item.value == 1 for item in node.comparators)
+        )
+    assert witnesses == MIN_WL_FINDING_ROLLBACK_WITNESSES, (
+        f"свидетелей отката в названных пробах должно быть ровно "
+        f"{MIN_WL_FINDING_ROLLBACK_WITNESSES}: снятый `session.rollback()` красит и матрицу, "
+        "и этот держатель"
+    )
+
+    store_tree = _tree("packages/storage/watchlist_store.py")
+    call_counts = {
+        node.name: sum(
+            1
+            for inner in ast.walk(node)
+            if isinstance(inner, ast.Call) and getattr(inner.func, "id", None) == "_db_error_words"
+        )
+        for node in store_tree.body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+    }
+    measured = {name: count for name, count in call_counts.items() if count}
+    assert measured == dict(WL_DB_ERROR_CALL_SITES_136), (
+        f"места вызова разбора отказа базы разошлись: {sorted(measured.items())} против "
+        f"{sorted(WL_DB_ERROR_CALL_SITES_136)} — снятый вызов во втором `except` глагола"
+        " снятия (ряд `X0037` матрицы `ADR-135`) обязан красить контракт"
+    )
+    assert (
+        len(measured) == MIN_WL_DB_ERROR_CALL_FUNCTIONS
+    ), f"функций с разбором отказа должно быть {MIN_WL_DB_ERROR_CALL_FUNCTIONS}: {sorted(measured)}"
+    assert (
+        sum(measured.values()) == MIN_WL_DB_ERROR_CALLS
+    ), f"точек вызова разбора отказа должно быть {MIN_WL_DB_ERROR_CALLS}"
+
+    fallback = [
+        node
+        for node in ast.walk(store_tree)
+        if isinstance(node, ast.Constant) and node.value == WL_CONSTRAINT_FALLBACK_TEXT_136
+    ]
+    assert len(fallback) == MIN_WL_CONSTRAINT_FALLBACK_SITES, (
+        f"запасных написаний пустого имени охраны должно быть ровно "
+        f"{MIN_WL_CONSTRAINT_FALLBACK_SITES}: снятая клетка имени (ряд `B0012`) обязана"
+        " красить и пробу, и этот держатель"
+    )
+
+    guard_names = set(watchlist_names.WATCHLIST_GUARD_NAMES)
+    word_names = set(watchlist_store.WATCHLIST_GUARD_WORD_BY_NAME)
+    assert guard_names == word_names == {name for name, _word in WL_GUARD_WORD_PAIRS_132}, (
+        "запертая посылка ряда `B0007` матрицы `ADR-135`: перечни имён охран и имён их слов"
+        " совпадают, поэтому перевод `and` → `or` в предикате знакомства с охраной инертен"
+        f" ровно пока совпадают эти {MIN_WL_GUARD_NAME_SETS} множества"
     )

@@ -420,6 +420,14 @@ def test_счётчик_говорит_ряд_есть_а_перечитка_п�
         _add(fake)
     assert _word(caught) == WATCHLIST_ROW_VANISHED
     assert "1" in str(caught.value)
+    assert fake.rollbacks == 1, (
+        "ветвь «счётчик называет ряд, а самого ряда перечитать не удалось» обязана откатывать"
+        " попытку так же, как соседняя ветвь «рядов ноль»: без этого свидетеля снятый откат"
+        " (ряд `X0020` матрицы `ADR-135`) оставался зелёным — остаток `ADR-135` п. 10,"
+        " закрыт `ADR-136`"
+    )
+    assert fake.kinds() == ["pair", "insert", "pair", "count"]
+    assert fake.remaining == 0
 
 
 def test_у_пары_два_ряда_при_снятом_ограничении_называется_своим_словом() -> None:
@@ -614,6 +622,50 @@ def test_отказ_базы_без_охраны_называет_операто
     assert _word(caught) == WATCHLIST_WRITE_FAILED
     assert fake.rollbacks == 1, "отказ базы обязан откатывать попытку (ряды X матрицы ADR-135)"
     assert WATCHLIST_READ_FAILED not in str(caught.value)
+    # Отказ не по охране: у него нет имени охраны, и разбор обязан назвать это запасным
+    # написанием, а не пустой клеткой `()`. Сдвоенное правило держится двумя высказываниями
+    # (приём `A216` `ADR-117`): снятие любого из двух красит матрицу.
+    assert "без имени" in str(caught.value), (
+        "пустое имя охраны называется запасным написанием: снятая ветвь «имени нет»"
+        " (ряд `B0012` матрицы `ADR-135`) оставалась зелёной — остаток `ADR-135` п. 10,"
+        " закрыт `ADR-136`"
+    )
+    assert "syntax error at end of input" in str(
+        caught.value
+    ), "диагностика базы сохраняется текстом, а не пустой клеткой имени"
+
+
+def test_отказ_базы_при_снятии_разбирается_той_же_точкой_и_откатывает_попытку() -> None:
+    # Ветвь «отказ не по охране пары» у глагола снятия (`except DBAPIError`) до `ADR-136`
+    # не исполнялась ни одной пробой: снятые откат, вызов разбора и имена его результата
+    # (ряды `X0036`, `X0037`, `C0028`…`C0030` матрицы `ADR-135`) оставались зелёными.
+    # Отказ обязан называть имя охраны и текст базы тем же разборщиком, что и ветвь
+    # `IntegrityError`, и обязан откатывать попытку.
+    fake = _ScriptedSession(
+        [
+            _Result(rows=(_rec(),)),
+            _Result(
+                failure=_failure(
+                    "db",
+                    "23503",
+                    'update or delete on table "users" violates a foreign key constraint',
+                    WATCHLIST_USER_FK_NAME,
+                )
+            ),
+        ]
+    )
+    with pytest.raises(WatchlistDataError) as caught:
+        _remove(fake)
+    assert _word(caught) == WATCHLIST_ACCOUNT_ROW_ABSENT
+    assert WATCHLIST_USER_FK_NAME in str(caught.value)
+    assert "violates a foreign key constraint" in str(caught.value)
+    assert fake.kinds() == ["pair", "delete"]
+    assert fake.remaining == 0
+    assert fake.rollbacks == 1, (
+        "отказ базы при снятии обязан откатывать попытку: снятый откат в этой ветви"
+        " (ряд `X0036` матрицы `ADR-135`) оставался зелёным — остаток `ADR-135` п. 10,"
+        " закрыт `ADR-136`"
+    )
 
 
 def test_отказ_чтения_не_подменяется_словом_оператора() -> None:
