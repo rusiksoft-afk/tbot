@@ -92,6 +92,7 @@ from packages.storage.watchlist_names import (
     WATCHLIST_USER_FK_NAME,
 )
 from packages.storage.watchlist_store import (
+    WATCHLIST_ABSENT_PAIR_NO_ROW,
     WATCHLIST_ACCOUNT_ROW_ABSENT,
     WATCHLIST_ADDED_NEW_ROW,
     WATCHLIST_ENTRY_ADDED,
@@ -710,7 +711,7 @@ def test_снятие_несуществующей_пары_вердикт_а_н
     outcome = remove_watchlist_entry(app_session, user_id=owner, uid=_PROBE_UID_THIRD)
     app_session.commit()
     assert outcome.verdict == WATCHLIST_ROW_ABSENT
-    assert outcome.reason == "watchlist_absent_pair_no_row"
+    assert outcome.reason == WATCHLIST_ABSENT_PAIR_NO_ROW
     assert outcome.entry is None
     assert outcome.body() is None
     assert _relation_count(admin_connection) == 0
