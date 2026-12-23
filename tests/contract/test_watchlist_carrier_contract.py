@@ -544,7 +544,7 @@ WL_GATE_COUNTER_NAMES_132: Final[tuple[str, ...]] = (
 )
 MIN_WL_GATE_COUNTER_NAMES: Final = 2
 MIN_WL_GATE_CHECKS: Final = 23
-MIN_WL_GATE_ASSERTS: Final = 239
+MIN_WL_GATE_ASSERTS: Final = 243
 
 # --- таблица границ оформления ---------------------------------------------------
 
@@ -619,9 +619,28 @@ FLOOR_FORMS_136: Final[frozenset[str]] = frozenset(
         "MIN_WL_DB_ERROR_CALL_FUNCTIONS",
         "MIN_WL_DB_ERROR_CALLS",
         "MIN_WL_CONSTRAINT_FALLBACK_SITES",
+        "MIN_WL_FLOOR_REPORT_FIELDS",
+        "MIN_WL_GATE_FLOOR_VALUES",
     }
 )
-MIN_WL_FLOOR_ROWS_136: Final = 7
+MIN_WL_FLOOR_ROWS_136: Final = 9
+
+#: Полей в докладе о расхождении таблицы границ с константой гейта: имя, число таблицы,
+#: число гейта. Кортеж строится **по всем** строкам таблицы, а форма сверяется равенством:
+#: пустой список расхождений не делает форму проверяемой, и снятый элемент кортежа
+#: проходил молча (ряды `C` матрицы этой проверки; приём `ADR-118` `K248` — стража
+#: переведена с «не меньше» на «ровно», и `ADR-112` — граница держится равенством).
+#: Само поле «расходящиеся» выбирается из тех же кортежей сравнением `row[1] != row[2]`,
+#: поэтому второй счёт числа расхождений не заведён намеренно (таблица обязана совпасть
+#: целиком, и это держит `MIN_WL_FLOOR_ROWS` / `MIN_WL_FLOOR_ROWS_136`).
+MIN_WL_FLOOR_REPORT_FIELDS: Final = 3
+
+#: Именованных целых границ этого гейта. Счётцев два: отображение `globals()` и
+#: объявления дерева (`ast.AnnAssign` с префиксом `MIN_`); они обязаны сойтись числом. Имит
+#: перевода `and` → `or` в охране фильтра меняет только `globals()`-счёт — мусорные имена с
+#: целыми значениями попадают в отображение, и расхождение красит контракт (приём `ADR-134`
+#: «два счётчика сходятся числом», `ADR-111` — второй независимый счёт).
+MIN_WL_GATE_FLOOR_VALUES: Final = 63
 
 # --- помощники разбора -----------------------------------------------------------
 
@@ -1682,9 +1701,15 @@ def test_таблица_границ_оформления_сверяется_с_
     }
     unknown = sorted(name for name in names if name not in gate_values)
     assert not unknown, f"строки таблицы ссылаются на несуществующие константы гейта: {unknown}"
-    mismatches = [
-        (name, value, gate_values[name]) for name, value in pairs if gate_values[name] != value
-    ]
+    reported = [(name, value, gate_values[name]) for name, value in pairs]
+    report_fields = {len(row) for row in reported}
+    assert report_fields == {MIN_WL_FLOOR_REPORT_FIELDS}, (
+        f"доклад о расхождении обязан держать {MIN_WL_FLOOR_REPORT_FIELDS} поля "
+        f"(имя, число таблицы, число гейта): {sorted(report_fields)} — "
+        "список пустой, поэтому форма сверяется по всем строкам таблицы, "
+        "а не по расходящимся (приём `ADR-118` `K248`)"
+    )
+    mismatches = [row for row in reported if row[1] != row[2]]
     assert not mismatches, f"число в таблице границ не равно константе гейта: {mismatches}"
     declared = sorted(
         node.target.id
@@ -1695,6 +1720,11 @@ def test_таблица_границ_оформления_сверяется_с_
     )
     missing = sorted(name for name in FLOOR_FORMS_132 if name not in declared)
     assert not missing, f"граница названа таблицей, но не объявлена константой: {missing}"
+    assert len(gate_values) == len(declared) == MIN_WL_GATE_FLOOR_VALUES, (
+        f"именованных границ гейта обязано быть ровно {MIN_WL_GATE_FLOOR_VALUES}: "
+        f"отображение {len(gate_values)}, объявлений дерева {len(declared)} — "
+        "снятая половина охраны фильтра расширяет отображение"
+    )
 
     pairs_136 = _adr136_floor_pairs()
     assert len(pairs_136) == MIN_WL_FLOOR_ROWS_136, (
@@ -1719,12 +1749,23 @@ def test_таблица_границ_оформления_сверяется_с_
     assert (
         not unknown_136
     ), f"строки таблицы ссылаются на несуществующие константы гейта: {unknown_136}"
-    mismatches_136 = [
-        (name, value, gate_values[name]) for name, value in pairs_136 if gate_values[name] != value
-    ]
+    reported_136 = [(name, value, gate_values[name]) for name, value in pairs_136]
+    report_fields_136 = {len(row) for row in reported_136}
+    assert report_fields_136 == {MIN_WL_FLOOR_REPORT_FIELDS}, (
+        f"доклад о расхождении обязан держать {MIN_WL_FLOOR_REPORT_FIELDS} поля "
+        f"(имя, число таблицы, число гейта): {sorted(report_fields_136)} — "
+        "список пустой, поэтому форма сверяется по всем строкам таблицы, "
+        "а не по расходящимся (приём `ADR-118` `K248`)"
+    )
+    mismatches_136 = [row for row in reported_136 if row[1] != row[2]]
     assert not mismatches_136, f"число в таблице границ не равно константе гейта: {mismatches_136}"
     missing_136 = sorted(name for name in FLOOR_FORMS_136 if name not in declared)
     assert not missing_136, f"граница названа таблицей, но не объявлена константой: {missing_136}"
+    assert len(gate_values) == len(declared) == MIN_WL_GATE_FLOOR_VALUES, (
+        f"именованных границ гейта обязано быть ровно {MIN_WL_GATE_FLOOR_VALUES}: "
+        f"отображение {len(gate_values)}, объявлений дерева {len(declared)} — "
+        "снятая половина охраны фильтра расширяет отображение"
+    )
 
 
 def test_этот_гейт_держит_число_своих_проверок_и_утверждений() -> None:
