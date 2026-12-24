@@ -20946,6 +20946,27 @@ job'е `миграции`), `docs/TZ.md`. Чекбокс `T-208` не снят, 
 - **Логи среза.** `ruff format` (3 файла), `ruff check packages/strategy_grid` — `All checks passed!`,
   `mypy --strict packages/strategy_grid` — `Success: no issues found in 3 source files`
   (`PYTHONUTF8=1`, `PYTHONDONTWRITEBYTECODE=1`).
+- **Поправка этого же среза (тот же день): ветка переснята, хэды названы обоими.** Черновик
+  переведён `git rebase main` на голову документов `e54273b`, и идентификаторы коммитов съехали:
+ теперь это **`1f2105d`** (пакет целиком) и **`66792bc`** (ссылки на `§5.1` приведены к клеткам и
+  пунктам ТЗ: счёт заявок сравнивается с клеткой параметров `max_orders_per_min`, а не с
+  инвариантом 3; переходы `grid_levels.state` называет **пункт 10** `§5.1`, а не «инвариант 10»).
+  Прежняя пара `9011ae7` (родитель `a5f4fa4`) остаётся датированным замером и не переписывается.
+  Ветка запушена в `origin` (`draft/t404-r1-strategy-grid`) — черновик стал durable вне одного
+  рабочего дерева; `main` пакета по-прежнему не содержит. Замер после пересъёмки головы ветки:
+  уровни `99.00 / 98.01 / 97.02 / 96.05`, `money_total 390.08` при потолке `9000.0`,
+  `order_count 4` (слайсы по одному лоту), `ruff format --check` — `3 files already formatted`,
+  `ruff check` — `All checks passed!`, `mypy --strict packages/strategy_grid` —
+  `Success: no issues found in 3 source files`.
+- **Названные домены параметров, под которыми черновик сверялся с `§5.1` живым вызовом** (заводские значения `§5.1`: `direction` — `long`/`short`, `take_profit_mode` — `avg_plus`/`target_price`,
+  `stop_mode` — `stop_order`/`market_order`/`off`, `recenter_mode` —
+  `off`/`on_price_move`/`always`, `entry_order_type` — `limit`/`bestprice`, `exit_order_type` —
+  `limit`/`market`; имена параметров реестра — `volume_mult`, `take_profit_pct`, `order_lots_min`,
+  `pause_move_pct_5m`, `recenter_trigger_pct`, `recenter_allow_if_filled`, `session_guard_min`,
+  `max_spread_bps`, `min_price_age_ms`, `allow_margin`, `commission_bps`): попытка подать
+  заводские имена `strategy_type`/`max_open_lots`/`max_pause_bars`/`take_profit_step_pct`/
+  `flatten_on_disconnect_s` отказывает словом `GRID_PARAM_UNKNOWN` — закрытый реестр не даёт
+  молча игнорировать параметр (`REQ-strategy-engine-03`), и это же держит гейт следующего шага.
 - **Зелёная пара головы документов `aa1784f`** (головы, в которую вошёл весь снимок `R88`):
   `CI` **`51652650193`** — одиннадцать job'ов `success`, оффлайн **9442 прошло / 399 пропущено**,
   покрытие TOTAL **95 %**; `Image` **`51652650171`** — `success`. Локально гейты документов
