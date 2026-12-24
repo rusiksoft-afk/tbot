@@ -124,14 +124,15 @@ GRID_LEVEL_ONE_LOT_UNAFFORDABLE: Final = "GRID_LEVEL_ONE_LOT_UNAFFORDABLE"
 #: Дословная причина отказа из клетки примечаний §5.1.
 GRID_REASON_CAPITAL_BELOW_ONE_LOT: Final = "капитал меньше одного лота"
 
-#: Заявок в таблице больше, чем `max_orders_per_min`: инвариант 3 (`§5.1`).
+#: Заявок в таблице больше, чем `max_orders_per_min`: клетка параметров `§5.1`, а не её
+#: инвариант (инвариант 3 — кратность лоту и «капитал меньше одного лота»).
 GRID_LEVEL_ORDER_COUNT_EXCEEDED: Final = "GRID_LEVEL_ORDER_COUNT_EXCEEDED"
 #: Уровень порезан на слайсы, и сумма слайсов не равна лотам уровня — защитная ветка.
 GRID_LEVEL_SLICE_SUM_DIVERGED: Final = "GRID_LEVEL_SLICE_SUM_DIVERGED"
 #: Слайс больше `slice_max_lots` — защитная ветка: порезка обязана быть законной.
 GRID_LEVEL_SLICE_CAP_EXCEEDED: Final = "GRID_LEVEL_SLICE_CAP_EXCEEDED"
-#: Уровней в таблице не столько, сколько объявлено параметром `levels`: инвариант 1. Ветвка
-#: защитная — слияние уровней уже отказывает словом `GRID_LEVELS_COLLAPSED`.
+#: Уровней в таблице не столько, сколько объявлено параметром `levels`: инвариант 1 (`§5.1`
+#: требует нумерации `1…N` без пропусков). Ветка защитная — слияние уровней уже отказывает словом `GRID_LEVELS_COLLAPSED`.
 GRID_LEVEL_COUNT_DIVERGED: Final = "GRID_LEVEL_COUNT_DIVERGED"
 #: Итоговая стоимость не равна сумме стоимостей уровней — второй независимый счёт.
 GRID_LEVEL_MONEY_DIVERGED: Final = "GRID_LEVEL_MONEY_DIVERGED"
@@ -255,7 +256,7 @@ GRID_LEVEL_BOUNDARIES: Final[tuple[tuple[str, ...], ...]] = (
         "invariant-10-states",
         "переходы `grid_levels.state`",
         "`§4.7` держит `state` с `CHECK` по `planned`, `placed`, `filled`, `cancelled`, "
-        "`superseded`, а инвариант 10 требует переходов без пропусков и чтобы каждое событие "
+        "`superseded`, а пункт 10 `§5.1` требует переходов без пропусков и чтобы каждое событие "
         "попало в `strategy_events`: машина состояний, носитель строк и слова ленты — следующий "
         "срез (`ADR-139` п. 3); новых имён журнала срез не заводил (`ADR-094`)",
     ),
@@ -654,8 +655,9 @@ def build_grid_table(
     if order_count > order_limit:
         raise _refuse(
             GRID_LEVEL_ORDER_COUNT_EXCEEDED,
-            f"заявок в таблице {order_count}, а `max_orders_per_min` разрешает {order_limit}: "
-            f"инвариант 3 (`§5.1`); лимиты метода — названная граница `ADR-139` "
+            f"заявок в таблице {order_count}, а `max_orders_per_min` разрешает {order_limit}: это "
+            f"клетка параметров `§5.1`, а не её инвариант; лимиты метода — названная "
+            f"граница `ADR-139` "
             f"(`GRID_LEVEL_BOUNDARIES`)",
         )
 
