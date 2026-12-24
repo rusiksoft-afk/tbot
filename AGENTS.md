@@ -796,6 +796,7 @@ git, и CI этого не замечал, потому что прежняя п
 - `packages/risk_gate`
 - `packages/indicators`
 - `packages/strategy_engine`
+- `packages/strategy_grid`
 - `packages/backtest`
 
 ## Команды
