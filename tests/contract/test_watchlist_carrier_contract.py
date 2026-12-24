@@ -491,6 +491,53 @@ MIN_WL_DB_ERROR_CALLS: Final = 8
 WL_CONSTRAINT_FALLBACK_TEXT_136: Final = "без имени"
 MIN_WL_CONSTRAINT_FALLBACK_SITES: Final = 2
 
+# --- ряды матрицы `ADR-135`, закрытые срезом `ADR-137` ----------------------------
+#
+# Остаток `ADR-136` раздел 4 называл три зелёных контрольных ряда самого носителя:
+# `Z0002` (`pairs == 0` в ветви «пары нет»), `Z0008` (`self.verdict ==
+# WATCHLIST_ROW_ABSENT` в охране формы вердикта) и `Z0011` (`before.added_at ==
+# moment` в ветви «повтор доставки с тем же телом»). Обе оффлайн-ноги на этих рядах
+# зелёные: перестановка операндов равенства не меняет ответа слоя, и проба этого не
+# замечает (прецедент `Z0126` `ADR-120` — там ноги тоже не держали такие сравнения
+# текстовым реестром). Ответ держит нога-гейт: закрытый эталон начертаний (приём
+# `LINK_TEXTS_111` `ADR-111`, `WL_PREDICATE_TEXTS_135` `ADR-135`, красный `Z710`
+# `ADR-108`).
+
+#: Начертания всех сравнений носителя с одной операцией `==`, ключом «функция ↔
+#: начертание по `ast.unparse`» (мультимножество в порядке сортировки). Замер дерева
+#: носителя — **12** сравнений: одиннадцать из них — ряды `Z` перечня матрицы
+#: (`Z0002`…`Z0012`), двенадцатое (`after.body() == (account, ident, moment)`)
+#: перечень не перечнялся и закрывается этим же реестром.
+WL_STORE_EQ_WRITINGS_137: Final[tuple[str, ...]] = (
+    "__post_init__|self.verdict == WATCHLIST_ROW_ABSENT",
+    "_db_error_words|constraint == WATCHLIST_PAIR_UNIQUE_NAME",
+    "add_watchlist_entry|after.body() == (account, ident, moment)",
+    "add_watchlist_entry|before.added_at == moment",
+    "add_watchlist_entry|pairs == 0",
+    "watchlist_pair_count_statement|WatchlistRecord.uid == uid",
+    "watchlist_pair_count_statement|WatchlistRecord.user_id == user_id",
+    "watchlist_pair_statement|WatchlistRecord.uid == uid",
+    "watchlist_pair_statement|WatchlistRecord.user_id == user_id",
+    "watchlist_remove_statement|WatchlistRecord.uid == uid",
+    "watchlist_remove_statement|WatchlistRecord.user_id == user_id",
+    "watchlist_rows_statement|WatchlistRecord.user_id == user_id",
+)
+MIN_WL_EQ_WRITINGS: Final = 12
+
+#: Три начертания, которые закрывают названные зелёные ряды `ADR-136` (раздел 4):
+#: реестр не вправе их потерять — снятая клетка красит и этот держатель, и матрицу.
+WL_GREEN_EQ_WRITINGS_137: Final[tuple[str, ...]] = (
+    "__post_init__|self.verdict == WATCHLIST_ROW_ABSENT",
+    "add_watchlist_entry|before.added_at == moment",
+    "add_watchlist_entry|pairs == 0",
+)
+MIN_WL_EQ_ROWS_NAMED: Final = 3
+
+#: Независимых счётов начертаний два: обход `ast.walk` по областям и итеративный спуск
+#: со стеком, который `ast.walk` не использует вовсе (приём «два счётчика сходятся
+#: числом» `ADR-134`, второй независимый счёт `ADR-111`).
+MIN_WL_EQ_COUNTS: Final = 2
+
 # --- шаг job'а «миграции» --------------------------------------------------------
 
 WL_STEP_MARKER_132: Final = "строки набора наблюдения читаются живой базой"
@@ -543,8 +590,8 @@ WL_GATE_COUNTER_NAMES_132: Final[tuple[str, ...]] = (
     "MIN_WL_GATE_ASSERTS",
 )
 MIN_WL_GATE_COUNTER_NAMES: Final = 2
-MIN_WL_GATE_CHECKS: Final = 23
-MIN_WL_GATE_ASSERTS: Final = 243
+MIN_WL_GATE_CHECKS: Final = 24
+MIN_WL_GATE_ASSERTS: Final = 261
 
 # --- таблица границ оформления ---------------------------------------------------
 
@@ -625,6 +672,22 @@ FLOOR_FORMS_136: Final[frozenset[str]] = frozenset(
 )
 MIN_WL_FLOOR_ROWS_136: Final = 9
 
+#: Оформление этого среза: его таблица границ читается тем же разбором, что таблицы
+#: `ADR-132` и `ADR-136` (приём `_doc_floor_mismatches_118` `ADR-118` — один гейт
+#: читает таблицы трёх оформлений).
+ADR_137_FILE: Final = (
+    "docs/adr/" "ADR-137-watchlist-carrier-equality-writing-two-count-holders-and-resweep-gate.md"
+)
+FLOOR_FORMS_137: Final[frozenset[str]] = frozenset(
+    {
+        "MIN_WL_EQ_WRITINGS",
+        "MIN_WL_EQ_ROWS_NAMED",
+        "MIN_WL_EQ_COUNTS",
+        "MIN_WL_FLOOR_ROWS_137",
+    }
+)
+MIN_WL_FLOOR_ROWS_137: Final = 4
+
 #: Полей в докладе о расхождении таблицы границ с константой гейта: имя, число таблицы,
 #: число гейта. Кортеж строится **по всем** строкам таблицы, а форма сверяется равенством:
 #: пустой список расхождений не делает форму проверяемой, и снятый элемент кортежа
@@ -642,7 +705,7 @@ MIN_WL_FLOOR_REPORT_FIELDS: Final = 3
 #: перевода `and` → `or` в охране фильтра меняет только `globals()`-счёт — мусорные имена с
 #: целыми значениями попадают в отображение, и расхождение красит контракт (приём `ADR-134`
 #: «два счётчика сходятся числом», `ADR-111` — второй независимый счёт).
-MIN_WL_GATE_FLOOR_VALUES: Final = 63
+MIN_WL_GATE_FLOOR_VALUES: Final = 67
 
 # --- помощники разбора -----------------------------------------------------------
 
@@ -878,6 +941,58 @@ def _floor_pairs(rel: str) -> list[tuple[str, int]]:
         if match:
             pairs.append((match.group(1), int(match.group(2))))
     return pairs
+
+
+def _adr137_floor_pairs() -> list[tuple[str, int]]:
+    """Строки таблицы границ оформления `ADR-137` (тот же разбор, третий документ)."""
+    return _floor_pairs(ADR_137_FILE)
+
+
+def _function_scopes(tree: ast.Module) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    """Области носителя, в которых живут сравнения: функции верхнего уровня и методы."""
+    scopes: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            scopes.append(node)
+        elif isinstance(node, ast.ClassDef):
+            for sub in node.body:
+                if isinstance(sub, ast.FunctionDef | ast.AsyncFunctionDef):
+                    scopes.append(sub)
+    return scopes
+
+
+def _eq_writings_walk(tree: ast.Module) -> tuple[str, ...]:
+    """Первый счёт: по областям обходом `ast.walk`; ключ «функция ↔ начертание»."""
+    writings: list[str] = []
+    for scope in _function_scopes(tree):
+        for sub in ast.walk(scope):
+            if (
+                isinstance(sub, ast.Compare)
+                and len(sub.ops) == 1
+                and isinstance(sub.ops[0], ast.Eq)
+            ):
+                writings.append(f"{scope.name}|{ast.unparse(sub)}")
+    return tuple(sorted(writings))
+
+
+def _eq_writings_descent(tree: ast.Module) -> tuple[str, ...]:
+    """Второй счёт: итеративный спуск со стеком; `ast.walk` и `_function_scopes` не зовёт."""
+    writings: list[str] = []
+    stack: list[tuple[ast.AST, str]] = [(node, "") for node in tree.body]
+    stack.reverse()
+    while stack:
+        node, scope = stack.pop()
+        children: list[ast.AST]
+        if isinstance(node, ast.ClassDef):
+            children = list(node.body)
+        else:
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and not scope:
+                scope = node.name
+            children = list(ast.iter_child_nodes(node))
+        if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq):
+            writings.append(f"{scope}|{ast.unparse(node)}")
+        stack.extend((child, scope) for child in children[::-1])
+    return tuple(sorted(writings))
 
 
 # --- проверки --------------------------------------------------------------------
@@ -1424,6 +1539,45 @@ def test_разбор_отказа_ищет_имя_только_в_перечн�
     ), f"вызовов отказа меньше {MIN_WL_RAISE_CALLS}: {sum(sites.values())}"
 
 
+def test_начертания_сравнений_носителя_заперты_двумя_независимыми_счётами() -> None:
+    """Держатель трёх зелёных рядов остатка `ADR-136` раздела 4 (срез `ADR-137`).
+
+    Оффлайн-ноги матрицы на этих рядах зелёные: сравнение читается пробами, а пробы на
+    перестановку операндов не меняются. Держатель — текстовый эталон начертаний ноги
+    гейта, сверяемый с двумя независимыми обходами дерева.
+    """
+    tree = _tree("packages/storage/watchlist_store.py")
+    first = _eq_writings_walk(tree)
+    second = _eq_writings_descent(tree)
+    assert first == second, (
+        "счётцы начертаний разошлись — один из двух обходов перестал видеть сравнения: "
+        f"walk {len(first)}, descent {len(second)}"
+    )
+    assert first == WL_STORE_EQ_WRITINGS_137, (
+        "начертание сравнения носителя переписано (перестановка операндов, снятая "
+        f"половина или новое сравнение): {sorted(set(first) ^ set(WL_STORE_EQ_WRITINGS_137))}"
+    )
+    assert second == WL_STORE_EQ_WRITINGS_137, "второй счёт начертаний не совпал с эталоном"
+    assert len(set(first)) == len(first), "в эталоне начертаний дубль ключа — ряд неотличим"
+    assert len(first) == MIN_WL_EQ_WRITINGS, (
+        f"сравнений с операцией `==` в носителе обязано быть ровно {MIN_WL_EQ_WRITINGS}: "
+        f"{len(first)}"
+    )
+    lost = [text for text in WL_GREEN_EQ_WRITINGS_137 if text not in first]
+    assert not lost, (
+        f"реестр потерял названный ряд остатка `ADR-136`: {lost} — держатель исчез вместе "
+        "с начертанием (приём `LINK_PROBE_SITES_111` `ADR-111`)"
+    )
+    assert len(WL_GREEN_EQ_WRITINGS_137) == MIN_WL_EQ_ROWS_NAMED, (
+        f"названных рядов остатка обязано быть {MIN_WL_EQ_ROWS_NAMED}: "
+        f"{len(WL_GREEN_EQ_WRITINGS_137)}"
+    )
+    assert len(WL_STORE_EQ_WRITINGS_137) >= len(
+        WL_GREEN_EQ_WRITINGS_137
+    ), "реестр начертаний короче перечня названных рядов"
+    assert MIN_WL_EQ_COUNTS == 2, f"независимых счётов начертаний обязано быть {MIN_WL_EQ_COUNTS}"
+
+
 def test_публичные_поверхности_заперты_составом_а_числа_носителя_на_замере() -> None:
     surface = tuple(watchlist_store.__all__)
     assert (
@@ -1774,6 +1928,51 @@ def test_таблица_границ_оформления_сверяется_с_
     assert len(gate_values) == len(declared) == MIN_WL_GATE_FLOOR_VALUES, (
         f"именованных границ гейта обязано быть ровно {MIN_WL_GATE_FLOOR_VALUES}: "
         f"отображение {len(gate_values)}, объявлений дерева {len(declared)} — "
+        "снятая половина охраны фильтра расширяет отображение"
+    )
+
+    pairs_137 = _adr137_floor_pairs()
+    assert len(pairs_137) == MIN_WL_FLOOR_ROWS_137, (
+        f"строк таблицы границ `ADR-137` должно быть ровно {MIN_WL_FLOOR_ROWS_137}: "
+        f"{len(pairs_137)} — снятая строка обнуляет держатель новой границы"
+    )
+    names_137 = [name for name, _value in pairs_137]
+    assert len(set(names_137)) == len(names_137), f"в таблице границ дубли имён: {names_137}"
+    assert set(names_137) == set(FLOOR_FORMS_137), (
+        "строки таблицы границ `ADR-137` разошлись с реестром гейта: "
+        f"{sorted(set(names_137) ^ set(FLOOR_FORMS_137))}"
+    )
+    assert not set(names_137) & (
+        set(FLOOR_FORMS_132) | set(FLOOR_FORMS_136)
+    ), "одна граница названа таблицами трёх оформлений — переснять придётся не то число"
+    gate_values_137 = {
+        name: value
+        for name, value in globals().items()
+        if name.startswith("MIN_") and isinstance(value, int) and not isinstance(value, bool)
+    }
+    unknown_137 = sorted(name for name in names_137 if name not in gate_values_137)
+    assert (
+        not unknown_137
+    ), f"строки таблицы ссылаются на несуществующие константы гейта: {unknown_137}"
+    reported_137 = [(name, value, gate_values_137[name]) for name, value in pairs_137]
+    report_fields_137 = {len(row) for row in reported_137}
+    assert report_fields_137 == {MIN_WL_FLOOR_REPORT_FIELDS}, (
+        f"доклад о расхождении обязан держать {MIN_WL_FLOOR_REPORT_FIELDS} поля "
+        f"(имя, число таблицы, число гейта): {sorted(report_fields_137)} — "
+        "список пустой, поэтому форма сверяется по всем строкам таблицы, "
+        "а не по расходящимся (приём `ADR-118` `K248`)"
+    )
+    diverged_137 = [
+        (doc_value, gate_value)
+        for _name, doc_value, gate_value in reported_137
+        if doc_value != gate_value
+    ]
+    assert not diverged_137, f"число в таблице границ не равно константе гейта: {diverged_137}"
+    missing_137 = sorted(name for name in FLOOR_FORMS_137 if name not in declared)
+    assert not missing_137, f"граница названа таблицей, но не объявлена константой: {missing_137}"
+    assert len(gate_values_137) == len(declared) == MIN_WL_GATE_FLOOR_VALUES, (
+        f"именованных границ гейта обязано быть ровно {MIN_WL_GATE_FLOOR_VALUES}: "
+        f"отображение {len(gate_values_137)}, объявлений дерева {len(declared)} — "
         "снятая половина охраны фильтра расширяет отображение"
     )
 

@@ -287,8 +287,8 @@ TOTAL 95 %) и `Image 51219999744`. Датированный замер перв
 | `MIN_WL_AUDIT_ACTIONS` | 43 | имён журнала `§8.7` (срез новых не заводил) |
 | `MIN_WL_APPEND_ONLY_NAMES` | 6 | имён append-only (`watchlist` в них **не** входит) |
 | `MIN_WL_GATE_COUNTER_NAMES` | 2 | имени собственных счётцев гейта |
-| `MIN_WL_GATE_CHECKS` | 23 | проверок этого гейта (equality) |
-| `MIN_WL_GATE_ASSERTS` | 243 | утверждений этого гейта (equality, приём `ADR-112`) |
+| `MIN_WL_GATE_CHECKS` | 24 | проверок этого гейта (equality) |
+| `MIN_WL_GATE_ASSERTS` | 261 | утверждений этого гейта (equality, приём `ADR-112`) |
 
 ## 13. Названные состояния и очередь
 
