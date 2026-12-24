@@ -538,6 +538,15 @@ MIN_WL_EQ_ROWS_NAMED: Final = 3
 #: числом» `ADR-134`, второй независимый счёт `ADR-111`).
 MIN_WL_EQ_COUNTS: Final = 2
 
+#: Двух помощников счёта обязано быть ровно два, и оба обязаны вызыватьcя из проверяющей
+#: функции: подмена `second = first` (или второй счёт тем же помощником) оставляла бы данные
+#: равными, а счётцы переставали бы быть независимыми. Ни один класс подмен водителя матрицы
+#: не правит правую часть присваивания, поэтому дыру закрывает структурная охрана самого
+#: гейта (`ADR-137` раздел 6, находка волны 139).
+MIN_WL_EQ_HELPERS: Final = 2
+_EQ_WALK_HELPER: Final = "_eq_writings_walk"
+_EQ_DESCENT_HELPER: Final = "_eq_writings_descent"
+
 # --- шаг job'а «миграции» --------------------------------------------------------
 
 WL_STEP_MARKER_132: Final = "строки набора наблюдения читаются живой базой"
@@ -591,7 +600,7 @@ WL_GATE_COUNTER_NAMES_132: Final[tuple[str, ...]] = (
 )
 MIN_WL_GATE_COUNTER_NAMES: Final = 2
 MIN_WL_GATE_CHECKS: Final = 24
-MIN_WL_GATE_ASSERTS: Final = 261
+MIN_WL_GATE_ASSERTS: Final = 269
 
 # --- таблица границ оформления ---------------------------------------------------
 
@@ -684,9 +693,10 @@ FLOOR_FORMS_137: Final[frozenset[str]] = frozenset(
         "MIN_WL_EQ_ROWS_NAMED",
         "MIN_WL_EQ_COUNTS",
         "MIN_WL_FLOOR_ROWS_137",
+        "MIN_WL_EQ_HELPERS",
     }
 )
-MIN_WL_FLOOR_ROWS_137: Final = 4
+MIN_WL_FLOOR_ROWS_137: Final = 5
 
 #: Полей в докладе о расхождении таблицы границ с константой гейта: имя, число таблицы,
 #: число гейта. Кортеж строится **по всем** строкам таблицы, а форма сверяется равенством:
@@ -705,7 +715,7 @@ MIN_WL_FLOOR_REPORT_FIELDS: Final = 3
 #: перевода `and` → `or` в охране фильтра меняет только `globals()`-счёт — мусорные имена с
 #: целыми значениями попадают в отображение, и расхождение красит контракт (приём `ADR-134`
 #: «два счётчика сходятся числом», `ADR-111` — второй независимый счёт).
-MIN_WL_GATE_FLOOR_VALUES: Final = 67
+MIN_WL_GATE_FLOOR_VALUES: Final = 68
 
 # --- помощники разбора -----------------------------------------------------------
 
@@ -1576,6 +1586,75 @@ def test_начертания_сравнений_носителя_заперты
         WL_GREEN_EQ_WRITINGS_137
     ), "реестр начертаний короче перечня названных рядов"
     assert MIN_WL_EQ_COUNTS == 2, f"независимых счётов начертаний обязано быть {MIN_WL_EQ_COUNTS}"
+
+    # Структурная охрана раздельности двух счётов: данные равны и при `second = first`,
+    # поэтому сверяется дерево этой же проверки, а не только числа (`ADR-137` раздел 6).
+    own = _tree("tests/contract/test_watchlist_carrier_contract.py")
+    helpers = [
+        node
+        for node in own.body
+        if isinstance(node, ast.FunctionDef) and node.name in (_EQ_WALK_HELPER, _EQ_DESCENT_HELPER)
+    ]
+    assert len(helpers) == MIN_WL_EQ_HELPERS, (
+        f"помощников счёта обязано быть {MIN_WL_EQ_HELPERS}: "
+        f"{sorted(node.name for node in helpers)}"
+    )
+    this_check = [
+        node
+        for node in own.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "test_начертания_сравнений_носителя_заперты_двумя_независимыми_счётами"
+    ]
+    assert len(this_check) == MIN_WL_EQ_HELPERS - 1, (
+        f"функция сверки начертаний обязана быть одна: {len(this_check)} — снятая или "
+        "переименованная проверка оставляет реестр начертаний без держателя"
+    )
+    called = [
+        node.func.id
+        for node in ast.walk(this_check[0])
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in (_EQ_WALK_HELPER, _EQ_DESCENT_HELPER)
+    ]
+    assert len(called) == MIN_WL_EQ_HELPERS, (
+        f"вызовов помощников счёта в сверке начертаний обязано быть {MIN_WL_EQ_HELPERS}: "
+        f"{called} — присваивание второго счёта первому снимает один вызов"
+    )
+    assert len(set(called)) == MIN_WL_EQ_HELPERS, (
+        "оба вызова обязаны принадлежать разным помощникам: "
+        f"{sorted(set(called))} — второй счёт тем же помощником мнимо независим"
+    )
+    assigned_from = {
+        node.value.func.id
+        for node in ast.walk(this_check[0])
+        if isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id in (_EQ_WALK_HELPER, _EQ_DESCENT_HELPER)
+    }
+    assert assigned_from == {_EQ_WALK_HELPER, _EQ_DESCENT_HELPER}, (
+        "оба счёта обязаны приходить из вызова своего помощника в присваивании: "
+        f"{sorted(assigned_from)}"
+    )
+    called_in = {
+        node.name: {
+            sub.func.id
+            for sub in ast.walk(node)
+            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name)
+        }
+        for node in helpers
+    }
+    assert (
+        _EQ_WALK_HELPER not in called_in[_EQ_DESCENT_HELPER]
+    ), "второй счёт зовёт первого помощника — счётцы перестали быть независимыми"
+    assert (
+        _EQ_DESCENT_HELPER not in called_in[_EQ_WALK_HELPER]
+    ), "первый счёт зовёт второго помощника — счётцы перестали быть независимыми"
+    assert "walk" not in {
+        sub.func.attr
+        for sub in ast.walk(next(node for node in helpers if node.name == _EQ_DESCENT_HELPER))
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)
+    }, "второй счёт перешёл на `ast.walk` — второй обход стал копией первого"
 
 
 def test_публичные_поверхности_заперты_составом_а_числа_носителя_на_замере() -> None:
