@@ -14,6 +14,8 @@ import pytest
 
 from packages.common.config import Contour
 from packages.strategy_grid.params import (
+    GRID_ARG_CONTOUR_UNKNOWN,
+    GRID_ARG_DECLARED_NOT_MAPPING,
     GRID_DOMAIN_VALUE_UNKNOWN,
     GRID_FACT_ROW_UNDECLARED,
     GRID_HARD_CAP_EXCEEDED,
@@ -42,6 +44,7 @@ from packages.strategy_grid.params import (
     SOURCE_OPERATOR_CONFIG,
     SOURCE_TZ_DEFAULT,
     GridParamsDataError,
+    GridParamsSetupError,
     parse_grid_params,
 )
 from tests.unit.grid_rows import derived_free_params, full_declared, grid_params
@@ -142,6 +145,43 @@ def test_жёсткий_системный_потолок_называется_�
         with pytest.raises(GridParamsDataError) as caught:
             parse_grid_params({name: bad}, contour=Contour.SANDBOX, commission_bps=Decimal("5"))
         assert str(caught.value).startswith(GRID_HARD_CAP_EXCEEDED)
+
+
+def test_границы_диапазона_клетки_законны() -> None:
+    """Ровно на полу и ровно на потолке клетки «Диапазон» — значение принято без вердиктов.
+
+    Границы держат сравнения `GRID_PARAM_BELOW_FLOOR`/`GRID_PARAM_ABOVE_CEILING`: ослабление
+    знака на границе (`LtE→Lt`, `GtE→Gt`) красит эту пробу, а законные значения внутри
+    клетки остаются зелёными обеими ногами. `base_step_pct = 5` — граница производного
+    `recenter_trigger_pct` (2×5 = 10 ровно на потолке строки): ослабление `Gt→GtE` в
+    производной охране красит ровно здесь.
+    """
+    for name, edge in (
+        ("levels", 1),
+        ("levels", 6),
+        ("base_step_pct", Decimal("0.2")),
+        ("base_step_pct", Decimal("5")),
+    ):
+        params = parse_grid_params(
+            {name: edge}, contour=Contour.SANDBOX, commission_bps=Decimal("5")
+        )
+        assert params.values[name] == edge
+
+
+def test_обращение_не_по_контракту_названо_словом_настройки() -> None:
+    """`declared` не отображением и контур не из закрытого домена — слова ошибки обращения.
+
+    Оба отказа стоят до всякой сверки значений; снятие любой из двух ветвей красит пробу,
+    потому что этих слов больше не выставляет ни одна другая ветвь (`ADR-139` раздел 4).
+    """
+    with pytest.raises(GridParamsSetupError) as caught:
+        parse_grid_params(
+            cast("dict[str, object]", "5"), contour=Contour.SANDBOX, commission_bps=Decimal("5")
+        )
+    assert str(caught.value).startswith(GRID_ARG_DECLARED_NOT_MAPPING)
+    with pytest.raises(GridParamsSetupError) as caught:
+        parse_grid_params({}, contour=cast(Contour, "sandbox"), commission_bps=Decimal("5"))
+    assert str(caught.value).startswith(GRID_ARG_CONTOUR_UNKNOWN)
 
 
 def test_множитель_на_обеих_границах_законен() -> None:

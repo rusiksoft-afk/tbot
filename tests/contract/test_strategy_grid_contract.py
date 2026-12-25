@@ -136,8 +136,22 @@ GRID_PHRASE_VALUES = 5
 GRID_BARREL_WITHHELD = 0
 GRID_SLICE_SOURCE_FILES = 2
 GRID_SLICE_TEST_FILES = 3
-MIN_GRID_UNIT_TESTS = 48
-MIN_GATE_CHECKS = 25
+MIN_GRID_UNIT_TESTS = 54
+MIN_GATE_CHECKS = 26
+MIN_GRID_PARAMS_ASSERTS = 58
+MIN_GRID_LEVELS_ASSERTS = 74
+MIN_GRID_GATE_ASSERTS = 126
+MIN_REFUSAL_USAGE_TOTAL = 123
+MIN_SLICE_CALL_SITES = 1
+
+#: Написания источников значения — literalный пин: снятие любого из четырёх слов
+#: или замена на другое красит гейт, второй словарь источников заведён не был.
+SOURCE_WRITINGS: tuple[str, ...] = (
+    "declared",
+    "tz_default",
+    "derived_default",
+    "operator_config",
+)
 
 #: Реестр имён границ: каждое имя обязано строкой стоять в таблице оформления,
 #: и значение строки обязано совпасть со значением этой константы (`ADR-118`).
@@ -169,6 +183,11 @@ GATE_FLOOR_NAMES: tuple[str, ...] = (
     "GRID_SLICE_TEST_FILES",
     "MIN_GRID_UNIT_TESTS",
     "MIN_GATE_CHECKS",
+    "MIN_GRID_PARAMS_ASSERTS",
+    "MIN_GRID_LEVELS_ASSERTS",
+    "MIN_GRID_GATE_ASSERTS",
+    "MIN_REFUSAL_USAGE_TOTAL",
+    "MIN_SLICE_CALL_SITES",
 )
 
 
@@ -290,6 +309,11 @@ def _numbers(cell: str) -> list[str]:
 
 def _module_tree(path: Path) -> ast.Module:
     return ast.parse(_read(path))
+
+
+def _assert_count(path: Path) -> int:
+    """Число `assert`-утверждений во всём файле — счёт по AST, без чтения тела выборочно."""
+    return sum(1 for node in ast.walk(_module_tree(path)) if isinstance(node, ast.Assert))
 
 
 def _tree_public_names(tree: ast.Module) -> set[str]:
@@ -801,6 +825,24 @@ def test_границы_держатся_равенством_и_перечис�
             for node in _module_tree(GATE_PATH).body
             if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
         ),
+        "MIN_GRID_PARAMS_ASSERTS": _assert_count(UNIT_TEST_PATHS[0]),
+        "MIN_GRID_LEVELS_ASSERTS": _assert_count(UNIT_TEST_PATHS[1]),
+        "MIN_GRID_GATE_ASSERTS": _assert_count(GATE_PATH),
+        "MIN_REFUSAL_USAGE_TOTAL": sum(
+            _refusal_word_usages(_module_tree(PARAMS_PATH), word)
+            for word in grid_params.GRID_PARAM_REFUSALS + grid_params.GRID_SETUP_REFUSALS
+        )
+        + sum(
+            _refusal_word_usages(_module_tree(LEVELS_PATH), word)
+            for word in grid_levels.GRID_LEVEL_REFUSALS + grid_levels.GRID_LEVEL_SETUP_REFUSALS
+        ),
+        "MIN_SLICE_CALL_SITES": sum(
+            1
+            for node in ast.walk(_module_tree(LEVELS_PATH))
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "split_level_slices"
+        ),
     }
     for name, declared in values.items():
         assert live_counts[name] == declared, name
@@ -856,3 +898,30 @@ def test_оффлайн_гейт_держит_число_своих_провер
         for node in _module_tree(GATE_PATH).body
         if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
     )
+    # Второй независимый свидетель тех же чисел: снятие самой проверки границ или
+    # оглушение её тела красит ЭТУ проверку, и наоборот (`ADR-138`, приём `I20009`).
+    assert values["MIN_GRID_UNIT_TESTS"] == sum(
+        1
+        for path in UNIT_TEST_PATHS
+        for node in _module_tree(path).body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+    )
+    assert values["MIN_GRID_PARAMS_ASSERTS"] == _assert_count(UNIT_TEST_PATHS[0])
+    assert values["MIN_GRID_LEVELS_ASSERTS"] == _assert_count(UNIT_TEST_PATHS[1])
+    assert values["MIN_GRID_GATE_ASSERTS"] == _assert_count(GATE_PATH)
+
+
+def test_написания_источников_значения_заперты_литералами() -> None:
+    """Четыре слова источника — литералы гейта: снятие слова или подмена красит проверку.
+
+    Значения `SOURCE_*` не совпадают с именами (они в `PHRASE_VALUE_NAMES`), и прежняя
+    сверка «значение = имя» их не касалась — теперь написания pinned отдельно.
+    """
+    writings = (
+        grid_params.SOURCE_DECLARED,
+        grid_params.SOURCE_TZ_DEFAULT,
+        grid_params.SOURCE_DERIVED_DEFAULT,
+        grid_params.SOURCE_OPERATOR_CONFIG,
+    )
+    assert writings == SOURCE_WRITINGS
+    assert len(SOURCE_WRITINGS) == GRID_VALUE_SOURCES

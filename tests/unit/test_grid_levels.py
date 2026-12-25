@@ -14,6 +14,7 @@ from typing import cast
 import pytest
 
 from packages.instrument_catalog.card import InstrumentCard
+from packages.strategy_grid import levels as grid_levels
 from packages.strategy_grid.levels import (
     GRID_LEVEL_ARG_NOT_CARD,
     GRID_LEVEL_ARG_NOT_PARAMS,
@@ -108,6 +109,41 @@ def test_шаг_первого_уровня_не_ниже_шага_цены() ->
     assert str(caught.value).startswith(GRID_LEVEL_STEP_BELOW_TICK)
 
 
+def test_шаг_первого_уровня_ровно_шаг_цены_законен() -> None:
+    """1 % от 100 = 1.00 при шаге 1.00: ровно на границе уровня не ниже шага — сетка строится.
+
+    Ослабление `Lt→LtE` в охране шага красит эту пробу на границе, оставляя зелёной
+    прежнюю пробу «ниже шага — отдельное слово».
+    """
+    params = grid_params(base_step_pct=Decimal("1"))
+    table = build_grid_table(
+        params,
+        card=make_card(tick=Decimal("1")),
+        anchor_price=ANCHOR,
+        capital_allocated=CAPITAL,
+    )
+    assert len(table.levels) == 4
+    assert [str(level.price) for level in table.levels] == ["99", "98", "97", "96"]
+
+
+def test_бюджета_уровня_ровно_на_один_лот_хватает() -> None:
+    """Бюджет уровня (`инвариант 2` / 4) ровно равен цене одного лота — отказывать не за что.
+
+    Ослабление `Gt→GtE` в охране «лот не влезает в бюджет уровня» красит ровно здесь:
+    цена 99.00 при бюджете 99.00 законна, а «не влезает» начинается строго выше.
+    """
+    params = grid_params(base_step_pct=Decimal("1"))
+    table = build_grid_table(
+        params,
+        card=make_card(),
+        anchor_price=ANCHOR,
+        capital_allocated=Decimal("396"),
+        capital_safety_factor=Decimal("1"),
+    )
+    assert len(table.levels) == 4
+    assert table.money_total <= Decimal("396")
+
+
 def test_схлопнутые_уровни_названы_словом() -> None:
     """Два уровня после нормализации совпадают: «сетка из 6 уровней» врала бы числу заявок."""
     params = grid_params(base_step_pct=Decimal("0.2"), levels=6)
@@ -163,8 +199,15 @@ def test_ноль_потолка_означает_не_резать() -> None:
 
 
 def test_пустое_число_лотов_не_плодит_слайсов() -> None:
-    """Пустой уровень — пустой набор слайсов, а не (0,) и не отказ."""
+    """Пустой уровень — пустой набор слайсов, а не (0,) и не отказ.
+
+    Отрицательных лотов публичный вход не передаёт (единственный вызов в носителе —
+    счётчик уровней `≥ 0`); снятие защиты `lots ≤ 0` на достижимом домене неотличимо —
+    посылку запирает гейт числом вызовов `split_level_slices` в носителе.
+    """
     assert split_level_slices(0, 4) == ()
+    assert split_level_slices(4, 4) == (4,)
+    assert split_level_slices(5, 4) == (4, 1)
 
 
 # --- деньги и число заявок ---------------------------------------------------------------------
@@ -247,6 +290,7 @@ def test_поле_карточки_не_положительное_или_тек
         object_set(make_card(), "lot", "1"),
         object_set(make_card(), "min_price_increment", Decimal("0")),
         object_set(make_card(), "min_price_increment", Decimal("-0.01")),
+        object_set(make_card(), "min_price_increment", "0.5"),
     ):
         with pytest.raises(GridParamsDataError) as caught:
             build_grid_table(params, card=broken, anchor_price=ANCHOR, capital_allocated=CAPITAL)
@@ -411,3 +455,50 @@ def test_сторона_вне_домена_и_пустое_число_уров�
     with pytest.raises(GridParamsDataError) as caught:
         build_grid_table(empty, card=make_card(), anchor_price=ANCHOR, capital_allocated=CAPITAL)
     assert str(caught.value).startswith(GRID_LEVEL_COUNT_DIVERGED)
+
+
+def test_арифметика_прямых_аргументов_отсекает_float_и_не_конечные_числа() -> None:
+    """`float` в аргументах расчёта, `NaN` и `Infinity` — слова рода, а не арифметика `NaN`.
+
+    Ветка «не конечное число» в `build_grid_table` — единственная, кто называет
+    `GRID_LEVEL_PRICE_NOT_AMOUNT`/`GRID_LEVEL_CAPITAL_NOT_AMOUNT` для конечного типа
+    `Decimal` с неконечным значением: снятие этой ветви красит пробу (`ADR-139` п. 4).
+    """
+    params, card = _baseline()
+    with pytest.raises(GridParamsDataError) as caught:
+        build_grid_table(params, card=card, anchor_price=100.0, capital_allocated=CAPITAL)
+    assert str(caught.value).startswith(GRID_LEVEL_PRICE_AS_FLOAT)
+    with pytest.raises(GridParamsDataError) as caught:
+        build_grid_table(params, card=card, anchor_price=ANCHOR, capital_allocated=float(CAPITAL))
+    assert str(caught.value).startswith(GRID_LEVEL_CAPITAL_AS_FLOAT)
+    with pytest.raises(GridParamsDataError) as caught:
+        build_grid_table(
+            params,
+            card=card,
+            anchor_price=ANCHOR,
+            capital_allocated=CAPITAL,
+            capital_safety_factor=0.9,
+        )
+    assert str(caught.value).startswith(GRID_LEVEL_FACTOR_NOT_AMOUNT)
+    with pytest.raises(GridParamsDataError) as caught:
+        build_grid_table(params, card=card, anchor_price=Decimal("NaN"), capital_allocated=CAPITAL)
+    assert str(caught.value).startswith(GRID_LEVEL_PRICE_NOT_AMOUNT)
+    with pytest.raises(GridParamsDataError) as caught:
+        build_grid_table(
+            params, card=card, anchor_price=ANCHOR, capital_allocated=Decimal("Infinity")
+        )
+    assert str(caught.value).startswith(GRID_LEVEL_CAPITAL_NOT_AMOUNT)
+
+
+def test_направление_нормализации_берётся_из_закрытого_домена() -> None:
+    """Нормализация вниз и вверх зеркальны, чужое направление — слово домена.
+
+    Охрана `GRID_NORMALIZATION_DIRECTIONS` в носителе одна: снятие её ветви оставляет
+    неизвестное направление без отказа, и эта проба краснеет (`ADR-139` п. 7).
+    """
+    normalize = grid_levels.__dict__["_normalize"]
+    assert normalize(Decimal("100.017"), Decimal("0.01"), direction="down") == Decimal("100.01")
+    assert normalize(Decimal("100.017"), Decimal("0.01"), direction="up") == Decimal("100.02")
+    with pytest.raises(GridParamsDataError) as caught:
+        normalize(Decimal("100.017"), Decimal("0.01"), direction="sideways")
+    assert str(caught.value).startswith(GRID_LEVEL_SIDE_UNKNOWN)
