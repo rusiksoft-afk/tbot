@@ -502,3 +502,84 @@ def test_направление_нормализации_берётся_из_з�
     with pytest.raises(GridParamsDataError) as caught:
         normalize(Decimal("100.017"), Decimal("0.01"), direction="sideways")
     assert str(caught.value).startswith(GRID_LEVEL_SIDE_UNKNOWN)
+
+
+# --- закрытия находок матрицы подмен (`ADR-139` п. 7) -----------------------------------------
+
+
+def test_мелкие_цена_и_капитал_не_называются_нулевыми() -> None:
+    """Цена 0.50 и капитал 1 законны: охрана нуля не расширена до «не дороже 1».
+
+    Положительная точка «больше нуля, но меньше единицы» держит знак `Gt`, а не
+    `GtE`: расширение охраны краснит пробу, потому что законный мелкий ряд ушёл бы
+    в слово `…_NOT_POSITIVE` (`ADR-139` п. 7).
+    """
+    params, card = _baseline()
+    with pytest.raises(GridParamsDataError) as caught:
+        build_grid_table(
+            params,
+            card=card,
+            anchor_price=Decimal("0.5"),
+            capital_allocated=Decimal("1"),
+        )
+    assert not any(
+        str(caught.value).startswith(word)
+        for word in (GRID_LEVEL_PRICE_NOT_POSITIVE, GRID_LEVEL_CAPITAL_NOT_POSITIVE)
+    )
+
+
+def test_сетка_из_одного_уровня_строится() -> None:
+    """`levels = 1` допустимо доменом: расстояние шага меряется до **первого** уровня.
+
+    Перестановка `prices[0]`/`prices[1]` в охране первого уровня на сетке из одного
+    уровня даёт выход за границу списка, а не молчание (`ADR-139` п. 7).
+    """
+    table = _table(levels=1)
+    assert len(table.levels) == 1
+    assert str(table.levels[0].price) == "99.50"
+
+
+def test_капитал_ровно_на_потолке_инварианта_2_принят() -> None:
+    """`money_total` ровно на потолке `0.9 × капитала` законен: сравнение строгое."""
+    params = grid_params(base_step_pct=Decimal("1"), levels=1)
+    table = build_grid_table(
+        params,
+        card=make_card(tick=Decimal("1")),
+        anchor_price=ANCHOR,
+        capital_allocated=Decimal("110"),
+    )
+    assert table.cap == Decimal("99.0")
+    assert table.money_total == Decimal("99")
+
+
+def test_заявки_ровно_на_пределе_минуты_приняты() -> None:
+    """`order_count == max_orders_per_min` законен: инвариант 7 сравнивает строго."""
+    table = _table(levels=6, max_orders_per_min=6)
+    assert table.order_count == 6
+    assert table.level_count == 6
+
+
+def test_пауза_по_движению_и_цель_дешёвого_ряда_законны() -> None:
+    """0.55 против ряда 0.50 — это 10 % больше порога 3 %; база процента жива на мелких рядах.
+
+    Запасная база краснит пробу: при нулевом ряду слой отказывает словом, а при
+    «базе = текущая цена» пауза исчезла бы молча (`ADR-139` п. 7).
+    """
+    params = grid_params()
+    assert (
+        entry_paused_by_move(params, price_now=Decimal("0.55"), price_5m_ago=Decimal("0.5")) is True
+    )
+    assert take_profit_price(
+        params, entry_price=Decimal("0.5"), average_price=Decimal("0.5")
+    ) > Decimal(0)
+
+
+def test_срезке_передано_целое_число_лотов_носителем_значения() -> None:
+    """`split_level_slices` принимает целые лоты: дробный лот типом не выразить.
+
+    Поэтому «доля целого лота» в срезке недостижима и не обязана называться словом;
+    посылка заперта аннотациями носителя и суммой слайсов (`ADR-139` п. 7).
+    """
+    annotations = split_level_slices.__annotations__
+    assert annotations["lots"] is int or annotations["lots"] == "int"
+    assert split_level_slices(6, 2) == (2, 2, 2)

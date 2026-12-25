@@ -303,13 +303,50 @@ def test_объявленный_порог_не_получает_произво�
 
 
 def test_стоп_выключен_только_на_бумаге() -> None:
-    """`stop_mode = off` вне бумажного контура — отказ; на бумаге — законно."""
-    parse_grid_params({"stop_mode": "off"}, contour=Contour.PAPER, commission_bps=Decimal("5"))
+    """`stop_mode = off` вне бумажного контура — отказ; на бумаге — законно.
+
+    Положительная точка бумаги заперта, а проверка контура отделена от стража
+    циеремонии: бумажная подмена «контура» на «циеремонию» краснит пробу —
+    отключение стопов с допуском маржи в `sandbox` обязано отказать контуром,
+    а не пройти по требованию двойного TOTP (`ADR-139` п. 7).
+    """
+    paper = parse_grid_params(
+        {"stop_mode": "off"}, contour=Contour.PAPER, commission_bps=Decimal("5")
+    )
+    assert paper.token("stop_mode") == "off"
+    assert paper.ceremony_required is False
     with pytest.raises(GridParamsDataError) as caught:
         parse_grid_params(
             {"stop_mode": "off"}, contour=Contour.SANDBOX, commission_bps=Decimal("5")
         )
     assert str(caught.value).startswith(GRID_STOP_MODE_OFF_NOT_PAPER)
+    with pytest.raises(GridParamsDataError) as caught:
+        grid_params(stop_mode="off", allow_margin=True)
+    assert str(caught.value).startswith(GRID_STOP_MODE_OFF_NOT_PAPER)
+
+
+def test_значения_ровно_на_границах_диапазонов_приняты() -> None:
+    """Границы доменов заперты положительной точкой, а не только словом отказа.
+
+    `levels = 1`, `order_lots_min = 1`, `max_orders_per_min = 1`,
+    `base_step_pct = 0.2`, `step_growth = 1.0`, `volume_mult = 1.0`,
+    `take_profit_pct = 0.3`, `pause_move_pct_5m = 0.5` — все восемь стоят ровно на полу
+    или потолке `§5.1`; ослабление пола слоя (`Gt -> GtE`) на этих строках краснит
+    пробу: на прежнем коде граница проходит, а значение под ней отказывает.
+    """
+    params = grid_params(
+        levels=1,
+        order_lots_min=1,
+        max_orders_per_min=1,
+        base_step_pct=Decimal("0.2"),
+        step_growth=Decimal("1.0"),
+        volume_mult=Decimal("1.0"),
+        take_profit_pct=Decimal("0.3"),
+        pause_move_pct_5m=Decimal("0.5"),
+    )
+    assert params.count("levels") == 1
+    assert params.amount("base_step_pct") == Decimal("0.2")
+    assert params.amount("volume_mult") == Decimal("1.0")
 
 
 def test_маржа_требует_циеремонию_но_допуск_не_решает() -> None:

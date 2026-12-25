@@ -136,13 +136,25 @@ GRID_PHRASE_VALUES = 5
 GRID_BARREL_WITHHELD = 0
 GRID_SLICE_SOURCE_FILES = 2
 GRID_SLICE_TEST_FILES = 3
-MIN_GRID_UNIT_TESTS = 54
-MIN_GATE_CHECKS = 26
-MIN_GRID_PARAMS_ASSERTS = 58
-MIN_GRID_LEVELS_ASSERTS = 74
-MIN_GRID_GATE_ASSERTS = 126
+MIN_GRID_UNIT_TESTS = 61
+MIN_GATE_CHECKS = 28
+MIN_GRID_PARAMS_ASSERTS = 64
+MIN_GRID_LEVELS_ASSERTS = 85
+MIN_GRID_GATE_ASSERTS = 144
 MIN_REFUSAL_USAGE_TOTAL = 123
 MIN_SLICE_CALL_SITES = 1
+GRID_TZ51_ROWS = 24
+GRID_TZ61_RULE_ITEMS = 35
+GRID_TZ65_TABLE_ROWS = 15
+GRID_FORBIDDEN_LAYER_MARKS = 11
+GRID_SUPPRESSION_MARKS = 6
+GRID_LAYER_IMPORT_NAMES = 22
+GRID_LAYER_PUBLIC_NAMES = 97
+GRID_PARAMS_UNIT_COMPARISONS = 45
+GRID_LEVELS_UNIT_COMPARISONS = 55
+GRID_GATE_COMPARISONS = 178
+GRID_GATE_FLOOR_TABLE_ROWS = 44
+GRID_GATE_FLOOR_DECLARED = 44
 
 #: Написания источников значения — literalный пин: снятие любого из четырёх слов
 #: или замена на другое красит гейт, второй словарь источников заведён не был.
@@ -188,6 +200,18 @@ GATE_FLOOR_NAMES: tuple[str, ...] = (
     "MIN_GRID_GATE_ASSERTS",
     "MIN_REFUSAL_USAGE_TOTAL",
     "MIN_SLICE_CALL_SITES",
+    "GRID_TZ51_ROWS",
+    "GRID_TZ61_RULE_ITEMS",
+    "GRID_TZ65_TABLE_ROWS",
+    "GRID_FORBIDDEN_LAYER_MARKS",
+    "GRID_SUPPRESSION_MARKS",
+    "GRID_LAYER_IMPORT_NAMES",
+    "GRID_LAYER_PUBLIC_NAMES",
+    "GRID_PARAMS_UNIT_COMPARISONS",
+    "GRID_LEVELS_UNIT_COMPARISONS",
+    "GRID_GATE_COMPARISONS",
+    "GRID_GATE_FLOOR_TABLE_ROWS",
+    "GRID_GATE_FLOOR_DECLARED",
 )
 
 
@@ -316,6 +340,12 @@ def _assert_count(path: Path) -> int:
     return sum(1 for node in ast.walk(_module_tree(path)) if isinstance(node, ast.Assert))
 
 
+def _compare_count(path: Path) -> int:
+    # число Compare-узлов во всём файле: снятие утверждения или оглушение тела
+    # (assert True) снижает счёт; держится equality-полом (ADR-118, приём ADR-136)
+    return sum(1 for node in ast.walk(_module_tree(path)) if isinstance(node, ast.Compare))
+
+
 def _tree_public_names(tree: ast.Module) -> set[str]:
     names: set[str] = set()
     for node in tree.body:
@@ -415,7 +445,11 @@ def test_строки_таблицы_параметров_сверяются_с_
 
 def test_числа_дефолта_и_диапазона_из_таблицы_не_переписаны_вторым_экземпляром() -> None:
     specs = grid_params.GRID_PARAM_SPECS
-    for row in _tz_param_rows():
+    rows = _tz_param_rows()
+    # число строк первой таблицы держит отдельная граница: снятие сбора строк
+    # не превращает второй экземпляр сверки в «сверять нечего»
+    assert len(rows) == GRID_TZ51_ROWS, len(rows)
+    for row in rows:
         name_cell, default_cell, range_cell = row[0].strip("`"), row[1], row[2]
         names = _cell_names(name_cell)
         if len(names) == 2:
@@ -496,6 +530,7 @@ def test_имена_без_строки_названы_закрытым_пере
 
 def test_пары_разрешений_из_таблицы_шесть_пять_читаются_в_обе_стороны() -> None:
     table = _tz_limit_rows()
+    assert len(table) == GRID_TZ65_TABLE_ROWS, len(table)
     pairs = grid_params.GRID_RISK_LIMIT_PAIRS
     assert len(pairs) == GRID_RISK_LIMIT_PAIRS
     covered_keys: set[str] = set()
@@ -534,7 +569,7 @@ def test_пары_разрешений_из_таблицы_шесть_пять_�
 
 def test_коды_правил_из_перечня_шесть_один_и_реестра_соседа_совпадают() -> None:
     items = _tz_rule_items()
-    assert len(items) >= 30  # перечень правил `§6.1` читается целиком
+    assert len(items) == GRID_TZ61_RULE_ITEMS  # перечень правил `§6.1` читается целиком
     pairs = grid_params.GRID_RISK_CODE_PAIRS
     assert len(pairs) == GRID_RISK_CODE_PAIRS
     assert len({code for _, code in pairs}) == GRID_RISK_CODE_PAIRS
@@ -610,6 +645,11 @@ def test_рода_значений_и_источники_заперты_одни
     assert declared == set(grid_params.GRID_VALUE_SOURCES)
     for kind in grid_params.GRID_VALUE_KINDS:
         assert any(spec.kind == kind for spec in specs.values())
+    # посылка названной эквивалентности (`K0289`): шаг шага не уменьшается —
+    # `step_growth` и `volume_mult` заперты полом 1.0, поэтому шаги levels.py
+    # неубывающие и «минимальный шаг не первый» на достижимом домене не встречается
+    assert specs["step_growth"].floor == __import__("decimal").Decimal("1.0")
+    assert specs["volume_mult"].floor == __import__("decimal").Decimal("1.0")
 
 
 def test_пары_границ_уровней_и_их_слова_совпадают_составом() -> None:
@@ -656,6 +696,10 @@ def test_поверхности_двух_модулей_сверяются_дв�
         assert set(literal) <= defs | imports
         missing = {name for name in defs if name not in literal}
         assert not missing, (path, sorted(missing))
+    assert (
+        sum(len(_tree_public_names(_module_tree(path))) for path in SLICE_SOURCE_PATHS)
+        == GRID_LAYER_PUBLIC_NAMES
+    )
 
 
 def test_бочка_пакета_равна_объединению_модульных_поверхностей() -> None:
@@ -709,9 +753,14 @@ def test_импорты_слоя_закрыты_перечнем_по_каждо
                     roots.add(alias.name)
         allowed = ALLOWED_IMPORT_ROOTS[path.name]
         assert roots <= allowed, (path.name, sorted(roots - allowed))
+    assert (
+        sum(len(_tree_import_names(_module_tree(path))) for path in SLICE_SOURCE_PATHS)
+        == GRID_LAYER_IMPORT_NAMES
+    )
 
 
 def test_в_слое_нет_носителя_значения_сети_и_процессов() -> None:
+    assert len(FORBIDDEN_LAYER_MARKS) == GRID_FORBIDDEN_LAYER_MARKS
     for path in SLICE_SOURCE_PATHS:
         source = _read(path)
         for mark in FORBIDDEN_LAYER_MARKS:
@@ -740,6 +789,7 @@ def test_подавлений_в_файлах_среза_нет() -> None:
     files = list(SLICE_SOURCE_PATHS) + list(SLICE_TEST_PATHS) + [GATE_PATH]
     assert len(SLICE_SOURCE_PATHS) == GRID_SLICE_SOURCE_FILES
     assert len(SLICE_TEST_PATHS) == GRID_SLICE_TEST_FILES
+    assert len(SUPPRESSION_MARKS) == GRID_SUPPRESSION_MARKS
     for path in files:
         source = _read(path)
         for mark in SUPPRESSION_MARKS:
@@ -782,6 +832,67 @@ def _floor_values() -> dict[str, int]:
                     values[target.id] = int(ast.literal_eval(node.value))
     assert set(values) == set(GATE_FLOOR_NAMES)
     return values
+
+
+def _floor_table_rows() -> list[tuple[str, int]]:
+    # строки таблицы границ оформления: пара «имя → число» без усечения клеток
+    doc = _read(ADR_PATH)
+    pairs: list[tuple[str, int]] = []
+    for line in doc.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("| `"):
+            continue
+        cells = _split_row(stripped)
+        if len(cells) < 2:
+            continue
+        name = cells[0].strip("`")
+        if name not in GATE_FLOOR_NAMES:
+            continue
+        body = cells[1].strip()
+        numbers = _numbers(body)
+        if not numbers:
+            continue
+        pairs.append((name, int(numbers[0])))
+    return pairs
+
+
+def _declared_floor_names() -> set[str]:
+    # имена границ, объявленные целочисленными константами верхнего уровня файла
+    names: set[str] = set()
+    for node in _module_tree(GATE_PATH).body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, int):
+                names.add(node.target.id)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Name)
+                    and isinstance(node.value, ast.Constant)
+                    and isinstance(node.value.value, int)
+                ):
+                    names.add(target.id)
+    return {
+        name
+        for name in names
+        if name.isupper() or name.startswith("GRID_") or name.startswith("MIN_")
+    }
+
+
+def test_имена_границ_объявлены_в_файле_гейта_одним_закрытым_составом() -> None:
+    declared = _declared_floor_names()
+    assert declared == set(GATE_FLOOR_NAMES), (
+        sorted(declared - set(GATE_FLOOR_NAMES)),
+        sorted(set(GATE_FLOOR_NAMES) - declared),
+    )
+    assert len(declared) == GRID_GATE_FLOOR_DECLARED
+
+
+def test_таблица_границ_оформления_держит_число_строк_без_дублей() -> None:
+    rows = _floor_table_rows()
+    assert len(rows) == GRID_GATE_FLOOR_TABLE_ROWS, len(rows)
+    names = [name for name, _ in rows]
+    assert len(names) == len(set(names)), sorted(names)
+    assert set(names) == set(GATE_FLOOR_NAMES)
 
 
 def test_границы_держатся_равенством_и_перечислены_закрытым_реестром() -> None:
@@ -843,6 +954,22 @@ def test_границы_держатся_равенством_и_перечис�
             and isinstance(node.func, ast.Name)
             and node.func.id == "split_level_slices"
         ),
+        "GRID_TZ51_ROWS": len(_tz_param_rows()),
+        "GRID_TZ61_RULE_ITEMS": len(_tz_rule_items()),
+        "GRID_TZ65_TABLE_ROWS": len(_tz_limit_rows()),
+        "GRID_FORBIDDEN_LAYER_MARKS": len(FORBIDDEN_LAYER_MARKS),
+        "GRID_SUPPRESSION_MARKS": len(SUPPRESSION_MARKS),
+        "GRID_LAYER_IMPORT_NAMES": sum(
+            len(_tree_import_names(_module_tree(path))) for path in SLICE_SOURCE_PATHS
+        ),
+        "GRID_LAYER_PUBLIC_NAMES": sum(
+            len(_tree_public_names(_module_tree(path))) for path in SLICE_SOURCE_PATHS
+        ),
+        "GRID_PARAMS_UNIT_COMPARISONS": _compare_count(UNIT_TEST_PATHS[0]),
+        "GRID_LEVELS_UNIT_COMPARISONS": _compare_count(UNIT_TEST_PATHS[1]),
+        "GRID_GATE_COMPARISONS": _compare_count(GATE_PATH),
+        "GRID_GATE_FLOOR_TABLE_ROWS": len(_floor_table_rows()),
+        "GRID_GATE_FLOOR_DECLARED": len(_declared_floor_names()),
     }
     for name, declared in values.items():
         assert live_counts[name] == declared, name
@@ -850,27 +977,14 @@ def test_границы_держатся_равенством_и_перечис�
 
 def test_таблица_границ_оформления_сверяется_с_константами_гейта_в_обе_стороны() -> None:
     values = _floor_values()
-    doc = _read(ADR_PATH)
-    table_rows: dict[str, int] = {}
-    for line in doc.splitlines():
-        stripped = line.strip()
-        if not stripped.startswith("| `"):
-            continue
-        cells = _split_row(stripped)
-        if len(cells) < 2:
-            continue
-        name = cells[0].strip("`")
-        if name not in GATE_FLOOR_NAMES:
-            continue
-        body = cells[1].strip()
-        digits = "".join(ch for ch in _numbers(body)[0]) if _numbers(body) else ""
-        assert digits, (name, body)
-        table_rows[name] = int(digits)
-    assert set(table_rows) == set(GATE_FLOOR_NAMES), (
-        sorted(set(GATE_FLOOR_NAMES) - set(table_rows)),
-        sorted(set(table_rows) - set(GATE_FLOOR_NAMES)),
+    pairs = _floor_table_rows()
+    assert len(pairs) == GRID_GATE_FLOOR_TABLE_ROWS, len(pairs)
+    doc_values = dict(pairs)
+    assert set(doc_values) == set(GATE_FLOOR_NAMES), (
+        sorted(set(GATE_FLOOR_NAMES) - set(doc_values)),
+        sorted(set(doc_values) - set(GATE_FLOOR_NAMES)),
     )
-    for name, doc_value in table_rows.items():
+    for name, doc_value in doc_values.items():
         assert values[name] == doc_value, name
 
 
@@ -909,6 +1023,11 @@ def test_оффлайн_гейт_держит_число_своих_провер
     assert values["MIN_GRID_PARAMS_ASSERTS"] == _assert_count(UNIT_TEST_PATHS[0])
     assert values["MIN_GRID_LEVELS_ASSERTS"] == _assert_count(UNIT_TEST_PATHS[1])
     assert values["MIN_GRID_GATE_ASSERTS"] == _assert_count(GATE_PATH)
+    assert values["GRID_PARAMS_UNIT_COMPARISONS"] == _compare_count(UNIT_TEST_PATHS[0])
+    assert values["GRID_LEVELS_UNIT_COMPARISONS"] == _compare_count(UNIT_TEST_PATHS[1])
+    assert values["GRID_GATE_COMPARISONS"] == _compare_count(GATE_PATH)
+    assert values["GRID_GATE_FLOOR_DECLARED"] == len(_declared_floor_names())
+    assert values["GRID_GATE_FLOOR_TABLE_ROWS"] == len(_floor_table_rows())
 
 
 def test_написания_источников_значения_заперты_литералами() -> None:
