@@ -130,7 +130,6 @@ GRID_LEVEL_ORDER_COUNT_EXCEEDED: Final = "GRID_LEVEL_ORDER_COUNT_EXCEEDED"
 #: Уровень порезан на слайсы, и сумма слайсов не равна лотам уровня — защитная ветка.
 GRID_LEVEL_SLICE_SUM_DIVERGED: Final = "GRID_LEVEL_SLICE_SUM_DIVERGED"
 #: Слайс больше `slice_max_lots` — защитная ветка: порезка обязана быть законной.
-GRID_LEVEL_SLICE_CAP_EXCEEDED: Final = "GRID_LEVEL_SLICE_CAP_EXCEEDED"
 #: Уровней в таблице не столько, сколько объявлено параметром `levels`: инвариант 1 (`§5.1`
 #: требует нумерации `1…N` без пропусков). Ветка защитная — слияние уровней уже отказывает словом `GRID_LEVELS_COLLAPSED`.
 GRID_LEVEL_COUNT_DIVERGED: Final = "GRID_LEVEL_COUNT_DIVERGED"
@@ -181,7 +180,6 @@ GRID_LEVEL_REFUSALS: Final[tuple[str, ...]] = (
     GRID_LEVEL_ONE_LOT_UNAFFORDABLE,
     GRID_LEVEL_ORDER_COUNT_EXCEEDED,
     GRID_LEVEL_SLICE_SUM_DIVERGED,
-    GRID_LEVEL_SLICE_CAP_EXCEEDED,
     GRID_LEVEL_COUNT_DIVERGED,
     GRID_LEVEL_MONEY_DIVERGED,
     GRID_LEVEL_SIDE_UNKNOWN,
@@ -389,17 +387,31 @@ def _card_geometry(card: InstrumentCard) -> tuple[int, Decimal]:
             "карточка без `lot`: `§6.1` п. 9 называет инструментом без данных отказ "
             "(`CARD_COMPUTATION_FIELDS`)",
         )
+    if isinstance(lot, bool) or not isinstance(lot, int):
+        raise _refuse(
+            GRID_LEVEL_CARD_FIELD_INVALID,
+            f"карточка с `lot` = {lot!r}: лотность обязана быть целым числом, "
+            f"получено {type(lot).__name__}",
+        )
     if lot <= 0:
         raise _refuse(
             GRID_LEVEL_CARD_FIELD_INVALID, f"карточка с `lot` = {lot}: лотность обязана быть > 0"
         )
-    tick = card.min_price_increment
-    if tick is None:
+    declared_tick = card.min_price_increment
+    if declared_tick is None:
         raise _refuse(
             GRID_LEVEL_CARD_FIELD_MISSING,
             "карточка без `min_price_increment`: без шага цены нет нормализации (инвариант 4)",
         )
-    if tick <= 0:
+    tick: object = declared_tick
+    if isinstance(tick, float | bool) or not isinstance(tick, int | Decimal):
+        raise _refuse(
+            GRID_LEVEL_CARD_FIELD_INVALID,
+            f"карточка с `min_price_increment` = {tick!r}: шаг цены обязан быть точным числом, "
+            f"получено {type(tick).__name__} (`TZ` §15)",
+        )
+    tick = Decimal(tick) if isinstance(tick, int) else tick
+    if not tick.is_finite() or tick <= 0:
         raise _refuse(
             GRID_LEVEL_CARD_FIELD_INVALID,
             f"карточка с `min_price_increment` = {tick}: шаг цены обязан быть > 0",
@@ -413,9 +425,10 @@ def _normalize(price: Decimal, tick: Decimal, *, direction: str) -> Decimal:
         return price.quantize(tick, rounding=ROUND_FLOOR)
     if direction == "up":
         return price.quantize(tick, rounding=ROUND_CEILING)
-    raise GridParamsSetupError(
-        f"{GRID_LEVEL_SIDE_UNKNOWN}: направление нормализации `{direction}` вне перечня "
-        f"{list(GRID_NORMALIZATION_DIRECTIONS)}"
+    raise _refuse(
+        GRID_LEVEL_SIDE_UNKNOWN,
+        f"направление нормализации `{direction}` вне перечня "
+        f"{list(GRID_NORMALIZATION_DIRECTIONS)}",
     )
 
 
@@ -425,9 +438,10 @@ def _normalize(price: Decimal, tick: Decimal, *, direction: str) -> Decimal:
 def split_level_slices(lots: int, slice_max_lots: int) -> tuple[int, ...]:
     """Порезать лоты уровня на слайсы: `slice_max_lots = 0` — не резать (§5.1).
 
-    Слайсы держат потолок метода на одну заявку, поэтому их сумма обязана равняться лотам
-    уровня — иначе «сетка выставила 12 лотов» превращается в «выставила 10 и молча потеряла 2».
-    Второй счёт суммы держит отдельная проба (`ADR-139` п. 7).
+    Слайсы держат потолок метода на одну заявку (`min` не даёт слайсу перерасти потолок),
+    поэтому их сумма обязана равняться лотам уровня — иначе «сетка выставила 12 лотов»
+    превращается в «выставила 10 и молча потеряла 2». Второй счёт суммы держит слово
+    `GRID_LEVEL_SLICE_SUM_DIVERGED` и отдельная проба (`ADR-139` п. 7).
     """
     if lots <= 0:
         return ()
@@ -437,11 +451,6 @@ def split_level_slices(lots: int, slice_max_lots: int) -> tuple[int, ...]:
     remaining = lots
     while remaining > 0:
         piece = min(remaining, slice_max_lots)
-        if piece > slice_max_lots:
-            raise _refuse(
-                GRID_LEVEL_SLICE_CAP_EXCEEDED,
-                f"слайс {piece} больше потолка {slice_max_lots}",
-            )
         slices.append(piece)
         remaining -= piece
     if sum(slices) != lots:
@@ -642,7 +651,7 @@ def build_grid_table(
         raise _refuse(
             GRID_LEVEL_MONEY_DIVERGED,
             f"итог {money_total} не равен сумме уровней {sum(row.money for row in rows)}: "
-            f"второй независимый счёт budgets",
+            f"второй независимый счёт стоимости таблицы",
         )
     if money_total > cap:
         raise _refuse(
@@ -681,9 +690,10 @@ def build_grid_table(
 def _rsi_domain_endpoint(endpoint: object, *, name: str) -> Decimal:
     """Граница домена факта RSI — **из** строки реестра `§5.1`, а не из второго перечня чисел."""
     if isinstance(endpoint, bool) or not isinstance(endpoint, int | Decimal):
-        raise GridParamsSetupError(
-            f"{GRID_LEVEL_RSI_DOMAIN_UNDECLARED}: строка `{name}` реестра `§5.1` не задала "
-            f"числовую границу домена RSI (получено {type(endpoint).__name__})"
+        raise _refuse(
+            GRID_LEVEL_RSI_DOMAIN_UNDECLARED,
+            f"строка `{name}` реестра `§5.1` не задала "
+            f"числовую границу домена RSI (получено {type(endpoint).__name__})",
         )
     return Decimal(endpoint) if isinstance(endpoint, int) else endpoint
 
@@ -727,7 +737,9 @@ def entry_paused_by_rsi(params: GridParams, *, rsi: object) -> bool:
             f"RSI {value} вне домена `{GRID_RSI_FACT_FLOOR}…{GRID_RSI_FACT_CEILING}` клетки "
             f"`pause_rsi_low/high` (`TZ` §5.1)",
         )
-    return value < checked_params.amount("pause_rsi_low") or value > checked_params.amount(
+    # Род значений пары `pause_rsi_low/high` в реестре — `count` (клетка §5.1 «0…100 с проверкой
+    # порядка», заводские 25/75), поэтому значения читаются счётчиком, а факт RSI остаётся числом.
+    return value < checked_params.count("pause_rsi_low") or value > checked_params.count(
         "pause_rsi_high"
     )
 
@@ -857,7 +869,6 @@ __all__ = [
     "GRID_LEVEL_RSI_OUT_OF_DOMAIN",
     "GRID_LEVEL_SETUP_REFUSALS",
     "GRID_LEVEL_SIDE_UNKNOWN",
-    "GRID_LEVEL_SLICE_CAP_EXCEEDED",
     "GRID_LEVEL_SLICE_SUM_DIVERGED",
     "GRID_LEVEL_STEP_BELOW_TICK",
     "GRID_LEVEL_TAKE_PROFIT_MODE_UNKNOWN",

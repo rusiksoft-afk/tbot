@@ -209,6 +209,7 @@ GRID_RISK_CODE_PAIRS: Final[tuple[tuple[str, str], ...]] = (
     ("min_price_age_ms", "R05"),
     ("session_guard_min", "R11"),
     ("max_spread_bps", "R13"),
+    ("allow_margin", "R17"),
     ("allow_margin", "R18"),
     ("max_drawdown_pct", "R23"),
     ("max_slippage_bps", "R24"),
@@ -937,6 +938,22 @@ def parse_grid_params(
             f"держит «0…100 с проверкой порядка»",
         )
 
+    trigger_spec = GRID_PARAM_SPECS["recenter_trigger_pct"]
+    derived_trigger = values["recenter_trigger_pct"]
+    if (
+        sources["recenter_trigger_pct"] == SOURCE_DERIVED_DEFAULT
+        and isinstance(derived_trigger, Decimal)
+        and trigger_spec.ceiling is not None
+        and derived_trigger > trigger_spec.ceiling
+    ):
+        raise _refuse(
+            GRID_PARAM_ABOVE_CEILING,
+            f"производное значение `recenter_trigger_pct` "
+            f"({GRID_RECENTER_COEFFICIENT}×`base_step_pct` = "
+            f"{derived_trigger}) выше потолка строки {trigger_spec.ceiling}: "
+            f"клетка `§5.1` ограничивает порог 0.2…10 и для производного значения — "
+            f"вывод из «2×`base_step_pct`» не вправе его обходить",
+        )
     if values["stop_mode"] == "off" and contour is not Contour.PAPER:
         raise _refuse(
             GRID_STOP_MODE_OFF_NOT_PAPER,
@@ -987,11 +1004,13 @@ __all__ = [
     "GRID_UNROWED_NAMES",
     "GRID_VALUE_AS_FLOAT",
     "GRID_VALUE_KINDS",
+    "GRID_VALUE_KIND_UNCHECKED",
     "GRID_VALUE_NOT_AMOUNT",
     "GRID_VALUE_NOT_COUNT",
     "GRID_VALUE_NOT_FLAG",
     "GRID_VALUE_NOT_TEXT",
     "GRID_VALUE_SOURCES",
+    "GRID_VALUE_SOURCE_UNCHECKED",
     "PERCENT_BASIS",
     "SOURCE_DECLARED",
     "SOURCE_DERIVED_DEFAULT",
