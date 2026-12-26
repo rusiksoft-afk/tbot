@@ -446,7 +446,7 @@ STRATEGY_CARRIER_SOURCES: Final[tuple[Path, ...]] = (
 ALL_CARRIER_SOURCES: Final[tuple[Path, ...]] = CARRIER_SOURCES + STRATEGY_CARRIER_SOURCES
 CARRIER_ONLY_ROOTS: Final[frozenset[str]] = frozenset({"hashlib", "json", "pathlib", "re"})
 #: Корни, разрешённые **одному** файлу пакета — загрузчику плагинов (срез `R3` задачи `T-402`,
-#: `ADR-140`): `importlib` поднимает исходник кандидата, `sys` держит границу охр импорта,
+#: `ADR-140`): `importlib` поднимает исходник кандидата, `sys` держит границу охранного окна,
 #: `inspect` читает объявления протокола, `ast` разбирает дерево запретов, `contextlib` держит
 #: саму охрану. Это **не** поблажка пакету: файл с любым из этих корней, кроме названного,
 #: красит проба `test_импортов_пакетов_замкнуты_стандартной_библиотекой_и_своими_пакетами`,
