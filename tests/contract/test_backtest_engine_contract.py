@@ -283,7 +283,20 @@ PACKAGE_FILES: Final[dict[Path, set[str]]] = {
     #: перечнем), смена версии параметров и смена контура с гейтом `paper → production`. У него нет
     #: маршрута консоли `PUT` с `409`, нет строк `audit_log` (имена журнала только заперты реестром),
     #: нет таблиц `strategy_instances`/`strategy_events` и нет реестра плагинов (`REQ-strategy-engine-02`).
-    STRATEGY_PACKAGE: {"__init__.py", "contract.py", "lifecycle.py", "params.py"},
+    #: `plugins.py` заведён срезом `R3` задачи `T-402` (`ADR-140`): закрытый реестр плагинов
+    #: (`plugin:<хвост>`, `TZ` §4.7), загрузчик исходника кандидата по грамматике `TZ` §5.4 и
+    #: охрана импорта. У него нет каталога исходников внутри пакета — граница обязана быть вне
+    #: `packages/`, иначе каталог кандидатов стал бы частью поставки; нет словаря правил входа
+    #: `§5.2` (`T-405`), нет отношения `plugins` и ревизии `0019` (голова `0018`), нет страницы
+    #: `§9.3`, нет нового имени `§8.7` (`AUDIT_ACTIONS` остаётся 43) и нет живой половины — она
+    #: названа остатком оформления.
+    STRATEGY_PACKAGE: {
+        "__init__.py",
+        "contract.py",
+        "lifecycle.py",
+        "params.py",
+        "plugins.py",
+    },
 }
 
 #: Исходники, которым правила модели запрещены вовсе: движок, слово фаз, метрики, оптимизатор,
@@ -316,6 +329,12 @@ RULE_FREE_SOURCES: Final[tuple[Path, ...]] = (
     STRATEGY_PACKAGE / "contract.py",
     STRATEGY_PACKAGE / "lifecycle.py",
     STRATEGY_PACKAGE / "params.py",
+    #: `plugins.py` входит (`ADR-140`): он поднимает код кандидата и сверяет его протокол, а правил
+    #: модели исполнения `§11.2` не называет ни в каком виде — числа стратегии ему передаёт
+    #: вызывающий слой через `StrategyParams`. В `MODEL_RULE_FREE_SOURCES` он **не** входит
+    #: намеренно: у загрузчика есть законные числа своей строки ТЗ (длины идентификатора, глубина
+    #: модуля, размер исходника) — тот же приём, что у `params.py` с числами `§5.2`.
+    STRATEGY_PACKAGE / "plugins.py",
 )
 
 #: Исходники, где написаний и чисел таблицы «Модель исполнения» не должно быть ни в каком виде:
@@ -411,12 +430,31 @@ STRATEGY_CARRIER_SOURCE: Final[Path] = STRATEGY_PACKAGE / "params.py"
 #: третий файл так же опасно, как молча завести четвёртый носитель в `backtest`. Таблиц `§4.7`
 #: слой не заводит: слоты `0009`/`0010` забронированы `ADR-051`, следующий свободный `0011`.
 LIFECYCLE_CARRIER_SOURCE: Final[Path] = STRATEGY_PACKAGE / "lifecycle.py"
+#: Третий файловый слой `strategy_engine` — загрузчик плагинов (срез `R3` задачи `T-402`,
+#: `ADR-140`). Ему законно читать диск: он поднимает **исходник кандидата** из каталога, который
+#: называет оператор (значит нужен `pathlib`), и держит закрытую грамматику имени плагина и
+#: относительного пути исходника теми же шаблонами, которыми эти имена разбираются (значит нужен
+#: `re`). Поблажка читается по пакетам и называется обоими перечнями: молча «забыть» четвёртый
+#: файл так же опасно, как молча завести пятого носителя в `backtest`. Отношения `plugins` у слоя
+#: нет: слот `0019` не занимался, голова `0018`, каталог кандидатов вне пакета (`ADR-140` п. 3).
+PLUGINS_CARRIER_SOURCE: Final[Path] = STRATEGY_PACKAGE / "plugins.py"
 STRATEGY_CARRIER_SOURCES: Final[tuple[Path, ...]] = (
     STRATEGY_CARRIER_SOURCE,
     LIFECYCLE_CARRIER_SOURCE,
+    PLUGINS_CARRIER_SOURCE,
 )
 ALL_CARRIER_SOURCES: Final[tuple[Path, ...]] = CARRIER_SOURCES + STRATEGY_CARRIER_SOURCES
 CARRIER_ONLY_ROOTS: Final[frozenset[str]] = frozenset({"hashlib", "json", "pathlib", "re"})
+#: Корни, разрешённые **одному** файлу пакета — загрузчику плагинов (срез `R3` задачи `T-402`,
+#: `ADR-140`): `importlib` поднимает исходник кандидата, `sys` держит границу охр импорта,
+#: `inspect` читает объявления протокола, `ast` разбирает дерево запретов, `contextlib` держит
+#: саму охрану. Это **не** поблажка пакету: файл с любым из этих корней, кроме названного,
+#: красит проба `test_импортов_пакетов_замкнуты_стандартной_библиотекой_и_своими_пакетами`,
+#: а `compile`, `eval`, `exec`, `open` и `__import__` в самом носителе запрещены гейтом `ADR-140`
+#: закрытым перечнем динамических вызовов с нулевым потолком.
+PLUGIN_LOADER_ONLY_ROOTS: Final[frozenset[str]] = frozenset(
+    {"ast", "contextlib", "importlib", "inspect", "sys"}
+)
 #: Слой плана прогонов (срез `R3` задачи `T-505`, `ADR-088`). Он **не** файловый носитель: права на
 #: `hashlib`, `json` и `pathlib` у него нет, и держит это отдельный запрет имён ниже, а не молчание
 #: пробы о носителях. Слой не знает и свечей: ряд он читает манифестом (`ADR-086`), поэтому
@@ -1224,6 +1262,113 @@ LIFECYCLE_CONSTANTS: Final[frozenset[str]] = frozenset(
     }
 )
 
+#: Константы слоя плагинов (срез `R3` задачи `T-402`, `ADR-140`): закрытый реестр
+#: `plugin:<хвост>`, грамматика имени и относительного пути, роды отказа, вердикты допуска,
+#: состояния отказа кандидата, перечень запрещённых имён и членов протокола, имена охр
+#: импорта. Чисел здесь только границы грамматик и размеров; тарифа, доли объёма бара,
+#: проскальзывания, окна стратегии и порога предупреждения тут быть не может (`ADR-140` п. 8).
+PLUGINS_CONSTANTS: Final[frozenset[str]] = frozenset(
+    {
+        "MIN_PLUGIN_ADMISSION_VERDICTS",
+        "MIN_PLUGIN_CARRIER_IMPORT_ROOTS",
+        "MIN_PLUGIN_CODE_TREE_ROOTS",
+        "MIN_PLUGIN_DATA_WORDS",
+        "MIN_PLUGIN_FAULT_STATES",
+        "MIN_PLUGIN_PROTOCOL_MEMBERS",
+        "MIN_PLUGIN_REFUSAL_WORDS",
+        "MIN_PLUGIN_SETUP_WORDS",
+        "MIN_PLUGIN_SOURCE_ALLOWED_STDLIB_ROOTS",
+        "MIN_PLUGIN_SOURCE_FORBIDDEN_BUILTINS",
+        "MIN_PLUGIN_SOURCE_FORBIDDEN_MEMBERS",
+        "MIN_PLUGIN_SOURCE_FORBIDDEN_ROOTS",
+        "MIN_PLUGIN_STATES",
+        "MIN_PLUGIN_TZ_KIND_ANCHORS",
+        "MIN_PLUGIN_TZ_NAMED_ROOTS",
+        "PLUGIN_ADMISSION_ADMITTED",
+        "PLUGIN_ADMISSION_NOT_ADMISSION",
+        "PLUGIN_ADMISSION_VERDICTS",
+        "PLUGIN_ALL_WORDS",
+        "PLUGIN_ARG_CANDIDATE_FORM",
+        "PLUGIN_ARG_MODULE_FORM",
+        "PLUGIN_ARG_REGISTRY_FORM",
+        "PLUGIN_ARG_SOURCE_DIR_FORM",
+        "PLUGIN_BUILT_IN_KINDS",
+        "PLUGIN_CANDIDATE_MISSING",
+        "PLUGIN_CARRIER_IMPORT_ROOTS",
+        "PLUGIN_CLASSES",
+        "PLUGIN_CLASS_BUILT_IN",
+        "PLUGIN_CLASS_PLUGIN",
+        "PLUGIN_CODE_TREE_MODULE",
+        "PLUGIN_CODE_TREE_ROOTS",
+        "PLUGIN_DATA_WORDS",
+        "PLUGIN_DB_DRIVER_ROOT",
+        "PLUGIN_FACTS_FORM",
+        "PLUGIN_FAULT_STATES",
+        "PLUGIN_FAULT_STATE_BY_WORD",
+        "PLUGIN_FAULT_STATE_DRAFT",
+        "PLUGIN_FAULT_STATE_ERROR",
+        "PLUGIN_FAULT_STATE_STRICTNESS",
+        "PLUGIN_FINDER_MARK",
+        "PLUGIN_GUARD_REENTRANT",
+        "PLUGIN_ID_MAX_CHARS",
+        "PLUGIN_ID_PREFIX",
+        "PLUGIN_ID_TAIL_MAX_CHARS",
+        "PLUGIN_ID_TAIL_MIN_CHARS",
+        "PLUGIN_ID_TAIL_RE",
+        "PLUGIN_ID_UNREGISTERED",
+        "PLUGIN_KIND_FORM",
+        "PLUGIN_KIND_ID_DIVERGED",
+        "PLUGIN_MEMBER_ATTRIBUTE",
+        "PLUGIN_MEMBER_KINDS",
+        "PLUGIN_MEMBER_METHOD",
+        "PLUGIN_MODULE_FORM",
+        "PLUGIN_MODULE_MAX_DEPTH",
+        "PLUGIN_MODULE_PRELOADED",
+        "PLUGIN_MODULE_RE",
+        "PLUGIN_MODULE_UNLISTED",
+        "PLUGIN_PATH_REFUSED",
+        "PLUGIN_PROTOCOL_ARG_NAME",
+        "PLUGIN_PROTOCOL_ARITY",
+        "PLUGIN_PROTOCOL_ATTRIBUTE_SIGNATURE",
+        "PLUGIN_PROTOCOL_MEMBERS",
+        "PLUGIN_PROTOCOL_MEMBER_DIVERGED",
+        "PLUGIN_PROTOCOL_MEMBER_MISSING",
+        "PLUGIN_PROTOCOL_MEMBER_NOT_CALLABLE",
+        "PLUGIN_PROTOCOL_RETURN_MEMBER",
+        "PLUGIN_PROTOCOL_RETURN_TZ_MARK",
+        "PLUGIN_PROTOCOL_VERSION",
+        "PLUGIN_REGISTRY_DUPLICATE_ID",
+        "PLUGIN_REGISTRY_EMPTY",
+        "PLUGIN_REGISTRY_ENTRY_FORM",
+        "PLUGIN_REGISTRY_MAX_ENTRIES",
+        "PLUGIN_REGISTRY_TOO_MANY",
+        "PLUGIN_SETUP_WORDS",
+        "PLUGIN_SOURCE_ALLOWED_STDLIB_ROOTS",
+        "PLUGIN_SOURCE_FORBIDDEN_BUILTIN",
+        "PLUGIN_SOURCE_FORBIDDEN_BUILTINS",
+        "PLUGIN_SOURCE_FORBIDDEN_IMPORT",
+        "PLUGIN_SOURCE_FORBIDDEN_MEMBER",
+        "PLUGIN_SOURCE_FORBIDDEN_MEMBERS",
+        "PLUGIN_SOURCE_FORBIDDEN_ROOTS",
+        "PLUGIN_SOURCE_FORM",
+        "PLUGIN_SOURCE_SYNTAX",
+        "PLUGIN_STATES",
+        "PLUGIN_STATE_ADMITTED",
+        "PLUGIN_TZ_53_ANCHOR_MISSING",
+        "PLUGIN_TZ_54_MODULE_DIVERGED",
+        "PLUGIN_TZ_KIND_ANCHORS",
+        "PLUGIN_TZ_MODULE_TOKEN_RE",
+        "PLUGIN_TZ_NAMED_REASON",
+        "PLUGIN_TZ_NAMED_ROOTS",
+        "PLUGIN_UNCARRIED_KINDS",
+        "_CANDIDATE_SCALAR_FORMS",
+        "_GUARD_ACTIVE",
+        "_GUARD_ALLOWED",
+        "_GUARD_SOURCE_DIR",
+        "_REFUSAL_JOURNAL",
+    }
+)
+
 PACKAGE_CONSTANTS: Final[frozenset[str]] = (
     frozenset(
         {
@@ -1521,6 +1666,7 @@ PACKAGE_CONSTANTS: Final[frozenset[str]] = (
         }
     )
     | LIFECYCLE_CONSTANTS
+    | PLUGINS_CONSTANTS
 )
 
 #: Что слой оптимизатора вправе взять из соседних модулей пакета: точку входа прогона, точку входа
@@ -1784,6 +1930,9 @@ STRATEGY_CHECK_FILES: Final = (
     ROOT / "tests" / "contract" / "test_strategy_params_contract.py",
     # поведенческая половина ленты событий, переходов и гейта (срез `R2`, `ADR-091`)
     ROOT / "tests" / "unit" / "test_strategy_lifecycle.py",
+    # поведенческая половина реестра, загрузчика и охраны импорта (срез `R3`, `ADR-140`)
+    ROOT / "tests" / "unit" / "test_strategy_plugins_layer.py",
+    ROOT / "tests" / "contract" / "test_strategy_plugins_contract.py",
 )
 
 
@@ -2164,6 +2313,8 @@ def test_импорты_пакетов_замкнуты_стандартной_�
     for package, allowed_project in ALLOWED_PROJECT_ROOTS.items():
         for path in package_files(package):
             extra = CARRIER_ONLY_ROOTS if path in ALL_CARRIER_SOURCES else frozenset()
+            if path == PLUGINS_CARRIER_SOURCE:
+                extra = extra | PLUGIN_LOADER_ONLY_ROOTS
             for name in imported_names(path):
                 root = name.split(".")[0]
                 if root in ALLOWED_IMPORT_ROOTS or root in extra:
