@@ -50,17 +50,17 @@ AGENTS: Final = ROOT / "AGENTS.md"
 
 # === FLOOR BEGIN (переснимаются тем же коммитом, что и таблица ADR-141) ==========
 
-MIN_PLUGIN_CMP_ROWS_141: Final = 418
+MIN_PLUGIN_CMP_ROWS_141: Final = 422
 MIN_PLUGIN_BOOL_ROWS_141: Final = 69
-MIN_PLUGIN_CONT_ROWS_141: Final = 612
-MIN_PLUGIN_CALL_ROWS_141: Final = 885
+MIN_PLUGIN_CONT_ROWS_141: Final = 614
+MIN_PLUGIN_CALL_ROWS_141: Final = 888
 MIN_PLUGIN_WORD_PIN_ROWS_141: Final = 48
-MIN_PLUGIN_FUNC_SHAPE_ROWS_141: Final = 202
-MIN_PLUGIN_ASSERT_TEXT_ROWS_141: Final = 328
-MIN_PLUGIN_COMPOUND_ROWS_141: Final = 347
-MIN_PLUGIN_ADR141_ROWS: Final = 36
-MIN_PLUGIN_GATE_CHECKS_141: Final = 35
-MIN_PLUGIN_GATE_ASSERTS_141: Final = 145
+MIN_PLUGIN_FUNC_SHAPE_ROWS_141: Final = 203
+MIN_PLUGIN_ASSERT_TEXT_ROWS_141: Final = 333
+MIN_PLUGIN_COMPOUND_ROWS_141: Final = 348
+MIN_PLUGIN_ADR141_ROWS: Final = 37
+MIN_PLUGIN_GATE_CHECKS_141: Final = 36
+MIN_PLUGIN_GATE_ASSERTS_141: Final = 150
 MIN_PLUGIN_VACUOUS_WITHS_141: Final = 3
 MAX_PLUGIN_STUNNED_FOUND_141: Final = 0
 
@@ -157,6 +157,9 @@ WORST_STATE_PROBES: Final = (
     (PLUGIN_PROBE_ERROR_WORDS, plugins.PLUGIN_FAULT_STATE_ERROR),
 )
 MIN_WORST_STATE_PROBES: Final = 2
+
+#: Длина каждого зонда пары «слова → худшее состояние»: второй счёт на снятие элемента.
+MIN_PLUGIN_PROBE_WORDS_141: Final = 2
 
 #: Таблица границ `ADR-140`; границы перечислены именами, литералы в кортеже запрещены.
 FLOOR_FORMS_140: Final = (
@@ -527,6 +530,18 @@ def test_свёртка_выбирает_худшее_состояние_и_не
         plugins.worst_state(())
     with pytest.raises(plugins.PluginSetupError):
         plugins.worst_state(("не_то_слово",))
+
+
+def test_пары_зондов_свёртки_держат_закрытую_длину_и_не_пересекаются() -> None:
+    """Снятие элемента из зонда краснеет: длина каждой пары и непересечение слов."""
+    assert len(PLUGIN_PROBE_DRAFT_WORDS) == MIN_PLUGIN_PROBE_WORDS_141
+    assert len(PLUGIN_PROBE_ERROR_WORDS) == MIN_PLUGIN_PROBE_WORDS_141
+    assert len({*PLUGIN_PROBE_DRAFT_WORDS, *PLUGIN_PROBE_ERROR_WORDS}) == (
+        2 * MIN_PLUGIN_PROBE_WORDS_141
+    )
+    for pair, _expected in WORST_STATE_PROBES:
+        assert len(pair) == MIN_PLUGIN_PROBE_WORDS_141
+    assert set(PLUGIN_PROBE_DRAFT_WORDS).isdisjoint(PLUGIN_PROBE_ERROR_WORDS)
 
 
 def test_рода_отказа_различаются_основанием_и_не_имеют_общего_предка() -> None:
@@ -1832,6 +1847,34 @@ PLUGIN_CMP_TEXTS_141: Final[tuple[tuple[str, str, str, str, str], ...]] = (
         "plugins.PLUGIN_FINDER_MARK",
         "In",
         "source",
+    ),
+    (
+        "gate",
+        "test_пары_зондов_свёртки_держат_закрытую_длину_и_не_пересекаются",
+        "len(PLUGIN_PROBE_DRAFT_WORDS)",
+        "Eq",
+        "MIN_PLUGIN_PROBE_WORDS_141",
+    ),
+    (
+        "gate",
+        "test_пары_зондов_свёртки_держат_закрытую_длину_и_не_пересекаются",
+        "len(PLUGIN_PROBE_ERROR_WORDS)",
+        "Eq",
+        "MIN_PLUGIN_PROBE_WORDS_141",
+    ),
+    (
+        "gate",
+        "test_пары_зондов_свёртки_держат_закрытую_длину_и_не_пересекаются",
+        "len(pair)",
+        "Eq",
+        "MIN_PLUGIN_PROBE_WORDS_141",
+    ),
+    (
+        "gate",
+        "test_пары_зондов_свёртки_держат_закрытую_длину_и_не_пересекаются",
+        "len({*PLUGIN_PROBE_DRAFT_WORDS, *PLUGIN_PROBE_ERROR_WORDS})",
+        "Eq",
+        "2 * MIN_PLUGIN_PROBE_WORDS_141",
     ),
     (
         "gate",
@@ -3860,6 +3903,8 @@ PLUGIN_CONT_SHAPES_141: Final[tuple[tuple[str, str, str, int], ...]] = (
     ("gate", "test_охранное_окно_один_искатель_который_только_отсекает", "ListComp", 2),
     ("gate", "test_охранное_окно_один_искатель_который_только_отсекает", "SetComp", 1),
     ("gate", "test_охранное_окно_один_искатель_который_только_отсекает", "Tuple", 2),
+    ("gate", "test_пары_зондов_свёртки_держат_закрытую_длину_и_не_пересекаются", "Set", 2),
+    ("gate", "test_пары_зондов_свёртки_держат_закрытую_длину_и_не_пересекаются", "Tuple", 2),
     ("gate", "test_рода_отказа_различаются_основанием_и_не_имеют_общего_предка", "List", 1),
     ("gate", "test_рода_отказа_различаются_основанием_и_не_имеют_общего_предка", "List", 1),
     ("gate", "test_рода_отказа_различаются_основанием_и_не_имеют_общего_предка", "ListComp", 1),
@@ -4625,6 +4670,9 @@ PLUGIN_CALL_SHAPES_141: Final[tuple[tuple[str, str, str, int], ...]] = (
     ("gate", "test_охранное_окно_один_искатель_который_только_отсекает", "set", 3),
     ("gate", "test_охранное_окно_один_искатель_который_только_отсекает", "sorted", 2),
     ("gate", "test_охранное_окно_один_искатель_который_только_отсекает", "walk", 1),
+    ("gate", "test_пары_зондов_свёртки_держат_закрытую_длину_и_не_пересекаются", "isdisjoint", 1),
+    ("gate", "test_пары_зондов_свёртки_держат_закрытую_длину_и_не_пересекаются", "len", 4),
+    ("gate", "test_пары_зондов_свёртки_держат_закрытую_длину_и_не_пересекаются", "set", 1),
     ("gate", "test_поверхность_модуля_сверяется_двумя_независимыми_счётами", "len", 4),
     ("gate", "test_поверхность_модуля_сверяется_двумя_независимыми_счётами", "list", 1),
     ("gate", "test_поверхность_модуля_сверяется_двумя_независимыми_счётами", "plugins_tree", 1),
@@ -5642,6 +5690,14 @@ PLUGIN_FUNC_SHAPES_141: Final[tuple[tuple[str, str, int, str, int, str], ...]] =
     ),
     (
         "gate",
+        "test_пары_зондов_свёртки_держат_закрытую_длину_и_не_пересекаются",
+        6,
+        "Expr,Assert,Assert,Assert,For,Assert",
+        0,
+        "",
+    ),
+    (
+        "gate",
         "test_поверхность_модуля_сверяется_двумя_независимыми_счётами",
         10,
         "Expr,Assign,Assert,Assert,Assign,Assert,Assert,Assert,Assert,Assert",
@@ -6607,6 +6663,36 @@ PLUGIN_ASSERT_TEXTS_141: Final[tuple[tuple[str, str, int, str], ...]] = (
         "test_охранное_окно_один_искатель_который_только_отсекает",
         10,
         "not allowed & forbidden",
+    ),
+    (
+        "gate",
+        "test_пары_зондов_свёртки_держат_закрытую_длину_и_не_пересекаются",
+        0,
+        "len(PLUGIN_PROBE_DRAFT_WORDS) == MIN_PLUGIN_PROBE_WORDS_141",
+    ),
+    (
+        "gate",
+        "test_пары_зондов_свёртки_держат_закрытую_длину_и_не_пересекаются",
+        1,
+        "len(PLUGIN_PROBE_ERROR_WORDS) == MIN_PLUGIN_PROBE_WORDS_141",
+    ),
+    (
+        "gate",
+        "test_пары_зондов_свёртки_держат_закрытую_длину_и_не_пересекаются",
+        2,
+        "len({*PLUGIN_PROBE_DRAFT_WORDS, *PLUGIN_PROBE_ERROR_WORDS}) == 2 * MIN_PLUGIN_PROBE_WORDS_141",
+    ),
+    (
+        "gate",
+        "test_пары_зондов_свёртки_держат_закрытую_длину_и_не_пересекаются",
+        3,
+        "len(pair) == MIN_PLUGIN_PROBE_WORDS_141",
+    ),
+    (
+        "gate",
+        "test_пары_зондов_свёртки_держат_закрытую_длину_и_не_пересекаются",
+        4,
+        "set(PLUGIN_PROBE_DRAFT_WORDS).isdisjoint(PLUGIN_PROBE_ERROR_WORDS)",
     ),
     (
         "gate",
@@ -8130,6 +8216,13 @@ PLUGIN_COMPOUND_SHAPES_141: Final[tuple[tuple[str, str, str, int, str], ...]] = 
         "If",
         1,
         "body:Assign;orelse:Assign",
+    ),
+    (
+        "gate",
+        "test_пары_зондов_свёртки_держат_закрытую_длину_и_не_пересекаются",
+        "For",
+        0,
+        "body:Assert;orelse:",
     ),
     (
         "gate",
