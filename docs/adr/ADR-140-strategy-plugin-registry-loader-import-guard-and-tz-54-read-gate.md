@@ -125,11 +125,11 @@
 | `MIN_PLUGIN_SOURCE_RAISES` | 64 | точек отказа статической охраны и грамматик |
 | `MIN_PLUGIN_SOURCE_FUNCTIONS` | 50 | разбора исходника до исполнения |
 | `MIN_PLUGIN_LAYER_CHECKS` | 30 | оффлайн-проверок, собранных с дерева двух счётов |
-| `MIN_PLUGIN_LAYER_ASSERTS` | 176 | утверждений оффлайн-половины |
+| `MIN_PLUGIN_LAYER_ASSERTS` | 177 | утверждений оффлайн-половины |
 | `MIN_PLUGIN_LAYER_CLASSES` | 7 | фикстура: классов-кандидатов, которые обязаны быть построены |
 | `MIN_PLUGIN_LAYER_SOURCE_WRITES` | 3 | момента, когда оффлайн-половина пишет файл кандидата |
-| `MIN_PLUGIN_TZ_ANCHOR_CASES` | 8 | пробой: правка текста красит сверку |
-| `MIN_PLUGIN_SOURCE_BANNED_CASES` | 24 | пробой: запрет называет само написание и причину |
+| `MIN_PLUGIN_TZ_ANCHOR_CASES` | 10 | пробой: правка текста красит сверку |
+| `MIN_PLUGIN_SOURCE_BANNED_CASES` | 42 | пробой: запрет называет само написание и причину |
 | `MIN_PLUGIN_ID_BOUNDARY_CASES` | 4 | пробы грамматики идентификатора на границах |
 | `MIN_PLUGIN_EXEC_MODULE_CALLS` | 1 | точка загрузки модуля — только глагол загрузчика |
 | `MIN_PLUGIN_FINDER_METHODS` | 2 | метода охранного искателя: он только отсекает |
@@ -140,6 +140,19 @@
 | `MAX_PLUGIN_SUPPRESSIONS` | 0 | подавлений в трёх файлах среза (база 19 не растёт) |
 | `MAX_PLUGIN_DYNAMIC_CALLS` | 0 | вызовов `open` / `exec` / `eval` / `compile` / `__import__` в носителе |
 | `MAX_PLUGIN_LIVE_TEST_FILES` | 0 | живых файлов проверки этого среза |
+| `MAX_PLUGIN_STUNNED_FOUND_141` | 0 | реестром начертаний `ADR-141` |
+| `MIN_PLUGIN_ADR141_ROWS` | 36 | реестром начертаний `ADR-141` |
+| `MIN_PLUGIN_ASSERT_TEXT_ROWS_141` | 328 | реестром начертаний `ADR-141` |
+| `MIN_PLUGIN_BOOL_ROWS_141` | 69 | реестром начертаний `ADR-141` |
+| `MIN_PLUGIN_CALL_ROWS_141` | 885 | реестром начертаний `ADR-141` |
+| `MIN_PLUGIN_CMP_ROWS_141` | 418 | реестром начертаний `ADR-141` |
+| `MIN_PLUGIN_COMPOUND_ROWS_141` | 347 | реестром начертаний `ADR-141` |
+| `MIN_PLUGIN_CONT_ROWS_141` | 612 | реестром начертаний `ADR-141` |
+| `MIN_PLUGIN_FUNC_SHAPE_ROWS_141` | 202 | реестром начертаний `ADR-141` |
+| `MIN_PLUGIN_GATE_ASSERTS_141` | 145 | реестром начертаний `ADR-141` |
+| `MIN_PLUGIN_GATE_CHECKS_141` | 35 | реестром начертаний `ADR-141` |
+| `MIN_PLUGIN_VACUOUS_WITHS_141` | 3 | реестром начертаний `ADR-141` |
+| `MIN_PLUGIN_WORD_PIN_ROWS_141` | 48 | реестром начертаний `ADR-141` |
 
 ## 4. Что срез сознательно не заводит (названные границы)
 

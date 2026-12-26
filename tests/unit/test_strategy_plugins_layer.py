@@ -64,10 +64,11 @@ SOURCE_ROOTS: Final[tuple[str, ...]] = (
 )
 """Корни импортов самого носителя: закрытый состав, второй список в проверках не заводится."""
 
-MIN_SOURCE_BANNED_CASES: Final = 24
-MIN_TZ_ANCHOR_CASES: Final = 8
+MIN_SOURCE_BANNED_CASES: Final = 42
+MIN_TZ_ANCHOR_CASES: Final = 10
 MIN_ADMISSION_CASES: Final = 9
-MIN_PROTOCOL_CASES: Final = 7
+MIN_PROTOCOL_CUT_CASES: Final = 7
+MIN_PROTOCOL_CASES: Final = 12
 
 
 # ─── вспомогательный слой проверок ───────────────────────────────────────────────────────
@@ -156,6 +157,7 @@ def test_состояние_находки_выводится_из_слова_и
     строгость = P.PLUGIN_FAULT_STATE_STRICTNESS
     assert set(строгость) == set(P.PLUGIN_STATES)
     assert строгость[P.PLUGIN_STATE_ADMITTED] < min(строгость[s] for s in P.PLUGIN_FAULT_STATES)
+    assert len(set(строгость.values())) == len(строгость)
     assert P.worst_state([P.PLUGIN_ID_UNREGISTERED]) == P.PLUGIN_FAULT_STATE_DRAFT
     assert (
         P.worst_state([P.PLUGIN_ID_UNREGISTERED, P.PLUGIN_PROTOCOL_ARITY])
@@ -209,7 +211,7 @@ def test_грамматика_рода_плагина_и_имени_модуля
         assert P.plugin_id_matches_grammar(value), value
     for value in bad_cases:
         assert not P.plugin_id_matches_grammar(value), value
-    assert len(ok_cases) + len(bad_cases) >= MIN_PROTOCOL_CASES
+    assert len(ok_cases) + len(bad_cases) == MIN_PROTOCOL_CASES
 
 
 def test_корни_запретов_заперты_числами_и_причинами() -> None:
@@ -413,7 +415,7 @@ def test_протокол_принимает_законного_кандидат
 
 def test_снятый_член_называется_отсутствующим_а_не_расхождением() -> None:
     cuts = PROTOCOL_MEMBER_NAMES
-    assert len(cuts) >= MIN_PROTOCOL_CASES
+    assert len(cuts) == MIN_PROTOCOL_CUT_CASES
     for cut in cuts:
         candidate = member_cut(cut)
         problems = P.plugin_protocol_problems(candidate)
@@ -555,7 +557,7 @@ SOURCE_BANNED: Final[tuple[tuple[str, str], ...]] = (
 
 
 def test_источник_разбирается_статически_до_исполнения() -> None:
-    assert len(SOURCE_BANNED) >= MIN_SOURCE_BANNED_CASES
+    assert len(SOURCE_BANNED) == MIN_SOURCE_BANNED_CASES
     assert len({statement for statement, _ in SOURCE_BANNED}) == len(SOURCE_BANNED)
     words = {
         P.PLUGIN_SOURCE_FORBIDDEN_IMPORT,
@@ -800,7 +802,7 @@ TZ_ANCHOR_CASES: Final[tuple[tuple[str, str, str, tuple[str, ...]], ...]] = (
 
 
 def test_правка_текста_красит_сверку_в_обе_стороны() -> None:
-    assert len(TZ_ANCHOR_CASES) >= MIN_TZ_ANCHOR_CASES
+    assert len(TZ_ANCHOR_CASES) == MIN_TZ_ANCHOR_CASES
     seen_words: set[str] = set()
     for label, old, new, expected in TZ_ANCHOR_CASES:
         assert old in _fixture_tz(), f"{label}: якорь правки пропал из эталонного текста"
@@ -979,7 +981,7 @@ def test_допуск_рода_плагина_решают_запись_реес
             P.PLUGIN_FAULT_STATE_ERROR,
         ),
     )
-    assert len(cases) >= MIN_ADMISSION_CASES
+    assert len(cases) == MIN_ADMISSION_CASES
     for label, kind, kwargs, expected, state in cases:
         admission = admit_case(kind, kwargs)
         assert admission.verdict == P.PLUGIN_ADMISSION_NOT_ADMISSION, label
