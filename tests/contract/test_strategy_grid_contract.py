@@ -21,6 +21,7 @@ from pathlib import Path
 from packages.risk_gate.codes import RISK_RULE_BY_CODE
 from packages.strategy_grid import levels as grid_levels
 from packages.strategy_grid import params as grid_params
+from packages.strategy_grid import rules as grid_rules
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -705,7 +706,10 @@ def test_поверхности_двух_модулей_сверяются_дв�
 def test_бочка_пакета_равна_объединению_модульных_поверхностей() -> None:
     import packages.strategy_grid as barrel
 
-    union = set(grid_params.__all__) | set(grid_levels.__all__)
+    owners = (grid_params, grid_levels, grid_rules)
+    union: set[str] = set()
+    for module in owners:
+        union |= set(module.__all__)
     barrel_tree = _module_tree(BARREL_PATH)
     literal = _all_literal(barrel_tree)
     withheld = union - set(literal)
@@ -713,7 +717,7 @@ def test_бочка_пакета_равна_объединению_модуль�
     assert sorted(literal) == sorted(union)
     assert sorted(barrel.__all__) == sorted(union)
     for name in union:
-        owner = grid_params if name in grid_params.__all__ else grid_levels
+        (owner,) = [module for module in owners if name in module.__all__]
         assert getattr(barrel, name) is getattr(owner, name), name
 
 
