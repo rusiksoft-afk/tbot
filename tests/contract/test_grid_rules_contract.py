@@ -190,18 +190,23 @@ GRID142_NEIGHBOUR_WORDS = 2
 GRID142_STATUS_TOKENS = 14
 GRID142_AUDIT_ACTIONS = 43
 GRID142_SPEC_KEYS = 25
-GRID142_UNIT_TEST_DEFS = 48
+GRID142_UNIT_TEST_DEFS = 50
 GRID142_UNIT_HELPER_DEFS = 4
-GRID142_UNIT_ASSERTS = 87
-GRID142_UNIT_COMPARES = 63
+GRID142_UNIT_ASSERTS = 89
+GRID142_UNIT_COMPARES = 64
 GRID142_UNIT_IMPORT_ROOTS = 8
-GRID142_UNIT_PLAN_CALLS = 49
+GRID142_UNIT_PLAN_CALLS = 51
 GRID142_DOC_MARKERS_FLOOR = 24
-GRID142_GATE_CHECKS = 34
-GRID142_GATE_ASSERTS = 138
-GRID142_GATE_COMPARES = 165
-GRID142_GATE_FLOOR_DECLARED = 51
-GRID142_GATE_FLOOR_TABLE_ROWS = 51
+GRID142_GATE_CHECKS = 37
+GRID142_GATE_ASSERTS = 154
+GRID142_GATE_COMPARES = 180
+GRID142_GATE_FLOOR_DECLARED = 56
+GRID142_GATE_FLOOR_TABLE_ROWS = 56
+GRID142_FLAG_WITHOUT_ROW_FLOOR = 2
+GRID142_CALLER_FLAG_FLOOR = 8
+GRID142_HELPER_FUNCS = 8
+GRID142_HELPER_GUARD_PAIRS = 29
+GRID142_HELPER_CALL_PAIRS = 10
 
 GATE142_FLOOR_NAMES: tuple[str, ...] = (
     "GRID142_RULES_CONSTANTS",
@@ -255,6 +260,93 @@ GATE142_FLOOR_NAMES: tuple[str, ...] = (
     "GRID142_GATE_COMPARES",
     "GRID142_GATE_FLOOR_DECLARED",
     "GRID142_GATE_FLOOR_TABLE_ROWS",
+    "GRID142_FLAG_WITHOUT_ROW_FLOOR",
+    "GRID142_CALLER_FLAG_FLOOR",
+    "GRID142_HELPER_FUNCS",
+    "GRID142_HELPER_GUARD_PAIRS",
+    "GRID142_HELPER_CALL_PAIRS",
+)
+
+#: этот гейт (приём `ADR-111`/АDR-136 связок, находка
+#: матрицы подмен `ADR-143`): все помощники разбора, их охранные
+#: условия целиком и вызовы служебных имён. Снятий помощник
+#: или переписанное условие красны, пока поведение ещё не
+#: успело измениться.
+GRID142_HELPER_FUNCS_143: tuple[str, ...] = (
+    "_upper_constant_nodes",
+    "_call_sites",
+    "_registry_skip_statements",
+    "_name_refs_outside",
+    "_tz51_situation_rows",
+    "_floor_values",
+    "_floor_table_rows",
+    "_declared_floor_names",
+)
+
+GRID142_HELPER_GUARDS_143: tuple[tuple[str, str], ...] = (
+    (
+        "_upper_constant_nodes",
+        "isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id.isupper() and (node.value is not None)",
+    ),
+    ("_upper_constant_nodes", "isinstance(node, ast.Assign)"),
+    (
+        "_upper_constant_nodes",
+        "isinstance(target, ast.Name) and target.id.isupper() and (node.value is not None)",
+    ),
+    ("_call_sites", "isinstance(node, ast.Call) and _call_name(node) == name"),
+    ("_call_sites", "literal_first is not None"),
+    ("_call_sites", "not lits or lits[0] != literal_first"),
+    ("_registry_skip_statements", "isinstance(node, ast.AnnAssign)"),
+    ("_registry_skip_statements", "isinstance(node, ast.Assign)"),
+    ("_registry_skip_statements", "isinstance(target, ast.Name) and target.id in registry_targets"),
+    (
+        "_registry_skip_statements",
+        "isinstance(target, ast.Name) and target.id.isupper() and isinstance(node, ast.AnnAssign) and (node.value is not None)",
+    ),
+    ("_name_refs_outside", "id(node) in skip_stmt_ids"),
+    (
+        "_name_refs_outside",
+        "isinstance(any_node, ast.Name) and any_node.id == name and (id(any_node) not in inner)",
+    ),
+    ("_name_refs_outside", "isinstance(sub, ast.Name) and sub.id == name"),
+    ("_tz51_situation_rows", "all((set(cell) <= {'-', ':', ' '} for cell in cells))"),
+    ("_tz51_situation_rows", "in_table"),
+    ("_tz51_situation_rows", "not stripped.startswith('|')"),
+    ("_tz51_situation_rows", "stripped.startswith('| Ситуация |')"),
+    ("_floor_values", "isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)"),
+    ("_floor_values", "isinstance(node, ast.Assign)"),
+    ("_floor_values", "isinstance(target, ast.Name) and target.id in GATE142_FLOOR_NAMES"),
+    ("_floor_values", "name in GATE142_FLOOR_NAMES and node.value is not None"),
+    ("_floor_table_rows", "len(cells) < 2"),
+    ("_floor_table_rows", "name not in GATE142_FLOOR_NAMES"),
+    ("_floor_table_rows", "not numbers"),
+    ("_floor_table_rows", "not stripped.startswith('| `')"),
+    (
+        "_declared_floor_names",
+        "isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)",
+    ),
+    ("_declared_floor_names", "isinstance(node, ast.Assign)"),
+    (
+        "_declared_floor_names",
+        "isinstance(node.value, ast.Constant) and isinstance(node.value.value, int)",
+    ),
+    (
+        "_declared_floor_names",
+        "isinstance(target, ast.Name) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, int)",
+    ),
+)
+
+GRID142_HELPER_CALLS_143: tuple[tuple[str, str], ...] = (
+    ("_call_sites", "_call_name"),
+    ("_call_sites", "_literal_args"),
+    ("_tz51_situation_rows", "_read"),
+    ("_tz51_situation_rows", "_section"),
+    ("_tz51_situation_rows", "_split_row"),
+    ("_floor_values", "_module_tree"),
+    ("_floor_table_rows", "_numbers"),
+    ("_floor_table_rows", "_read"),
+    ("_floor_table_rows", "_split_row"),
+    ("_declared_floor_names", "_module_tree"),
 )
 
 # --- помощники разбора -----------------------------------------------------------------------
@@ -1069,6 +1161,90 @@ def test_гейт_держит_число_своих_проверок_утвер
         and node.name.startswith("test_")
     ]
     assert len(checks) == len(set(checks))
+    assert len(checks) == GRID142_GATE_CHECKS
+    assert _assert_count(GATE_PATH) == GRID142_GATE_ASSERTS
+    assert _compare_count(GATE_PATH) == GRID142_GATE_COMPARES
+
+
+def test_реестры_флагов_получают_второй_счёт_числом_и_без_дублей_143() -> None:
+    """Находка матрицы ADR-143: снятый элемент реестра флагов переживал оффлайн.
+
+    Прежние проверки называли каждое имя реестра в теле плана, но не держали ни
+    длину реестра, ни отсутствие дублей: снятие имени из кортежа молча сужало
+     охват. Число имён — закрытая граница, пары «число ↔ реестр» читаются
+    знаком равенства.
+    """
+    assert len(GRID142_FLAG_NAMES_WITHOUT_ROW) == GRID142_FLAG_WITHOUT_ROW_FLOOR
+    assert len(set(GRID142_FLAG_NAMES_WITHOUT_ROW)) == GRID142_FLAG_WITHOUT_ROW_FLOOR
+    assert len(GRID142_CALLER_FLAG_NAMES) == GRID142_CALLER_FLAG_FLOOR
+    assert len(set(GRID142_CALLER_FLAG_NAMES)) == GRID142_CALLER_FLAG_FLOOR
+    assert not set(GRID142_FLAG_NAMES_WITHOUT_ROW) & set(GRID142_CALLER_FLAG_NAMES)
+
+
+def test_помощники_гейта_держат_тексты_охран_и_вызовы_служебных_имён_143() -> None:
+    """Снятый помощник разбора или переписанное его условие красны сразу (ADR-143).
+
+    Приём `ADR-111` (связки «функция ↔ начертание») и `ADR-136` (пары «функция →
+    имя слова»): реестр замкнутого состава держит восемь помощников этого гейта,
+    мультимножество начертаний их охранных условий и мультимножество вызовов
+    служебных (`_`) имён. Тело ветви сканирования рядом с этим рядом не
+    измеряется — род `I` назван границей приёма съёмки.
+    """
+    assert len(GRID142_HELPER_FUNCS_143) == GRID142_HELPER_FUNCS
+    assert len(GRID142_HELPER_GUARDS_143) == GRID142_HELPER_GUARD_PAIRS
+    assert len(GRID142_HELPER_CALLS_143) == GRID142_HELPER_CALL_PAIRS
+    assert (
+        len({helper for helper, _ in GRID142_HELPER_GUARDS_143} - set(GRID142_HELPER_FUNCS_143))
+        == 0
+    )
+    assert (
+        len({helper for helper, _ in GRID142_HELPER_CALLS_143} - set(GRID142_HELPER_FUNCS_143)) == 0
+    )
+    tree = _module_tree(GATE_PATH)
+    funcs = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+    }
+    for helper in GRID142_HELPER_FUNCS_143:
+        assert helper in funcs, helper
+    expected_guards: dict[str, list[str]] = {}
+    for helper, text in GRID142_HELPER_GUARDS_143:
+        expected_guards.setdefault(helper, []).append(text)
+    for helper in GRID142_HELPER_FUNCS_143:
+        got = sorted(
+            ast.unparse(node.test) for node in ast.walk(funcs[helper]) if isinstance(node, ast.If)
+        )
+        assert got == sorted(expected_guards.get(helper, [])), (helper, got)
+    expected_calls: dict[str, list[str]] = {}
+    for helper, callee in GRID142_HELPER_CALLS_143:
+        expected_calls.setdefault(helper, []).append(callee)
+    for helper in GRID142_HELPER_FUNCS_143:
+        got = sorted(
+            node.func.id
+            for node in ast.walk(funcs[helper])
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id.startswith("_")
+        )
+        assert got == sorted(expected_calls.get(helper, [])), (helper, got)
+
+
+def test_счётчики_самого_гейта_заперты_внешним_свидетелем_143() -> None:
+    """Держатель «число проверок/утверждений/сравнений гейта» получает свидетеля.
+
+    Прежняя проверка собственных счётцев краснела только своей же половиной —
+    снятие её тела или оглушение высказывания зелёными рядами матрицы `ADR-143`
+    (роды `N`/`Q`/`Y`). Эта проверка перечисляет те же три equality-сверки
+    вторым, независимым обходом дерева того же файла (приём `ADR-138`).
+    """
+    tree = _module_tree(GATE_PATH)
+    checks = [
+        node.name
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+        and node.name.startswith("test_")
+    ]
     assert len(checks) == GRID142_GATE_CHECKS
     assert _assert_count(GATE_PATH) == GRID142_GATE_ASSERTS
     assert _compare_count(GATE_PATH) == GRID142_GATE_COMPARES

@@ -176,6 +176,36 @@ def test_флаг_снятия_заявок_вне_рода_отказывает
     assert str(caught.value).startswith(grid_rules.GRID_RULE_HALT_FLAG_NOT_FLAG)
 
 
+def test_нецелое_число_минут_отказывает_до_сравнения_со_стражевым_окном() -> None:
+    """Находка матрицы `ADR-143` (`K0009`): ослабление `!=` читалось только здесь.
+
+    Первая охрана `_require_count` отсекает нечисловые рода, а вторая сверяет
+    `Decimal` с целым. Переворот `!=` в `==` впускает нецелое значение внутрь
+    плана — этот ряд краснеет до всякого сравнения со стражевым окном.
+    """
+    with pytest.raises(GridParamsSetupError) as caught:
+        grid_rules.grid_trading_halt_plan(
+            minutes_to_clearing=Decimal("2.5"), cancel_before_clearing=True
+        )
+    assert str(caught.value).startswith(grid_rules.GRID_RULE_HALT_MINUTES_NOT_NUMBER)
+
+
+def test_стражевое_окно_на_границе_пять_минут_снимает_заявки_целым_decimal() -> None:
+    """Находка матрицы `ADR-143` (`K0010`): ослабление `<=` видно на самой границе.
+
+    `GRID_CLEARING_GUARD_MINUTES` выводится из клетки минут (`TZ` §5.1), а шаг
+    `<=` → `<` на границе перестал бы снимать заявки до клиринга. Ряд держит
+    границу значением, а не текстом отказа.
+    """
+    verdict = grid_rules.grid_trading_halt_plan(
+        minutes_to_clearing=Decimal("5"), cancel_before_clearing=True
+    )
+    assert verdict == (
+        grid_rules.GRID_RULE_HALT_NO_NEW_ORDERS,
+        grid_rules.GRID_RULE_HALT_CANCEL_BEFORE_CLEARING,
+    )
+
+
 def test_слово_запрета_торговли_выведено_из_соседнего_домена() -> None:
     assert (
         grid_rules.GRID_RULE_HALT_TRADING_STATUS_FORBIDDEN
