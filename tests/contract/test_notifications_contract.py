@@ -1,0 +1,1057 @@
+"""Гейт `ADR-144` (`T-408` `R1`): реестр кодов §10.3 читается таблицей ТЗ вторым
+счётом в обе стороны, §12.4 сверяется с реестром (три кода вне таблицы — закрытый
+перечень, позиция `ADR-039`), пары «текст требования ↔ константа» запирают числа
+окна/фактора/времени дайджеста, право снятия держит только средний приоритет,
+отсутствие дайджеста называется словом без торгового календаря.
+
+Единственный носитель разбора markdown-таблиц — прежний (`ADR-109`/`ADR-142`):
+гейт не заводит вторую грамматику и не читает память — он читает файлы
+`docs/tz/` и дерево пакета; оффлайн-пробы (`tests/unit/test_notifications_*.py`)
+текст ТЗ не читают — второй счёт здесь держит именно гейт.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+from pathlib import Path
+from typing import Any
+
+import packages.notifications as barrel
+from packages.notifications import backoff as backoff_mod
+from packages.notifications import codes as codes_mod
+from packages.notifications import dedup as dedup_mod
+from packages.notifications import digest as digest_mod
+from packages.notifications import policy as policy_mod
+
+ROOT = Path(__file__).resolve().parents[2]
+TZ_TELEGRAM = ROOT / "docs" / "tz" / "10-telegram-bot.md"
+TZ_OBSERVABILITY = ROOT / "docs" / "tz" / "12-observability-and-ops.md"
+ADR_PATH = (
+    ROOT
+    / "docs"
+    / "adr"
+    / "ADR-144-notifications-codes-registry-dedup-window-backoff-trim-and-digest-absence-gate.md"
+)
+
+# --- границы таблицы раздела 12 оформления `ADR-144` -------------------------
+
+MIN_GATE_CHECKS_144 = 27
+MIN_TZ103_ROWS_144 = 14
+MIN_TZ103_CODES_144 = 15
+MIN_SLICE_FILES_144 = 6
+MIN_IMPORT_ROOTS_ALLOWED_144 = 8
+MIN_IMPORT_ROOTS_BANNED_144 = 12
+MIN_SOURCE_BANNED_STRINGS_144 = 5
+MIN_TZ12_ROWS_144 = 13
+MIN_TZ12_DISTINCT_CODES_144 = 7
+MIN_TZ12_OUTSIDE_NAMES_144 = 3
+MIN_AUDIENCE_TOKENS_144 = 5
+MIN_AUDIENCE_CELLS_144 = 7
+MIN_PRIORITY_CELLS_144 = 5
+MIN_PRIORITY_TOKENS_144 = 3
+MIN_MARKER_TEXTS_144 = 2
+MIN_TEMPLATE_FIELDS_144 = 5
+MIN_CHECKUP_PAIRS_144 = 12
+MIN_REFUSAL_WORDS_144 = 16
+MIN_REFUSAL_PRODUCERS_144 = 16
+MIN_MOMENT_WORDS_144 = 3
+MIN_LAYER_RAISES_144 = 32
+MIN_MODULE_ALL_NAMES_144 = 64
+MIN_BARREL_NAMES_144 = 64
+MIN_SLICE_TEST_FILES_144 = 6
+MIN_OFFLINE_TEST_DEFS_144 = 82
+MIN_OFFLINE_ASSERTS_144 = 98
+MIN_FLOOR_TABLE_ROWS_144 = 34
+MIN_AUDIT_ACTIONS_TOTAL_144 = 43
+MIN_BACKOFF_SHIFT_GUARD_BITS_144 = 62
+MIN_TZ103_CODE_CELL_144 = 1
+
+MAX_REFUSAL_UNPRODUCED_144 = 0
+MAX_BANNED_IMPORT_HITS_144 = 0
+MAX_BANNED_STRING_HITS_144 = 0
+MAX_PACKAGE_LITERAL_3500_144 = 0
+
+# --- закрытые реестры гейта --------------------------------------------------
+
+MODULE_FILES_144 = ("codes.py", "dedup.py", "policy.py", "backoff.py", "digest.py")
+
+SLICE_TEST_FILES_144 = (
+    "tests/unit/test_notifications_codes.py",
+    "tests/unit/test_notifications_dedup.py",
+    "tests/unit/test_notifications_policy.py",
+    "tests/unit/test_notifications_backoff.py",
+    "tests/unit/test_notifications_digest.py",
+    "tests/contract/test_notifications_contract.py",
+)
+
+TZ103_HEADER_144 = ("Код", "Событие", "Кому", "Приоритет")
+TZ12_HEADER_144 = ("Условие", "Длительность", "Код")
+
+AUDIENCE_CELLS_144: dict[str, tuple[str, ...]] = {
+    "пользователю + админу": ("пользователь", "администратор"),
+    "владельцу счёта": ("владелец",),
+    "оператору": ("оператор",),
+    "оператору + админу": ("оператор", "администратор"),
+    "всем затронутым": ("все затронутые",),
+    "владельцу + админу": ("владелец", "администратор"),
+    "админу": ("администратор",),
+}
+
+PRIORITY_CELLS_144: dict[str, tuple[str, ...]] = {
+    "высокий": ("высокий",),
+    "средний (агрегировать)": ("средний",),
+    "критический (дублируется)": ("критический",),
+    "средний": ("средний",),
+    "средний/высокий": ("высокий", "средний"),
+}
+
+AGGREGATABLE_EXPECTED_144 = frozenset({"ORDER_REJECTED"})
+DUPLICATED_EXPECTED_144 = frozenset({"ORDER_UNKNOWN"})
+DROPPABLE_CODES_EXPECTED_144 = frozenset({"ORDER_REJECTED", "EXEC_LATENCY", "MARKET_EVENT"})
+
+TZ12_OUTSIDE_REGISTRY_144 = ("API_BUDGET_LOW", "CLOCK_SKEW", "DATA_STALE")
+R32_PREFIX_144 = "R32"
+DIGEST_RULE_FRAGMENT_144 = "отсутствие суточного дайджеста к 20:45 МСК"
+
+CHECKUP_PAIRS_144: tuple[tuple[str, str, str, str, Any], ...] = (
+    ("req01", "окно 10 минут", "dedup", "DEDUP_WINDOW_SECONDS", 600),
+    ("req01", "агрегация однотипных", "codes", "AGGREGATABLE_CODES", ("ORDER_REJECTED",)),
+    ("req02", "торговля продолжается", "policy", "TRADE_CONTINUES", "trade_continues"),
+    ("req02", "старые низкоприоритетные", "codes", "DROPPABLE_PRIORITIES", frozenset({"средний"})),
+    ("tz101", "экспоненциальным backoff", "backoff", "BACKOFF_FACTOR", 2),
+    ("tz103", "20:35", "digest", "DIGEST_TIME_TEXT", "20:35"),
+    (
+        "tz103",
+        "код, время МСК, объект, что произошло, что нужно сделать",
+        "codes",
+        "TEMPLATE_FIELDS",
+        ("код", "время МСК", "объект", "что произошло", "что нужно сделать"),
+    ),
+    ("tz103", "агрегировать", "codes", "AGGREGATE_MARKER", "агрегировать"),
+    ("tz103", "дублируется", "codes", "DUPLICATE_MARKER", "дублируется"),
+    ("tz124", "20:45", "digest", "DIGEST_ALERT_TIME_TEXT", "20:45"),
+    (
+        "tz124",
+        DIGEST_RULE_FRAGMENT_144,
+        "digest",
+        "DIGEST_ALERT_MISSING",
+        "missing_alert",
+    ),
+    (
+        "tz103",
+        "даже если торговля не велась",
+        "digest",
+        "DIGEST_VERDICTS",
+        ("pending", "sent", "missing_alert"),
+    ),
+)
+
+REFUSAL_WORDS_144 = (
+    "NOTIF_AGGREGATE_CODE_NOT_MARKED",
+    "NOTIF_AGGREGATE_COUNT_NOT_POSITIVE",
+    "NOTIF_AGGREGATE_EMPTY_COUNTS",
+    "NOTIF_AGGREGATE_EMPTY_OBJECT",
+    "NOTIF_AGGREGATE_EMPTY_POINTER",
+    "NOTIF_AGGREGATE_KEY_FORM",
+    "NOTIF_AGGREGATE_TOTAL_MISMATCH",
+    "NOTIF_ARG_DAY_NOT_DATE",
+    "NOTIF_BACKOFF_ATTEMPT_BELOW_ONE",
+    "NOTIF_BACKOFF_BASE_NOT_POSITIVE",
+    "NOTIF_BACKOFF_CEILING_BELOW_BASE",
+    "NOTIF_DEDUP_KEY_EMPTY",
+    "NOTIF_MOMENT_NOT_AWARE",
+    "NOTIF_MOMENT_NOT_DATETIME",
+    "NOTIF_POLICY_CAPACITY_NEGATIVE",
+    "NOTIF_POLICY_EMPTY_REF",
+)
+
+REFUSAL_PRODUCERS_144 = (
+    ("backoff.py", "next_attempt_delay_seconds", "NOTIF_BACKOFF_ATTEMPT_BELOW_ONE"),
+    ("backoff.py", "next_attempt_delay_seconds", "NOTIF_BACKOFF_BASE_NOT_POSITIVE"),
+    ("backoff.py", "next_attempt_delay_seconds", "NOTIF_BACKOFF_CEILING_BELOW_BASE"),
+    ("codes.py", "require_aware_moment", "NOTIF_MOMENT_NOT_AWARE"),
+    ("codes.py", "require_aware_moment", "NOTIF_MOMENT_NOT_DATETIME"),
+    ("codes.py", "require_date", "NOTIF_ARG_DAY_NOT_DATE"),
+    ("dedup.py", "AggregatedNotice.__post_init__", "NOTIF_AGGREGATE_COUNT_NOT_POSITIVE"),
+    ("dedup.py", "AggregatedNotice.__post_init__", "NOTIF_AGGREGATE_EMPTY_COUNTS"),
+    ("dedup.py", "AggregatedNotice.__post_init__", "NOTIF_AGGREGATE_EMPTY_OBJECT"),
+    ("dedup.py", "AggregatedNotice.__post_init__", "NOTIF_AGGREGATE_EMPTY_POINTER"),
+    ("dedup.py", "AggregatedNotice.__post_init__", "NOTIF_AGGREGATE_KEY_FORM"),
+    ("dedup.py", "AggregatedNotice.__post_init__", "NOTIF_AGGREGATE_TOTAL_MISMATCH"),
+    ("dedup.py", "dedup_verdict", "NOTIF_DEDUP_KEY_EMPTY"),
+    ("dedup.py", "require_aggregatable_code", "NOTIF_AGGREGATE_CODE_NOT_MARKED"),
+    ("policy.py", "BacklogRow.__post_init__", "NOTIF_POLICY_EMPTY_REF"),
+    ("policy.py", "trim_backlog", "NOTIF_POLICY_CAPACITY_NEGATIVE"),
+)
+
+MOMENT_WORDS_144 = (
+    "NOTIF_MOMENT_NOT_AWARE",
+    "NOTIF_MOMENT_NOT_DATETIME",
+)
+MOMENT_DAY_WORD_144 = "NOTIF_ARG_DAY_NOT_DATE"
+AWARE_GUARD_CALLS_144 = {"dedup.py": 2, "policy.py": 1, "digest.py": 4}
+DATE_GUARD_CALLS_144 = {"digest.py": 4}
+
+IMPORT_ROOTS_ALLOWED_144 = frozenset(
+    {
+        "__future__",
+        "collections.abc",
+        "dataclasses",
+        "datetime",
+        "packages.common",
+        "packages.notifications",
+        "re",
+        "types",
+    }
+)
+IMPORT_ROOTS_BANNED_144 = frozenset(
+    {
+        "alembic",
+        "fastapi",
+        "flask",
+        "http",
+        "httpx",
+        "psycopg",
+        "psycopg2",
+        "requests",
+        "socket",
+        "sqlalchemy",
+        "ssl",
+        "subprocess",
+    }
+)
+
+SOURCE_BANNED_STRINGS_144 = (
+    "INSERT ",
+    "SELECT ",
+    "BOT_TOKEN",
+    "getUpdates",
+    "pg_dump",
+)
+
+# --- помощники разбора -------------------------------------------------------
+
+
+def _package_dir() -> Path:
+    return Path(barrel.__file__).parent
+
+
+def _module_tree(name: str) -> ast.Module:
+    path = _package_dir() / name
+    return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+
+
+def _tz_sections() -> dict[str, list[str]]:
+    """Разрезы двух документов ТЗ: разделы 10.1/10.3 и 12.4 одним снимком."""
+    texts = {
+        "telegram": TZ_TELEGRAM.read_text(encoding="utf-8"),
+        "observability": TZ_OBSERVABILITY.read_text(encoding="utf-8"),
+    }
+    sections: dict[str, list[str]] = {}
+
+    def heading_prefix(line: str, level: int) -> str | None:
+        marker = "#" * level + " "
+        return line[len(marker) :].strip() if line.startswith(marker) else None
+
+    def cut(path: str, level: int, wanted: str) -> list[str]:
+        lines = texts[path].splitlines()
+        start: int | None = None
+        for index, line in enumerate(lines):
+            title = heading_prefix(line, level)
+            if title is not None and title.startswith(wanted):
+                start = index + 1
+                break
+        if start is None:
+            raise AssertionError(f"раздел «{wanted}» (уровень {level}) не найден в {path}")
+        collected: list[str] = []
+        for line in lines[start:]:
+            for next_level in range(1, level + 1):
+                if heading_prefix(line, next_level) is not None:
+                    return collected
+            collected.append(line)
+        return collected
+
+    sections["tz103"] = cut("telegram", 2, "10.3")
+    sections["tz124"] = cut("observability", 2, "12.4")
+    sections["tz101"] = cut("telegram", 2, "10.1")
+    for key in ("req01", "req02"):
+        marker = f"REQ-notifications-{key[-2:]}"
+        lines = sections["tz103"]
+        starts = [index for index, line in enumerate(lines) if marker in line]
+        if len(starts) != 1:
+            raise AssertionError(f"требование «{marker}» встречается {len(starts)} раз")
+        index = starts[0]
+        paragraph = [lines[index]]
+        index += 1
+        while index < len(lines) and lines[index].strip():
+            paragraph.append(lines[index])
+            index += 1
+        sections[key] = paragraph
+    return sections
+
+
+def _table_rows(lines: list[str]) -> tuple[tuple[str, ...], list[list[str]]]:
+    header: tuple[str, ...] | None = None
+    rows: list[list[str]] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if all(re.fullmatch(r":?-{2,}:?", cell) for cell in cells):
+            continue
+        if header is None:
+            header = tuple(cells)
+            continue
+        rows.append(cells)
+    if header is None:
+        raise AssertionError("в разделе нет markdown-таблицы")
+    return header, rows
+
+
+def _cell_codes(cell: str) -> tuple[str, ...]:
+    """Коды клетки: коды в таблице названы закавыченными, `/` внутри кавычка — два кода."""
+    tokens: list[str] = []
+    for group in re.findall(r"`([^`]+)`", cell):
+        tokens.extend(part.strip() for part in group.split("/") if part.strip())
+    return tuple(tokens)
+
+
+def _module_ast_names(tree: ast.Module) -> dict[str, ast.AST]:
+    return {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
+    }
+
+
+def _def_chain_containing(tree: ast.Module, node: ast.AST) -> tuple[str, ...]:
+    chain: tuple[str, ...] | None = None
+
+    def walk(current: ast.AST, acc: tuple[str, ...]) -> bool:
+        nonlocal chain
+        step = acc + (
+            (current.name,)
+            if isinstance(current, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
+            else acc and ()
+        )
+        if current is node:
+            chain = step
+            return True
+        return any(walk(child, step) for child in ast.iter_child_nodes(current))
+
+    walk(tree, ())
+    assert chain is not None
+    return chain
+
+
+def _offline_counts() -> tuple[int, int]:
+    defs = 0
+    asserts = 0
+    for path in SLICE_TEST_FILES_144:
+        if path.startswith("tests/unit/"):
+            tree = ast.parse(Path(path).read_text(encoding="utf-8"), filename=path)
+            for top in tree.body:
+                if isinstance(top, ast.FunctionDef | ast.AsyncFunctionDef) and top.name.startswith(
+                    "test_"
+                ):
+                    defs += 1
+            for every in ast.walk(tree):
+                if isinstance(every, ast.Assert):
+                    asserts += 1
+    return defs, asserts
+
+
+def _gate_floor_values() -> dict[str, int]:
+    return {
+        name: value
+        for name, value in globals().items()
+        if (name.startswith("MIN_") or name.startswith("MAX_")) and name.endswith("_144")
+    }
+
+
+def _gate_declared_floors() -> dict[str, int]:
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=__file__)
+    declared: dict[str, int] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+            if (
+                isinstance(target, ast.Name)
+                and (target.id.startswith("MIN_") or target.id.startswith("MAX_"))
+                and target.id.endswith("_144")
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, int)
+            ):
+                declared[target.id] = node.value.value
+    return declared
+
+
+# --- проверки ----------------------------------------------------------------
+
+
+def test_пакет_существует_и_бочка_равна_объединению_модульных_all() -> None:
+    module_names = [
+        name
+        for module in (codes_mod, dedup_mod, policy_mod, backoff_mod, digest_mod)
+        for name in module.__all__
+    ]
+    assert len(module_names) == len(set(module_names)), "модульные поверхности пересекаются"
+    assert len(barrel.__all__) == len(set(barrel.__all__)), "бочка содержит дубли"
+    assert set(barrel.__all__) == set(module_names), "бочка расходится с объединением модулей"
+    assert len(barrel.__all__) == MIN_BARREL_NAMES_144, (
+        f"бочка названа знаком равенства: {MIN_BARREL_NAMES_144}, " f"замер — {len(barrel.__all__)}"
+    )
+    for module in (codes_mod, dedup_mod, policy_mod, backoff_mod, digest_mod):
+        assert len(module.__all__) == len(
+            set(module.__all__)
+        ), f"{module.__name__}: дубли в __all__"
+
+
+def test_размеры___all_модулей_сверяются_общим_полом() -> None:
+    total = sum(
+        len(module.__all__)
+        for module in (codes_mod, dedup_mod, policy_mod, backoff_mod, digest_mod)
+    )
+    assert total == MIN_MODULE_ALL_NAMES_144, (
+        f"публичные имена пяти модулей заперты знаком равенства: {MIN_MODULE_ALL_NAMES_144}, "
+        f"замер — {total}"
+    )
+    assert len(MODULE_FILES_144) == MIN_SLICE_FILES_144 - 1, "бочка не входит в перечень модулей"
+
+
+def test_реестр_кодов_совпадает_с_таблицей_103_в_обе_стороны() -> None:
+    sections = _tz_sections()
+    header, rows = _table_rows(sections["tz103"])
+    assert header == TZ103_HEADER_144, f"шапка таблицы §10.3 переписана: {header}"
+    assert len(rows) == MIN_TZ103_ROWS_144, f"строк таблицы §10.3 должно быть {MIN_TZ103_ROWS_144}"
+    table_codes: list[str] = []
+    for cells in rows:
+        table_codes.extend(_cell_codes(cells[0]))
+    assert len(table_codes) == len(set(table_codes)), "код назван двумя строками таблицы"
+    assert len(table_codes) == MIN_TZ103_CODES_144, (
+        f"кодов в §10.3 должно быть {MIN_TZ103_CODES_144} — строка токенов даёт "
+        f"{MIN_TZ103_CODE_CELL_144} кода"
+    )
+    assert (
+        tuple(table_codes) == codes_mod.ALERT_CODES
+    ), "плоский порядок строк таблицы обязан совпасть с порядком ALERT_CODES"
+    assert (
+        tuple(codes_mod.ALERT_RULES) == codes_mod.ALERT_CODES
+    ), "ключи ALERT_RULES обязаны идти в том же порядке, что реестр"
+    for code in table_codes:
+        assert code in codes_mod.ALERT_RULES, f"кода таблицы нет в правилах: {code}"
+    for code in codes_mod.ALERT_RULES:
+        assert code in table_codes, f"код реестра не назван таблицей: {code}"
+    rows_by_code = {code: cells for cells in rows for code in _cell_codes(cells[0])}
+    assert (
+        rows_by_code["TOKEN_EXPIRING"] is rows_by_code["TOKEN_INVALID"]
+    ), "строка токенов обязана остаться одной строкой таблицы с двумя кодами"
+
+
+def test_адресата_сверяются_закрытым_отображением_текста_клетки() -> None:
+    _, rows = _table_rows(_tz_sections()["tz103"])
+    assert len(AUDIENCE_CELLS_144) == MIN_AUDIENCE_CELLS_144
+    used_cells: set[str] = set()
+    for cells in rows:
+        cell, codes = cells[2], _cell_codes(cells[0])
+        assert cell in AUDIENCE_CELLS_144, f"клетка «Кому» вне закрытого отображения: {cell!r}"
+        used_cells.add(cell)
+        expected = frozenset(AUDIENCE_CELLS_144[cell])
+        for code in codes:
+            rule = codes_mod.ALERT_RULES[code]
+            assert frozenset(rule.audience) == expected, (
+                f"адресаты {code}: правило зовёт {sorted(rule.audience)}, "
+                f"клетка «{cell}» зовёт {sorted(expected)}"
+            )
+    assert used_cells == set(
+        AUDIENCE_CELLS_144
+    ), "закрытое отображение содержит неиспользованную клетку §10.3"
+    declared = set(codes_mod.AUDIENCE_TOKENS)
+    derived = {token for cell in used_cells for token in AUDIENCE_CELLS_144[cell]}
+    assert declared == derived, f"токены адресатов расходятся с клетками: {declared ^ derived}"
+    assert len(declared) == MIN_AUDIENCE_TOKENS_144
+
+
+def test_приоритеты_сверяются_закрытым_отображением_текста_клетки() -> None:
+    _, rows = _table_rows(_tz_sections()["tz103"])
+    assert len(PRIORITY_CELLS_144) == MIN_PRIORITY_CELLS_144
+    used_cells: set[str] = set()
+    for cells in rows:
+        cell, codes = cells[3], _cell_codes(cells[0])
+        assert cell in PRIORITY_CELLS_144, f"клетка «Приоритет» вне закрытого отображения: {cell!r}"
+        used_cells.add(cell)
+        expected = frozenset(PRIORITY_CELLS_144[cell])
+        for code in codes:
+            rule = codes_mod.ALERT_RULES[code]
+            assert rule.priorities == expected, (
+                f"приоритет {code}: правило зовёт {sorted(rule.priorities)}, "
+                f"клетка «{cell}» зовёт {sorted(expected)}"
+            )
+    assert used_cells == set(
+        PRIORITY_CELLS_144
+    ), "закрытое отображение содержит неиспользованную клетку §10.3"
+    declared = set(codes_mod.PRIORITY_TOKENS)
+    derived = {token for cell in used_cells for token in PRIORITY_CELLS_144[cell]}
+    assert declared == derived, f"токены приоритета расходятся с клетками: {declared ^ derived}"
+    assert len(declared) == MIN_PRIORITY_TOKENS_144
+    system = codes_mod.ALERT_RULES["SYSTEM"]
+    assert system.priorities == frozenset(
+        {"средний", "высокий"}
+    ), "смешанная клетка «средний/высокий» остаётся одним правилом с двумя токенами"
+
+
+def test_пометки_правил_выводят_производные_перечни() -> None:
+    lines = _tz_sections()["tz103"]
+    header, rows = _table_rows(lines)
+    assert len(MARKER_TEXTS_144) == MIN_MARKER_TEXTS_144
+    flat = "\n".join(lines)
+    aggregate, duplicated = MARKER_TEXTS_144
+    assert flat.count(aggregate) == 1, f"пометка «{aggregate}» встречается не один раз"
+    assert flat.count(duplicated) == 1, f"пометка «{duplicated}» встречается не один раз"
+    assert aggregate == codes_mod.AGGREGATE_MARKER
+    assert duplicated == codes_mod.DUPLICATE_MARKER
+    derived_aggregatable = {
+        code
+        for cells in rows
+        for code in _cell_codes(cells[0])
+        if aggregate in cells[header.index("Приоритет")]
+    }
+    derived_duplicated = {
+        code
+        for cells in rows
+        for code in _cell_codes(cells[0])
+        if duplicated in cells[header.index("Приоритет")]
+    }
+    assert (
+        frozenset(codes_mod.AGGREGATABLE_CODES) == derived_aggregatable == AGGREGATABLE_EXPECTED_144
+    ), "право агрегации даёт пометка таблицы, а не вызывающий слой"
+    assert (
+        frozenset(codes_mod.DUPLICATED_CODES) == derived_duplicated == DUPLICATED_EXPECTED_144
+    ), "право дублирования даёт пометка таблицы, а не вызывающий слой"
+
+
+MARKER_TEXTS_144 = (
+    "агрегировать",
+    "дублируется",
+)
+
+
+def test_право_снятия_держит_только_средний_приоритет() -> None:
+    _, rows = _table_rows(_tz_sections()["tz103"])
+    assert (
+        frozenset({"средний"}) == codes_mod.DROPPABLE_PRIORITIES
+    ), "REQ-notifications-02: снимаются только средние — ровно один токен приоритета"
+    derived = {
+        code
+        for cells in rows
+        for code in _cell_codes(cells[0])
+        if frozenset(PRIORITY_CELLS_144[cells[3]]) == codes_mod.DROPPABLE_PRIORITIES
+    }
+    assert (
+        frozenset(codes_mod.DROPPABLE_CODES) == derived == DROPPABLE_CODES_EXPECTED_144
+    ), "право снятия выводится из строк таблицы, а не из выбора автора"
+    for code in ("KILL_SWITCH", "TOKEN_INVALID", "ORDER_UNKNOWN", "STRATEGY_BLOCKED"):
+        assert code not in codes_mod.DROPPABLE_CODES, f"код {code} не имеет права быть снятым"
+    assert (
+        policy_mod.TRADE_CONTINUES == "trade_continues"
+    ), "отметка «торговля не затронута» — одно слово слоя, не вердикт календаря"
+
+
+def test_шаблон_сообщения_читается_преамбулой_103() -> None:
+    lines = _tz_sections()["tz103"]
+    marker = "шаблон: "
+    paragraph = [line for line in lines if marker in line]
+    assert len(paragraph) == 1, "преамбула шаблона §10.3 названа ровно один раз"
+    listed = paragraph[0].split(marker, 1)[1].rstrip("):")
+    fields = tuple(part.strip() for part in listed.split(","))
+    assert fields == codes_mod.TEMPLATE_FIELDS, (
+        f"поля шаблона расходятся с текстом: таблица зовёт {fields}, слой — "
+        f"{codes_mod.TEMPLATE_FIELDS}"
+    )
+    assert len(codes_mod.TEMPLATE_FIELDS) == MIN_TEMPLATE_FIELDS_144
+
+
+def test_таблица_124_сверяется_с_реестром_в_обе_стороны() -> None:
+    lines = _tz_sections()["tz124"]
+    header, rows = _table_rows(lines)
+    assert header == TZ12_HEADER_144, f"шапка таблицы §12.4 переписана: {header}"
+    assert len(rows) == MIN_TZ12_ROWS_144, f"строк таблицы §12.4 должно быть {MIN_TZ12_ROWS_144}"
+    inside: set[str] = set()
+    outside: set[str] = set()
+    clock_cell = ""
+    for cells in rows:
+        for token in _cell_codes(cells[2]):
+            if token == R32_PREFIX_144:
+                continue
+            if token in codes_mod.ALERT_CODES:
+                inside.add(token)
+            else:
+                outside.add(token)
+            if token == "CLOCK_SKEW":
+                clock_cell = cells[2]
+    assert (
+        len(inside) == MIN_TZ12_DISTINCT_CODES_144
+    ), f"внутренних кодов §12.4 должно быть {MIN_TZ12_DISTINCT_CODES_144}: {sorted(inside)}"
+    assert tuple(sorted(outside)) == TZ12_OUTSIDE_REGISTRY_144, (
+        "коды §12.4 вне таблицы §10.3 — закрытый перечень из трёх имён (позиция ADR-039); "
+        f"замер — {sorted(outside)}"
+    )
+    assert len(TZ12_OUTSIDE_REGISTRY_144) == MIN_TZ12_OUTSIDE_NAMES_144
+    flat = "\n".join(lines)
+    for name in TZ12_OUTSIDE_REGISTRY_144:
+        assert name in flat, f"имя вне перечня пропало из текста §12.4: {name}"
+    assert (
+        f"`{R32_PREFIX_144}/CLOCK_SKEW`" in clock_cell
+    ), "префикс R32 обязан стоять в клетке кода CLOCK_SKEW начертанием с обратными кавычками"
+
+
+def test_правило_об_отсутствии_дайджеста_названо_в_124() -> None:
+    rows = _table_rows(_tz_sections()["tz124"])[1]
+    hits = [cells for cells in rows if DIGEST_RULE_FRAGMENT_144 in cells[0]]
+    assert len(hits) == 1, "правило об отсутствии дайджеста названо ровно одной строкой"
+    assert _cell_codes(hits[0][2]) == (
+        "SYSTEM",
+    ), "отсутствие дайджеста порождает код SYSTEM таблицы §10.3, а не новый код"
+    assert digest_mod.DIGEST_ALERT_MISSING in digest_mod.DIGEST_VERDICTS
+
+
+def test_моментных_слов_ровно_три_и_они_в_перечне_отказов() -> None:
+    words = {
+        getattr(module, name)
+        for module, names in (
+            (codes_mod, ("NOTIF_MOMENT_NOT_DATETIME", "NOTIF_MOMENT_NOT_AWARE")),
+            (codes_mod, ("NOTIF_ARG_DAY_NOT_DATE",)),
+        )
+        for name in names
+    }
+    assert words == set(MOMENT_WORDS_144) | {MOMENT_DAY_WORD_144}
+    assert len(words) == MIN_MOMENT_WORDS_144
+    assert all(
+        getattr(codes_mod, word) == word for word in words
+    ), "значение обязано равняться имени"
+    union = set(REFUSAL_WORDS_144)
+    assert words <= union, "моментное слово обязано входить в закрытый перечень отказов"
+
+
+def test_порядок_ветвей_часовой_охраны_заперт_реестром_вызовов() -> None:
+    tree = _module_tree("codes.py")
+    guard = _module_ast_names(tree)["require_aware_moment"]
+    raises = [node for node in ast.walk(guard) if isinstance(node, ast.Raise)]
+    assert len(raises) == 2, "у часовой охраны ровно две ветви отказа"
+    words = []
+    for call in raises:
+        names = [
+            child.id
+            for child in ast.walk(call)
+            if isinstance(child, ast.Name) and child.id.startswith("NOTIF_")
+        ]
+        assert len(names) == 1, "ветвь обязана называть ровно одно слово"
+        words.append(names[0])
+    assert words == [
+        "NOTIF_MOMENT_NOT_DATETIME",
+        "NOTIF_MOMENT_NOT_AWARE",
+    ], "порядок ветвей заперт текстом: «не datetime → нет пояса»"
+    aware_calls: dict[str, int] = {}
+    date_calls: dict[str, int] = {}
+    for name in MODULE_FILES_144:
+        module_tree = _module_tree(name)
+        for node in ast.walk(module_tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                if node.func.id == "require_aware_moment":
+                    aware_calls[name] = aware_calls.get(name, 0) + 1
+                elif node.func.id == "require_date":
+                    date_calls[name] = date_calls.get(name, 0) + 1
+    assert (
+        aware_calls == AWARE_GUARD_CALLS_144
+    ), f"вызовы часовой охраны расходятся с реестром: {aware_calls}"
+    assert (
+        date_calls == DATE_GUARD_CALLS_144
+    ), f"вызовы охраны дня расходятся с реестром: {date_calls}"
+
+
+def test_слова_отказа_двумя_счётами_и_равенство_значений() -> None:
+    declared_by_ast: set[str] = set()
+    declared_by_module: set[str] = set()
+    module_objects = {
+        "codes.py": codes_mod,
+        "dedup.py": dedup_mod,
+        "policy.py": policy_mod,
+        "backoff.py": backoff_mod,
+        "digest.py": digest_mod,
+    }
+    for name, module in module_objects.items():
+        tree = _module_tree(name)
+        for node in tree.body:
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id.startswith("NOTIF_")
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+            ):
+                assert (
+                    node.value.value == node.targets[0].id
+                ), f"{name}: значение константы {node.targets[0].id} не равно имени"
+                declared_by_ast.add(node.targets[0].id)
+        declared_by_module.update(
+            attr
+            for attr in dir(module)
+            if attr.startswith("NOTIF_")
+            and isinstance(getattr(module, attr), str)
+            and getattr(module, attr) == attr
+        )
+    assert (
+        declared_by_ast == declared_by_module
+    ), f"два счёта отказов расходятся: {declared_by_ast ^ declared_by_module}"
+    assert set(REFUSAL_WORDS_144) == declared_by_ast, (
+        f"закрытый перечень гейта расходится с деревом: "
+        f"{set(REFUSAL_WORDS_144) ^ declared_by_ast}"
+    )
+    assert len(REFUSAL_WORDS_144) == MIN_REFUSAL_WORDS_144
+
+
+def test_производители_слов_заперты_закрытым_реестром() -> None:
+    found: set[tuple[str, str, str]] = set()
+    for name in MODULE_FILES_144:
+        tree = _module_tree(name)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Raise) or not isinstance(node.exc, ast.Call):
+                continue
+            names = {child.id for child in ast.walk(node) if isinstance(child, ast.Name)}
+            words = names & set(REFUSAL_WORDS_144)
+            if not words:
+                continue
+            chain = _def_chain_containing(tree, node)
+            qualified = ".".join(chain)
+            for word in words:
+                found.add((name, qualified, word))
+    missing = set(REFUSAL_PRODUCERS_144) - found
+    phantom = found - set(REFUSAL_PRODUCERS_144)
+    assert not phantom, f"пара реестра не найдена в дереве: {sorted(phantom)}"
+    unproduced = {
+        word for word in REFUSAL_WORDS_144 if not any(entry[2] == word for entry in found)
+    }
+    assert (
+        len(unproduced) == MAX_REFUSAL_UNPRODUCED_144
+    ), f"слово отказа не выставляется ни одной ветвью: {sorted(unproduced)}"
+    assert not missing, f"производитель слова исчез из дерева: {sorted(missing)}"
+    assert len(REFUSAL_PRODUCERS_144) == MIN_REFUSAL_PRODUCERS_144
+
+
+def test_роды_отказа_ровно_два_и_все_точки_raise_в_них() -> None:
+    class_names: set[str] = set()
+    raise_sites = 0
+    offenders: list[str] = []
+    for name in MODULE_FILES_144:
+        tree = _module_tree(name)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and (
+                node.name.endswith("Error") and node.name.startswith("Notifications")
+            ):
+                class_names.add(node.name)
+            if isinstance(node, ast.Raise):
+                raise_sites += 1
+                target = node.exc
+                if isinstance(target, ast.Call):
+                    target = target.func
+                label = ""
+                if isinstance(target, ast.Name):
+                    label = target.id
+                elif isinstance(target, ast.Attribute):
+                    label = target.attr
+                if label not in {"NotificationsDataError", "NotificationsSetupError"}:
+                    offenders.append(f"{name}:{label or 'без имени'}")
+    assert class_names == {
+        "NotificationsDataError",
+        "NotificationsSetupError",
+    }, f"родов отказа обязано быть ровно два: {sorted(class_names)}"
+    assert not offenders, f"raise вне двух родов: {sorted(offenders)}"
+    assert (
+        raise_sites == MIN_LAYER_RAISES_144
+    ), f"точек raise обязано быть {MIN_LAYER_RAISES_144}, замер — {raise_sites}"
+
+
+def test_окно_дедупликации_и_вердикты_двумя_счётами() -> None:
+    tree = _module_tree("dedup.py")
+    literals = {
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, int)
+    }
+    assert literals == {600, 0, 1}, f"числовые литералы окна заперты составом: {sorted(literals)}"
+    assert dedup_mod.DEDUP_WINDOW_SECONDS == 600
+    seconds = 10 * 60
+    assert (
+        seconds == dedup_mod.DEDUP_WINDOW_SECONDS
+    ), "текст REQ-notifications-01 («окно 10 минут») и константа окна обязаны сойтись"
+    verdicts_assign = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "DEDUP_VERDICTS"
+    ]
+    assert len(verdicts_assign) == 1, "закрытый перечень вердиктов дедупликации — одна точка"
+    verdicts_statement = verdicts_assign[0]
+    assert isinstance(
+        verdicts_statement.value, ast.Tuple | ast.List | ast.Set
+    ), "перечень вердиктов собран литералом-последовательностью"
+    elements = verdicts_statement.value.elts
+    names = [el.id for el in elements if isinstance(el, ast.Name)]
+    assert names == [
+        "DEDUP_SUPPRESSED",
+        "DEDUP_NEW",
+    ], "перечень собран поимённо из двух именованных вердиктов"
+    ast_words = tuple(getattr(dedup_mod, name) for name in names)
+    assert len(ast_words) == len(dedup_mod.DEDUP_VERDICTS) == 2
+    assert ast_words == tuple(
+        dedup_mod.DEDUP_VERDICTS
+    ), "перечень читается деревом: AST и загруженный модуль обязаны совпасть"
+    assert set(ast_words) == {dedup_mod.DEDUP_SUPPRESSED, dedup_mod.DEDUP_NEW}
+
+
+def test_константы_бэкоффа_заперты_составом_чисел_и_границей_сдвига() -> None:
+    tree = _module_tree("backoff.py")
+    literals = {
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, int)
+    }
+    expected = {0, 1, backoff_mod.BACKOFF_FACTOR, backoff_mod.BACKOFF_SHIFT_GUARD_BITS}
+    assert (
+        literals == expected
+    ), f"числовые литералы бэкоффа заперты составом: {sorted(literals)} против {sorted(expected)}"
+    assert backoff_mod.BACKOFF_FACTOR == 2, "фактор обязан равняться 2 — пара с текстом ниже"
+    assert backoff_mod.BACKOFF_SHIFT_GUARD_BITS == MIN_BACKOFF_SHIFT_GUARD_BITS_144
+    assert backoff_mod.BACKOFF_SHIFT_GUARD_BITS == 62
+
+
+def test_числа_дайджеста_разбираются_из_текста_вторым_счётом() -> None:
+    tree = _module_tree("digest.py")
+    literals = {
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, int)
+        and not isinstance(node.value, bool)
+    }
+    assert literals == {2, 3}, f"числовые литералы дайджеста заперты составом: {sorted(literals)}"
+    grammar = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+    parsed_time = grammar.fullmatch(digest_mod.DIGEST_TIME_TEXT)
+    parsed_alert = grammar.fullmatch(digest_mod.DIGEST_ALERT_TIME_TEXT)
+    assert parsed_time is not None, "написание дайджеста обязано разбираться грамматикой гейта"
+    assert parsed_alert is not None, "написание сигнала дайджеста обязано разбираться грамматикой"
+    due_hour, due_minute = int(parsed_time.group(1)), int(parsed_time.group(2))
+    alert_hour, alert_minute = int(parsed_alert.group(1)), int(parsed_alert.group(2))
+    assert (due_hour, due_minute) < (
+        alert_hour,
+        alert_minute,
+    ), "момент сигнала об отсутствии обязан следовать за моментом дайджеста"
+    from datetime import date
+
+    day = date(2026, 3, 9)
+    due = digest_mod.digest_due_moment(day)
+    alert = digest_mod.digest_alert_due_moment(day)
+    assert (due.hour, due.minute) == (due_hour, due_minute)
+    assert (alert.hour, alert.minute) == (alert_hour, alert_minute)
+    assert due.utcoffset() == alert.utcoffset(), "часовой пояс носит общий MSK_TZ (ADR-023)"
+
+
+def test_пары_текст_требования_константа_запирают_числа_и_слова() -> None:
+    assert len(CHECKUP_PAIRS_144) == MIN_CHECKUP_PAIRS_144
+    sections = _tz_sections()
+    modules = {
+        "codes": codes_mod,
+        "dedup": dedup_mod,
+        "policy": policy_mod,
+        "backoff": backoff_mod,
+        "digest": digest_mod,
+    }
+    for source, fragment, module_name, const_name, expected in CHECKUP_PAIRS_144:
+        text = "\n".join(sections[source])
+        assert fragment in text, f"фрагмент «{fragment}» пропал из раздела «{source}»"
+        module = modules[module_name]
+        actual = getattr(module, const_name)
+        if isinstance(expected, int | str):
+            assert actual == expected, (
+                f"{module_name}.{const_name}: текст «{fragment}» зовёт {expected!r}, "
+                f"слой — {actual!r}"
+            )
+        else:
+            assert tuple(actual) == tuple(expected), (
+                f"{module_name}.{const_name}: текст «{fragment}» зовёт {expected!r}, "
+                f"слой — {tuple(actual)!r}"
+            )
+
+
+def test_корни_импортов_заперты_двумя_перечнями() -> None:
+    actual: set[str] = set()
+    banned_hits: list[str] = []
+    for name in MODULE_FILES_144:
+        tree = _module_tree(name)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                raw = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                if node.level:
+                    module = (
+                        "packages.notifications." + module if module else "packages.notifications"
+                    )
+                raw = [module]
+            else:
+                continue
+            for item in raw:
+                parts = item.split(".")
+                actual.add(".".join(parts[:2]) if len(parts) >= 2 else parts[0])
+                if parts[0] in IMPORT_ROOTS_BANNED_144:
+                    banned_hits.append(f"{name}:{item}")
+    assert actual == set(
+        IMPORT_ROOTS_ALLOWED_144
+    ), f"разрешённые корни заперты знаком равенства: {sorted(actual)}"
+    assert len(IMPORT_ROOTS_ALLOWED_144) == MIN_IMPORT_ROOTS_ALLOWED_144
+    assert len(IMPORT_ROOTS_BANNED_144) == MIN_IMPORT_ROOTS_BANNED_144
+    assert len(banned_hits) == MAX_BANNED_IMPORT_HITS_144, f"запрещённый импорт: {banned_hits}"
+
+
+def test_запрещённые_написания_отсутствуют_вне_документальных_строк() -> None:
+    docstring_nodes: set[int] = set()
+    literal_3500 = 0
+    banned_hits: list[str] = []
+    for name in MODULE_FILES_144:
+        tree = _module_tree(name)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
+                body = node.body
+                if (
+                    body
+                    and isinstance(body[0], ast.Expr)
+                    and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)
+                ):
+                    docstring_nodes.add(id(body[0].value))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if id(node) in docstring_nodes:
+                    continue
+                for banned in SOURCE_BANNED_STRINGS_144:
+                    if banned in node.value:
+                        banned_hits.append(f"{name}:{banned.strip()}")
+            if isinstance(node, ast.Constant) and node.value == 3500:
+                literal_3500 += 1
+    assert len(SOURCE_BANNED_STRINGS_144) == MIN_SOURCE_BANNED_STRINGS_144
+    assert (
+        len(banned_hits) == MAX_BANNED_STRING_HITS_144
+    ), f"запрещённое написание вне документальных строк: {sorted(banned_hits)}"
+    assert (
+        literal_3500 == MAX_PACKAGE_LITERAL_3500_144
+    ), "число отсечки 3500 названо текстом §10.1 — в пакете ему не за что становиться числом"
+
+
+def test_имён_notifications_в_журнале_нет_а_реестр_остаётся_сорок_три() -> None:
+    from packages.identity import audit as audit_mod
+
+    assert (
+        len(audit_mod.AUDIT_ACTIONS) == MIN_AUDIT_ACTIONS_TOTAL_144
+    ), "реестр §8.7 этим срезом не тронут"
+    foreign = [name for name in audit_mod.AUDIT_ACTIONS if name.startswith("notifications.")]
+    assert foreign == [], f"имя журнала завода срезом T-408 R1: {foreign}"
+
+
+def test_файлы_проверок_среза_заперты_закрытым_перечнем() -> None:
+    assert len(SLICE_TEST_FILES_144) == MIN_SLICE_TEST_FILES_144
+    for path in SLICE_TEST_FILES_144:
+        assert Path(path).is_file(), f"файл проверок среза исчез: {path}"
+    unit_files = [path for path in SLICE_TEST_FILES_144 if path.startswith("tests/unit/")]
+    assert len(unit_files) == MIN_SLICE_TEST_FILES_144 - 1
+
+
+def test_числа_оффлайн_половины_держатся_равенством() -> None:
+    defs, asserts = _offline_counts()
+    assert defs == MIN_OFFLINE_TEST_DEFS_144, (
+        f"проб оффлайн-половины заперто знаком равенства: {MIN_OFFLINE_TEST_DEFS_144}, "
+        f"замер — {defs}"
+    )
+    assert asserts == MIN_OFFLINE_ASSERTS_144, (
+        f"утверждений оффлайн-половины заперто знаком равенства: {MIN_OFFLINE_ASSERTS_144}, "
+        f"замер — {asserts}"
+    )
+
+
+def test_сигнатура_дайджеста_без_календаря_и_слов_торговли() -> None:
+    tree = _module_tree("digest.py")
+    verdict_node = _module_ast_names(tree)["digest_verdict"]
+    assert isinstance(verdict_node, ast.FunctionDef), "digest_verdict обязана быть функцией"
+    arguments = [arg.arg for arg in verdict_node.args.kwonlyargs]
+    assert arguments == ["day", "last_sent_at", "now"], f"сигнатура дайджеста заперта: {arguments}"
+    assert not verdict_node.args.args, "позиционных параметров у дайджеста нет"
+    assert verdict_node.args.kwonlyargs, "только именованные параметры"
+    banned_words = ("trading", "session", "calendar")
+    hits: list[str] = []
+    for name in MODULE_FILES_144:
+        source = (_package_dir() / name).read_text(encoding="utf-8").lower()
+        hits.extend(word for word in banned_words if word in source)
+    assert hits == [], f"слой не спрашивает про торговый календарь: {sorted(set(hits))}"
+
+
+def test_границы_читаюся_таблицей_оформления_двумя_счётами() -> None:
+    gate_values = _gate_floor_values()
+    declared = _gate_declared_floors()
+    assert set(gate_values) == set(declared), (
+        f"границы гейта расходятся с объявлениями дерева: "
+        f"{sorted(set(gate_values) ^ set(declared))}"
+    )
+    assert ADR_PATH.is_file(), f"оформление среза не найдено: {ADR_PATH}"
+    adr_text = ADR_PATH.read_text(encoding="utf-8")
+    lines = adr_text.splitlines()
+    start = next(index for index, line in enumerate(lines) if line.startswith("## 12."))
+    end = next(
+        (index for index in range(start + 1, len(lines)) if lines[index].startswith("## ")),
+        len(lines),
+    )
+    table_rows = [
+        row
+        for row in _table_rows(lines[start:end])[1]
+        if len(row) >= 2 and re.fullmatch(r"(MIN|MAX)_[A-Z0-9_]+_144", row[0].strip("` "))
+    ]
+    mismatches: list[str] = []
+    names: set[str] = set()
+    for row in table_rows:
+        name = row[0].strip("` ")
+        names.add(name)
+        if name not in gate_values:
+            mismatches.append(f"{name}: граница названа таблицей, но не объявлена гейтом")
+            continue
+        if not re.fullmatch(r"\d+", row[1].strip()):
+            mismatches.append(f"{name}: клетка значения не число: {row[1]!r}")
+            continue
+        if int(row[1].strip()) != gate_values[name]:
+            mismatches.append(f"{name}: таблица зовёт {row[1].strip()}, гейт — {gate_values[name]}")
+    unlisted = sorted(set(gate_values) - names)
+    assert not unlisted, f"граница гейта не вошла в таблицу границ: {unlisted}"
+    assert not mismatches, "; ".join(mismatches)
+    assert len(table_rows) == MIN_FLOOR_TABLE_ROWS_144, (
+        f"строк таблицы границ заперто знаком равенства: {MIN_FLOOR_TABLE_ROWS_144}, "
+        f"замер — {len(table_rows)}"
+    )
+    assert len(gate_values) == MIN_FLOOR_TABLE_ROWS_144, (
+        f"число границ гейта обязано совпасть с числом строк таблицы: "
+        f"{len(gate_values)} против {MIN_FLOOR_TABLE_ROWS_144}"
+    )
+
+
+def test_гейт_держит_число_своих_проверок() -> None:
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=__file__)
+    defs = [
+        node.name
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+        and node.name.startswith("test_")
+    ]
+    assert len(defs) == len(set(defs)) == MIN_GATE_CHECKS_144, (
+        f"проверок гейта заперто знаком равенства: {MIN_GATE_CHECKS_144}, "
+        f"замер — {len(set(defs))}"
+    )
