@@ -175,3 +175,18 @@ def test_агрегация_разрешена_только_помеченном
 def test_агрегация_неизвестного_кода_отвергает_слой_кода() -> None:
     with pytest.raises(NotificationsSetupError, match="вне реестра"):
         require_aggregatable_code("DATA_STALE", "проба")
+
+
+def test_равный_момент_это_нулевой_возраст_а_не_часы_назад() -> None:
+    """Отсечка «сейчас раньше прежнего ряда» стоит до вердикта и не глотает ноль.
+
+    Ряд матрицы `K` (`ADR-145`): перевод `current < previous` в `current <= previous`
+    красен именно здесь — равный момент законен и обязан дать «подавить», а часы
+    назад называют своё слово отдельной пробой.
+    """
+    verdict = dedup_verdict(
+        dedup_key="AUTH_LOCKED:sber:1.2.3.4",
+        previous_moment=_moment(3),
+        now=_moment(3),
+    )
+    assert verdict == DEDUP_SUPPRESSED

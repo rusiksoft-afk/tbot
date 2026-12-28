@@ -36,7 +36,7 @@ ADR_PATH = (
 
 # --- границы таблицы раздела 12 оформления `ADR-144` -------------------------
 
-MIN_GATE_CHECKS_144 = 27
+MIN_GATE_CHECKS_144 = 32
 MIN_TZ103_ROWS_144 = 14
 MIN_TZ103_CODES_144 = 15
 MIN_SLICE_FILES_144 = 6
@@ -60,8 +60,8 @@ MIN_LAYER_RAISES_144 = 32
 MIN_MODULE_ALL_NAMES_144 = 64
 MIN_BARREL_NAMES_144 = 64
 MIN_SLICE_TEST_FILES_144 = 6
-MIN_OFFLINE_TEST_DEFS_144 = 82
-MIN_OFFLINE_ASSERTS_144 = 98
+MIN_OFFLINE_TEST_DEFS_144 = 86
+MIN_OFFLINE_ASSERTS_144 = 105
 MIN_FLOOR_TABLE_ROWS_144 = 34
 MIN_AUDIT_ACTIONS_TOTAL_144 = 43
 MIN_BACKOFF_SHIFT_GUARD_BITS_144 = 62
@@ -1055,3 +1055,661 @@ def test_гейт_держит_число_своих_проверок() -> None:
         f"проверок гейта заперто знаком равенства: {MIN_GATE_CHECKS_144}, "
         f"замер — {len(set(defs))}"
     )
+
+
+# --- границы и реестры среза `ADR-145` ---------------------------------------
+#
+# Каждое имя обязано войти в таблицу границ `ADR-145` (закрытый реестр имён ниже),
+# и каждое держится знаком равенства. Второй держатель — сам реестр имён: снять
+# границу вместе со строкой реестра нельзя, не сломав сумму `len(registry)`.
+
+MIN_GATE_LIVE_ASSERTS_145 = 179
+MIN_OFFLINE_LIVE_ASSERTS_145 = 105
+OFFLINE_SLICE_FILES_145: tuple[str, ...] = (
+    "tests/unit/test_notifications_codes.py",
+    "tests/unit/test_notifications_dedup.py",
+    "tests/unit/test_notifications_policy.py",
+    "tests/unit/test_notifications_backoff.py",
+    "tests/unit/test_notifications_digest.py",
+)
+MIN_OFFLINE_SLICE_FILES_145 = 5
+MIN_ASSERT_HOLDER_NAMES_145 = 32
+MIN_ASSERT_HOLDER_STATEMENTS_145 = 328
+MIN_LIVE_ASSERT_COUNTS_145 = 2
+MIN_HOLDER_COUNTS_145 = 2
+MIN_VERDICT_WORDS_145 = 5
+MIN_VERDICT_PRODUCERS_145 = 5
+MAX_VERDICT_UNPRODUCED_145 = 0
+MIN_TRIM_GUARD_USES_145 = 1
+MIN_SELF_WITNESS_PAIRS_145 = 3
+MAX_ASSERT_HOLDER_RENAME_TOKENS_145 = 3
+MIN_LIVE_ASSERT_FLOOR_ROWS_145 = 8
+MIN_HOLDER_FLOOR_ROWS_145 = 8
+MIN_GATE_FLOOR_VALUES_145 = 16
+
+ASSERT_COUNTER_HELPERS_145 = ("_live_asserts_walk", "_live_asserts_descent")
+HOLDER_COUNTER_HELPERS_145 = ("_test_defs_descent", "_iter_descent")
+HELPER_REGISTRY_145 = (
+    "_live_asserts_walk",
+    "_live_asserts_descent",
+    "_test_defs_descent",
+    "_iter_descent",
+    "_offline_live_counts",
+    "_helper_defs_145",
+    "_bare_word_returns_145",
+    "_record_word_flows_145",
+)
+#: Домен, вне которого помощник счёта не может спрятаться под переименование:
+#: имя нового сканирующего помощника обязано попасть в `HELPER_REGISTRY_145`.
+HELPER_SCAN_DOMAIN_145 = (
+    "_live_asserts_",
+    "_test_defs_",
+    "_offline_live_",
+    "_iter_descent",
+    "_helper_defs_",
+    "_bare_word_returns_",
+    "_record_word_flows_",
+)
+
+DEDUP_VERDICT_WORDS_145 = ("DEDUP_SUPPRESSED", "DEDUP_NEW")
+POLICY_VERDICT_WORDS_145 = ("TRIM_KEPT", "TRIM_TRIMMED", "TRIM_OVER_CAP_KEPT")
+# Слово вердикта — строка ответа слоя: держится и имя, и его значение. Второго
+# перечня значений нет: `*_VERDICTS` носителя собраны из тех же имён.
+DEDUP_VERDICT_VALUES_145 = (("DEDUP_SUPPRESSED", "suppressed"), ("DEDUP_NEW", "new"))
+POLICY_VERDICT_VALUES_145 = (
+    ("TRIM_KEPT", "kept"),
+    ("TRIM_TRIMMED", "trimmed"),
+    ("TRIM_OVER_CAP_KEPT", "over_cap_kept"),
+)
+VERDICT_WORD_VALUES_145 = DEDUP_VERDICT_VALUES_145 + POLICY_VERDICT_VALUES_145
+VERDICT_MODULES_145 = (
+    ("dedup.py", DEDUP_VERDICT_WORDS_145),
+    ("policy.py", POLICY_VERDICT_WORDS_145),
+)
+
+DEDUP_VERDICT_PRODUCERS_145 = (
+    ("dedup.py", "dedup_verdict", "DEDUP_SUPPRESSED"),
+    ("dedup.py", "dedup_verdict", "DEDUP_NEW"),
+)
+POLICY_VERDICT_PRODUCERS_145 = (
+    ("policy.py", "trim_backlog", "TRIM_KEPT"),
+    ("policy.py", "trim_backlog", "TRIM_TRIMMED"),
+    ("policy.py", "trim_backlog", "TRIM_OVER_CAP_KEPT"),
+)
+VERDICT_PRODUCERS_145 = DEDUP_VERDICT_PRODUCERS_145 + POLICY_VERDICT_PRODUCERS_145
+#: Модуль и ветвь, которой дозволено употреблять слова вердиктов: второй ветвью
+#: слово появиться не может (реестр производителей сверяется деревом в обе стороны).
+VERDICT_FUNCTIONS_145 = (
+    ("dedup.py", ("dedup_verdict",)),
+    ("policy.py", ("trim_backlog",)),
+)
+
+ASSERT_HOLDER_RENAME_TOKENS_145 = ("test_", "_145", "assert")
+
+#: Закрытый реестр проверок-держателей: имя держателя и число операторов верхнего
+#: уровня в его теле. Снятие держателя (проверка без высказываний) или оглушение его
+#: тела красят и дерево, и этот реестр: «убрать проверку вместе с её держателем»
+#: требует правки двух мест, а сумма значений держится знаком равенства.
+HOLDING_TESTS_145: tuple[tuple[str, int], ...] = (
+    ("test_пакет_существует_и_бочка_равна_объединению_модульных_all", 6),
+    ("test_размеры___all_модулей_сверяются_общим_полом", 3),
+    ("test_реестр_кодов_совпадает_с_таблицей_103_в_обе_стороны", 14),
+    ("test_адресата_сверяются_закрытым_отображением_текста_клетки", 9),
+    ("test_приоритеты_сверяются_закрытым_отображением_текста_клетки", 11),
+    ("test_пометки_правил_выводят_производные_перечни", 13),
+    ("test_право_снятия_держит_только_средний_приоритет", 6),
+    ("test_шаблон_сообщения_читается_преамбулой_103", 8),
+    ("test_таблица_124_сверяется_с_реестром_в_обе_стороны", 14),
+    ("test_правило_об_отсутствии_дайджеста_названо_в_124", 5),
+    ("test_моментных_слов_ровно_три_и_они_в_перечне_отказов", 6),
+    ("test_порядок_ветвей_часовой_охраны_заперт_реестром_вызовов", 12),
+    ("test_слова_отказа_двумя_счётами_и_равенство_значений", 7),
+    ("test_производители_слов_заперты_закрытым_реестром", 9),
+    ("test_роды_отказа_ровно_два_и_все_точки_raise_в_них", 7),
+    ("test_окно_дедупликации_и_вердикты_двумя_счётами", 17),
+    ("test_константы_бэкоффа_заперты_составом_чисел_и_границей_сдвига", 7),
+    ("test_числа_дайджеста_разбираются_из_текста_вторым_счётом", 18),
+    ("test_пары_текст_требования_константа_запирают_числа_и_слова", 4),
+    ("test_корни_импортов_заперты_двумя_перечнями", 7),
+    ("test_запрещённые_написания_отсутствуют_вне_документальных_строк", 7),
+    ("test_имён_notifications_в_журнале_нет_а_реестр_остаётся_сорок_три", 4),
+    ("test_файлы_проверок_среза_заперты_закрытым_перечнем", 4),
+    ("test_числа_оффлайн_половины_держатся_равенством", 3),
+    ("test_сигнатура_дайджеста_без_календаря_и_слов_торговли", 11),
+    ("test_границы_читаюся_таблицей_оформления_двумя_счётами", 17),
+    ("test_гейт_держит_число_своих_проверок", 3),
+    ("test_живые_высказывания_заперты_двумя_независимыми_счётами_145", 24),
+    ("test_проверки_без_высказываний_заперты_реестром_имён_и_числом_операторов_145", 23),
+    ("test_слова_вердиктов_дедупа_и_трима_заперты_значениями_и_производителями_145", 22),
+    ("test_свои_счётчики_гейта_имеют_внешнего_свидетеля_145", 8),
+    ("test_таблицы_границ_ADR_145_читаются_из_констант_гейта_в_обе_стороны_145", 19),
+)
+
+OFFLINE_LIVE_FILE_145 = "tests/unit/"
+
+SELF_WITNESS_PAIRS_145 = (
+    ("MIN_GATE_CHECKS_144", "test_гейт_держит_число_своих_проверок"),
+    ("MIN_OFFLINE_TEST_DEFS_144", "test_числа_оффлайн_половины_держатся_равенством"),
+    ("MIN_OFFLINE_ASSERTS_144", "test_числа_оффлайн_половины_держатся_равенством"),
+)
+
+LIVE_ASSERT_FLOOR_ROWS_145: tuple[str, ...] = (
+    "MIN_GATE_LIVE_ASSERTS_145",
+    "MIN_OFFLINE_LIVE_ASSERTS_145",
+    "MIN_OFFLINE_SLICE_FILES_145",
+    "MIN_LIVE_ASSERT_COUNTS_145",
+    "MIN_VERDICT_WORDS_145",
+    "MIN_VERDICT_PRODUCERS_145",
+    "MAX_VERDICT_UNPRODUCED_145",
+    "MIN_TRIM_GUARD_USES_145",
+)
+HOLDER_FLOOR_ROWS_145: tuple[str, ...] = (
+    "MIN_ASSERT_HOLDER_NAMES_145",
+    "MIN_ASSERT_HOLDER_STATEMENTS_145",
+    "MIN_HOLDER_COUNTS_145",
+    "MIN_SELF_WITNESS_PAIRS_145",
+    "MAX_ASSERT_HOLDER_RENAME_TOKENS_145",
+    "MIN_GATE_FLOOR_VALUES_145",
+    "MIN_LIVE_ASSERT_FLOOR_ROWS_145",
+    "MIN_HOLDER_FLOOR_ROWS_145",
+)
+
+ADR_TABLE_NAMES_145 = (
+    "docs/adr/ADR-145-notifications-live-assert-holders-verdict-word-values-and-self-witness-gate.md",
+)
+
+
+def _is_live_assert(node: ast.Assert) -> bool:
+    """Живое высказывание — выражение с ответом. `assert True` оглушено: ответа у
+    него нет, и живой пробой такой ряд не считается."""
+    return not (isinstance(node.test, ast.Constant) and node.test.value is True)
+
+
+def _live_asserts_walk(path: str) -> list[tuple[int, int]]:
+    """Первый счёт: обход `ast.walk`, живым считается высказывание не `assert True`."""
+    tree = ast.parse(Path(path).read_text(encoding="utf-8"), filename=path)
+    found: list[tuple[int, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert) and _is_live_assert(node):
+            found.append((node.lineno, node.col_offset))
+    return found
+
+
+def _live_asserts_descent(path: str) -> list[tuple[int, int]]:
+    """Второй счёт: итеративный спуск со стеком, `ast.walk` не зовёт."""
+    tree = ast.parse(Path(path).read_text(encoding="utf-8"), filename=path)
+    found: list[tuple[int, int]] = []
+    stack: list[ast.AST] = [tree]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Assert) and _is_live_assert(node):
+            found.append((node.lineno, node.col_offset))
+        for child in ast.iter_child_nodes(node):
+            stack.append(child)
+    return found
+
+
+def _test_defs_descent(path: str) -> list[ast.FunctionDef]:
+    tree = ast.parse(Path(path).read_text(encoding="utf-8"), filename=path)
+    found: list[ast.FunctionDef] = []
+    stack: list[ast.AST] = [tree]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
+            found.append(node)
+        for child in ast.iter_child_nodes(node):
+            stack.append(child)
+    return found
+
+
+def _helper_defs_145() -> dict[str, ast.FunctionDef]:
+    """Объявления помощников счёта — один закрытый реестр имён, а не копия перечня."""
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=__file__)
+    return {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in set(HELPER_REGISTRY_145)
+    }
+
+
+def _call_names(node: ast.AST) -> set[str]:
+    return {
+        child.func.id
+        for child in ast.walk(node)
+        if isinstance(child, ast.Call) and isinstance(child.func, ast.Name)
+    }
+
+
+def _offline_live_counts() -> tuple[int, int, list[str], list[str]]:
+    """Счёт оффлайн-половины: оба обхода по закрытому перечню файлов среза. Возвращает
+    оба числа и перечень файлов, по которым они считались: перечни обязаны сойтись с
+    реестром, иначе «посчитали по другому набору» неотлично от «посчитали»."""
+    first: list[tuple[int, int]] = []
+    second: list[tuple[int, int]] = []
+    files_first: list[str] = []
+    files_second: list[str] = []
+    for path in SLICE_TEST_FILES_144:
+        if not path.startswith(OFFLINE_LIVE_FILE_145):
+            continue
+        files_first.append(path)
+        files_second.append(path)
+        first.extend(_live_asserts_walk(path))
+        second.extend(_live_asserts_descent(path))
+    return len(first), len(second), files_first, files_second
+
+
+def test_живые_высказывания_заперты_двумя_независимыми_счётами_145() -> None:
+    """Ровно одно написание живой пробы, и оно держится двумя независимыми счётами.
+
+    Живое высказывание — `ast.Assert`, у которого проверяемое выражение не литерал
+    `True` (оглушённое до `True` утверждение — это отсутствующее утверждение). Второй
+    держатель — закрытый реестр имён помощников: снять счёт из тела нельзя, не тронув
+    реестр, а сам реестр держится суммой строк таблицы границ.
+    """
+    helpers = _helper_defs_145()
+    assert set(helpers) == set(
+        HELPER_REGISTRY_145
+    ), f"помощники счёта объявлены в одном месте: {sorted(helpers)}"
+    unregistered = sorted(
+        node.name
+        for node in ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=__file__).body
+        if isinstance(node, ast.FunctionDef)
+        and node.name.startswith("_")
+        and any(node.name.startswith(prefix) for prefix in HELPER_SCAN_DOMAIN_145)
+        and node.name not in set(HELPER_REGISTRY_145)
+    )
+    assert (
+        not unregistered
+    ), f"помощник счёта вне закрытого перечня (переименование прячет счёт): {unregistered}"
+    assert (
+        len(set(ASSERT_COUNTER_HELPERS_145)) == MIN_LIVE_ASSERT_COUNTS_145
+    ), f"независимых реализаций счёта заперто знаком равенства: {MIN_LIVE_ASSERT_COUNTS_145}"
+    walker, descent = helpers[ASSERT_COUNTER_HELPERS_145[0]], helpers[ASSERT_COUNTER_HELPERS_145[1]]
+    assert not any(
+        isinstance(child, ast.Attribute) and child.attr == "walk"
+        for child in ast.iter_child_nodes(descent)
+        for _ in (0,)
+    ), "второй счёт не вправе звать `ast.walk` — иначе он становится копией первого"
+    assert any(
+        isinstance(child, ast.Attribute) and child.attr == "walk" for child in ast.walk(walker)
+    ), "первый счёт обязан строиться на `ast.walk`, иначе пара счётов теряет основу"
+    for helper in (walker, descent):
+        marks = [
+            child
+            for child in ast.walk(helper)
+            if isinstance(child, ast.ClassDef)
+            or (isinstance(child, ast.Name) and child.id == "ClassDef")
+        ]
+        assert not marks, (
+            f"{helper.name}: «живое» высказывание — только `ast.Assert`, классы и "
+            "выражения-литералы в состав живого высказывания не входят"
+        )
+    calls_gate = _call_names(walker)
+    assert not (
+        {"_live_asserts_descent", "_offline_live_counts"} & calls_gate
+    ), "первый счёт не вправе звать второй или посредника: счётцы обязаны быть независимыми"
+    inner_calls = _call_names(helpers["_offline_live_counts"])
+    assert set(ASSERT_COUNTER_HELPERS_145) <= inner_calls, (
+        "оффлайн-половину считают оба обхода: снятие любого красит этот же контроль: "
+        + ", ".join(sorted(inner_calls))
+    )
+    gate_first = sorted(_live_asserts_walk(__file__))
+    gate_second = sorted(_live_asserts_descent(__file__))
+    assert (
+        gate_first == gate_second
+    ), f"счёта живых высказываний самого гейта разошлись: {len(gate_first)} и {len(gate_second)}"
+    assert len(gate_first) == MIN_GATE_LIVE_ASSERTS_145, (
+        f"живых высказываний гейта заперто знаком равенства: {MIN_GATE_LIVE_ASSERTS_145}, "
+        f"замер — {len(gate_first)}"
+    )
+    total_first, total_second, files_first, files_second = _offline_live_counts()
+    assert (
+        total_first == total_second
+    ), f"счёта живых высказываний оффлайн-половины разошлись: {total_first} и {total_second}"
+    assert tuple(files_first) == OFFLINE_SLICE_FILES_145, (
+        "оффлайн-половина счёта — закрытый перечень файлов среза: " + ", ".join(files_first)
+    )
+    assert (
+        tuple(files_second) == OFFLINE_SLICE_FILES_145
+    ), f"второй счёт обязан идти по тем же файлам: {', '.join(files_second)}"
+    assert len(files_first) == MIN_OFFLINE_SLICE_FILES_145, (
+        f"файлов оффлайн-половины заперто знаком равенства: {MIN_OFFLINE_SLICE_FILES_145}, "
+        f"замер — {len(files_first)}"
+    )
+    assert total_first == MIN_OFFLINE_LIVE_ASSERTS_145, (
+        f"живых высказываний оффлайн-половины заперто знаком равенства: "
+        f"{MIN_OFFLINE_LIVE_ASSERTS_145}, замер — {total_first}"
+    )
+
+
+def test_проверки_без_высказываний_заперты_реестром_имён_и_числом_операторов_145() -> None:
+    """Каждая проверка гейта содержит высказывание, и её имя названо реестром.
+
+    У проверки без `assert` имена держателей не перечисляются — иначе список
+    переживал бы собственное снятие. Проверка обязана быть живым держателем, и
+    держателей считают двумя обходами, объявленными в одном месте.
+    """
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=__file__)
+    top_defs = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
+    names_walk: dict[str, int] = {
+        node.name: sum(isinstance(child, ast.Assert) for child in ast.walk(node))
+        for node in top_defs
+        if node.name.startswith("test_")
+    }
+    names_descent: dict[str, int] = {
+        node.name: sum(isinstance(child, ast.Assert) for child in _iter_descent(node))
+        for node in _test_defs_descent(__file__)
+    }
+    assert names_walk == names_descent, (
+        "два счёта высказываний по проверкам разошлись: "
+        + ", ".join(
+            f"{name}: {names_walk.get(name)} и {names_descent.get(name)}"
+            for name in set(names_walk) ^ set(names_descent)
+        )
+    )
+    helpers = _helper_defs_145()
+    assert set(HOLDER_COUNTER_HELPERS_145) <= set(
+        helpers
+    ), "оба обхода, которыми считаются держатели, обязаны быть объявлены в одном месте"
+    assert len(set(HOLDER_COUNTER_HELPERS_145)) == MIN_HOLDER_COUNTS_145, (
+        f"независимых реализаций счёта держателей заперто знаком равенства: "
+        f"{MIN_HOLDER_COUNTS_145}"
+    )
+    for helper in HOLDER_COUNTER_HELPERS_145:
+        assert not any(
+            isinstance(child, ast.Attribute) and child.attr == "walk"
+            for child in ast.walk(helpers[helper])
+        ), f"{helper} не вправе звать `ast.walk` — иначе второй счёт становится копией первого"
+    holders = sorted(name for name, count in names_walk.items() if count == 0)
+    assert not holders, f"проверки без высказываний не вправе оставаться без держателей: {holders}"
+    assert len(names_walk) == MIN_ASSERT_HOLDER_NAMES_145, (
+        f"проверок-держателей заперто знаком равенства: {MIN_ASSERT_HOLDER_NAMES_145}, "
+        f"замер — {len(names_walk)}"
+    )
+    registry = dict(HOLDING_TESTS_145)
+    assert set(registry) == set(names_walk), "состав держателей расходятся с деревом: " + ", ".join(
+        sorted(set(registry) ^ set(names_walk))
+    )
+    bodies = {node.name: len(node.body) for node in top_defs if node.name in names_walk}
+    for name, planned in registry.items():
+        assert bodies[name] == planned, (
+            f"операторов верхнего уровня в держателе {name} расходятся с реестром: "
+            f"{bodies[name]} против {planned}"
+        )
+    statements = sum(len(node.body) for node in top_defs if node.name in names_walk)
+    assert sum(registry.values()) == statements, (
+        f"сумма реестра держателей расходится с деревом: "
+        f"{sum(registry.values())} против {statements}"
+    )
+    assert statements == MIN_ASSERT_HOLDER_STATEMENTS_145, (
+        f"операторов верхнего уровня в проверках-держателях заперто знаком равенства: "
+        f"{MIN_ASSERT_HOLDER_STATEMENTS_145}, замер — {statements}"
+    )
+    tokens = [token for token in ASSERT_HOLDER_RENAME_TOKENS_145 if len(token) > 1]
+    assert len(tokens) == len(set(tokens)) == MAX_ASSERT_HOLDER_RENAME_TOKENS_145, (
+        "переименовать проверку нельзя, не тронув состав держателей: имена держателей "
+        "содержат только служебные подстроки перечня"
+    )
+    for name in names_walk:
+        assert any(
+            token in name for token in tokens
+        ), f"имя держателя {name} названо вне перечня служебных подстрок"
+
+
+def _iter_descent(node: ast.AST) -> list[ast.AST]:
+    seen: list[ast.AST] = []
+    stack: list[ast.AST] = [node]
+    while stack:
+        current = stack.pop()
+        seen.append(current)
+        for child in ast.iter_child_nodes(current):
+            stack.append(child)
+    return seen
+
+
+def _bare_word_returns_145(file_name: str, words: tuple[str, ...]) -> set[str]:
+    """Возвраты слова вердикта целиком: `return DEDUP_SUPPRESSED`. Ветвь, вернувшая
+    слово, обязана быть названа реестром производителей: сверка одних имён слов в
+    тексте модуля снятую ветвь не замечает."""
+    out: set[str] = set()
+    for node in ast.walk(_module_tree(file_name)):
+        if (
+            isinstance(node, ast.Return)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in words
+        ):
+            out.add(node.value.id)
+    return out
+
+
+def _record_word_flows_145(
+    file_name: str, function_names: tuple[str, ...]
+) -> tuple[set[str], set[str]]:
+    """Как слово вердикта попадает в ответ трима: присваивание локальной переменной
+    и `verdict=` замороженного ряда `BacklogTrim` в `return`. Выбор вердикта обязан
+    стоять до обращения к записи, а снятая охрана допустимых вердиктов обязана красить
+    эти два счёта и число их употреблений, а не только перечни слов."""
+    assigned: set[str] = set()
+    records: set[str] = set()
+    tree = _module_tree(file_name)
+    for definition in tree.body:
+        if not isinstance(definition, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        if definition.name not in function_names:
+            continue
+        for node in ast.walk(definition):
+            if (
+                isinstance(node, ast.Assign)
+                and isinstance(node.value, ast.Name)
+                and node.value.id.startswith("TRIM_")
+            ):
+                assigned.add(node.value.id)
+            if isinstance(node, ast.Return) and isinstance(node.value, ast.Call):
+                call_name = (
+                    node.value.func.id
+                    if isinstance(node.value.func, ast.Name)
+                    else getattr(node.value.func, "attr", "")
+                )
+                if call_name == "BacklogTrim":
+                    records.update(
+                        keyword.value.id
+                        for keyword in node.value.keywords
+                        if keyword.arg == "verdict" and isinstance(keyword.value, ast.Name)
+                    )
+    return assigned, records
+
+
+def test_слова_вердиктов_дедупа_и_трима_заперты_значениями_и_производителями_145() -> None:
+    """Значение слова вердикта равно его имени, и каждое слово возвращает ветвью носителя.
+
+    Слово вердикта — строка ответа, поэтому реестр держит и значение (`value == name`),
+    и производителя: имя вне грамматики вердиктов не появляется, а снятое возвращаемое
+    имя красит реестр производителей, а не молчит.
+    """
+    names: list[str] = []
+    declared_values = dict(VERDICT_WORD_VALUES_145)
+    assert len(declared_values) == len(
+        VERDICT_WORD_VALUES_145
+    ), "имя слова вердикта обязано встречаться в перечне значений один раз"
+    for module_name, words in VERDICT_MODULES_145:
+        module = {"dedup.py": dedup_mod, "policy.py": policy_mod}[module_name]
+        for word in words:
+            value = getattr(module, word)
+            assert isinstance(value, str), f"{module_name}: {word} обязано быть строкой"
+            assert (
+                word in declared_values
+            ), f"{module_name}: слово вердикта {word} вне закрытого перечня значений"
+            assert value == declared_values[word], (
+                f"{module_name}: значение {word} обязано быть {declared_values[word]!r}, "
+                f"замер — {value!r}"
+            )
+            names.append(word)
+    assert set(declared_values) == set(names), (
+        "перечень значений слов вердиктов разошёлся с составом слов: "
+        + ", ".join(sorted(set(declared_values) ^ set(names)))
+    )
+    assert len(names) == len(set(names)) == MIN_VERDICT_WORDS_145, (
+        f"слов вердиктов дедупа и трима заперто знаком равенства: {MIN_VERDICT_WORDS_145}, "
+        f"замер — {len(set(names))}"
+    )
+    uses: set[tuple[str, str, str]] = set()
+    all_words = set(DEDUP_VERDICT_WORDS_145 + POLICY_VERDICT_WORDS_145)
+    for file_name, function_names in VERDICT_FUNCTIONS_145:
+        tree = _module_tree(file_name)
+        for definition in tree.body:
+            if not isinstance(definition, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            if definition.name not in function_names:
+                continue
+            for child in ast.walk(definition):
+                if isinstance(child, ast.Name) and child.id in all_words:
+                    uses.add((file_name, definition.name, child.id))
+    assert uses == set(VERDICT_PRODUCERS_145), (
+        "слово вердикта обязан употреблять названный модуль и названная ветвь носителя: "
+        + ", ".join(sorted(".".join(entry) for entry in uses ^ set(VERDICT_PRODUCERS_145)))
+    )
+    assert len(uses) == MIN_VERDICT_PRODUCERS_145, (
+        f"производителей слов вердиктов заперто знаком равенства: {MIN_VERDICT_PRODUCERS_145}, "
+        f"замер — {len(uses)}"
+    )
+    # дедуп произносит слово целиком в `return`; трим выбирает вердикт
+    # присваиванием и публикует замороженный ряд `BacklogTrim`, чей `__post_init__`
+    # перепроверяет вердикт по `TRIM_VERDICTS`. Второго ответа у слоя нет.
+    bare = _bare_word_returns_145("dedup.py", DEDUP_VERDICT_WORDS_145)
+    assert bare == set(DEDUP_VERDICT_WORDS_145), (
+        "вердикт дедупа обязан возвращаться именем целиком, замер — " + ", ".join(sorted(bare))
+    )
+    assigned, records = _record_word_flows_145("policy.py", ("trim_backlog",))
+    assert assigned == {"TRIM_TRIMMED", "TRIM_OVER_CAP_KEPT"}, (
+        "вердикты сброса трим обязан выбирать присваиванием локальной переменной: "
+        + ", ".join(sorted(assigned))
+    )
+    assert records == {"TRIM_KEPT", "verdict"}, (
+        "вердикт входит в замороженный ряд двумя названными формами: прямо именем слова "
+        "«очередь не переполнена» и выбранной локальной переменной `verdict`; третий "
+        "способ — находка: " + ", ".join(sorted(records))
+    )
+    assert "TRIM_KEPT" in records, (
+        "прямая форма вердикта «очередь не переполнена» обязана сохраняться: иначе "
+        "единственным путём остаётся переменная, выбранная после подсчёта"
+    )
+    guards = [
+        node
+        for node in ast.walk(_module_tree("policy.py"))
+        if isinstance(node, ast.Compare)
+        and any(
+            isinstance(item, ast.Name) and item.id == "TRIM_VERDICTS"
+            for item in (node.left, *node.comparators)
+        )
+    ]
+    assert len(guards) == MIN_TRIM_GUARD_USES_145, (
+        "перепроверка вердикта замороженным рядом обязана быть одной точкой: "
+        f"{len(guards)} против {MIN_TRIM_GUARD_USES_145}"
+    )
+    unproduced = {word for word in all_words if not any(entry[2] == word for entry in uses)}
+    assert (
+        len(unproduced) == MAX_VERDICT_UNPRODUCED_145
+    ), f"слово вердикта не употребляется ни одной ветвью: {sorted(unproduced)}"
+
+
+def test_свои_счётчики_гейта_имеют_внешнего_свидетеля_145() -> None:
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=__file__)
+    defs_walk = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+    ]
+    defs_descent = _test_defs_descent(__file__)
+    assert sorted(node.name for node in defs_walk) == sorted(
+        node.name for node in defs_descent
+    ), "счёта проверок гейта разошлись"
+    pairs: set[tuple[str, str]] = set()
+    for floor in (
+        "MIN_GATE_CHECKS_144",
+        "MIN_OFFLINE_TEST_DEFS_144",
+        "MIN_OFFLINE_ASSERTS_144",
+    ):
+        for node in defs_walk:
+            if any(isinstance(child, ast.Name) and child.id == floor for child in ast.walk(node)):
+                pairs.add((floor, node.name))
+    assert pairs == set(SELF_WITNESS_PAIRS_145), (
+        "у собственного счётчика гейта нет внешнего свидетеля или появился новый: "
+        + ", ".join(sorted(".".join(p) for p in pairs ^ set(SELF_WITNESS_PAIRS_145)))
+    )
+    assert len(SELF_WITNESS_PAIRS_145) == MIN_SELF_WITNESS_PAIRS_145
+
+
+def _floor_declared_145() -> dict[str, int | str]:
+    """Второй счёт границ среза: объявления верхнего уровня из дерева гейта."""
+    out: dict[str, int | str] = {}
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=__file__)
+    for node in tree.body:
+        if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Constant):
+            continue
+        value = node.value.value
+        if not isinstance(value, int | str) or isinstance(value, bool):
+            continue
+        for target in node.targets:
+            if isinstance(target, ast.Name) and target.id.endswith("_145"):
+                out[target.id] = value
+    return out
+
+
+def test_таблицы_границ_ADR_145_читаются_из_констант_гейта_в_обе_стороны_145() -> None:
+    gate_values: dict[str, object] = {
+        name: value
+        for name, value in globals().items()
+        if name.endswith("_145") and isinstance(value, int | str) and not isinstance(value, bool)
+    }
+    declared = _floor_declared_145()
+    assert (
+        sorted(gate_values) == sorted(declared)
+    ), f"границ среза два счёта видят по-разному: {len(gate_values)} в namespace и {len(declared)} в дереве"
+    integers = {name for name, value in gate_values.items() if isinstance(value, int)}
+    assert len(integers) == MIN_GATE_FLOOR_VALUES_145, (
+        f"целых границ среза в namespace гейта заперто знаком равенства: "
+        f"{MIN_GATE_FLOOR_VALUES_145}, замер — {len(integers)}"
+    )
+    registry = LIVE_ASSERT_FLOOR_ROWS_145 + HOLDER_FLOOR_ROWS_145
+    assert (
+        len(registry) == len(set(registry))
+    ), "составы строк таблицы границ не вправе пересекаться: иначе снятие одного держателя красит только половину"
+    assert len(set(registry)) == MIN_LIVE_ASSERT_FLOOR_ROWS_145 + MIN_HOLDER_FLOOR_ROWS_145, (
+        f"строк таблицы границ заперто знаком равенства: "
+        f"{MIN_LIVE_ASSERT_FLOOR_ROWS_145 + MIN_HOLDER_FLOOR_ROWS_145}"
+    )
+    for name in registry:
+        assert name in gate_values, f"имя границы пропало из гейта: {name}"
+        assert name in declared, f"имя границы пропало из дерева гейта: {name}"
+
+    doc_rows: dict[str, str] = {}
+    for path in ADR_TABLE_NAMES_145:
+        text = (ROOT / path).read_text(encoding="utf-8")
+        for line in text.splitlines():
+            if not line.startswith("|"):
+                continue
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if len(cells) < 2:
+                continue
+            name = cells[0].strip("`")
+            if not re.fullmatch(r"(?:MIN|MAX)_[A-Z0-9_]+_145", name):
+                continue
+            assert name not in doc_rows, f"строка границы в таблице оформления дублируется: {name}"
+            doc_rows[name] = cells[1]
+    unlisted = sorted(set(doc_rows) - set(registry))
+    phantom = sorted(set(registry) - set(doc_rows))
+    assert not unlisted, f"строка таблицы границ вне закрытого реестра имён: {unlisted}"
+    assert not phantom, f"граница реестра не вошла в таблицу оформления: {phantom}"
+    assert len(doc_rows) == len(
+        registry
+    ), f"строк в таблице оформления {len(doc_rows)}, реестр — {len(registry)}"
+    mismatches: list[str] = []
+    for name in registry:
+        doc_value = doc_rows[name]
+        gate_value = gate_values[name]
+        if isinstance(gate_value, int):
+            if not doc_value.isdigit() or int(doc_value) != gate_value:
+                mismatches.append(f"{name}: оформление называет {doc_value}, гейт — {gate_value}")
+        elif doc_value != gate_value:
+            mismatches.append(f"{name}: оформление называет {doc_value}, гейт — {gate_value}")
+    assert not mismatches, "; ".join(mismatches)

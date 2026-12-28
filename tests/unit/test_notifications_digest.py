@@ -141,3 +141,15 @@ def test_состояние_хранит_оба_срока_одного_дня()
     state = digest_verdict(day=_DAY, last_sent_at=None, now=_msk(12, 0))
     assert state.due_at == digest_due_moment(_DAY)
     assert state.alert_due_at == digest_alert_due_moment(_DAY)
+
+
+def test_равные_сроки_дайджеста_и_алерта_законны() -> None:
+    """Конструктор состояния отказывает только когда алерт раньше дайджеста.
+
+    Ряд матрицы `K` (`ADR-145`): перевод `alert_due_at < due_at` в `<=` красен здесь —
+    равные сроки это не перепутанные константы, а перепутанные — отдельная проба.
+    """
+    same = _msk(20, 35)
+    state = DigestState(day=_DAY, due_at=same, alert_due_at=same, verdict=DIGEST_PENDING)
+    assert state.due_at == state.alert_due_at
+    assert state.verdict == DIGEST_PENDING

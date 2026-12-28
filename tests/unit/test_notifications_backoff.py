@@ -74,3 +74,25 @@ def test_булево_и_нецелое_отвергает_до_сравнени
     untyped_delay = cast(Any, next_attempt_delay_seconds)
     with pytest.raises(NotificationsDataError, match="не целое"):
         untyped_delay(attempt=1, base_seconds=60, ceiling_seconds="900")
+
+
+def test_гвард_сдвига_на_границе_не_срезает_ступень_в_потолок() -> None:
+    """Страхушка сдвига читается строго больше, а не «не меньше».
+
+    Ряд матрицы `K` (`ADR-145`): `exponent > BACKOFF_SHIFT_GUARD_BITS` → `>=` красен
+    на попытке ровно `guard + 1` с базой 1 и потолком на один выше ступени: там
+    законное значение — сама ступень, а не потолок.
+    """
+    ceiling = (1 << BACKOFF_SHIFT_GUARD_BITS) + 1
+    at_guard = next_attempt_delay_seconds(
+        attempt=BACKOFF_SHIFT_GUARD_BITS + 1,
+        base_seconds=1,
+        ceiling_seconds=ceiling,
+    )
+    past_guard = next_attempt_delay_seconds(
+        attempt=BACKOFF_SHIFT_GUARD_BITS + 2,
+        base_seconds=1,
+        ceiling_seconds=ceiling,
+    )
+    assert at_guard == 1 << BACKOFF_SHIFT_GUARD_BITS
+    assert past_guard == ceiling

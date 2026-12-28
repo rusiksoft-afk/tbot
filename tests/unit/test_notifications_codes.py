@@ -276,3 +276,22 @@ def test_перечисления_домена_без_дублей() -> None:
     assert len(AUDIENCE_TOKENS) == len(set(AUDIENCE_TOKENS))
     assert len(PRIORITY_TOKENS) == len(set(PRIORITY_TOKENS))
     assert frozenset(AUDIENCE_TOKENS) & frozenset(PRIORITY_TOKENS) == frozenset()
+
+
+def test_правило_всем_доменом_адресатов_и_приоритетов_законно() -> None:
+    """Охрана правила — «подмножество или равно», и равенство домену не отказ.
+
+    Ряды матрицы `K` (`ADR-145`) на двух сравнениях `__post_init__`: перевод `<=` в
+    `<` красен на правиле, которое несёт ровно `AUDIENCE_TOKENS` и ровно
+    `PRIORITY_TOKENS`; чужое написание по-прежнему отказывает отдельной пробой.
+    """
+    rule = AlertCodeRule(
+        code="MATRIX_TAIL",
+        event_note="правило только для пробы границ",
+        audience=frozenset(AUDIENCE_TOKENS),
+        priorities=frozenset(PRIORITY_TOKENS),
+        aggregatable=False,
+        duplicated=False,
+    )
+    assert rule.audience == frozenset(AUDIENCE_TOKENS)
+    assert rule.priorities == frozenset(PRIORITY_TOKENS)
