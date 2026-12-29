@@ -1299,11 +1299,13 @@ LIVE_STATEMENTS_BY_FUNCTION_145: tuple[tuple[str, int], ...] = (
     ("test_начертания_сравнений_счётцев_заперты_эталоном_двумя_счётами_145", 264),
 )
 
-#: Начертания сравнений двух проверок-счётцев. Снятие сравнения из тела держателя
+#: Начертания сравнений проверок-счётцев и четырёх проверок офлайн-плоскости
+#: (`ADR-146`: находка волны `146w1` — перестановка операндов `==` в этих
+#: проверках не красила ни одну ногу). Снятие сравнения из тела держателя
 #: (находка `ADR-136`) не оставляло ни одного свидетеля: эталон начертаний сверяется
 #: двумя независимыми счётами и знаком равенства по числу.
-MIN_COMPARE_WRITING_TESTS_145 = 5
-MIN_COMPARE_WRITINGS_145 = 55
+MIN_COMPARE_WRITING_TESTS_145 = 10
+MIN_COMPARE_WRITINGS_145 = 84
 MIN_COMPARE_WRITING_COUNTS_145 = 2
 COMPARE_WRITING_HELPERS_145: tuple[str, ...] = (
     "_compare_writings_walk",
@@ -1315,6 +1317,11 @@ COMPARE_WRITING_TESTS_145: tuple[str, ...] = (
     "test_живые_операторы_гейта_заперты_реестром_двумя_счётами_145",
     "test_проверки_без_высказываний_заперты_реестром_имён_и_числом_операторов_145",
     "test_начертания_сравнений_счётцев_заперты_эталоном_двумя_счётами_145",
+    "test_пакет_существует_и_бочка_равна_объединению_модульных_all",
+    "test_размеры___all_модулей_сверяются_общим_полом",
+    "test_реестр_кодов_совпадает_с_таблицей_103_в_обе_стороны",
+    "test_адресата_сверяются_закрытым_отображением_текста_клетки",
+    "test_приоритеты_сверяются_закрытым_отображением_текста_клетки",
 )
 COMPARE_WRITING_ETALON_145: tuple[str, ...] = (
     "bodies[name] == planned",
@@ -1372,6 +1379,35 @@ COMPARE_WRITING_ETALON_145: tuple[str, ...] = (
     "tuple((name for name, _ in OFFLINE_RAISES_BY_FILE_145)) == OFFLINE_SLICE_FILES_145",
     "tuple(files_first) == OFFLINE_SLICE_FILES_145",
     "tuple(files_second) == OFFLINE_SLICE_FILES_145",
+    "cell in AUDIENCE_CELLS_144",
+    "cell in PRIORITY_CELLS_144",
+    "code in codes_mod.ALERT_RULES",
+    "code in table_codes",
+    "declared == derived",
+    "declared == derived",
+    "frozenset(rule.audience) == expected",
+    "header == TZ103_HEADER_144",
+    "len(AUDIENCE_CELLS_144) == MIN_AUDIENCE_CELLS_144",
+    "len(MODULE_FILES_144) == MIN_SLICE_FILES_144 - 1",
+    "len(PRIORITY_CELLS_144) == MIN_PRIORITY_CELLS_144",
+    "len(barrel.__all__) == MIN_BARREL_NAMES_144",
+    "len(barrel.__all__) == len(set(barrel.__all__))",
+    "len(declared) == MIN_AUDIENCE_TOKENS_144",
+    "len(declared) == MIN_PRIORITY_TOKENS_144",
+    "len(module.__all__) == len(set(module.__all__))",
+    "len(module_names) == len(set(module_names))",
+    "len(rows) == MIN_TZ103_ROWS_144",
+    "len(table_codes) == MIN_TZ103_CODES_144",
+    "len(table_codes) == len(set(table_codes))",
+    "rows_by_code['TOKEN_EXPIRING'] is rows_by_code['TOKEN_INVALID']",
+    "rule.priorities == expected",
+    "set(barrel.__all__) == set(module_names)",
+    "system.priorities == frozenset({'средний', 'высокий'})",
+    "total == MIN_MODULE_ALL_NAMES_144",
+    "tuple(codes_mod.ALERT_RULES) == codes_mod.ALERT_CODES",
+    "tuple(table_codes) == codes_mod.ALERT_CODES",
+    "used_cells == set(AUDIENCE_CELLS_144)",
+    "used_cells == set(PRIORITY_CELLS_144)",
 )
 
 LIVE_ASSERT_FLOOR_ROWS_145: tuple[str, ...] = (
