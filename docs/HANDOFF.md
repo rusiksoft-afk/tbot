@@ -21883,6 +21883,25 @@ docs-коммита `9263517` — **`CI` `52053058784` / `Image` `52053058822`**
     головы этой записи собственный замер измеряется после пуша и здесь не дублируется (названное
     состояние, приём `ADR-136`/`ADR-137`; прецедент `§1.310` с `a388eb3`).
 
+14. **Поправка к пп. 4–8: имена реестров, которых в дереве нет** (находка ведения записи,
+    приём `ADR-128` про несуществующий реестр; оформление — раздел 8 `ADR-145`). В дереве
+    держат: `HOLDING_TESTS_145` и `MIN_ASSERT_HOLDER_NAMES_145` = 35 (вместо
+    `ASSERT_HOLDER_NAMES_145` и `MIN_ASSERT_HOLDER_CHECKS_145`), `SELF_WITNESS_PAIRS_145` и
+    `MIN_SELF_WITNESS_PAIRS_145` = 3 (вместо `ASSERT_HOLDER_WITNESSES_145` и
+    `MIN_ASSERT_HOLDER_WITNESS_PAIRS_145`), `MAX_VERDICT_UNPRODUCED_145` = 0 (не `..._144`),
+    `MIN_TRIM_GUARD_USES_145` = 1 и `POLICY_VERDICT_WORDS_145` (вместо `TRIM_GUARD` и
+    `TRIM_REFUSALS`), `OFFLINE_RAISES_BY_FILE_145` с `MIN_OFFLINE_RAISES_145` = 51 (вместо
+    `OFFLINE_REFUSAL_NAMES_145`), `LIVE_STATEMENTS_BY_FUNCTION_145` с
+    `MIN_LIVE_STATEMENT_FUNCTIONS_145` = 63 и `MIN_LIVE_STATEMENTS_TOTAL_145` = 11729 (вместо
+    `MIN_OFFLINE_ASSERT_FUNCTIONS_145` и `MIN_OFFLINE_FUNCTION_STATEMENTS_145`). Полов
+    `MIN_OFFLINE_BACKOFF_CASES_144`/`MIN_OFFLINE_BACKOFF_TESTS_144` в гейте нет: переснятые
+    равенством полу `ADR-144` — `MIN_GATE_CHECKS_144` 27 → **35**, `MIN_OFFLINE_TEST_DEFS_144`
+    82 → **92**, `MIN_OFFLINE_ASSERTS_144` 98 → **113**; `MIN_OFFLINE_LIVE_ASSERTS_145` = 113
+    (у гейта — `MIN_GATE_LIVE_ASSERTS_145` = 202). Реестры `COMPARE_WRITINGS_145` и
+    `MIN_OFFLINE_COMPARE_WRITINGS_145` не входят ни в один коммит среза — они жили только в
+    рабочем дереве до `109064e`; держат `COMPARE_WRITING_TESTS_145` = 5,
+    `MIN_COMPARE_WRITINGS_145` = 55 и `MIN_COMPARE_WRITING_COUNTS_145` = 2.
+
 ## 2. Следующие шаги (по порядку)
 **Снимок 2026-12-29 `R100` (срез `T-408` `R1` — `ADR-145` занят: матрица подмен плоскости
 уведомлений снята точным перечнем из **23** ряда двумя съёмками (19 красных / 4 зелёных и
