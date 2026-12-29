@@ -731,9 +731,12 @@ def test_производители_слов_заперты_закрытым_р�
     missing = set(REFUSAL_PRODUCERS_144) - found
     phantom = found - set(REFUSAL_PRODUCERS_144)
     assert not phantom, f"пара реестра не найдена в дереве: {sorted(phantom)}"
-    unproduced = {
-        word for word in REFUSAL_WORDS_144 if not any(entry[2] == word for entry in found)
-    }
+    tallies = {word: sum(1 for entry in found if entry[2] == word) for word in REFUSAL_WORDS_144}
+    assert sum(tallies.values()) == MIN_REFUSAL_PRODUCERS_144, (
+        f"пар «производитель \u2192 слово отказа» заперто знаком равенства: "
+        f"{MIN_REFUSAL_PRODUCERS_144}, замер — {sum(tallies.values())}"
+    )
+    unproduced = {word for word, count in tallies.items() if not count}
     assert (
         len(unproduced) == MAX_REFUSAL_UNPRODUCED_144
     ), f"слово отказа не выставляется ни одной ветвью: {sorted(unproduced)}"
@@ -1063,7 +1066,7 @@ def test_гейт_держит_число_своих_проверок() -> None:
 # и каждое держится знаком равенства. Второй держатель — сам реестр имён: снять
 # границу вместе со строкой реестра нельзя, не сломав сумму `len(registry)`.
 
-MIN_GATE_LIVE_ASSERTS_145 = 202
+MIN_GATE_LIVE_ASSERTS_145 = 208
 MIN_OFFLINE_LIVE_ASSERTS_145 = 113
 OFFLINE_SLICE_FILES_145: tuple[str, ...] = (
     "tests/unit/test_notifications_codes.py",
@@ -1074,7 +1077,7 @@ OFFLINE_SLICE_FILES_145: tuple[str, ...] = (
 )
 MIN_OFFLINE_SLICE_FILES_145 = 5
 MIN_ASSERT_HOLDER_NAMES_145 = 35
-MIN_ASSERT_HOLDER_STATEMENTS_145 = 369
+MIN_ASSERT_HOLDER_STATEMENTS_145 = 379
 MIN_LIVE_ASSERT_COUNTS_145 = 2
 MIN_HOLDER_COUNTS_145 = 2
 MIN_VERDICT_WORDS_145 = 5
@@ -1084,15 +1087,25 @@ MIN_TRIM_GUARD_USES_145 = 1
 MIN_SELF_WITNESS_PAIRS_145 = 3
 MAX_ASSERT_HOLDER_RENAME_TOKENS_145 = 3
 MIN_LIVE_ASSERT_FLOOR_ROWS_145 = 11
-MIN_HOLDER_FLOOR_ROWS_145 = 14
-MIN_GATE_FLOOR_VALUES_145 = 25
+MIN_HOLDER_FLOOR_ROWS_145 = 18
+MIN_FLOOR_TABLE_CELLS_145 = 3
+MIN_FLOOR_REPORT_FIELDS_145 = 3
+MIN_FLOOR_DOC_MATCHES_145 = 29
+MIN_COMPARE_MATCHINGS_145 = 84
+MIN_GATE_FLOOR_VALUES_145 = 29
 
 ASSERT_COUNTER_HELPERS_145 = ("_live_asserts_walk", "_live_asserts_descent")
 HOLDER_COUNTER_HELPERS_145 = ("_test_defs_descent", "_iter_descent")
 HELPER_REGISTRY_145: tuple[str, ...] = (
     "_bare_word_returns_145",
+    "_compare_etalon_divergences_147",
+    "_compare_etalon_matchings_147",
     "_compare_writings_descent",
     "_compare_writings_walk",
+    "_floor_divergences_147",
+    "_floor_doc_rows_147",
+    "_floor_matches_147",
+    "_floor_report_147",
     "_helper_defs_145",
     "_is_raises_call_145",
     "_iter_descent",
@@ -1120,6 +1133,11 @@ HELPER_SCAN_DOMAIN_145: tuple[str, ...] = (
     "_is_raises_call_",
     "_live_stmt_map_",
     "_compare_writings_",
+    "_compare_etalon_",
+    "_floor_doc_rows_",
+    "_floor_report_",
+    "_floor_matches_",
+    "_floor_divergences_",
 )
 
 DEDUP_VERDICT_WORDS_145 = ("DEDUP_SUPPRESSED", "DEDUP_NEW")
@@ -1175,7 +1193,7 @@ HOLDING_TESTS_145: tuple[tuple[str, int], ...] = (
     ("test_моментных_слов_ровно_три_и_они_в_перечне_отказов", 6),
     ("test_порядок_ветвей_часовой_охраны_заперт_реестром_вызовов", 12),
     ("test_слова_отказа_двумя_счётами_и_равенство_значений", 7),
-    ("test_производители_слов_заперты_закрытым_реестром", 9),
+    ("test_производители_слов_заперты_закрытым_реестром", 11),
     ("test_роды_отказа_ровно_два_и_все_точки_raise_в_них", 7),
     ("test_окно_дедупликации_и_вердикты_двумя_счётами", 17),
     ("test_константы_бэкоффа_заперты_составом_чисел_и_границей_сдвига", 7),
@@ -1191,12 +1209,12 @@ HOLDING_TESTS_145: tuple[tuple[str, int], ...] = (
     ("test_гейт_держит_число_своих_проверок", 3),
     ("test_живые_высказывания_заперты_двумя_независимыми_счётами_145", 24),
     ("test_проверки_без_высказываний_заперты_реестром_имён_и_числом_операторов_145", 23),
-    ("test_слова_вердиктов_дедупа_и_трима_заперты_значениями_и_производителями_145", 22),
+    ("test_слова_вердиктов_дедупа_и_трима_заперты_значениями_и_производителями_145", 24),
     ("test_свои_счётчики_гейта_имеют_внешнего_свидетеля_145", 8),
-    ("test_таблицы_границ_ADR_145_читаются_из_констант_гейта_в_обе_стороны_145", 19),
+    ("test_таблицы_границ_ADR_145_читаются_из_констант_гейта_в_обе_стороны_145", 22),
     ("test_оффлайн_половины_ведут_число_вызовов_отказа_145", 15),
     ("test_живые_операторы_гейта_заперты_реестром_двумя_счётами_145", 12),
-    ("test_начертания_сравнений_счётцев_заперты_эталоном_двумя_счётами_145", 14),
+    ("test_начертания_сравнений_счётцев_заперты_эталоном_двумя_счётами_145", 17),
 )
 
 OFFLINE_LIVE_FILE_145 = "tests/unit/"
@@ -1229,11 +1247,17 @@ OFFLINE_RAISES_BY_FILE_145: tuple[tuple[str, int], ...] = (
 #: Число мест в каждой функции гейта. Тело, сведённое к `pass` (приём `I20009`
 #: `ADR-131`, находка `ADR-136`), снимало и держатель, и его свидетеля: держатель —
 #: закрытый реестр функций и их мест плюс сумма, запертая знаком равенства.
-MIN_LIVE_STATEMENT_FUNCTIONS_145 = 63
-MIN_LIVE_STATEMENTS_TOTAL_145 = 11729
+MIN_LIVE_STATEMENT_FUNCTIONS_145 = 69
+MIN_LIVE_STATEMENTS_TOTAL_145 = 12198
 MIN_LIVE_STMT_COUNTS_145 = 2
 LIVE_STMT_COUNT_HELPERS_145: tuple[str, ...] = ("_live_stmt_map_walk", "_live_stmt_map_descent")
 LIVE_STATEMENTS_BY_FUNCTION_145: tuple[tuple[str, int], ...] = (
+    ("_compare_etalon_divergences_147", 60),
+    ("_compare_etalon_matchings_147", 36),
+    ("_floor_divergences_147", 57),
+    ("_floor_doc_rows_147", 151),
+    ("_floor_matches_147", 45),
+    ("_floor_report_147", 160),
     ("_package_dir", 13),
     ("_module_tree", 37),
     ("_tz_sections", 456),
@@ -1257,7 +1281,7 @@ LIVE_STATEMENTS_BY_FUNCTION_145: tuple[tuple[str, int], ...] = (
     ("test_моментных_слов_ровно_три_и_они_в_перечне_отказов", 105),
     ("test_порядок_ветвей_часовой_охраны_заперт_реестром_вызовов", 287),
     ("test_слова_отказа_двумя_счётами_и_равенство_значений", 288),
-    ("test_производители_слов_заперты_закрытым_реестром", 267),
+    ("test_производители_слов_заперты_закрытым_реестром", 316),
     ("test_роды_отказа_ровно_два_и_все_точки_raise_в_них", 239),
     ("test_окно_дедупликации_и_вердикты_двумя_счётами", 283),
     ("test_константы_бэкоффа_заперты_составом_чисел_и_границей_сдвига", 109),
@@ -1290,13 +1314,13 @@ LIVE_STATEMENTS_BY_FUNCTION_145: tuple[tuple[str, int], ...] = (
     ("_iter_descent", 82),
     ("_bare_word_returns_145", 95),
     ("_record_word_flows_145", 271),
-    ("test_слова_вердиктов_дедупа_и_трима_заперты_значениями_и_производителями_145", 641),
+    ("test_слова_вердиктов_дедупа_и_трима_заперты_значениями_и_производителями_145", 690),
     ("test_свои_счётчики_гейта_имеют_внешнего_свидетеля_145", 223),
     ("_floor_declared_145", 165),
-    ("test_таблицы_границ_ADR_145_читаются_из_констант_гейта_в_обе_стороны_145", 557),
+    ("test_таблицы_границ_ADR_145_читаются_из_констант_гейта_в_обе_стороны_145", 401),
     ("test_оффлайн_половины_ведут_число_вызовов_отказа_145", 353),
     ("test_живые_операторы_гейта_заперты_реестром_двумя_счётами_145", 337),
-    ("test_начертания_сравнений_счётцев_заперты_эталоном_двумя_счётами_145", 264),
+    ("test_начертания_сравнений_счётцев_заперты_эталоном_двумя_счётами_145", 282),
 )
 
 #: Начертания сравнений проверок-счётцев и четырёх проверок офлайн-плоскости
@@ -1325,6 +1349,8 @@ COMPARE_WRITING_TESTS_145: tuple[str, ...] = (
 )
 COMPARE_WRITING_ETALON_145: tuple[str, ...] = (
     "bodies[name] == planned",
+    "cell in AUDIENCE_CELLS_144",
+    "cell in PRIORITY_CELLS_144",
     "child.attr == 'walk'",
     "child.attr == 'walk'",
     "child.attr == 'walk'",
@@ -1333,78 +1359,76 @@ COMPARE_WRITING_ETALON_145: tuple[str, ...] = (
     "child.attr == 'walk'",
     "child.attr == 'walk'",
     "child.id == 'ClassDef'",
+    "code in codes_mod.ALERT_RULES",
+    "code in table_codes",
     "count == 0",
+    "declared == derived",
+    "declared == derived",
     "first == dict(OFFLINE_RAISES_BY_FILE_145)",
     "first == registry",
     "first == second",
     "first == second",
     "first == second",
-    "first == sorted(etalon)",
     "first[name] != dict(OFFLINE_RAISES_BY_FILE_145).get(name)",
     "first[name] != registry[name]",
     "first[name] != second[name]",
     "first[name] != second[name]",
+    "frozenset(rule.audience) == expected",
     "gate_first == gate_second",
+    "header == TZ103_HEADER_144",
+    "len(AUDIENCE_CELLS_144) == MIN_AUDIENCE_CELLS_144",
     "len(COMPARE_WRITING_TESTS_145) == MIN_COMPARE_WRITING_TESTS_145",
+    "len(MODULE_FILES_144) == MIN_SLICE_FILES_144 - 1",
     "len(OFFLINE_RAISES_BY_FILE_145) == MIN_OFFLINE_RAISE_MAP_ROWS_145",
+    "len(PRIORITY_CELLS_144) == MIN_PRIORITY_CELLS_144",
+    "len(barrel.__all__) == MIN_BARREL_NAMES_144",
+    "len(barrel.__all__) == len(set(barrel.__all__))",
+    "len(declared) == MIN_AUDIENCE_TOKENS_144",
+    "len(declared) == MIN_PRIORITY_TOKENS_144",
     "len(etalon) == MIN_COMPARE_WRITINGS_145",
     "len(files_first) == MIN_OFFLINE_SLICE_FILES_145",
     "len(gate_first) == MIN_GATE_LIVE_ASSERTS_145",
+    "len(module.__all__) == len(set(module.__all__))",
+    "len(module_names) == len(set(module_names))",
     "len(names_walk) == MIN_ASSERT_HOLDER_NAMES_145",
     "len(registry) == MIN_LIVE_STATEMENT_FUNCTIONS_145",
+    "len(rows) == MIN_TZ103_ROWS_144",
     "len(set(ASSERT_COUNTER_HELPERS_145)) == MIN_LIVE_ASSERT_COUNTS_145",
     "len(set(COMPARE_WRITING_HELPERS_145)) == MIN_COMPARE_WRITING_COUNTS_145",
     "len(set(HOLDER_COUNTER_HELPERS_145)) == MIN_HOLDER_COUNTS_145",
     "len(set(LIVE_STMT_COUNT_HELPERS_145)) == MIN_LIVE_STMT_COUNTS_145",
     "len(set(OFFLINE_RAISE_COUNT_HELPERS_145)) == MIN_OFFLINE_RAISE_COUNTS_145",
+    "len(table_codes) == MIN_TZ103_CODES_144",
+    "len(table_codes) == len(set(table_codes))",
     "len(token) > 1",
     "len(tokens) == len(set(tokens)) == MAX_ASSERT_HOLDER_RENAME_TOKENS_145",
+    "matchings == MIN_COMPARE_MATCHINGS_145",
     "names <= defined",
     "names_walk == names_descent",
     "node.name in names_walk",
     "node.name in names_walk",
     "node.name not in set(HELPER_REGISTRY_145)",
+    "rows_by_code['TOKEN_EXPIRING'] is rows_by_code['TOKEN_INVALID']",
+    "rule.priorities == expected",
     "set(ASSERT_COUNTER_HELPERS_145) <= inner_calls",
     "set(HOLDER_COUNTER_HELPERS_145) <= set(helpers)",
+    "set(barrel.__all__) == set(module_names)",
     "set(helpers) == set(HELPER_REGISTRY_145)",
     "set(registry) == set(names_walk)",
     "sorted(first) == sorted(registry)",
     "statements == MIN_ASSERT_HOLDER_STATEMENTS_145",
     "statements == MIN_LIVE_STATEMENTS_TOTAL_145",
     "sum(registry.values()) == statements",
+    "system.priorities == frozenset({'средний', 'высокий'})",
     "token in name",
+    "total == MIN_MODULE_ALL_NAMES_144",
     "total == MIN_OFFLINE_RAISES_145",
     "total_first == MIN_OFFLINE_LIVE_ASSERTS_145",
     "total_first == total_second",
     "tuple((name for name, _ in OFFLINE_RAISES_BY_FILE_145)) == OFFLINE_SLICE_FILES_145",
+    "tuple(codes_mod.ALERT_RULES) == codes_mod.ALERT_CODES",
     "tuple(files_first) == OFFLINE_SLICE_FILES_145",
     "tuple(files_second) == OFFLINE_SLICE_FILES_145",
-    "cell in AUDIENCE_CELLS_144",
-    "cell in PRIORITY_CELLS_144",
-    "code in codes_mod.ALERT_RULES",
-    "code in table_codes",
-    "declared == derived",
-    "declared == derived",
-    "frozenset(rule.audience) == expected",
-    "header == TZ103_HEADER_144",
-    "len(AUDIENCE_CELLS_144) == MIN_AUDIENCE_CELLS_144",
-    "len(MODULE_FILES_144) == MIN_SLICE_FILES_144 - 1",
-    "len(PRIORITY_CELLS_144) == MIN_PRIORITY_CELLS_144",
-    "len(barrel.__all__) == MIN_BARREL_NAMES_144",
-    "len(barrel.__all__) == len(set(barrel.__all__))",
-    "len(declared) == MIN_AUDIENCE_TOKENS_144",
-    "len(declared) == MIN_PRIORITY_TOKENS_144",
-    "len(module.__all__) == len(set(module.__all__))",
-    "len(module_names) == len(set(module_names))",
-    "len(rows) == MIN_TZ103_ROWS_144",
-    "len(table_codes) == MIN_TZ103_CODES_144",
-    "len(table_codes) == len(set(table_codes))",
-    "rows_by_code['TOKEN_EXPIRING'] is rows_by_code['TOKEN_INVALID']",
-    "rule.priorities == expected",
-    "set(barrel.__all__) == set(module_names)",
-    "system.priorities == frozenset({'средний', 'высокий'})",
-    "total == MIN_MODULE_ALL_NAMES_144",
-    "tuple(codes_mod.ALERT_RULES) == codes_mod.ALERT_CODES",
     "tuple(table_codes) == codes_mod.ALERT_CODES",
     "used_cells == set(AUDIENCE_CELLS_144)",
     "used_cells == set(PRIORITY_CELLS_144)",
@@ -1438,6 +1462,10 @@ HOLDER_FLOOR_ROWS_145: tuple[str, ...] = (
     "MIN_COMPARE_WRITING_TESTS_145",
     "MIN_COMPARE_WRITINGS_145",
     "MIN_COMPARE_WRITING_COUNTS_145",
+    "MIN_COMPARE_MATCHINGS_145",
+    "MIN_FLOOR_TABLE_CELLS_145",
+    "MIN_FLOOR_REPORT_FIELDS_145",
+    "MIN_FLOOR_DOC_MATCHES_145",
 )
 
 ADR_TABLE_NAMES_145 = (
@@ -1907,7 +1935,12 @@ def test_слова_вердиктов_дедупа_и_трима_заперты
         "перепроверка вердикта замороженным рядом обязана быть одной точкой: "
         f"{len(guards)} против {MIN_TRIM_GUARD_USES_145}"
     )
-    unproduced = {word for word in all_words if not any(entry[2] == word for entry in uses)}
+    tallies = {word: sum(1 for entry in uses if entry[2] == word) for word in all_words}
+    assert sum(tallies.values()) == MIN_VERDICT_PRODUCERS_145, (
+        f"пар «производитель \u2192 слово вердикта» заперто знаком равенства: "
+        f"{MIN_VERDICT_PRODUCERS_145}, замер — {sum(tallies.values())}"
+    )
+    unproduced = {word for word, count in tallies.items() if not count}
     assert (
         len(unproduced) == MAX_VERDICT_UNPRODUCED_145
     ), f"слово вердикта не употребляется ни одной ветвью: {sorted(unproduced)}"
@@ -1956,6 +1989,71 @@ def _floor_declared_145() -> dict[str, int | str]:
     return out
 
 
+def _floor_doc_rows_147() -> dict[str, str]:
+    """Клетка «значение границы» ищется именованной раскладкой строки таблицы.
+
+    Прежний разбор брал клетки по подстрочным номерам: подмена `row[1]` на `row[2]`
+    превращала сверку в `row[2] != row[2]`, расхождение не находилось никогда, а
+    контроль оставался формально живым (названные ряды `B0053` и `K0318`, приём
+    `ADR-136`). Имя строки обязано совпасть с границей среза, иначе строка в отчёт не
+    попадает и красит фантомную половину сверки.
+    """
+    rows: dict[str, str] = {}
+    for path in ADR_TABLE_NAMES_145:
+        text = (ROOT / path).read_text(encoding="utf-8")
+        for line in text.splitlines():
+            if not line.startswith("|"):
+                continue
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if len(cells) < MIN_FLOOR_TABLE_CELLS_145:
+                continue
+            name = cells[0].strip("`")
+            if not re.fullmatch(r"(?:MIN|MAX)_[A-Z0-9_]+_145", name):
+                continue
+            assert name not in rows, f"строка границы в таблице оформления дублируется: {name}"
+            rows[name] = cells[1]
+    return rows
+
+
+def _floor_report_147(
+    gate_values: dict[str, object],
+    declared: dict[str, int | str],
+    doc_rows: dict[str, str],
+    registry: tuple[str, ...],
+) -> list[tuple[str, str, str]]:
+    """Отчёт по каждой строке таблицы: имя, клетка оформления, константа гейта.
+
+    Третий счёт — `_floor_declared_145` (обход объявлений самого файла): пара
+    «namespace против дерева» проверяется до доклада, а не внутри текстового
+    сравнения, поэтому перевёрнутый знак фильтра имён не оставляет пустую половину
+    незамеченной (приём `ADR-136`).
+    """
+    report: list[tuple[str, str, str]] = []
+    for name in registry:
+        gate_value = gate_values[name]
+        declared_value = declared[name]
+        assert str(declared_value) == str(gate_value), (
+            f"граница {name}: дерево объявлений называет {declared_value}, "
+            f"namespace гейта — {gate_value}"
+        )
+        report.append((name, doc_rows[name], str(gate_value)))
+    return report
+
+
+def _floor_matches_147(report: list[tuple[str, str, str]]) -> int:
+    """Сколько клеток оформления совпало с константой — положительный второй счёт."""
+    return sum(1 for _name, doc_value, gate_value in report if doc_value == gate_value)
+
+
+def _floor_divergences_147(report: list[tuple[str, str, str]]) -> list[str]:
+    """Расхождения называются именованной парой полей, а не числовыми индексами."""
+    return [
+        f"{name}: оформление называет {doc_value}, гейт — {gate_value}"
+        for name, doc_value, gate_value in report
+        if doc_value != gate_value
+    ]
+
+
 def test_таблицы_границ_ADR_145_читаются_из_констант_гейта_в_обе_стороны_145() -> None:
     gate_values: dict[str, object] = {
         name: value
@@ -1983,20 +2081,7 @@ def test_таблицы_границ_ADR_145_читаются_из_конста�
         assert name in gate_values, f"имя границы пропало из гейта: {name}"
         assert name in declared, f"имя границы пропало из дерева гейта: {name}"
 
-    doc_rows: dict[str, str] = {}
-    for path in ADR_TABLE_NAMES_145:
-        text = (ROOT / path).read_text(encoding="utf-8")
-        for line in text.splitlines():
-            if not line.startswith("|"):
-                continue
-            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-            if len(cells) < 2:
-                continue
-            name = cells[0].strip("`")
-            if not re.fullmatch(r"(?:MIN|MAX)_[A-Z0-9_]+_145", name):
-                continue
-            assert name not in doc_rows, f"строка границы в таблице оформления дублируется: {name}"
-            doc_rows[name] = cells[1]
+    doc_rows = _floor_doc_rows_147()
     unlisted = sorted(set(doc_rows) - set(registry))
     phantom = sorted(set(registry) - set(doc_rows))
     assert not unlisted, f"строка таблицы границ вне закрытого реестра имён: {unlisted}"
@@ -2004,16 +2089,19 @@ def test_таблицы_границ_ADR_145_читаются_из_конста�
     assert len(doc_rows) == len(
         registry
     ), f"строк в таблице оформления {len(doc_rows)}, реестр — {len(registry)}"
-    mismatches: list[str] = []
-    for name in registry:
-        doc_value = doc_rows[name]
-        gate_value = gate_values[name]
-        if isinstance(gate_value, int):
-            if not doc_value.isdigit() or int(doc_value) != gate_value:
-                mismatches.append(f"{name}: оформление называет {doc_value}, гейт — {gate_value}")
-        elif doc_value != gate_value:
-            mismatches.append(f"{name}: оформление называет {doc_value}, гейт — {gate_value}")
-    assert not mismatches, "; ".join(mismatches)
+    report = _floor_report_147(gate_values, declared, doc_rows, registry)
+    report_fields = {len(row) for row in report}
+    assert report_fields == {MIN_FLOOR_REPORT_FIELDS_145}, (
+        "доклад обязан называть три именованные клетки — имя границы, значение оформления "
+        f"и значение константы гейта: {sorted(report_fields)}"
+    )
+    matches = _floor_matches_147(report)
+    assert matches == MIN_FLOOR_DOC_MATCHES_145, (
+        f"клеток оформления, совпавших с константой гейта, заперто знаком равенства: "
+        f"{MIN_FLOOR_DOC_MATCHES_145}, совпало — {matches}"
+    )
+    divergences = _floor_divergences_147(report)
+    assert not divergences, "; ".join(divergences)
 
 
 def test_оффлайн_половины_ведут_число_вызовов_отказа_145() -> None:
@@ -2115,6 +2203,25 @@ def test_живые_операторы_гейта_заперты_реестро�
     )
 
 
+def _compare_etalon_divergences_147(writings: list[str], etalon: list[str]) -> list[str]:
+    """Расхождения эталона с деревом — поимённо, двумя половинами, без единого `^`.
+
+    Прежнее `first == sorted(etalon)` держалось одним знаком внутри измеряемой
+    проверки: переведённый в `!=` ряд оставался зелёным (названный ряд `K0274`).
+    Расхождение называется словами «вне эталона» и «вне дерева» помощником вне
+    измеряемой области, а совпадение мерится вторым положительным счётом
+    (приёмы `ADR-137` и `ADR-136`).
+    """
+    return [f"вне эталона: {writing}" for writing in writings if writing not in etalon] + [
+        f"вне дерева: {writing}" for writing in etalon if writing not in writings
+    ]
+
+
+def _compare_etalon_matchings_147(writings: list[str], etalon: list[str]) -> int:
+    """Сколько начертаний дерева вошло в эталон — положительный второй счёт."""
+    return sum(1 for writing in writings if writing in etalon)
+
+
 def test_начертания_сравнений_счётцев_заперты_эталоном_двумя_счётами_145() -> None:
     """Сравнения двух счётцев заперты эталоном начертаний: снятое сравнение видно.
 
@@ -2150,7 +2257,12 @@ def test_начертания_сравнений_счётцев_заперты_�
         f"начертаний сравнений в эталоне заперто знаком равенства: {MIN_COMPARE_WRITINGS_145}, "
         f"в эталоне — {len(etalon)}"
     )
-    assert first == sorted(etalon), (
-        "эталон начертаний сравнений обязан совпасть с деревом: "
-        + ", ".join(sorted(set(first) ^ set(etalon)))
+    divergences = _compare_etalon_divergences_147(first, etalon)
+    assert not divergences, "эталон начертаний сравнений обязан совпасть с деревом: " + "; ".join(
+        divergences
+    )
+    matchings = _compare_etalon_matchings_147(first, etalon)
+    assert matchings == MIN_COMPARE_MATCHINGS_145, (
+        f"начертаний дерева, вошедших в эталон, заперто знаком равенства: "
+        f"{MIN_COMPARE_MATCHINGS_145}, совпало — {matchings}"
     )
