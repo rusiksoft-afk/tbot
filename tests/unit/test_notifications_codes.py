@@ -295,3 +295,44 @@ def test_правило_всем_доменом_адресатов_и_приор
     )
     assert rule.audience == frozenset(AUDIENCE_TOKENS)
     assert rule.priorities == frozenset(PRIORITY_TOKENS)
+
+
+def test_охраны_непустоты_кода_и_события_одинаковы_на_всех_формах_пустоты() -> None:
+    """Посылка названной эквивалентности `B` (`ADR-145`).
+
+    В `AlertCodeRule.__post_init__` охранные пары «`not X` **или** `not X.strip()``»
+    неразличимы на всём домене: пустая строка и строка из пробелов отвергаются в
+    обоих написаниях, а непустое значение проходит в обоих. Запирается таблицей
+    трёх форм для кода и для события; перевод связки без этой таблицы был бы
+    зелёным рядом матрицы.
+    """
+    blank_forms = ("", "   ", "\t")
+    for form in blank_forms:
+        with pytest.raises(NotificationsSetupError, match="непустым"):
+            AlertCodeRule(
+                code=form,
+                event_note="событие",
+                audience=frozenset({"оператор"}),
+                priorities=frozenset({"высокий"}),
+                aggregatable=False,
+                duplicated=False,
+            )
+        with pytest.raises(NotificationsSetupError, match="событие таблицы"):
+            AlertCodeRule(
+                code="MARKET_EVENT",
+                event_note=form,
+                audience=frozenset({"оператор"}),
+                priorities=frozenset({"высокий"}),
+                aggregatable=False,
+                duplicated=False,
+            )
+    for form in ("X", " X ", "MARKET_EVENT"):
+        rule = AlertCodeRule(
+            code=form,
+            event_note="событие",
+            audience=frozenset({"оператор"}),
+            priorities=frozenset({"высокий"}),
+            aggregatable=False,
+            duplicated=False,
+        )
+        assert rule.code == form

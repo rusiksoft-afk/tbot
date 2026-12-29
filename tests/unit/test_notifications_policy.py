@@ -165,3 +165,34 @@ def test_пустая_очередь_при_нулевом_ограничени�
     outcome = trim_backlog(rows=(), queue_capacity=0)
     assert outcome.verdict == TRIM_KEPT
     assert outcome.remaining == 0
+
+
+def test_старейший_ряд_снимается_даже_если_его_ссылка_новее() -> None:
+    """Ряд матрицы `C` (`ADR-145`): порядок сортировки держит `created_at` первым.
+
+    Снятие первого элемента кортежа порядка leaves только ссылку: ряд с более
+    поздним моментом, но более ранней ссылкой уехал бы в сброс вместо старейшего.
+    """
+    rows = (
+        _row("MARKET_EVENT", 30, "refA"),
+        _row("MARKET_EVENT", 0, "refZ"),
+    )
+    trim = trim_backlog(rows=rows, queue_capacity=1)
+    assert trim.verdict == TRIM_TRIMMED
+    assert [record.ref for record in trim.drops] == ["refZ"]
+
+
+def test_при_равном_моменте_снимает_по_возрастанию_ссылки() -> None:
+    """Ряд матрицы `C` (`ADR-145`): второй элемент кортежа порядка — ссылка.
+
+    Без `row.ref` порядок при равных `created_at` не определён: прогон матрицы
+    красен на фиксированном списке, а не на «множестве».
+    """
+    same = _T0 + timedelta(minutes=7)
+    rows = (
+        BacklogRow(code="MARKET_EVENT", created_at=same, ref="refY"),
+        BacklogRow(code="MARKET_EVENT", created_at=same, ref="refX"),
+    )
+    trim = trim_backlog(rows=rows, queue_capacity=1)
+    assert trim.verdict == TRIM_TRIMMED
+    assert [record.ref for record in trim.drops] == ["refX"]

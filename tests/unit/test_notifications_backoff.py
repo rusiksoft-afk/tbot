@@ -96,3 +96,23 @@ def test_гвард_сдвига_на_границе_не_срезает_сту�
     )
     assert at_guard == 1 << BACKOFF_SHIFT_GUARD_BITS
     assert past_guard == ceiling
+
+
+def test_каждый_из_трёх_аргументов_проверяется_на_целость() -> None:
+    """Ряд матрицы `C` (`ADR-145`): кортеж охран содержит все три имени аргумента.
+
+    Снятие элемента `("ceiling_seconds", ceiling_seconds)` из кортежа охран leaves
+    потолок нечётким: он обязан называться своим именем, как база и попытка.
+    """
+    untyped_delay = cast(Any, next_attempt_delay_seconds)
+    for name, kwargs in (
+        ("attempt", {"attempt": 1.5, "base_seconds": _BASE, "ceiling_seconds": _CEIL}),
+        ("base_seconds", {"attempt": 1, "base_seconds": 60.0, "ceiling_seconds": _CEIL}),
+        (
+            "ceiling_seconds",
+            {"attempt": 1, "base_seconds": _BASE, "ceiling_seconds": 900.0},
+        ),
+    ):
+        with pytest.raises(NotificationsDataError, match=f"{name}=") as raised:
+            untyped_delay(**kwargs)
+        assert "не целое" in str(raised.value)

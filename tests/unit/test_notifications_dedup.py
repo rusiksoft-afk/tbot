@@ -190,3 +190,33 @@ def test_равный_момент_это_нулевой_возраст_а_не_
         now=_moment(3),
     )
     assert verdict == DEDUP_SUPPRESSED
+
+
+def test_счётчик_единица_законен_а_ноль_и_отрицательное_отказывает() -> None:
+    """Ряд матрицы `W` (`ADR-145`): охрана счётчика — `value <= 0`, а не `<= 1`."""
+    single = AggregatedNotice(
+        object_name="MARKET_EVENT",
+        details_pointer="watch:1",
+        counts={"MARKET_EVENT": 1},
+        declared_total=1,
+    )
+    assert single.sorted_counts() == (("MARKET_EVENT", 1),)
+    for bad in (0, -1):
+        with pytest.raises(NotificationsDataError, match=NOTIF_AGGREGATE_COUNT_NOT_POSITIVE):
+            AggregatedNotice(
+                object_name="MARKET_EVENT",
+                details_pointer="watch:1",
+                counts={"MARKET_EVENT": bad},
+                declared_total=bad,
+            )
+
+
+def test_порядок_образца_при_равных_счётчиках_держит_токен_по_возрастанию() -> None:
+    """Ряд матрицы `C` (`ADR-145`): ключ сортировки — пара `-счётчик` и токен."""
+    notice = AggregatedNotice(
+        object_name="MARKET_EVENT",
+        details_pointer="watch:1",
+        counts={"ZZZ": 2, "AAA": 2, "MMM": 3},
+        declared_total=7,
+    )
+    assert notice.sorted_counts() == (("MMM", 3), ("AAA", 2), ("ZZZ", 2))

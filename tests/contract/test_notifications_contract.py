@@ -36,7 +36,7 @@ ADR_PATH = (
 
 # --- границы таблицы раздела 12 оформления `ADR-144` -------------------------
 
-MIN_GATE_CHECKS_144 = 32
+MIN_GATE_CHECKS_144 = 35
 MIN_TZ103_ROWS_144 = 14
 MIN_TZ103_CODES_144 = 15
 MIN_SLICE_FILES_144 = 6
@@ -60,8 +60,8 @@ MIN_LAYER_RAISES_144 = 32
 MIN_MODULE_ALL_NAMES_144 = 64
 MIN_BARREL_NAMES_144 = 64
 MIN_SLICE_TEST_FILES_144 = 6
-MIN_OFFLINE_TEST_DEFS_144 = 86
-MIN_OFFLINE_ASSERTS_144 = 105
+MIN_OFFLINE_TEST_DEFS_144 = 92
+MIN_OFFLINE_ASSERTS_144 = 113
 MIN_FLOOR_TABLE_ROWS_144 = 34
 MIN_AUDIT_ACTIONS_TOTAL_144 = 43
 MIN_BACKOFF_SHIFT_GUARD_BITS_144 = 62
@@ -1063,8 +1063,8 @@ def test_гейт_держит_число_своих_проверок() -> None:
 # и каждое держится знаком равенства. Второй держатель — сам реестр имён: снять
 # границу вместе со строкой реестра нельзя, не сломав сумму `len(registry)`.
 
-MIN_GATE_LIVE_ASSERTS_145 = 179
-MIN_OFFLINE_LIVE_ASSERTS_145 = 105
+MIN_GATE_LIVE_ASSERTS_145 = 202
+MIN_OFFLINE_LIVE_ASSERTS_145 = 113
 OFFLINE_SLICE_FILES_145: tuple[str, ...] = (
     "tests/unit/test_notifications_codes.py",
     "tests/unit/test_notifications_dedup.py",
@@ -1073,8 +1073,8 @@ OFFLINE_SLICE_FILES_145: tuple[str, ...] = (
     "tests/unit/test_notifications_digest.py",
 )
 MIN_OFFLINE_SLICE_FILES_145 = 5
-MIN_ASSERT_HOLDER_NAMES_145 = 32
-MIN_ASSERT_HOLDER_STATEMENTS_145 = 328
+MIN_ASSERT_HOLDER_NAMES_145 = 35
+MIN_ASSERT_HOLDER_STATEMENTS_145 = 369
 MIN_LIVE_ASSERT_COUNTS_145 = 2
 MIN_HOLDER_COUNTS_145 = 2
 MIN_VERDICT_WORDS_145 = 5
@@ -1083,25 +1083,32 @@ MAX_VERDICT_UNPRODUCED_145 = 0
 MIN_TRIM_GUARD_USES_145 = 1
 MIN_SELF_WITNESS_PAIRS_145 = 3
 MAX_ASSERT_HOLDER_RENAME_TOKENS_145 = 3
-MIN_LIVE_ASSERT_FLOOR_ROWS_145 = 8
-MIN_HOLDER_FLOOR_ROWS_145 = 8
-MIN_GATE_FLOOR_VALUES_145 = 16
+MIN_LIVE_ASSERT_FLOOR_ROWS_145 = 11
+MIN_HOLDER_FLOOR_ROWS_145 = 14
+MIN_GATE_FLOOR_VALUES_145 = 25
 
 ASSERT_COUNTER_HELPERS_145 = ("_live_asserts_walk", "_live_asserts_descent")
 HOLDER_COUNTER_HELPERS_145 = ("_test_defs_descent", "_iter_descent")
-HELPER_REGISTRY_145 = (
-    "_live_asserts_walk",
-    "_live_asserts_descent",
-    "_test_defs_descent",
-    "_iter_descent",
-    "_offline_live_counts",
-    "_helper_defs_145",
+HELPER_REGISTRY_145: tuple[str, ...] = (
     "_bare_word_returns_145",
+    "_compare_writings_descent",
+    "_compare_writings_walk",
+    "_helper_defs_145",
+    "_is_raises_call_145",
+    "_iter_descent",
+    "_live_asserts_descent",
+    "_live_asserts_walk",
+    "_live_stmt_map_descent",
+    "_live_stmt_map_walk",
+    "_offline_live_counts",
+    "_offline_raises_descent",
+    "_offline_raises_walk",
     "_record_word_flows_145",
+    "_test_defs_descent",
 )
 #: Домен, вне которого помощник счёта не может спрятаться под переименование:
 #: имя нового сканирующего помощника обязано попасть в `HELPER_REGISTRY_145`.
-HELPER_SCAN_DOMAIN_145 = (
+HELPER_SCAN_DOMAIN_145: tuple[str, ...] = (
     "_live_asserts_",
     "_test_defs_",
     "_offline_live_",
@@ -1109,6 +1116,10 @@ HELPER_SCAN_DOMAIN_145 = (
     "_helper_defs_",
     "_bare_word_returns_",
     "_record_word_flows_",
+    "_offline_raises_",
+    "_is_raises_call_",
+    "_live_stmt_map_",
+    "_compare_writings_",
 )
 
 DEDUP_VERDICT_WORDS_145 = ("DEDUP_SUPPRESSED", "DEDUP_NEW")
@@ -1183,6 +1194,9 @@ HOLDING_TESTS_145: tuple[tuple[str, int], ...] = (
     ("test_слова_вердиктов_дедупа_и_трима_заперты_значениями_и_производителями_145", 22),
     ("test_свои_счётчики_гейта_имеют_внешнего_свидетеля_145", 8),
     ("test_таблицы_границ_ADR_145_читаются_из_констант_гейта_в_обе_стороны_145", 19),
+    ("test_оффлайн_половины_ведут_число_вызовов_отказа_145", 15),
+    ("test_живые_операторы_гейта_заперты_реестром_двумя_счётами_145", 12),
+    ("test_начертания_сравнений_счётцев_заперты_эталоном_двумя_счётами_145", 14),
 )
 
 OFFLINE_LIVE_FILE_145 = "tests/unit/"
@@ -1191,6 +1205,173 @@ SELF_WITNESS_PAIRS_145 = (
     ("MIN_GATE_CHECKS_144", "test_гейт_держит_число_своих_проверок"),
     ("MIN_OFFLINE_TEST_DEFS_144", "test_числа_оффлайн_половины_держатся_равенством"),
     ("MIN_OFFLINE_ASSERTS_144", "test_числа_оффлайн_половины_держатся_равенством"),
+)
+
+#: Закрытый реестр «файл оффлайн-половины → число вызовов отказа». Оглушённое до
+#: `assert True` или сведённое к `pass` высказывание пробы не меняло числа проверок и
+#: утверждений, поэтому снятая проба отказa проходила молча: держатель — число обращений
+#: к глаголу отказа, запертое этим реестром и знаком равенства по сумме.
+MIN_OFFLINE_RAISES_145 = 51
+MIN_OFFLINE_RAISE_MAP_ROWS_145 = 5
+MIN_OFFLINE_RAISE_COUNTS_145 = 2
+OFFLINE_RAISE_COUNT_HELPERS_145: tuple[str, ...] = (
+    "_offline_raises_walk",
+    "_offline_raises_descent",
+)
+OFFLINE_RAISES_BY_FILE_145: tuple[tuple[str, int], ...] = (
+    ("tests/unit/test_notifications_codes.py", 17),
+    ("tests/unit/test_notifications_dedup.py", 15),
+    ("tests/unit/test_notifications_policy.py", 7),
+    ("tests/unit/test_notifications_backoff.py", 7),
+    ("tests/unit/test_notifications_digest.py", 5),
+)
+
+#: Число мест в каждой функции гейта. Тело, сведённое к `pass` (приём `I20009`
+#: `ADR-131`, находка `ADR-136`), снимало и держатель, и его свидетеля: держатель —
+#: закрытый реестр функций и их мест плюс сумма, запертая знаком равенства.
+MIN_LIVE_STATEMENT_FUNCTIONS_145 = 63
+MIN_LIVE_STATEMENTS_TOTAL_145 = 11729
+MIN_LIVE_STMT_COUNTS_145 = 2
+LIVE_STMT_COUNT_HELPERS_145: tuple[str, ...] = ("_live_stmt_map_walk", "_live_stmt_map_descent")
+LIVE_STATEMENTS_BY_FUNCTION_145: tuple[tuple[str, int], ...] = (
+    ("_package_dir", 13),
+    ("_module_tree", 37),
+    ("_tz_sections", 456),
+    ("_table_rows", 169),
+    ("_cell_codes", 69),
+    ("_module_ast_names", 54),
+    ("_def_chain_containing", 150),
+    ("_offline_counts", 122),
+    ("_gate_floor_values", 52),
+    ("_gate_declared_floors", 163),
+    ("test_пакет_существует_и_бочка_равна_объединению_модульных_all", 152),
+    ("test_размеры___all_модулей_сверяются_общим_полом", 61),
+    ("test_реестр_кодов_совпадает_с_таблицей_103_в_обе_стороны", 221),
+    ("test_адресата_сверяются_закрытым_отображением_текста_клетки", 219),
+    ("test_приоритеты_сверяются_закрытым_отображением_текста_клетки", 240),
+    ("test_пометки_правил_выводят_производные_перечни", 207),
+    ("test_право_снятия_держит_только_средний_приоритет", 120),
+    ("test_шаблон_сообщения_читается_преамбулой_103", 116),
+    ("test_таблица_124_сверяется_с_реестром_в_обе_стороны", 232),
+    ("test_правило_об_отсутствии_дайджеста_названо_в_124", 76),
+    ("test_моментных_слов_ровно_три_и_они_в_перечне_отказов", 105),
+    ("test_порядок_ветвей_часовой_охраны_заперт_реестром_вызовов", 287),
+    ("test_слова_отказа_двумя_счётами_и_равенство_значений", 288),
+    ("test_производители_слов_заперты_закрытым_реестром", 267),
+    ("test_роды_отказа_ровно_два_и_все_точки_raise_в_них", 239),
+    ("test_окно_дедупликации_и_вердикты_двумя_счётами", 283),
+    ("test_константы_бэкоффа_заперты_составом_чисел_и_границей_сдвига", 109),
+    ("test_числа_дайджеста_разбираются_из_текста_вторым_счётом", 274),
+    ("test_пары_текст_требования_константа_запирают_числа_и_слова", 176),
+    ("test_корни_импортов_заперты_двумя_перечнями", 239),
+    ("test_запрещённые_написания_отсутствуют_вне_документальных_строк", 281),
+    ("test_имён_notifications_в_журнале_нет_а_реестр_остаётся_сорок_три", 48),
+    ("test_файлы_проверок_среза_заперты_закрытым_перечнем", 61),
+    ("test_числа_оффлайн_половины_держатся_равенством", 44),
+    ("test_сигнатура_дайджеста_без_календаря_и_слов_торговли", 161),
+    ("test_границы_читаюся_таблицей_оформления_двумя_счётами", 420),
+    ("test_гейт_держит_число_своих_проверок", 97),
+    ("_is_live_assert", 35),
+    ("_live_asserts_walk", 106),
+    ("_offline_raises_walk", 62),
+    ("_offline_raises_descent", 98),
+    ("_is_raises_call_145", 54),
+    ("_live_stmt_map_walk", 77),
+    ("_live_stmt_map_descent", 94),
+    ("_compare_writings_walk", 120),
+    ("_compare_writings_descent", 118),
+    ("_live_asserts_descent", 140),
+    ("_test_defs_descent", 121),
+    ("_helper_defs_145", 73),
+    ("_call_names", 52),
+    ("_offline_live_counts", 156),
+    ("test_живые_высказывания_заперты_двумя_независимыми_счётами_145", 534),
+    ("test_проверки_без_высказываний_заперты_реестром_имён_и_числом_операторов_145", 593),
+    ("_iter_descent", 82),
+    ("_bare_word_returns_145", 95),
+    ("_record_word_flows_145", 271),
+    ("test_слова_вердиктов_дедупа_и_трима_заперты_значениями_и_производителями_145", 641),
+    ("test_свои_счётчики_гейта_имеют_внешнего_свидетеля_145", 223),
+    ("_floor_declared_145", 165),
+    ("test_таблицы_границ_ADR_145_читаются_из_констант_гейта_в_обе_стороны_145", 557),
+    ("test_оффлайн_половины_ведут_число_вызовов_отказа_145", 353),
+    ("test_живые_операторы_гейта_заперты_реестром_двумя_счётами_145", 337),
+    ("test_начертания_сравнений_счётцев_заперты_эталоном_двумя_счётами_145", 264),
+)
+
+#: Начертания сравнений двух проверок-счётцев. Снятие сравнения из тела держателя
+#: (находка `ADR-136`) не оставляло ни одного свидетеля: эталон начертаний сверяется
+#: двумя независимыми счётами и знаком равенства по числу.
+MIN_COMPARE_WRITING_TESTS_145 = 5
+MIN_COMPARE_WRITINGS_145 = 55
+MIN_COMPARE_WRITING_COUNTS_145 = 2
+COMPARE_WRITING_HELPERS_145: tuple[str, ...] = (
+    "_compare_writings_walk",
+    "_compare_writings_descent",
+)
+COMPARE_WRITING_TESTS_145: tuple[str, ...] = (
+    "test_живые_высказывания_заперты_двумя_независимыми_счётами_145",
+    "test_оффлайн_половины_ведут_число_вызовов_отказа_145",
+    "test_живые_операторы_гейта_заперты_реестром_двумя_счётами_145",
+    "test_проверки_без_высказываний_заперты_реестром_имён_и_числом_операторов_145",
+    "test_начертания_сравнений_счётцев_заперты_эталоном_двумя_счётами_145",
+)
+COMPARE_WRITING_ETALON_145: tuple[str, ...] = (
+    "bodies[name] == planned",
+    "child.attr == 'walk'",
+    "child.attr == 'walk'",
+    "child.attr == 'walk'",
+    "child.attr == 'walk'",
+    "child.attr == 'walk'",
+    "child.attr == 'walk'",
+    "child.attr == 'walk'",
+    "child.id == 'ClassDef'",
+    "count == 0",
+    "first == dict(OFFLINE_RAISES_BY_FILE_145)",
+    "first == registry",
+    "first == second",
+    "first == second",
+    "first == second",
+    "first == sorted(etalon)",
+    "first[name] != dict(OFFLINE_RAISES_BY_FILE_145).get(name)",
+    "first[name] != registry[name]",
+    "first[name] != second[name]",
+    "first[name] != second[name]",
+    "gate_first == gate_second",
+    "len(COMPARE_WRITING_TESTS_145) == MIN_COMPARE_WRITING_TESTS_145",
+    "len(OFFLINE_RAISES_BY_FILE_145) == MIN_OFFLINE_RAISE_MAP_ROWS_145",
+    "len(etalon) == MIN_COMPARE_WRITINGS_145",
+    "len(files_first) == MIN_OFFLINE_SLICE_FILES_145",
+    "len(gate_first) == MIN_GATE_LIVE_ASSERTS_145",
+    "len(names_walk) == MIN_ASSERT_HOLDER_NAMES_145",
+    "len(registry) == MIN_LIVE_STATEMENT_FUNCTIONS_145",
+    "len(set(ASSERT_COUNTER_HELPERS_145)) == MIN_LIVE_ASSERT_COUNTS_145",
+    "len(set(COMPARE_WRITING_HELPERS_145)) == MIN_COMPARE_WRITING_COUNTS_145",
+    "len(set(HOLDER_COUNTER_HELPERS_145)) == MIN_HOLDER_COUNTS_145",
+    "len(set(LIVE_STMT_COUNT_HELPERS_145)) == MIN_LIVE_STMT_COUNTS_145",
+    "len(set(OFFLINE_RAISE_COUNT_HELPERS_145)) == MIN_OFFLINE_RAISE_COUNTS_145",
+    "len(token) > 1",
+    "len(tokens) == len(set(tokens)) == MAX_ASSERT_HOLDER_RENAME_TOKENS_145",
+    "names <= defined",
+    "names_walk == names_descent",
+    "node.name in names_walk",
+    "node.name in names_walk",
+    "node.name not in set(HELPER_REGISTRY_145)",
+    "set(ASSERT_COUNTER_HELPERS_145) <= inner_calls",
+    "set(HOLDER_COUNTER_HELPERS_145) <= set(helpers)",
+    "set(helpers) == set(HELPER_REGISTRY_145)",
+    "set(registry) == set(names_walk)",
+    "sorted(first) == sorted(registry)",
+    "statements == MIN_ASSERT_HOLDER_STATEMENTS_145",
+    "statements == MIN_LIVE_STATEMENTS_TOTAL_145",
+    "sum(registry.values()) == statements",
+    "token in name",
+    "total == MIN_OFFLINE_RAISES_145",
+    "total_first == MIN_OFFLINE_LIVE_ASSERTS_145",
+    "total_first == total_second",
+    "tuple((name for name, _ in OFFLINE_RAISES_BY_FILE_145)) == OFFLINE_SLICE_FILES_145",
+    "tuple(files_first) == OFFLINE_SLICE_FILES_145",
+    "tuple(files_second) == OFFLINE_SLICE_FILES_145",
 )
 
 LIVE_ASSERT_FLOOR_ROWS_145: tuple[str, ...] = (
@@ -1202,6 +1383,9 @@ LIVE_ASSERT_FLOOR_ROWS_145: tuple[str, ...] = (
     "MIN_VERDICT_PRODUCERS_145",
     "MAX_VERDICT_UNPRODUCED_145",
     "MIN_TRIM_GUARD_USES_145",
+    "MIN_OFFLINE_RAISES_145",
+    "MIN_OFFLINE_RAISE_MAP_ROWS_145",
+    "MIN_OFFLINE_RAISE_COUNTS_145",
 )
 HOLDER_FLOOR_ROWS_145: tuple[str, ...] = (
     "MIN_ASSERT_HOLDER_NAMES_145",
@@ -1212,6 +1396,12 @@ HOLDER_FLOOR_ROWS_145: tuple[str, ...] = (
     "MIN_GATE_FLOOR_VALUES_145",
     "MIN_LIVE_ASSERT_FLOOR_ROWS_145",
     "MIN_HOLDER_FLOOR_ROWS_145",
+    "MIN_LIVE_STATEMENT_FUNCTIONS_145",
+    "MIN_LIVE_STATEMENTS_TOTAL_145",
+    "MIN_LIVE_STMT_COUNTS_145",
+    "MIN_COMPARE_WRITING_TESTS_145",
+    "MIN_COMPARE_WRITINGS_145",
+    "MIN_COMPARE_WRITING_COUNTS_145",
 )
 
 ADR_TABLE_NAMES_145 = (
@@ -1233,6 +1423,81 @@ def _live_asserts_walk(path: str) -> list[tuple[int, int]]:
         if isinstance(node, ast.Assert) and _is_live_assert(node):
             found.append((node.lineno, node.col_offset))
     return found
+
+
+def _offline_raises_walk(file_name: str) -> int:
+    """Первый счёт: вызовы отказа в файле оффлайн-половины (`ast.walk`)."""
+    tree = ast.parse((ROOT / file_name).read_text(encoding="utf-8"), filename=file_name)
+    return sum(
+        1 for node in ast.walk(tree) if isinstance(node, ast.Call) and _is_raises_call_145(node)
+    )
+
+
+def _offline_raises_descent(file_name: str) -> int:
+    """Второй счёт: те же вызовы спуском со стеком; `ast.walk` помощник не зовёт."""
+    tree = ast.parse((ROOT / file_name).read_text(encoding="utf-8"), filename=file_name)
+    total = 0
+    stack: list[ast.AST] = [tree]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Call) and _is_raises_call_145(node):
+            total += 1
+        stack.extend(ast.iter_child_nodes(node))
+    return total
+
+
+def _is_raises_call_145(node: ast.Call) -> bool:
+    """Вызов отказа: `pytest.raises` или голое `raises` — обе написания одного глагола."""
+    func = node.func
+    if isinstance(func, ast.Attribute):
+        return func.attr == "raises"
+    return isinstance(func, ast.Name) and func.id == "raises"
+
+
+def _live_stmt_map_walk(path: str) -> dict[str, int]:
+    """Первый счёт: «функция → мест в теле» верхнеуровневых объявлений (`ast.walk`)."""
+    tree = ast.parse(Path(path).read_text(encoding="utf-8"), filename=path)
+    return {
+        node.name: sum(1 for _ in ast.walk(node)) - 1
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+    }
+
+
+def _live_stmt_map_descent(path: str) -> dict[str, int]:
+    """Второй счёт: те же подсчёты спуском со стеком; `ast.walk` помощник не зовёт."""
+    tree = ast.parse(Path(path).read_text(encoding="utf-8"), filename=path)
+    measured: dict[str, int] = {}
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        measured[node.name] = len(_iter_descent(node)) - 1
+    return measured
+
+
+def _compare_writings_walk(path: str, holder_names: frozenset[str]) -> list[str]:
+    """Первый счёт: начертания сравнений внутри названных проверок (`ast.walk`)."""
+    tree = ast.parse(Path(path).read_text(encoding="utf-8"), filename=path)
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name in holder_names:
+            found.extend(
+                ast.unparse(child) for child in ast.walk(node) if isinstance(child, ast.Compare)
+            )
+    return sorted(found)
+
+
+def _compare_writings_descent(path: str, holder_names: frozenset[str]) -> list[str]:
+    """Второй счёт: те же начертания спуском со стеком; `ast.walk` помощник не зовёт."""
+    tree = ast.parse(Path(path).read_text(encoding="utf-8"), filename=path)
+    found: list[str] = []
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef) or node.name not in holder_names:
+            continue
+        found.extend(
+            ast.unparse(child) for child in _iter_descent(node) if isinstance(child, ast.Compare)
+        )
+    return sorted(found)
 
 
 def _live_asserts_descent(path: str) -> list[tuple[int, int]]:
@@ -1713,3 +1978,143 @@ def test_таблицы_границ_ADR_145_читаются_из_конста�
         elif doc_value != gate_value:
             mismatches.append(f"{name}: оформление называет {doc_value}, гейт — {gate_value}")
     assert not mismatches, "; ".join(mismatches)
+
+
+def test_оффлайн_половины_ведут_число_вызовов_отказа_145() -> None:
+    """Оффлайн-половины ведут закрытый реестр «файл → вызовы отказа» двумя счётами.
+
+    Проба, свёрнутая к `assert True` или к `pass`, не меняет ни числа проверок, ни
+    числа утверждений, поэтому снятая проба отказа проходила молча (ряды рода `T`
+    точечной съёмки, приём `I20009` `ADR-131`). Держатель — число обращений к глаголу
+    отказа в каждом файле оффлайн-половины: снятая проба снижает его, а снятый реестр
+    красит гейт знаком равенства.
+    """
+    assert len(OFFLINE_RAISES_BY_FILE_145) == MIN_OFFLINE_RAISE_MAP_ROWS_145, (
+        f"строк реестра «файл → вызовы отказа» заперто знаком равенства: "
+        f"{MIN_OFFLINE_RAISE_MAP_ROWS_145}, в реестре — {len(OFFLINE_RAISES_BY_FILE_145)}"
+    )
+    assert (
+        tuple(name for name, _ in OFFLINE_RAISES_BY_FILE_145) == OFFLINE_SLICE_FILES_145
+    ), "реестр обязан называть ровно файлы оффлайн-половины закрытого перечня"
+    assert len(set(OFFLINE_RAISE_COUNT_HELPERS_145)) == MIN_OFFLINE_RAISE_COUNTS_145, (
+        f"независимых реализаций счёта вызовов отказа заперто знаком равенства: "
+        f"{MIN_OFFLINE_RAISE_COUNTS_145}"
+    )
+    walker = _helper_defs_145()[OFFLINE_RAISE_COUNT_HELPERS_145[0]]
+    descent = _helper_defs_145()[OFFLINE_RAISE_COUNT_HELPERS_145[1]]
+    assert any(
+        isinstance(child, ast.Attribute) and child.attr == "walk" for child in ast.walk(walker)
+    ), "первый счёт вызовов отказа обязан строиться на `ast.walk`, иначе пара счётов теряет основу"
+    assert not (
+        {"_offline_raises_descent", "_offline_live_counts"} & _call_names(walker)
+    ), "первый счёт не вправе звать второй или посредника: счётцы обязаны быть независимыми"
+    assert not any(
+        isinstance(child, ast.Attribute) and child.attr == "walk"
+        for child in ast.iter_child_nodes(descent)
+    ), "второй счёт вызовов отказа не вправе звать `ast.walk` — иначе он становится копией первого"
+    first = {name: _offline_raises_walk(name) for name in OFFLINE_SLICE_FILES_145}
+    second = {name: _offline_raises_descent(name) for name in OFFLINE_SLICE_FILES_145}
+    assert first == second, "два независимых счёта вызовов отказа разошлись: " + "; ".join(
+        f"{name}: {first[name]} и {second[name]}" for name in first if first[name] != second[name]
+    )
+    assert first == dict(OFFLINE_RAISES_BY_FILE_145), (
+        "реестр вызовов отказа обязан совпасть с деревом: "
+        + "; ".join(
+            f"{name}: {first[name]} и {dict(OFFLINE_RAISES_BY_FILE_145).get(name)}"
+            for name in first
+            if first[name] != dict(OFFLINE_RAISES_BY_FILE_145).get(name)
+        )
+    )
+    total = sum(first.values())
+    assert total == MIN_OFFLINE_RAISES_145, (
+        f"вызовов отказа в оффлайн-половинах заперто знаком равенства: {MIN_OFFLINE_RAISES_145}, "
+        f"замер — {total}"
+    )
+
+
+def test_живые_операторы_гейта_заперты_реестром_двумя_счётами_145() -> None:
+    """У каждой функции гейта закрытое число мест в теле: тело нельзя свести к `pass`.
+
+    Помощник, сведённый к `pass`, оставлял держателя зелёным: цикл не исполнялся, а
+    красноту держало единственное сравнение (находка `ADR-136` «второй счёт сравнений
+    полов», приём `I20009` `ADR-131`). Держатель — число мест в каждой функции гейта,
+    запертое реестром и знакомым равенством по обоим счётам и по сумме.
+    """
+    first = _live_stmt_map_walk(__file__)
+    second = _live_stmt_map_descent(__file__)
+    assert first == second, "два независимых счёта мест в функциях гейта разошлись: " + "; ".join(
+        f"{name}: {first.get(name)} и {second.get(name)}"
+        for name in set(first) ^ set(second)
+        or {name for name in set(first) & set(second) if first[name] != second[name]}
+    )
+    assert (
+        len(set(LIVE_STMT_COUNT_HELPERS_145)) == MIN_LIVE_STMT_COUNTS_145
+    ), f"независимых реализаций счёта мест заперто знаком равенства: {MIN_LIVE_STMT_COUNTS_145}"
+    for helper in LIVE_STMT_COUNT_HELPERS_145[1:]:
+        assert not any(
+            isinstance(child, ast.Attribute) and child.attr == "walk"
+            for child in ast.walk(_helper_defs_145()[helper])
+        ), f"{helper} не вправе звать `ast.walk` — иначе второй счёт становится копией первого"
+    registry = dict(LIVE_STATEMENTS_BY_FUNCTION_145)
+    assert len(registry) == MIN_LIVE_STATEMENT_FUNCTIONS_145, (
+        f"функций гейта в реестре заперто знаком равенства: {MIN_LIVE_STATEMENT_FUNCTIONS_145}, "
+        f"в реестре — {len(registry)}"
+    )
+    assert sorted(first) == sorted(registry), (
+        "состав функций реестра расходится с деревом: "
+        + ", ".join(sorted(set(first) ^ set(registry)))
+    )
+    assert first == registry, (
+        "число мест в функциях гейта обязано совпасть с реестром: "
+        + "; ".join(
+            f"{name}: {first[name]} и {registry[name]}"
+            for name in sorted(set(first) & set(registry))
+            if first[name] != registry[name]
+        )
+    )
+    statements = sum(first.values())
+    assert statements == MIN_LIVE_STATEMENTS_TOTAL_145, (
+        f"мест в функциях гейта заперто знаком равенства: {MIN_LIVE_STATEMENTS_TOTAL_145}, "
+        f"замер — {statements}"
+    )
+
+
+def test_начертания_сравнений_счётцев_заперты_эталоном_двумя_счётами_145() -> None:
+    """Сравнения двух счётцев заперты эталоном начертаний: снятое сравнение видно.
+
+    Держатель «смягчённых сравнений нет» оставался зелёным, когда единственное
+    сравнение пропадало из его тела, а не меняло знак (находка `ADR-136`). Начертания
+    сравнений внутри двух проверок-счётцев сверяются закрытым эталоном двумя
+    независимыми счётами, а их число и состав держателей — знаком равенства.
+    """
+    assert len(COMPARE_WRITING_TESTS_145) == MIN_COMPARE_WRITING_TESTS_145, (
+        f"проверок-счётцев с запертыми сравнениями заперто знаком равенства: "
+        f"{MIN_COMPARE_WRITING_TESTS_145}, в реестре — {len(COMPARE_WRITING_TESTS_145)}"
+    )
+    names = frozenset(COMPARE_WRITING_TESTS_145)
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=__file__)
+    defined = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+    assert names <= defined, "проверка-счётчик названа реестром, но не объявлена: " + ", ".join(
+        sorted(names - defined)
+    )
+    first = _compare_writings_walk(__file__, names)
+    second = _compare_writings_descent(__file__, names)
+    assert first == second, "два независимых счёта начертаний сравнений разошлись"
+    assert len(set(COMPARE_WRITING_HELPERS_145)) == MIN_COMPARE_WRITING_COUNTS_145, (
+        f"независимых реализаций счёта начертаний заперто знаком равенства: "
+        f"{MIN_COMPARE_WRITING_COUNTS_145}"
+    )
+    for helper in COMPARE_WRITING_HELPERS_145[1:]:
+        assert not any(
+            isinstance(child, ast.Attribute) and child.attr == "walk"
+            for child in ast.walk(_helper_defs_145()[helper])
+        ), f"{helper} не вправе звать `ast.walk` — иначе второй счёт становится копией первого"
+    etalon = list(COMPARE_WRITING_ETALON_145)
+    assert len(etalon) == MIN_COMPARE_WRITINGS_145, (
+        f"начертаний сравнений в эталоне заперто знаком равенства: {MIN_COMPARE_WRITINGS_145}, "
+        f"в эталоне — {len(etalon)}"
+    )
+    assert first == sorted(etalon), (
+        "эталон начертаний сравнений обязан совпасть с деревом: "
+        + ", ".join(sorted(set(first) ^ set(etalon)))
+    )
