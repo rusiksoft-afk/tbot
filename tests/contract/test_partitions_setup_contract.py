@@ -129,6 +129,99 @@ MIN_WORD_CONSTANT_NAMES: Final = 31
 MIN_PRINTED_WORD_CLAIMS: Final = 3
 MIN_FINDING_PROBE_NAMES: Final = 4
 
+# ─── держатели текстовой половины (`ADR-149`) ───────────────────────────────────────────────
+
+#: Числа узлов двух текстовых файлов среза. Держатся **двумя независимыми счётами** (обход
+#: `ast.walk` и итеративный спуск со стеком) и знаком равенства: снятая проверка, сведённое к
+#: `pass` тело держателя, оглушённое до `True` высказывание с потерей сравнения и снятый элемент
+#: литерала меняют ровно эти числа (приём `ADR-112`/`ADR-118` про equality-полы целого файла,
+#: приём `ADR-137` про два независимых счёта и запирание помощников).
+MIN_PARTS_OFFLINE_CHECKS_149: Final = 57
+MIN_PARTS_OFFLINE_ASSERTS_149: Final = 208
+MIN_PARTS_OFFLINE_COMPARES_149: Final = 227
+MIN_PARTS_OFFLINE_LITERAL_ELEMENTS_149: Final = 458
+MIN_PARTS_OFFLINE_BOOLS_149: Final = 0
+MIN_PARTS_GATE_CHECKS_149: Final = 35
+MIN_PARTS_GATE_ASSERTS_149: Final = 172
+MIN_PARTS_GATE_COMPARES_149: Final = 189
+MIN_PARTS_GATE_LITERAL_ELEMENTS_149: Final = 491
+MIN_PARTS_GATE_BOOLS_149: Final = 48
+MIN_PARTS_LIVE_WINDOW_MARKS_149: Final = 9
+MIN_PARTS_FORBIDDEN_LITERALS_149: Final = 2
+MIN_PARTS_FLOOR_NAMES_149: Final = 12
+MIN_PARTS_HOLDER_CHECKS_149: Final = 3
+MIN_PARTS_HOLDER_ASSERTS_149: Final = 33
+MIN_PARTS_HOLDER_HELPERS_149: Final = 2
+MIN_PARTS_HOLDER_CALLS_149: Final = 4
+MIN_PARTS_GATE_FLOOR_VALUES_149: Final = 34
+MIN_PARTS_LEGACY_FLOORS_149: Final = 1
+
+#: Объявленные границы гейта, которых нет ни в реестре `REGISTRY_MIN_108`, ни в таблице границ
+#: `ADR-108`: `MIN_WORD_USES_EACH` (срез `T-204` `R2`) держится константой в двух проверках,
+#: но в реестр и в таблицу оформления не попала — закрытый перечень называет это состоянием
+#: среза, а не молчанием (приём `ADR-113` про код отметки без порождающей ветви: дыра названа,
+#: а не спрячана). Перенос в `REGISTRY_MIN_108` требует строки таблицы `ADR-108` и пересъёмки
+#: `MIN_DOC_TABLE_ROWS` — это отдельный срез документов.
+GATE_LEGACY_FLOORS_149: Final = ("MIN_WORD_USES_EACH",)
+
+#: Закрытый перечень имён границ этого среза: каждая обязана сверяться знаком равенства, где
+#: операндом стоит имя границы (приём `EQUALITY_FLOORS_112`/`EQUALITY_FLOORS_118`).
+FLOOR_NAMES_149: Final = (
+    "MIN_PARTS_OFFLINE_CHECKS_149",
+    "MIN_PARTS_OFFLINE_ASSERTS_149",
+    "MIN_PARTS_OFFLINE_COMPARES_149",
+    "MIN_PARTS_OFFLINE_LITERAL_ELEMENTS_149",
+    "MIN_PARTS_OFFLINE_BOOLS_149",
+    "MIN_PARTS_GATE_CHECKS_149",
+    "MIN_PARTS_GATE_ASSERTS_149",
+    "MIN_PARTS_GATE_COMPARES_149",
+    "MIN_PARTS_GATE_LITERAL_ELEMENTS_149",
+    "MIN_PARTS_GATE_BOOLS_149",
+    "MIN_PARTS_LIVE_WINDOW_MARKS_149",
+    "MIN_PARTS_FORBIDDEN_LITERALS_149",
+)
+
+#: Проверки-держатели этого среза. У проверки собственных счётцев внешнего свидетеля нет,
+#: поэтому её имя названо здесь (приём `ADR-128` раздела 6, `ADR-131`, `ADR-138`).
+HOLDER_CHECK_NAMES_149: Final = (
+    "test_числа_текстовой_половины_держатся_двумя_независимыми_счётами_149",
+    "test_границы_этого_среза_перечислены_и_держатся_равенством_149",
+    "test_объявленные_границы_гейта_сходятся_с_реестрами_двумя_счётами_149",
+)
+
+#: Служебные границы держателей: они не сравнивают числа файлов, а запирают сами держатели.
+HOLDER_FLOOR_NAMES_149: Final = (
+    "MIN_PARTS_FLOOR_NAMES_149",
+    "MIN_PARTS_HOLDER_CHECKS_149",
+    "MIN_PARTS_HOLDER_ASSERTS_149",
+    "MIN_PARTS_HOLDER_HELPERS_149",
+    "MIN_PARTS_HOLDER_CALLS_149",
+    "MIN_PARTS_GATE_FLOOR_VALUES_149",
+    "MIN_PARTS_LEGACY_FLOORS_149",
+)
+
+REGISTRY_MIN_149: Final = {
+    "MIN_PARTS_OFFLINE_CHECKS_149": MIN_PARTS_OFFLINE_CHECKS_149,
+    "MIN_PARTS_OFFLINE_ASSERTS_149": MIN_PARTS_OFFLINE_ASSERTS_149,
+    "MIN_PARTS_OFFLINE_COMPARES_149": MIN_PARTS_OFFLINE_COMPARES_149,
+    "MIN_PARTS_OFFLINE_LITERAL_ELEMENTS_149": MIN_PARTS_OFFLINE_LITERAL_ELEMENTS_149,
+    "MIN_PARTS_OFFLINE_BOOLS_149": MIN_PARTS_OFFLINE_BOOLS_149,
+    "MIN_PARTS_GATE_CHECKS_149": MIN_PARTS_GATE_CHECKS_149,
+    "MIN_PARTS_GATE_ASSERTS_149": MIN_PARTS_GATE_ASSERTS_149,
+    "MIN_PARTS_GATE_COMPARES_149": MIN_PARTS_GATE_COMPARES_149,
+    "MIN_PARTS_GATE_LITERAL_ELEMENTS_149": MIN_PARTS_GATE_LITERAL_ELEMENTS_149,
+    "MIN_PARTS_GATE_BOOLS_149": MIN_PARTS_GATE_BOOLS_149,
+    "MIN_PARTS_LIVE_WINDOW_MARKS_149": MIN_PARTS_LIVE_WINDOW_MARKS_149,
+    "MIN_PARTS_FORBIDDEN_LITERALS_149": MIN_PARTS_FORBIDDEN_LITERALS_149,
+    "MIN_PARTS_FLOOR_NAMES_149": MIN_PARTS_FLOOR_NAMES_149,
+    "MIN_PARTS_HOLDER_CHECKS_149": MIN_PARTS_HOLDER_CHECKS_149,
+    "MIN_PARTS_HOLDER_ASSERTS_149": MIN_PARTS_HOLDER_ASSERTS_149,
+    "MIN_PARTS_HOLDER_HELPERS_149": MIN_PARTS_HOLDER_HELPERS_149,
+    "MIN_PARTS_HOLDER_CALLS_149": MIN_PARTS_HOLDER_CALLS_149,
+    "MIN_PARTS_GATE_FLOOR_VALUES_149": MIN_PARTS_GATE_FLOOR_VALUES_149,
+    "MIN_PARTS_LEGACY_FLOORS_149": MIN_PARTS_LEGACY_FLOORS_149,
+}
+
 #: Написания, которые читает человек, а не машина: маска вырезанного секрета и два источника
 #: момента. Значения обязаны различаться по смыслу, а не переставляться местами: подмена слов
 #: местами оставляла пробы зелёными, потому что прежние пробы сверяли константу с константой
@@ -338,8 +431,69 @@ def _test_names(path: Path) -> list[str]:
     ]
 
 
+#: Текст самого гейта мерится тем же разбором, что и оффлайновая половина: собственный путь
+#: берётся из `__file__`, а не литералом — иначе переименование файла сняло бы счётчик молча.
+GATE_FILE: Final = Path(__file__)
+
+
+def _file_tree(путь: Path) -> ast.Module:
+    return ast.parse(путь.read_text(encoding="utf-8"), filename=str(путь))
+
+
+def _holder_asserts_149(путь: Path, имя_проверки: str) -> int:
+    """Сколько утверждений внутри одной именованной проверки: внешний свидетель держателя."""
+    тело = _func(_file_tree(путь), имя_проверки)
+    return sum(1 for узел in ast.walk(тело) if isinstance(узел, ast.Assert))
+
+
+def _node_facts_walk(путь: Path) -> dict[str, int]:
+    """Первый счёт чисел узлов файла: обход `ast.walk`."""
+    цифры = {"checks": 0, "asserts": 0, "compares": 0, "boolops": 0, "literal_elements": 0}
+    for узел in ast.walk(_file_tree(путь)):
+        if isinstance(узел, ast.FunctionDef) and узел.name.startswith("test_"):
+            цифры["checks"] += 1
+        elif isinstance(узел, ast.Assert):
+            цифры["asserts"] += 1
+        elif isinstance(узел, ast.Compare):
+            цифры["compares"] += 1
+        elif isinstance(узел, ast.BoolOp):
+            цифры["boolops"] += 1
+        elif isinstance(узел, ast.List | ast.Tuple | ast.Set):
+            цифры["literal_elements"] += len(узел.elts)
+        elif isinstance(узел, ast.Dict):
+            цифры["literal_elements"] += len(узел.keys) + len(узел.values)
+    return цифры
+
+
+def _node_facts_stack(путь: Path) -> dict[str, int]:
+    """Второй, независимый счёт тех же чисел: итеративный спуск со стеком.
+
+    `ast.walk` здесь не зовётся и первый помощник тоже: иначе второй счёт стал бы копией
+    первого, и их равенство ничего не значило бы (находка `ADR-137`).
+    """
+    цифры = {"checks": 0, "asserts": 0, "compares": 0, "boolops": 0, "literal_elements": 0}
+    стек: list[ast.AST] = [_file_tree(путь)]
+    while стек:
+        узел = стек.pop()
+        if isinstance(узел, ast.FunctionDef) and узел.name.startswith("test_"):
+            цифры["checks"] += 1
+        elif isinstance(узел, ast.Assert):
+            цифры["asserts"] += 1
+        elif isinstance(узел, ast.Compare):
+            цифры["compares"] += 1
+        elif isinstance(узел, ast.BoolOp):
+            цифры["boolops"] += 1
+        elif isinstance(узел, ast.List | ast.Tuple | ast.Set):
+            цифры["literal_elements"] += len(узел.elts)
+        elif isinstance(узел, ast.Dict):
+            цифры["literal_elements"] += len(узел.keys) + len(узел.values)
+        for ребёнок in ast.iter_child_nodes(узел):
+            стек.append(ребёнок)
+    return цифры
+
+
 def _gate_checks() -> int:
-    return len(_test_names(Path(__file__)))
+    return len(_test_names(GATE_FILE))
 
 
 def _func(tree: ast.Module, имя: str) -> ast.FunctionDef:
@@ -1300,9 +1454,14 @@ def test_атрибуты_переносчика_не_превращаются_�
         "month_bounds",
         "period_of",
     } <= атрибуты, f"слой разучился звать нужные глаголы переносчика: {sorted(атрибуты)}"
-    assert len(атрибуты) >= MIN_CARRIER_ATTRS or len(атрибуты) == len(
-        CARRIER_ATTRS_ALLOWED
-    ), f"атрибутов переносчика {len(атрибуты)}: срез стал читать правила партиционирования сам"
+    assert len(атрибуты) == MIN_CARRIER_ATTRS, (
+        f"атрибутов переносчика {len(атрибуты)} при границе {MIN_CARRIER_ATTRS}: "
+        "срез стал читать правила партиционирования сам"
+    )
+    assert len(CARRIER_ATTRS_ALLOWED) == MIN_CARRIER_ATTRS, (
+        f"граница числа атрибутов ({MIN_CARRIER_ATTRS}) и закрытый перечень глаголов "
+        f"({len(CARRIER_ATTRS_ALLOWED)}) разошлись"
+    )
 
 
 def test_в_файлах_среза_нет_подавлений_проверок() -> None:
@@ -1314,3 +1473,227 @@ def test_в_файлах_среза_нет_подавлений_проверок
             if any(признак in строка for признак in подавления):
                 виновники.append(f"{путь.name}:{номер}")
     assert not виновники, f"в файлах среза появились подавления: {виновники}"
+
+
+# ─── текстовая половина: держатели чисел и границ (`ADR-149`) ───────────────────────────────
+
+
+def test_числа_текстовой_половины_держатся_двумя_независимыми_счётами_149() -> None:
+    """Числа узлов оффлайновой половины и самого гейта — двумя счётцами и знаком равенства.
+
+    Счётцы независимы: первый идёт обходом `ast.walk`, второй — итеративным спуском со стеком
+    и `ast.walk` не зовёт. Равенства само по себе мало: второй счёт мог бы быть присвоен
+    первому, поэтому заперты объявления помощников, их вызовы и прямой перенос значения
+    (приём `ADR-137`).
+
+    Что краснеет от этих чисел: снятая целиком проверка, сведённое к `pass` тело держателя,
+    оглушённое до `True` высказывание с потерей сравнения и снятый элемент литерала
+    (приёмы `ADR-118`, `ADR-131`, `ADR-134`, `ADR-138`).
+    """
+    первый_офф = _node_facts_walk(UNIT_FILE)
+    второй_офф = _node_facts_stack(UNIT_FILE)
+    первый_гейт = _node_facts_walk(GATE_FILE)
+    второй_гейт = _node_facts_stack(GATE_FILE)
+    разошлось: list[str] = []
+    if первый_офф != второй_офф:
+        разошлось.append(
+            f"офлайновая половина: два счётца разошлись: {первый_офф} против {второй_офф}"
+        )
+    if первый_гейт != второй_гейт:
+        разошлось.append(f"гейт: два счётца разошлись: {первый_гейт} против {второй_гейт}")
+    assert not разошлось, "; ".join(разошлось)
+
+    цифры = второй_офф
+    assert цифры["checks"] == MIN_PARTS_OFFLINE_CHECKS_149, (
+        f"проверок в оффлайновой половине {цифры['checks']} при границе "
+        f"{MIN_PARTS_OFFLINE_CHECKS_149}: снятая проверка"
+    )
+    assert цифры["asserts"] == MIN_PARTS_OFFLINE_ASSERTS_149, (
+        f"утверждений в оффлайновой половине {цифры['asserts']} при границе "
+        f"{MIN_PARTS_OFFLINE_ASSERTS_149}: снятое или оглушённое утверждение"
+    )
+    assert цифры["compares"] == MIN_PARTS_OFFLINE_COMPARES_149, (
+        f"сравнений в оффлайновой половине {цифры['compares']} при границе "
+        f"{MIN_PARTS_OFFLINE_COMPARES_149}: снятое сравнение"
+    )
+    assert цифры["literal_elements"] == MIN_PARTS_OFFLINE_LITERAL_ELEMENTS_149, (
+        f"элементов литералов в оффлайновой половине {цифры['literal_elements']} при границе "
+        f"{MIN_PARTS_OFFLINE_LITERAL_ELEMENTS_149}: снятый элемент кортежа или списка"
+    )
+    assert цифры["boolops"] == MIN_PARTS_OFFLINE_BOOLS_149, (
+        f"связок в оффлайновой половине {цифры['boolops']} при границе "
+        f"{MIN_PARTS_OFFLINE_BOOLS_149}"
+    )
+
+    цифры = второй_гейт
+    assert цифры["checks"] == MIN_PARTS_GATE_CHECKS_149, (
+        f"проверок в гейте {цифры['checks']} при границе {MIN_PARTS_GATE_CHECKS_149}: "
+        "снятая проверка гейта"
+    )
+    assert цифры["asserts"] == MIN_PARTS_GATE_ASSERTS_149, (
+        f"утверждений в гейте {цифры['asserts']} при границе {MIN_PARTS_GATE_ASSERTS_149}: "
+        "оглушённое утверждение внутри держателя (приём `ADR-138`)"
+    )
+    assert (
+        цифры["compares"] == MIN_PARTS_GATE_COMPARES_149
+    ), f"сравнений в гейте {цифры['compares']} при границе {MIN_PARTS_GATE_COMPARES_149}"
+    assert цифры["literal_elements"] == MIN_PARTS_GATE_LITERAL_ELEMENTS_149, (
+        f"элементов литералов в гейте {цифры['literal_elements']} при границе "
+        f"{MIN_PARTS_GATE_LITERAL_ELEMENTS_149}: снятый элемент закрытого реестра"
+    )
+    assert (
+        цифры["boolops"] == MIN_PARTS_GATE_BOOLS_149
+    ), f"связок в гейте {цифры['boolops']} при границе {MIN_PARTS_GATE_BOOLS_149}"
+
+    дерево = _file_tree(GATE_FILE)
+    объявления = [
+        узел.name
+        for узел in дерево.body
+        if isinstance(узел, ast.FunctionDef)
+        and узел.name in ("_node_facts_walk", "_node_facts_stack")
+    ]
+    assert объявления == [
+        "_node_facts_walk",
+        "_node_facts_stack",
+    ], f"объявлений помощников двух счётов: {объявления} (ожидалось {MIN_PARTS_HOLDER_HELPERS_149})"
+    второй_помощник = _func(дерево, "_node_facts_stack")
+    запрещённые = [
+        ast.unparse(узел)
+        for узел in ast.walk(второй_помощник)
+        if (isinstance(узел, ast.Attribute) and ast.unparse(узел) == "ast.walk")
+        or (isinstance(узел, ast.Name) and узел.id == "_node_facts_walk")
+    ]
+    assert запрещённые == [], f"второй счёт читает обход первого помощника: {запрещённые}"
+    тело = _func(дерево, "test_числа_текстовой_половины_держатся_двумя_независимыми_счётами_149")
+    вызовы = [
+        узел.func.id
+        for узел in ast.walk(тело)
+        if isinstance(узел, ast.Call)
+        and isinstance(узел.func, ast.Name)
+        and узел.func.id in ("_node_facts_walk", "_node_facts_stack")
+    ]
+    assert вызовы.count("_node_facts_walk") == MIN_PARTS_HOLDER_CALLS_149 // 2, (
+        f"первый помощник вызван {вызовы.count('_node_facts_walk')} раза при норме "
+        f"{MIN_PARTS_HOLDER_CALLS_149 // 2}"
+    )
+    assert вызовы.count("_node_facts_stack") == MIN_PARTS_HOLDER_CALLS_149 // 2, (
+        f"второй помощник вызван {вызовы.count('_node_facts_stack')} раза при норме "
+        f"{MIN_PARTS_HOLDER_CALLS_149 // 2}"
+    )
+    переносы = [
+        ast.unparse(узел)
+        for узел in ast.walk(тело)
+        if isinstance(узел, ast.Assign)
+        and len(узел.targets) == 1
+        and isinstance(узел.targets[0], ast.Name)
+        and isinstance(узел.value, ast.Name)
+        and узел.targets[0].id.startswith("второй")
+        and узел.value.id.startswith("первый")
+    ]
+    assert переносы == [], f"второй счёт присвоен первому прямо: {переносы}"
+
+
+def test_границы_этого_среза_перечислены_и_держатся_равенством_149() -> None:
+    """Каждая граница этого среза названа закрытым перечнем и держится знаком равенства.
+
+    Имя границы обязано стоять операндом сравнения `==`/`!=`: перевод на «не меньше» красит
+    CI (приём `EQUALITY_FLOORS_112`/`EQUALITY_FLOORS_118`). Пустой перечень не переживает
+    собственное снятие: его размер сверен числом, а состав — реестром значений (приём `ADR-145`).
+    """
+    assert len(FLOOR_NAMES_149) == MIN_PARTS_FLOOR_NAMES_149, (
+        f"имён границ в перечне {len(FLOOR_NAMES_149)} при границе " f"{MIN_PARTS_FLOOR_NAMES_149}"
+    )
+    assert len(set(FLOOR_NAMES_149)) == len(FLOOR_NAMES_149), "в перечне границ дубли имён"
+    assert set(REGISTRY_MIN_149) == set(FLOOR_NAMES_149) | set(
+        HOLDER_FLOOR_NAMES_149
+    ), "реестр значений и перечень границ разошлись по составу"
+
+    дерево = _file_tree(GATE_FILE)
+    знаки: dict[str, set[str]] = {имя: set() for имя in FLOOR_NAMES_149}
+    for узел in ast.walk(дерево):
+        if not isinstance(узел, ast.Compare):
+            continue
+        имена = {о.id for о in [узел.left, *узел.comparators] if isinstance(о, ast.Name)}
+        задеты = имена & set(знаки)
+        if not задеты:
+            continue
+        знак = type(узел.ops[0]).__name__
+        for имя in задеты:
+            знаки[имя].add(знак)
+    без_равенства = sorted(имя for имя, набор in знаки.items() if "Eq" not in набор)
+    assert без_равенства == [], f"границы держатся не равенством: {без_равенства}"
+
+    assert len(LIVE_WINDOW_MARKS_108) == MIN_PARTS_LIVE_WINDOW_MARKS_149, (
+        f"знаков живой половины {len(LIVE_WINDOW_MARKS_108)} при границе "
+        f"{MIN_PARTS_LIVE_WINDOW_MARKS_149}: снятый знак перестал что-либо значить"
+    )
+    assert len(FORBIDDEN_BOUND_LITERALS) == MIN_PARTS_FORBIDDEN_LITERALS_149, (
+        f"запрещённых граничных литералов {len(FORBIDDEN_BOUND_LITERALS)} при границе "
+        f"{MIN_PARTS_FORBIDDEN_LITERALS_149}: снятый запрет молча разрешает литерал в шаге CI"
+    )
+
+    имена_проверок = set(_test_names(GATE_FILE))
+    потерянные = sorted(set(HOLDER_CHECK_NAMES_149) - имена_проверок)
+    assert потерянные == [], f"проверки-держатели этого среза пропали: {потерянные}"
+    assert len(HOLDER_CHECK_NAMES_149) == MIN_PARTS_HOLDER_CHECKS_149, (
+        f"имён держателей в перечне {len(HOLDER_CHECK_NAMES_149)} при границе "
+        f"{MIN_PARTS_HOLDER_CHECKS_149}"
+    )
+    внутри = 0
+    for имя in HOLDER_CHECK_NAMES_149:
+        внутри += _holder_asserts_149(GATE_FILE, имя)
+    assert внутри == MIN_PARTS_HOLDER_ASSERTS_149, (
+        f"утверждений внутри проверок-держателей {внутри} при границе "
+        f"{MIN_PARTS_HOLDER_ASSERTS_149}"
+    )
+    assert (
+        внутри <= MIN_PARTS_GATE_ASSERTS_149
+    ), "счёт утверждений целого файла меньше суммы утверждений внутри держателей"
+
+
+def test_объявленные_границы_гейта_сходятся_с_реестрами_двумя_счётами_149() -> None:
+    """У собственных границ гейта два независимых счёта: `globals()` и обход дерева.
+
+    Снятая или переименованная граница исчезает из обоих счётов одновременно, а объявленная
+    граница, не попавшая в закрытый реестр, красит CI (находка `ADR-136` про две дыры
+    держателя таблицы границ; приём `ADR-141` «числа самого гейта заперты равенством»).
+    """
+    из_модуля = {имя for имя in globals() if имя.startswith("MIN_") or имя.startswith("MAX_")}
+    дерево = _file_tree(GATE_FILE)
+    из_дерева: set[str] = set()
+    for узел in дерево.body:
+        if isinstance(узел, ast.AnnAssign) and isinstance(узел.target, ast.Name):
+            if узел.target.id.startswith("MIN_") or узел.target.id.startswith("MAX_"):
+                из_дерева.add(узел.target.id)
+        elif isinstance(узел, ast.Assign):
+            for цель in узел.targets:
+                if isinstance(цель, ast.Name) and (
+                    цель.id.startswith("MIN_") or цель.id.startswith("MAX_")
+                ):
+                    из_дерева.add(цель.id)
+    assert (
+        из_модуля == из_дерева
+    ), f"два счёта объявленных границ разошлись: {sorted(из_модуля ^ из_дерева)}"
+    assert len(из_модуля) == MIN_PARTS_GATE_FLOOR_VALUES_149, (
+        f"объявленных границ {len(из_модуля)} при границе " f"{MIN_PARTS_GATE_FLOOR_VALUES_149}"
+    )
+    реестры = set(REGISTRY_MIN_108) | set(REGISTRY_MIN_149)
+    легаси = set(GATE_LEGACY_FLOORS_149)
+    assert len(легаси) == MIN_PARTS_LEGACY_FLOORS_149, (
+        f"названных объявленных границ вне реестров {len(легаси)} при границе "
+        f"{MIN_PARTS_LEGACY_FLOORS_149}: перечень пережил собственное снятие"
+    )
+    assert not (реестры & легаси), f"граница названа дважды: {sorted(реестры & легаси)}"
+    assert из_модуля == реестры | легаси, (
+        f"граница объявлена и не перечислена в реестрах (или наоборот): "
+        f"{sorted(из_модуля ^ (реестры | легаси))}"
+    )
+    потерявшие_легаси = sorted(имя for имя in легаси if имя not in globals())
+    assert потерявшие_легаси == [], (
+        f"названная граница вне реестров исчезла из гейта: {потерявшие_легаси} — "
+        "её снятие обязано снять и запись перечня"
+    )
+    разошлось = [
+        имя for имя, значение in REGISTRY_MIN_108.items() if globals()[имя] != значение
+    ] + [имя for имя, значение in REGISTRY_MIN_149.items() if globals()[имя] != значение]
+    assert разошлось == [], f"реестр значений разошёлся с константами гейта: {разошлось}"
