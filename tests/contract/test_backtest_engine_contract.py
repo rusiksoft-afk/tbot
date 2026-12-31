@@ -5847,6 +5847,175 @@ ADR_114: Final = (
 )
 ADR_114_AMENDMENT_HEADING: Final = "Поправка 1"
 
+# --- вторая правка `§11.4`: пара «прогон и код» и половины отпечатка (`ADR-148`) -------------
+
+#: Пометка второй правки текста `§11.4`. Правка закрытого раздела ТЗ агентом обязана быть
+#: названа пометкой к редакции и основанием — тем же держателем, что у правки `§8.7`
+#: (`WARNING_CLOSE_AMENDMENT`, `ADR-113`): иначе агентская правка контракта не отличалась бы от
+#: самовольной (`ADR-019`: репозиторий публичный, историю не переписывать).
+ADR_148_AMENDMENT: Final = "Дополнение к редакции 1.0 от 2026-12-31"
+
+#: Основания второй правки, обязанные читаться в тексте `§11.4` и в оформлении полным токеном
+#: (приём `WARNING_CLOSE_MARKS`: усохший перечень красит голову, а не перестаёт требовать одно
+#: из оснований; пакет ответов — `docs/HANDOFF.md §4` п. 36).
+ADR_148_MARKS: Final[tuple[str, ...]] = (
+    "a8b26825-668e-42ea-af64-2f76231c1972",
+    "authorize_agent",
+    "ADR-148",
+    "2026-12-31",
+)
+MIN_ADR_148_MARKS_COUNT: Final[int] = 4
+
+#: Имя ответа заказчика в тексте ТЗ обязано читаться закавыченным: без кавычек подмена
+#: `authorize_agent` на `authorize_agent2` остаётся подстрокой (приём `ADR-094`, `ADR-113`).
+ADR_148_ANSWER_MARK: Final = "authorize_agent"
+
+#: Колонки натуральной ключевой пары, названные правкой `§11.4`. Тот же состав, что держит
+#: носитель (`packages/storage/warning_closure_store.py:CLOSURE_KEY_COLUMNS`): текст ТЗ и
+#: носитель сверяются двумя независимыми счётами, а не переписываются из одного места.
+CLOSURE_PAIR_COLUMNS_148: Final[tuple[str, ...]] = ("run_uid", "warning_code")
+MIN_CLOSURE_PAIR_COLUMNS_148: Final[int] = 2
+
+#: Обе половины отпечатка расчёта прогона, названные правкой `§11.4`: без них «закрыто» осталось
+#: бы утверждением без проверяемого содержимого (позиция `docs/HANDOFF.md §4` п. 36 до ответа).
+CLOSURE_DIGEST_COLUMNS_148: Final[tuple[str, ...]] = ("inputs_sha256", "outcome_sha256")
+MIN_CLOSURE_DIGEST_COLUMNS_148: Final[int] = 2
+
+#: Число колонок тела ряда подтверждений по замеру головы (`CLOSURE_BODY_COLUMNS` носителя: две
+#: половины отпечатка плюс автор, момент и номер строки журнала). Пол стоит ровно на замере:
+#: без него правка могла бы назвать половины, а тело ряда усохло бы незаметно.
+MIN_CLOSURE_BODY_COLUMNS_148: Final[int] = 5
+
+#: Имя ограничения пары. Правка ТЗ его не печатает (в тексте оно названо словами «имя
+#: ограничения пары держится носителем и ревизией и называется в оформлении среза»), поэтому
+#: держатель один — сверка с носителем и с оформлением, а не с текстом `§11.4`.
+CLOSURE_PAIR_KEY_NAME_148: Final = "uq_backtest_warning_closures_run_uid_warning_code"
+
+#: Притязания второй правки о том, что именно держит ряд подтверждения. Текстовый реестр держит
+#: смысл: правка могла бы назвать колонки и не сказать, чем заканчивается повтор и чужое
+#: подтверждение (приём `WARNING_CLOSE_STATE_CLAIMS`).
+TZ_CLOSURE_PAIR_CLAIMS_148: Final[tuple[str, ...]] = (
+    "ровно один ряд",
+    "не плодит ни ряда, ни строки журнала",
+    "другим подтверждением читается отказом",
+    "обе половины отпечатка расчёта прогона",
+    "не входит в закрытый перечень",
+)
+MIN_TZ_CLOSURE_PAIR_CLAIMS_148: Final[int] = 5
+
+#: Второй счёт имён — исходники носителя, прочитанные деревом, без импорта модуля: иначе гейт
+#: доказывал бы имена тем же объектом, который их объявляет (приём `_code_string_mentions`).
+CLOSURE_STORE_SOURCE_148: Final = ROOT / "packages" / "storage" / "warning_closure_store.py"
+CLOSURE_MODELS_SOURCE_148: Final = ROOT / "packages" / "storage" / "models.py"
+CLOSURE_STORE_KEY_REGISTRY_148: Final = "CLOSURE_KEY_COLUMNS"
+CLOSURE_STORE_BODY_REGISTRY_148: Final = "CLOSURE_BODY_COLUMNS"
+CLOSURE_MODELS_KEY_NAME_148: Final = "CLOSURE_UNIQUE_KEY_NAME"
+
+#: Оформление этого среза и его таблица границ: имя строки обязано совпасть с именем константы
+#: проверки, а число — со значением константы (приём `FLOOR_FORMS_113`, `FLOOR_FORMS_094`).
+ADR_148: Final = (
+    ROOT
+    / "docs"
+    / "adr"
+    / "ADR-148-backtest-warning-closure-natural-key-pair-and-digest-halves-gate.md"
+)
+ADR_148_FLOOR_SECTION: Final = "Границы среза (`ADR-148`)"
+FLOOR_FORMS_148: Final[tuple[str, ...]] = (
+    "MIN_ADR_148_MARKS_COUNT",
+    "MIN_CLOSURE_PAIR_COLUMNS_148",
+    "MIN_CLOSURE_DIGEST_COLUMNS_148",
+    "MIN_CLOSURE_BODY_COLUMNS_148",
+    "MIN_TZ_CLOSURE_PAIR_CLAIMS_148",
+    "MIN_ADR_148_FLOOR_ROWS",
+)
+MIN_ADR_148_FLOOR_ROWS: Final[int] = 6
+
+
+def _carrier_literal_148(source: str, name: str) -> ast.expr:
+    """Единственное присваивание верхнего уровня с таким именем — как узел значения.
+
+    Значение читается из дерева, а не импортом модуля: импорт дал бы проверку «носитель называет
+    сам себя». Присваиваний обязано быть ровно одно: второе означало бы второй перечень тех же
+    колонок, а ноль — что имени в носителе больше нет (приём `ADR-105` п. 15: разбор держит и
+    половину чтения, а снятый перечень красен, а не пуст).
+    """
+    tree = ast.parse(source)
+    found: list[ast.expr] = []
+    for node in tree.body:
+        target: ast.expr | None = None
+        value: ast.expr | None = None
+        if isinstance(node, ast.Assign):
+            value = node.value
+            if len(node.targets) == 1:
+                target = node.targets[0]
+        elif isinstance(node, ast.AnnAssign):
+            target, value = node.target, node.value
+        if isinstance(target, ast.Name) and target.id == name and value is not None:
+            found.append(value)
+    if len(found) != 1:
+        raise AssertionError(
+            f"присваиваний {name!r}: {len(found)}, а ждём ровно одно: второго перечня колонок"
+            " у носителя нет, а отсутствие значения читается отказом, а не пустым кортежем"
+        )
+    return found[0]
+
+
+def _literal_texts_148(node: ast.expr) -> tuple[str, ...]:
+    """Строки кортежа строковых литералов; пустой кортеж — если форма не та.
+
+    Список вместо кортежа принимается и помечается отдельно вызывающим слоем: и то и другое —
+    второй перечень, которого у носителя быть не может, но назвать отказ одним словом обязывает
+    закрытый держатель, а не тип узла.
+    """
+    if not isinstance(node, ast.Tuple | ast.List):
+        return ()
+    строки: list[str] = []
+    for элемент in node.elts:
+        if not isinstance(элемент, ast.Constant) or not isinstance(элемент.value, str):
+            return ()
+        строки.append(элемент.value)
+    return tuple(строки)
+
+
+def _carrier_names_148(source: str, name: str) -> tuple[str, ...]:
+    """Закрытый перечень колонок носителя, прочитанный деревом, а не импортом модуля."""
+    имена = _literal_texts_148(_carrier_literal_148(source, name))
+    if not имена:
+        raise AssertionError(
+            f"присваивание {name!r} не читается перечнем непустых строковых литералов:"
+            " второго перечня колонок у носителя быть не может, а пустой перечень — снятие"
+            " правила, а не значение"
+        )
+    return имена
+
+
+def _carrier_word_148(source: str, name: str) -> str:
+    """Строковая константа носителя (имя охранного ограничения пары), прочитанная деревом."""
+    узел = _carrier_literal_148(source, name)
+    значение = узел.value if isinstance(узел, ast.Constant) else None
+    if not isinstance(значение, str) or not значение:
+        raise AssertionError(
+            f"присваивание {name!r} не читается непустой строковой константой: имя ограничения"
+            " держится одной константой модели"
+        )
+    return значение
+
+
+def _closure_amendment_region_148() -> str:
+    """Регион второй правки `§11.4`: от пометки до конца раздела.
+
+    Пометка обязана стоять ровно один раз: вторая означала бы, что правка разошлась по двум
+    местам одного раздела и «дополнение» больше не читается как одна правка с одним основанием
+    (приём `_warning_close_paragraph`).
+    """
+    section = tz_section("## 11.4 Прозрачность результата в UI", "## 11.5 Проверка")
+    части = section.split(ADR_148_AMENDMENT)
+    if len(части) != 2:
+        raise AssertionError(
+            f"пометок правки {ADR_148_AMENDMENT!r} в `§11.4`: {len(части) - 1}, а ждём ровно одну"
+        )
+    return ADR_148_AMENDMENT + части[1]
+
 
 def _warning_close_paragraph(text: str) -> str:
     """Один абзац правки ТЗ, называющий имя. Пометка и основания читаются по секции целиком.
@@ -6263,6 +6432,130 @@ def test_границы_оформления_ADR_113_читаются_из_но�
     assert len(FLOOR_FORMS_113) == MIN_ADR_113_FLOOR_ROWS, (
         f"строк в закрытом перечне {len(FLOOR_FORMS_113)}, а граница"
         f" {MIN_ADR_113_FLOOR_ROWS}: пол стоит ровно на замере, поэтому снятая, лишняя или"
+        " пропущенная строка красит CI"
+    )
+    assert not wrong, "число оформления разъехалось с числом носителя: " + "; ".join(wrong)
+
+
+def test_правка_11_4_называет_пару_половины_отпечатка_и_основания() -> None:
+    """Вторая правка `§11.4` названа пометкой, основаниями и притязаниями о ряде подтверждения.
+
+    Держатель — не факт наличия абзаца, а закрытые перечни: правка могла бы назвать колонки пары
+    и не сказать, чем заканчивается повтор доставки и чужое подтверждение, или ввести пятое
+    написание кода предупреждения под видом состояния. Четвёртый код и его порядок держит
+    `test_коды_предупреждений_читаются_из_11_4_в_обе_стороны` (`tz_warning_codes`), а здесь
+    дополнительно запрещены закавыченные написания кодов внутри самого дополнения.
+    """
+    region = _closure_amendment_region_148()
+    flat = _flat(region)
+    for claim in TZ_CLOSURE_PAIR_CLAIMS_148:
+        assert claim in flat, f"правка `§11.4` не называет притязание {claim!r}"
+    assert len(TZ_CLOSURE_PAIR_CLAIMS_148) == MIN_TZ_CLOSURE_PAIR_CLAIMS_148, (
+        f"притязаний правки {len(TZ_CLOSURE_PAIR_CLAIMS_148)}, а ждёт"
+        f" {MIN_TZ_CLOSURE_PAIR_CLAIMS_148}: снятая строка перечня просто теряла бы итерацию"
+    )
+    for name in CLOSURE_PAIR_COLUMNS_148 + CLOSURE_DIGEST_COLUMNS_148:
+        assert f"`{name}`" in region, f"правка `§11.4` не называет колонку {name!r} закавыченно"
+    for mark in ADR_148_MARKS:
+        assert _full_token_re(mark).search(
+            region
+        ), f"правка `§11.4` не называет полным токеном основание {mark!r}"
+    assert (
+        len(ADR_148_MARKS) == MIN_ADR_148_MARKS_COUNT
+    ), f"оснований правки {len(ADR_148_MARKS)}, а ждёт {MIN_ADR_148_MARKS_COUNT}"
+    assert (
+        f"`{ADR_148_ANSWER_MARK}`" in region
+    ), f"имя ответа заказчика {ADR_148_ANSWER_MARK!r} в правке `§11.4` не закавычено"
+    codes = re.findall(r"`([A-Z][A-Z_]{3,})`", region)
+    assert not codes, (
+        f"дополнение к `§11.4` вводит закавыченные написания кодов {sorted(set(codes))}: у "
+        "раздела ровно четыре кода `§11.4`, а закрытие предупреждения — состояние карточки"
+    )
+
+
+def test_правка_11_4_сверяется_с_носителем_подтверждений_двумя_счётами() -> None:
+    """Имена пары и половин отпечатка из правки `§11.4` обязаны совпасть с носителем.
+
+    Первый счёт — текст ТЗ, второй — присваивания носителя и модели, прочитанные деревом без
+    импорта: переименование колонки в носителе красит голову, а не оставляет ТЗ утверждать то,
+    чего в базе больше нет. Третий счёт — имя ограничения из модели: его правка ТЗ словами не
+    печатает, и держится оно сверкой с оформлением среза (проверка ниже).
+    """
+    store = CLOSURE_STORE_SOURCE_148.read_text(encoding="utf-8")
+    models = CLOSURE_MODELS_SOURCE_148.read_text(encoding="utf-8")
+    key = _carrier_names_148(store, CLOSURE_STORE_KEY_REGISTRY_148)
+    body = _carrier_names_148(store, CLOSURE_STORE_BODY_REGISTRY_148)
+    key_name = _carrier_word_148(models, CLOSURE_MODELS_KEY_NAME_148)
+    assert (
+        key == CLOSURE_PAIR_COLUMNS_148
+    ), f"носитель называет пару {key}, а правка `§11.4` — {CLOSURE_PAIR_COLUMNS_148}"
+    assert key_name == CLOSURE_PAIR_KEY_NAME_148, (
+        f"модель называет ограничение пары {key_name!r}, а оформление и носитель —"
+        f" {CLOSURE_PAIR_KEY_NAME_148!r}"
+    )
+    assert body[:MIN_CLOSURE_DIGEST_COLUMNS_148] == CLOSURE_DIGEST_COLUMNS_148, (
+        f"носитель называет половины отпечатка {body[:2]}, а правка `§11.4` —"
+        f" {CLOSURE_DIGEST_COLUMNS_148}"
+    )
+    assert len(body) == MIN_CLOSURE_BODY_COLUMNS_148, (
+        f"колонок тела ряда подтверждений {len(body)}, а граница"
+        f" {MIN_CLOSURE_BODY_COLUMNS_148}: пол стоит ровно на замере, поэтому снятая колонка"
+        " тела красит CI, а не сужает ряд молча"
+    )
+    assert not (set(key) & set(body)), "колонка пары стоит и в теле ряда — составы разошлись"
+    region = _closure_amendment_region_148()
+    for name in key + body[:MIN_CLOSURE_DIGEST_COLUMNS_148]:
+        assert f"`{name}`" in region, f"правка `§11.4` не называет колонку {name!r} из носителя"
+
+
+def test_оформление_ADR_148_называет_ограничение_пары_и_основания() -> None:
+    """Оформление обязано назвать имя ограничения пары, отступление от `§4.1` и основания.
+
+    Правка ТЗ говорит про пару словами, а именем ограничения распоряжается носитель и ревизия
+    `0016`: единственное место, где имя сверяется с текстом, — оформление среза. Отступление от
+    закрытого перечня `§4.1` обязано быть названо основанием, иначе «отношения нет в перечне»
+    выглядело бы позабытым, а не решённым (приём `ADR-114` п. 4 и `ADR-082` поправка 1).
+    """
+    text = ADR_148.read_text(encoding="utf-8")
+    assert (
+        CLOSURE_PAIR_KEY_NAME_148 in text
+    ), "оформление не называет имя ограничения пары, которое держат носитель и ревизия"
+    for name in CLOSURE_PAIR_COLUMNS_148 + CLOSURE_DIGEST_COLUMNS_148:
+        assert f"`{name}`" in text, f"оформление не называет колонку {name!r}"
+    for mark in ADR_148_MARKS:
+        assert mark in text, f"оформление не называет основание правки {mark!r}"
+    for phrase in ("§4.1", "§4.8", "§11.4"):
+        assert phrase in text, f"оформление не называет раздел {phrase}: отступление не названо"
+
+
+def test_границы_оформления_ADR_148_читаются_из_носителя() -> None:
+    """Таблица границ `ADR-148` обязана называть те же числа, что держат проверки.
+
+    Приём `FLOOR_FORMS_113`, `FLOOR_FORMS_094`: без машинной сверки чисел таблица границ —
+    проза, снятый пол или опущенная строка оставили бы CI зелёным при усохшем правиле.
+    """
+    text = ADR_148.read_text(encoding="utf-8")
+    части = text.split(ADR_148_FLOOR_SECTION)
+    assert len(части) == 2, (
+        f"раздел границ {ADR_148_FLOOR_SECTION!r} встречается в оформлении"
+        f" {len(части) - 1} раз: строки таблицы читались бы из чужого раздела"
+    )
+    section = части[1].split("\n## ")[0]
+    rows = re.findall(r"^\|\s*`([A-Z_0-9]+)`\s*\|\s*(\d+)\s*\|", section, re.MULTILINE)
+    assert rows, f"в оформлении нет таблицы границ раздела {ADR_148_FLOOR_SECTION!r}"
+    declared = {name: int(value) for name, value in rows}
+    assert len(rows) == MIN_ADR_148_FLOOR_ROWS, (
+        f"строк таблицы границ {len(rows)}, а граница {MIN_ADR_148_FLOOR_ROWS}: пол"
+        " стоит ровно на замере, поэтому снятая, лишняя или пропущенная строка красит CI"
+    )
+    missing = sorted(set(FLOOR_FORMS_148) - set(declared))
+    assert not missing, f"граница не названа в таблице оформления: {missing}"
+    extra = sorted(set(declared) - set(FLOOR_FORMS_148))
+    assert not extra, f"таблица называет границу вне закрытого перечня проверки: {extra}"
+    wrong = _doc_floor_mismatches_118(FLOOR_FORMS_148, globals(), declared)
+    assert len(FLOOR_FORMS_148) == MIN_ADR_148_FLOOR_ROWS, (
+        f"строк в закрытом перечне {len(FLOOR_FORMS_148)}, а граница"
+        f" {MIN_ADR_148_FLOOR_ROWS}: пол стоит ровно на замере, поэтому снятая, лишняя или"
         " пропущенная строка красит CI"
     )
     assert not wrong, "число оформления разъехалось с числом носителя: " + "; ".join(wrong)
@@ -8148,8 +8441,8 @@ MIN_PAGE_ROW_CLASSES_117: Final = 6
 MIN_PAGE_NUMBERS_PAIRS_117: Final = 3
 MIN_PAGE_CONTEXT_PAIRS_117: Final = 3
 MIN_PAGE_PATH_NAMES_117: Final = 4
-MIN_GATE_CHECKS_117: Final = 126
-MIN_GATE_ASSERT_STATEMENTS_117: Final = 793
+MIN_GATE_CHECKS_117: Final = 130
+MIN_GATE_ASSERT_STATEMENTS_117: Final = 817
 MIN_EMPTY_WATCH_NAMES_117: Final = 5
 
 #: Имена закрытых реестров гейта, которым не позволено быть пустыми литералами.
