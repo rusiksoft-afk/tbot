@@ -99,7 +99,7 @@ LIVE_TEST_NAMES: Final = (
 #: оформления (`ADR-108` раздел 10), а не молчаливое ослабление (приём `ADR-089`).
 MIN_UNIT_TESTS: Final = 57
 MIN_LIVE_TESTS: Final = 8
-MIN_GATE_CHECKS: Final = 32
+MIN_GATE_CHECKS: Final = 35
 MIN_WORD_NAME_USES: Final = 144
 MIN_MODULE_RAISES: Final = 12
 MIN_POSTINIT_PROBLEMS: Final = 16
@@ -107,7 +107,7 @@ MIN_MEASURE_CALLS: Final = 4
 MIN_REPORT_CALLS: Final = 5
 MIN_CARRIER_ATTRS: Final = 10
 MIN_ADR_108_MARKERS: Final = 38
-MIN_DOC_TABLE_ROWS: Final = 14
+MIN_DOC_TABLE_ROWS: Final = 23
 MIN_WORD_USES_EACH: Final = 2
 
 #: Знаки живой половины, введённые по находкам живых прогонов (`ADR-108` п. 12): сверка каталога с
@@ -142,22 +142,26 @@ MIN_PARTS_OFFLINE_COMPARES_149: Final = 227
 MIN_PARTS_OFFLINE_LITERAL_ELEMENTS_149: Final = 458
 MIN_PARTS_OFFLINE_BOOLS_149: Final = 0
 MIN_PARTS_GATE_CHECKS_149: Final = 35
-MIN_PARTS_GATE_ASSERTS_149: Final = 172
-MIN_PARTS_GATE_COMPARES_149: Final = 189
-MIN_PARTS_GATE_LITERAL_ELEMENTS_149: Final = 491
+MIN_PARTS_GATE_ASSERTS_149: Final = 173
+MIN_PARTS_GATE_COMPARES_149: Final = 190
+MIN_PARTS_GATE_LITERAL_ELEMENTS_149: Final = 494
 MIN_PARTS_GATE_BOOLS_149: Final = 48
 MIN_PARTS_LIVE_WINDOW_MARKS_149: Final = 9
 MIN_PARTS_FORBIDDEN_LITERALS_149: Final = 2
-MIN_PARTS_FLOOR_NAMES_149: Final = 12
+MIN_PARTS_FLOOR_NAMES_149: Final = 13
 MIN_PARTS_HOLDER_CHECKS_149: Final = 3
 MIN_PARTS_HOLDER_ASSERTS_149: Final = 33
 MIN_PARTS_HOLDER_HELPERS_149: Final = 2
 MIN_PARTS_HOLDER_CALLS_149: Final = 4
-MIN_PARTS_GATE_FLOOR_VALUES_149: Final = 34
+MIN_PARTS_GATE_FLOOR_VALUES_149: Final = 35
+MIN_PARTS_LAYER_WORD_USES_149: Final = 3
 MIN_PARTS_LEGACY_FLOORS_149: Final = 1
 
 #: Объявленные границы гейта, которых нет ни в реестре `REGISTRY_MIN_108`, ни в таблице границ
-#: `ADR-108`: `MIN_WORD_USES_EACH` (срез `T-204` `R2`) держится константой в двух проверках,
+#: `ADR-108`: `MIN_WORD_USES_EACH` (срез `T-204` `R2`) держится константой в проверке имён
+#: слов переносчика; для слов отказа самого среза у того же счётчика другой замер, и общий пол
+#: давал зазор (`K`-ряд матрицы на полу с зазором даёт зелёный ряд — приём `ADR-112`), поэтому
+#: этот срез ввёл свою границу `MIN_PARTS_LAYER_WORD_USES_149`.
 #: но в реестр и в таблицу оформления не попала — закрытый перечень называет это состоянием
 #: среза, а не молчанием (приём `ADR-113` про код отметки без порождающей ветви: дыра названа,
 #: а не спрячана). Перенос в `REGISTRY_MIN_108` требует строки таблицы `ADR-108` и пересъёмки
@@ -179,6 +183,7 @@ FLOOR_NAMES_149: Final = (
     "MIN_PARTS_GATE_BOOLS_149",
     "MIN_PARTS_LIVE_WINDOW_MARKS_149",
     "MIN_PARTS_FORBIDDEN_LITERALS_149",
+    "MIN_PARTS_LAYER_WORD_USES_149",
 )
 
 #: Проверки-держатели этого среза. У проверки собственных счётцев внешнего свидетеля нет,
@@ -219,6 +224,7 @@ REGISTRY_MIN_149: Final = {
     "MIN_PARTS_HOLDER_HELPERS_149": MIN_PARTS_HOLDER_HELPERS_149,
     "MIN_PARTS_HOLDER_CALLS_149": MIN_PARTS_HOLDER_CALLS_149,
     "MIN_PARTS_GATE_FLOOR_VALUES_149": MIN_PARTS_GATE_FLOOR_VALUES_149,
+    "MIN_PARTS_LAYER_WORD_USES_149": MIN_PARTS_LAYER_WORD_USES_149,
     "MIN_PARTS_LEGACY_FLOORS_149": MIN_PARTS_LEGACY_FLOORS_149,
 }
 
@@ -562,7 +568,12 @@ def test_слова_отказа_самого_слоя_замкнуты_и_ка�
     assert len(слова) == 9, "состав слов отказа самого среза изменился"
     assert len(set(слова)) == 9, "слова отказа самого среза повторяются"
     счётчик = _word_name_counts(_tree(MODULE_FILE))
-    тихие = [имя for имя in слова if счётчик.get(имя, 0) < MIN_WORD_USES_EACH]
+    минимум = min(счётчик.get(имя, 0) for имя in слова)
+    assert минимум == MIN_PARTS_LAYER_WORD_USES_149, (
+        f"наименьшее число употреблений слова отказа самого среза {минимум} при границе "
+        f"{MIN_PARTS_LAYER_WORD_USES_149}: пол отстал от замера (приём `ADR-112`)"
+    )
+    тихие = [имя for имя in слова if счётчик.get(имя, 0) < MIN_PARTS_LAYER_WORD_USES_149]
     assert not тихие, (
         f"слова {sorted(тихие)} объявлены и больше не встречаются в носителе: отказ снят, а "
         "перечень молчит"
