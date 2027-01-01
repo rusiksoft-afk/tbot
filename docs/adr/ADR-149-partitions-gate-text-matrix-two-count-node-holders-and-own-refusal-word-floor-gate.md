@@ -317,9 +317,9 @@ job'а `164514426590`, `подавлений проверок: 19 (базовы�
 Артефакты съёмки — вне дерева, в репозиторий не заводятся (`%TEMP%/adr149/`: водитель
 `matrix149.py`, планы `plan149.json`, `plan149w2.json`, `plan149w3.json`, `plan149w4.json`,
 `plan149w5.json`, перечни шардов `only149w4-*.txt` и `only149w4r-*.txt`, журналы
-`journal-adr149w1-*`, `journal-adr149w2-*`, `journal-adr149w3-*`, `journal-adr149w4-*`,
+`journal-149w1.jsonl`, `journal-adr149w2-*`, `journal-adr149w3-*`, `journal-adr149w4-*`,
 `journal-adr149w4r-*`, `journal-adr149w5-*`, агрегаторы `compare149w2.py`, `compare149w34.py`,
-`compare149w35.py`, `recon149final.py`, `patch149ci*.py` (оффлайн-предпроверка плана парсингом),
+`compare149w35.py`, `recon149final.py`, `patch149ci.py`, `patch149ci2.py`, `patch149ci3.py` (оффлайн-предпроверка плана парсингом),
 сводки `wave-summary-149.txt`, `greens-149-w5.txt`, `greens-families-149w5.txt`,
 `compare-149w35.txt`, `w-flips-149.txt`, логи `offline-5f34674.log` и
 `ci-53111453233-{tests,lint}.log`); четыре worktree `wt149a..d` сняты после съёмки.
