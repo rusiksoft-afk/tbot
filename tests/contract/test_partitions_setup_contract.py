@@ -142,9 +142,9 @@ MIN_PARTS_OFFLINE_COMPARES_149: Final = 227
 MIN_PARTS_OFFLINE_LITERAL_ELEMENTS_149: Final = 458
 MIN_PARTS_OFFLINE_BOOLS_149: Final = 0
 MIN_PARTS_GATE_CHECKS_149: Final = 35
-MIN_PARTS_GATE_ASSERTS_149: Final = 173
-MIN_PARTS_GATE_COMPARES_149: Final = 190
-MIN_PARTS_GATE_LITERAL_ELEMENTS_149: Final = 494
+MIN_PARTS_GATE_ASSERTS_149: Final = 175
+MIN_PARTS_GATE_COMPARES_149: Final = 192
+MIN_PARTS_GATE_LITERAL_ELEMENTS_149: Final = 498
 MIN_PARTS_GATE_BOOLS_149: Final = 48
 MIN_PARTS_LIVE_WINDOW_MARKS_149: Final = 9
 MIN_PARTS_FORBIDDEN_LITERALS_149: Final = 2
@@ -945,6 +945,11 @@ def test_шаги_среза_в_ci_заперты_именами_и_исполн
             "grep -q 'PARTITIONS_AHEAD_COVERED'",
         ],
     }
+    assert len(исполняемое) == len(CI_STEPS), (
+        f"реестр исполняемых строк покрывает {len(исполняемое)} записи на {len(CI_STEPS)} шагов: "
+        "индекс `CI_STEPS` в ключе обязан различать шаги, иначе два шага сливаются в одну запись "
+        "и исполняемая строка пропавшего шага не читается вовсе (`ADR-149`)"
+    )
     for шаг_ключ, строки in исполняемое.items():
         шаг, _ = _step(*шаг_ключ)
         тело = str(шаг.get("run", ""))
@@ -959,14 +964,17 @@ def test_роль_в_ci_объявлена_только_там_где_она_н�
         f"шаг наводки получил окружение {шаг_наводки.get('env')!r}: роль обязана быть названа "
         "именно здесь, а `check` и печать границ — без неё (`ADR-018`)"
     )
-    for ключ, подпись in (
-        (CI_STEPS[0], "печать границ"),
-        (CI_STEPS[2], "живая половина"),
-    ):
+    пары_без_роли = ((CI_STEPS[0], "печать границ"), (CI_STEPS[2], "живая половина"))
+    for ключ, подпись in пары_без_роли:
         шаг, _ = _step(*ключ)
         assert "TBOT_MIGRATION_DB_USER" not in str(
             шаг.get("env")
         ), f"шаг {подпись} объявляет роль-владельца: замер без роли обязан оставаться без неё"
+    assert {ключ for ключ, _ in пары_без_роли} | {CI_STEPS[1], CI_STEPS[3]} == set(CI_STEPS), (
+        f"пары «шаг ↔ ожидание без роли» покрывают {len(пары_без_роли)} шага из {len(CI_STEPS)}: "
+        "у шага наводки роль объявлена, у шага стенда её читает сервис `migrate`, а шаг среза без "
+        "такой пары остаётся без контроля роли вовсе (`ADR-149`)"
+    )
     шаг_стенда, _ = _step(*CI_STEPS[3])
     assert "TBOT_MIGRATION_DB_USER" not in str(шаг_стенда.get("run", "")), (
         "шаг стенда задаёт роль в шаге, а не получает её от сервиса `migrate`: шаг повторяет "
