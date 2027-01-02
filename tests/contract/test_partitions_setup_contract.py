@@ -141,19 +141,19 @@ MIN_PARTS_OFFLINE_ASSERTS_149: Final = 208
 MIN_PARTS_OFFLINE_COMPARES_149: Final = 227
 MIN_PARTS_OFFLINE_LITERAL_ELEMENTS_149: Final = 458
 MIN_PARTS_OFFLINE_BOOLS_149: Final = 0
-MIN_PARTS_GATE_CHECKS_149: Final = 35
-MIN_PARTS_GATE_ASSERTS_149: Final = 175
-MIN_PARTS_GATE_COMPARES_149: Final = 192
-MIN_PARTS_GATE_LITERAL_ELEMENTS_149: Final = 498
-MIN_PARTS_GATE_BOOLS_149: Final = 48
+MIN_PARTS_GATE_CHECKS_149: Final = 38
+MIN_PARTS_GATE_ASSERTS_149: Final = 202
+MIN_PARTS_GATE_COMPARES_149: Final = 232
+MIN_PARTS_GATE_LITERAL_ELEMENTS_149: Final = 802
+MIN_PARTS_GATE_BOOLS_149: Final = 54
 MIN_PARTS_LIVE_WINDOW_MARKS_149: Final = 9
 MIN_PARTS_FORBIDDEN_LITERALS_149: Final = 2
-MIN_PARTS_FLOOR_NAMES_149: Final = 13
+MIN_PARTS_FLOOR_NAMES_149: Final = 28
 MIN_PARTS_HOLDER_CHECKS_149: Final = 3
 MIN_PARTS_HOLDER_ASSERTS_149: Final = 33
 MIN_PARTS_HOLDER_HELPERS_149: Final = 2
 MIN_PARTS_HOLDER_CALLS_149: Final = 4
-MIN_PARTS_GATE_FLOOR_VALUES_149: Final = 35
+MIN_PARTS_GATE_FLOOR_VALUES_149: Final = 54
 MIN_PARTS_LAYER_WORD_USES_149: Final = 3
 MIN_PARTS_LEGACY_FLOORS_149: Final = 1
 
@@ -184,6 +184,71 @@ FLOOR_NAMES_149: Final = (
     "MIN_PARTS_LIVE_WINDOW_MARKS_149",
     "MIN_PARTS_FORBIDDEN_LITERALS_149",
     "MIN_PARTS_LAYER_WORD_USES_149",
+    "MIN_PARTS_CI_DOMAIN_STEPS_150",
+    "MIN_PARTS_ROLE_ENV_STEPS_150",
+    "MIN_PARTS_ROLE_RUN_STEPS_150",
+    "MIN_PARTS_ROLE_MARKS_150",
+    "MIN_PARTS_STEP_ALIASES_150",
+    "MIN_PARTS_ORDER_PAIRS_150",
+    "MIN_PARTS_ORDER_VERDICT_WORDS_150",
+    "MIN_PARTS_BOUNDS_VERDICTS_150",
+    "MIN_PARTS_PROBE_VERDICTS_150",
+    "MIN_PARTS_PROBE_ROLE_DUP_150",
+    "MIN_PARTS_PROBE_ROLE_RUN_150",
+    "MIN_PARTS_ORDER_POSITIONS_150",
+    "MIN_PARTS_ORDER_TIES_150",
+    "MIN_PARTS_NAMED_CI_STEPS_150",
+    "MIN_PARTS_CI_DOMAIN_JOBS_150",
+)
+
+# ── границы мер (`ADR-150`): числа пересняты ровно на замер головы (приём `ADR-112`/`ADR-118`) ─
+
+MIN_PARTS_CI_DOMAIN_STEPS_150: Final = 73
+MIN_PARTS_ROLE_ENV_STEPS_150: Final = 1
+MIN_PARTS_ROLE_RUN_STEPS_150: Final = 0
+MIN_PARTS_ROLE_MARKS_150: Final = 4
+MIN_PARTS_STEP_ALIASES_150: Final = 4
+MIN_PARTS_ORDER_PAIRS_150: Final = 4
+MIN_PARTS_ORDER_VERDICT_WORDS_150: Final = 3
+MIN_PARTS_BOUNDS_VERDICTS_150: Final = 3
+MIN_PARTS_PROBE_VERDICTS_150: Final = 3
+MIN_PARTS_PROBE_ROLE_DUP_150: Final = 2
+MIN_PARTS_PROBE_ROLE_RUN_150: Final = 1
+MIN_PARTS_MEASURE_HELPERS_150: Final = 5
+MIN_PARTS_MEASURE_CALLS_150: Final = 10
+MIN_PARTS_MEASURE_CHECKS_150: Final = 3
+MIN_PARTS_MEASURE_CHECK_ASSERTS_150: Final = 12
+MIN_PARTS_ORDER_TIES_150: Final = 0
+MIN_PARTS_NAMED_CI_STEPS_150: Final = 66
+MIN_PARTS_CI_DOMAIN_JOBS_150: Final = 2
+MIN_PARTS_ORDER_POSITIONS_150: Final = 6
+
+#: Число вызовов каждого помощника меры внутри гейта: реестр пар «имя → число». Снятый вызов
+#: красит CI числом (приём `ADR-105`/`ADR-141`).
+MEASURE_CALLS_150: Final = {
+    "_pair_verdict_150": 3,
+    "_all_ci_steps_150": 1,
+    "_role_marks_150": 2,
+    "_step_index_150": 3,
+    "_alias_positions_150": 1,
+}
+
+#: Помощники меры этого среза: объявление каждого обязан быть ровно одним, иначе второй счёт
+#: становится копией первого (приём `ADR-137`).
+MEASURE_HELPER_NAMES_150: Final = (
+    "_pair_verdict_150",
+    "_all_ci_steps_150",
+    "_role_marks_150",
+    "_step_index_150",
+    "_alias_positions_150",
+)
+
+#: Проверки, запирающие посылки мер: равные позиции и дубль роли видны только на подставных
+#: состояниях, поэтому они названы закрытым перечнем (приём `ADR-131` про свидетелей держателей).
+MEASURE_CHECK_NAMES_150: Final = (
+    "test_мера_порядка_видит_подставные_позиции_150",
+    "test_мера_роли_видит_подставной_дубль_и_пропажу_150",
+    "test_помощники_мер_заперты_объявлениями_и_числом_вызовов_150",
 )
 
 #: Проверки-держатели этого среза. У проверки собственных счётцев внешнего свидетеля нет,
@@ -203,6 +268,10 @@ HOLDER_FLOOR_NAMES_149: Final = (
     "MIN_PARTS_HOLDER_CALLS_149",
     "MIN_PARTS_GATE_FLOOR_VALUES_149",
     "MIN_PARTS_LEGACY_FLOORS_149",
+    "MIN_PARTS_MEASURE_HELPERS_150",
+    "MIN_PARTS_MEASURE_CALLS_150",
+    "MIN_PARTS_MEASURE_CHECKS_150",
+    "MIN_PARTS_MEASURE_CHECK_ASSERTS_150",
 )
 
 REGISTRY_MIN_149: Final = {
@@ -226,7 +295,153 @@ REGISTRY_MIN_149: Final = {
     "MIN_PARTS_GATE_FLOOR_VALUES_149": MIN_PARTS_GATE_FLOOR_VALUES_149,
     "MIN_PARTS_LAYER_WORD_USES_149": MIN_PARTS_LAYER_WORD_USES_149,
     "MIN_PARTS_LEGACY_FLOORS_149": MIN_PARTS_LEGACY_FLOORS_149,
+    "MIN_PARTS_CI_DOMAIN_STEPS_150": MIN_PARTS_CI_DOMAIN_STEPS_150,
+    "MIN_PARTS_ROLE_ENV_STEPS_150": MIN_PARTS_ROLE_ENV_STEPS_150,
+    "MIN_PARTS_ROLE_RUN_STEPS_150": MIN_PARTS_ROLE_RUN_STEPS_150,
+    "MIN_PARTS_ROLE_MARKS_150": MIN_PARTS_ROLE_MARKS_150,
+    "MIN_PARTS_STEP_ALIASES_150": MIN_PARTS_STEP_ALIASES_150,
+    "MIN_PARTS_ORDER_PAIRS_150": MIN_PARTS_ORDER_PAIRS_150,
+    "MIN_PARTS_ORDER_VERDICT_WORDS_150": MIN_PARTS_ORDER_VERDICT_WORDS_150,
+    "MIN_PARTS_BOUNDS_VERDICTS_150": MIN_PARTS_BOUNDS_VERDICTS_150,
+    "MIN_PARTS_PROBE_VERDICTS_150": MIN_PARTS_PROBE_VERDICTS_150,
+    "MIN_PARTS_PROBE_ROLE_DUP_150": MIN_PARTS_PROBE_ROLE_DUP_150,
+    "MIN_PARTS_PROBE_ROLE_RUN_150": MIN_PARTS_PROBE_ROLE_RUN_150,
+    "MIN_PARTS_MEASURE_HELPERS_150": MIN_PARTS_MEASURE_HELPERS_150,
+    "MIN_PARTS_MEASURE_CALLS_150": MIN_PARTS_MEASURE_CALLS_150,
+    "MIN_PARTS_MEASURE_CHECKS_150": MIN_PARTS_MEASURE_CHECKS_150,
+    "MIN_PARTS_MEASURE_CHECK_ASSERTS_150": MIN_PARTS_MEASURE_CHECK_ASSERTS_150,
+    "MIN_PARTS_ORDER_POSITIONS_150": MIN_PARTS_ORDER_POSITIONS_150,
+    "MIN_PARTS_ORDER_TIES_150": MIN_PARTS_ORDER_TIES_150,
+    "MIN_PARTS_NAMED_CI_STEPS_150": MIN_PARTS_NAMED_CI_STEPS_150,
+    "MIN_PARTS_CI_DOMAIN_JOBS_150": MIN_PARTS_CI_DOMAIN_JOBS_150,
 }
+
+# ── меры порядка шагов и роли миграций (`ADR-150`) ──────────────────────────────────────────
+
+#: Имя переменной роли миграций: одно написание у трёх мер (охраны шага, меры по домену шагов и
+#: синтетических проб) — второго источника имени нет (приём `ADR-055` про единственный источник).
+ROLE_ENV_NAME: Final = "TBOT_MIGRATION_DB_USER"
+
+#: Короткие имена шагов среза: позиция шага в job'е пересчитывается деревом, поэтому пары порядка
+#: и реестры отметок названы именами, а не номерами строк.
+STEP_ALIASES_150: Final = (
+    ("печать границ", CI_STEPS[0]),
+    ("наводка окна", CI_STEPS[1]),
+    ("живые пробы", CI_STEPS[2]),
+    ("партии на стенде", CI_STEPS[3]),
+)
+
+#: Что обязано идти раньше чего. Слово «до» — вердикт меры, а не притязание автора записи: его
+#: пересчитывает файл (приём `ADR-066` про вердикт, который выбирает дерево).
+ORDER_PAIRS_150: Final = (
+    ("migrations", "первая миграция", "печать границ", "до"),
+    ("migrations", "печать границ", "наводка окна", "до"),
+    ("migrations", "наводка окна", "живые пробы", "до"),
+    ("compose-smoke", "миграции на стенде", "партии на стенде", "до"),
+)
+
+#: Слово «до» в паре — вердикт меры, а не выбор автора: его пересчитывает файл. Позиции шагов
+#: считаются внутри job'а, поэтому пара держит и job: сравнение позиции шага `миграции` с
+#: позицией шага стенда было бы бессмысленным зелёным утверждением.
+ORDER_VERDICTS_150: Final = ("до", "на_одной_позиции", "после")
+
+#: Вердикты меры для трёх глаголов, которые обязаны идти после печати границ в `run` переносчика.
+BOUNDS_VERDICTS_150: Final = ("до", "до", "до")
+
+#: Число вызовов каждого глагола в `run`: по одному, и это запертая посылка эквивалентности
+#: `min` ↔ `max` на одноэлементном перечне (род `K` с запертой посылкой, приём `ADR-118`).
+BOUNDS_CALL_COUNTS_150: Final = (1, 1, 1)
+
+#: Шаг домена, на котором роль объявлена в `env`: ровно один, и назван парой `(job, имя)`.
+ROLE_ENV_STEP_NAMES_150: Final = (CI_STEPS[1],)
+
+#: Отметки роли у четырёх шагов среза: (имя, объявлена в `env`, названа в `run`). Значения — замер,
+#: а не притязание: их пересчитывает `_role_marks_150`, сверка идёт всем составом (приём `ADR-128`
+#: про закрытый реестр значений слов).
+ROLE_MARKS_150: Final = (
+    ("печать границ", False, False),
+    ("наводка окна", True, False),
+    ("живые пробы", False, False),
+    ("партии на стенде", False, False),
+)
+
+ROLE_ENV_ALIASES_150: Final = ("наводка окна",)
+
+#: Домен меры роли: чьи шаги читаются. Job вне этого перечня — названная граница меры, а не
+#: находка: проверка требует, чтобы оба названных job'а были в дереве и чтобы домен содержал
+#: шаги обоих.
+JOBS_150: Final = ("migrations", "compose-smoke")
+
+
+def _all_ci_steps_150() -> tuple[tuple[str, int, str, dict[str, Any]], ...]:
+    """Все шаги обоих job'ов: (job, позиция, имя, шаг). Домен меры, а не перечень среза.
+
+    Позиция входит в ключ: безымянные шаги (`uses`) в домене повторяются, и пара `(job, имя)`
+    не была бы однозначной (`ADR-150`).
+    """
+    разбор = _jobs_payload()
+    return tuple(
+        (job, позиция, str(шаг.get("name", "")), шаг)
+        for job in JOBS_150
+        for позиция, шаг in enumerate(разбор[job]["steps"])
+    )
+
+
+def _role_marks_150(
+    шаги: tuple[tuple[str, int, str, dict[str, Any]], ...],
+) -> tuple[tuple[str, int, bool, bool], ...]:
+    """Отметки роли у каждого шага домена: job, позиция, объявлена в `env`, названа в `run`.
+
+    Мера читает и `env`, и `run`: роль могла уехать в `docker run -e`, и охрана по одному только
+    `env` осталась бы зелёной (приём `ADR-128` про вторую половину `or`-цепочки). Ключом служит пара
+    `(job, позиция)`: в домене есть и безымянные, и одноимённые шаги.
+    """
+    пары: list[tuple[str, int, bool, bool]] = []
+    for job, позиция, _, шаг in шаги:
+        в_env = ROLE_ENV_NAME in {str(ключ) for ключ in (шаг.get("env") or {})}
+        в_run = f"-e {ROLE_ENV_NAME}" in str(шаг.get("run", ""))
+        пары.append((job, позиция, в_env, в_run))
+    return tuple(пары)
+
+
+def _step_index_150(job: str, имя: str) -> int:
+    """Позиция шага внутри job'а; отсутствующий шаг — отказ, а не `-1`."""
+    шаги = _jobs_payload()[job]["steps"]
+    for позиция, шаг in enumerate(шаги):
+        if str(шаг.get("name", "")) == имя:
+            return позиция
+    raise AssertionError(f"шага {имя!r} нет в job'е {job!r}: мера порядка слепнет")
+
+
+def _alias_positions_150() -> dict[tuple[str, str], int]:
+    """Позиции шагов среза и двух опорных шагов: (job, имя) → позиция в списке шагов job'а."""
+    позиции: dict[tuple[str, str], int] = {}
+    for псевдоним, (job, имя) in STEP_ALIASES_150:
+        позиции[(job, псевдоним)] = _step_index_150(job, имя)
+    позиции[("migrations", "первая миграция")] = next(
+        i
+        for i, шаг in enumerate(_jobs_payload()["migrations"]["steps"])
+        if str(шаг.get("run", "")).strip() == "alembic upgrade head"
+    )
+    позиции[("compose-smoke", "миграции на стенде")] = _step_index_150(
+        "compose-smoke", "миграции на стенде"
+    )
+    return позиции
+
+
+def _pair_verdict_150(левая: int, правая: int) -> str:
+    """Вердикт порядка по **разности** позиций, а не по знаку сравнения двух чисел.
+
+    Случай равных позиций называется словом `на_одной_позиции`: без него охрана порядка
+    оставалась бы зелёной при ослаблении знака (посылка «позиции различны» нигде не измерялась).
+    """
+    разница = левая - правая
+    if разница < 0:
+        return "до"
+    if разница > 0:
+        return "после"
+    return "на_одной_позиции"
+
 
 #: Написания, которые читает человек, а не машина: маска вырезанного секрета и два источника
 #: момента. Значения обязаны различаться по смыслу, а не переставляться местами: подмена слов
@@ -896,13 +1111,30 @@ def test_границы_печатает_переносчик_раньше_мо�
     строки_печати = _call_lines(функция, "bounds_lines")
     assert строки_печати, "в `run` нет вызова `bounds_lines`"
     строка_печати = min(строки_печати)
-    for глагол in ("moment_of", "load_settings", "engine_for"):
+    глаголы = ("moment_of", "load_settings", "engine_for")
+    строки_глаголов: list[int] = []
+    for глагол in глаголы:
         строки = _call_lines(функция, глагол)
         assert строки, f"в `run` нет вызова `{глагол}`"
-        assert строка_печати < min(строки), (
-            f"печать границ (строка {строка_печати}) идёт после `{глагол}` "
-            f"(строка {min(строки)}): оператор без адреса и без роли не увидел бы чисел"
-        )
+        строки_глаголов.append(min(строки))
+    assert (
+        tuple(len(_call_lines(функция, глагол)) for глагол in глаголы) == BOUNDS_CALL_COUNTS_150
+    ), (
+        "у глагола больше одного вызова в `run`: `min` перестаёт отвечать за край, и порядок "
+        "перестаёт измеряться (`ADR-150`)"
+    )
+    вердикты = tuple(_pair_verdict_150(строка_печати, строка) for строка in строки_глаголов)
+    assert вердикты == BOUNDS_VERDICTS_150, (
+        f"печать границ (строка {строка_печати}) относительно глаголов {глаголы} дала {вердикты!r}: "
+        "оператор без адреса и без роли не увидел бы чисел (`ADR-108` п. 2)"
+    )
+    assert len(вердикты) == MIN_PARTS_BOUNDS_VERDICTS_150, "вердиктов меры меньше названных"
+    assert (
+        sum(1 for слово in вердикты if слово == "на_одной_позиции") == MIN_PARTS_ORDER_TIES_150
+    ), (
+        "печать границ стоит на одной строке с обращением к конфигурации или к базе: порядок больше "
+        "не измеряется позицией строки"
+    )
     возвращения = [
         узел.lineno
         for узел in ast.walk(функция)
@@ -958,27 +1190,71 @@ def test_шаги_среза_в_ci_заперты_именами_и_исполн
 
 
 def test_роль_в_ci_объявлена_только_там_где_она_нужна() -> None:
-    """Переменная роли — только у шага наводки; в стенде её даёт сервис `migrate`."""
+    """Роль миграций мерится по **домену шагов**, а не сравнением одного флага (`ADR-150`).
+
+    Мера читает `env` и исполняемую строку каждого шага обоих job'ов. Отметки четырёх шагов среза
+    сверяются закрытым реестром составом, а число шагов с ролью — двумя независимыми счётами:
+    реестром имён и суммой отметок. Прежняя половина утверждения держалась литералом `True` в паре
+    «шаг ↔ ожидание без роли» и самой этой парой: названный открытый ряд `ADR-149` п. 4.5 —
+    подмена `False → True` у шага наводки оставалась зелёной, потому что ожидания читались
+    позициями перечня, а не доменом шагов.
+    """
+    домен = _all_ci_steps_150()
+    assert len(домен) == MIN_PARTS_CI_DOMAIN_STEPS_150, (
+        f"домен шагов CI = {len(домен)}: мера обязана видеть оба job'а целиком, иначе «роль только "
+        "там, где нужно» становится утверждением о перечне среза"
+    )
+    assert {job for job, _, _, _ in домен} == set(
+        JOBS_150
+    ), "домен меры роли содержит job не из закрытого перечня, или названного job'а в дереве нет"
+    assert (
+        len({job for job, _, _, _ in домен}) == MIN_PARTS_CI_DOMAIN_JOBS_150
+    ), "job'ов в домене не два: мера читает не оба конца цепи"
+    assert len({имя for _, _, имя, _ in домен if имя}) == MIN_PARTS_NAMED_CI_STEPS_150, (
+        f"названных шагов в домене не {MIN_PARTS_NAMED_CI_STEPS_150}: мера роли деградирует до "
+        "безымянных шагов, и число шагов-носяющих роль перестаёт быть сопоставимым"
+    )
+    отметки = _role_marks_150(домен)
+    assert len(отметки) == len(домен), "отметка роли получена не для каждого шага домена"
+    карта = {(job, позиция): (в_env, в_run) for job, позиция, в_env, в_run in отметки}
+    assert len(карта) == len(отметки), "пара (job, позиция) встречается дважды: шаг прочитан дважды"
+    с_ролью = tuple((job, домен[позиция][2]) for job, позиция, в_env, _ in отметки if в_env)
+    assert с_ролью == ROLE_ENV_STEP_NAMES_150, (
+        f"роль-владелец объявлена у шагов {с_ролью!r}: значение обязан называть один шаг наводки, "
+        "а у шагов печати, живых проб и стенда его нет вовсе (`ADR-018`, `ADR-004`)"
+    )
+    assert len(с_ролью) == MIN_PARTS_ROLE_ENV_STEPS_150, (
+        f"шагов с ролью в `env` = {len(с_ролью)}: дубль роли означает второй DSN-секрет, а её "
+        "пропажа означает, что переносчик в CI запускается ролью приложения"
+    )
+    assert sum(1 for _, _, _, в_run in отметки if в_run) == MIN_PARTS_ROLE_RUN_STEPS_150, (
+        "роль migration переехала в исполняемую строку (`docker run -e`): значение попало бы в argv "
+        "и в вывод прогона (`ADR-004`, `ADR-019`)"
+    )
+    среза: list[tuple[str, bool, bool]] = []
+    for псевдоним, (job, имя) in STEP_ALIASES_150:
+        совпадений = sum(1 for j, _, n, _ in домен if j == job and n == имя)
+        assert совпадений == 1, (
+            f"шаг {имя!r} job'а {job!r} встречается в домене {совпадений} раз: отметка роли этого "
+            "шага перестала быть однозначной"
+        )
+        среза.append((псевдоним,) + карта[(job, _step_index_150(job, имя))])
+    отметки_среза = tuple(среза)
+    assert len(ROLE_MARKS_150) == MIN_PARTS_ROLE_MARKS_150, (
+        f"записей отметки роли {len(ROLE_MARKS_150)} при границе {MIN_PARTS_ROLE_MARKS_150}: "
+        "пустой или укороченный перечень переживает собственное снятие"
+    )
+    assert (
+        len(среза) == MIN_PARTS_STEP_ALIASES_150
+    ), "псевдонимов шагов не столько, сколько шагов среза: реестр отметок перестал покрывать домен"
+    assert отметки_среза == ROLE_MARKS_150, (
+        f"отметки роли шагов среза {отметки_среза!r} разошлись с реестром {ROLE_MARKS_150!r}: роль "
+        "могла уехать из `env` в `run`, пропасть или появиться у чужого шага"
+    )
     шаг_наводки, _ = _step(*CI_STEPS[1])
-    assert шаг_наводки.get("env") == {"TBOT_MIGRATION_DB_USER": "tbot"}, (
+    assert шаг_наводки.get("env") == {ROLE_ENV_NAME: "tbot"}, (
         f"шаг наводки получил окружение {шаг_наводки.get('env')!r}: роль обязана быть названа "
-        "именно здесь, а `check` и печать границ — без неё (`ADR-018`)"
-    )
-    пары_без_роли = ((CI_STEPS[0], "печать границ"), (CI_STEPS[2], "живая половина"))
-    for ключ, подпись in пары_без_роли:
-        шаг, _ = _step(*ключ)
-        assert "TBOT_MIGRATION_DB_USER" not in str(
-            шаг.get("env")
-        ), f"шаг {подпись} объявляет роль-владельца: замер без роли обязан оставаться без неё"
-    assert {ключ for ключ, _ in пары_без_роли} | {CI_STEPS[1], CI_STEPS[3]} == set(CI_STEPS), (
-        f"пары «шаг ↔ ожидание без роли» покрывают {len(пары_без_роли)} шага из {len(CI_STEPS)}: "
-        "у шага наводки роль объявлена, у шага стенда её читает сервис `migrate`, а шаг среза без "
-        "такой пары остаётся без контроля роли вовсе (`ADR-149`)"
-    )
-    шаг_стенда, _ = _step(*CI_STEPS[3])
-    assert "TBOT_MIGRATION_DB_USER" not in str(шаг_стенда.get("run", "")), (
-        "шаг стенда задаёт роль в шаге, а не получает её от сервиса `migrate`: шаг повторяет "
-        "боевой способ прочитать значение (`ADR-004`)"
+        "именно здесь, а печать границ и `check` — без неё (`ADR-018`)"
     )
     for ключ in CI_STEPS:
         шаг, _ = _step(*ключ)
@@ -992,26 +1268,133 @@ def test_роль_в_ci_объявлена_только_там_где_она_н�
 
 
 def test_порядок_шагов_среза_в_jobe_миграции_заперт() -> None:
-    """Сначала числа, потом наводка/повтор/проверка, потом живые пробы."""
-    _, печать = _step(*CI_STEPS[0])
-    _, наводка = _step(*CI_STEPS[1])
-    _, живые = _step(*CI_STEPS[2])
+    """Порядок шагов мерится **вердиктом**, а не знаком сравнения двух номеров (`ADR-150`).
+
+    Ослабление `Lt` до `LtE` на попарно различных позициях ничего не меняло — восемь зелёных
+    рядов матрицы `ADR-149` (`K1645`, `K1646`, `K1647`, `K1648`, `K1649` этой проверки и `K1631`,
+    `K1633`, `K1634` проверки печатных границ, журналы `journal-adr149w5-*.jsonl`): сравнение
+    заменено арифметикой разности, случай равных позиций
+    называется словом `на_одной_позиции`, а пары держат job — позиция шага считается внутри job'а.
+    """
+    позиции = _alias_positions_150()
+    assert len(позиции) == MIN_PARTS_ORDER_POSITIONS_150, (
+        f"позиций шагов прочитано {len(позиции)}: опора или шаг среза исчез из дерева, и охрана "
+        "порядка молча превращается в утверждение о части домена"
+    )
+    пары = tuple(
+        (job, левое, правое, _pair_verdict_150(позиции[(job, левое)], позиции[(job, правое)]))
+        for job, левое, правое, _ in ORDER_PAIRS_150
+    )
+    assert len(пары) == MIN_PARTS_ORDER_PAIRS_150, "пар порядка прочитано меньше, чем названо"
+    assert пары == ORDER_PAIRS_150, (
+        f"порядок шагов разошёлся с реестром: факт {пары!r}, ожидание {ORDER_PAIRS_150!r} "
+        "(наводка до миграций, живые пробы до наводки, печать границ после первой миграции)"
+    )
     assert (
-        печать < наводка < живые
-    ), f"порядок шагов срезан: печать={печать} наводка={наводка} живые={живые}"
-    шаги = _jobs_payload()["migrations"]["steps"]
-    первый_upgrade = next(
-        i for i, st in enumerate(шаги) if str(st.get("run", "")).strip() == "alembic upgrade head"
+        sum(1 for пара in пары if пара[3] == "на_одной_позиции") == MIN_PARTS_ORDER_TIES_150
+    ), "два шага стоят на одной позиции: порядок больше нельзя читать знаком сравнения"
+    assert len(ORDER_VERDICTS_150) == MIN_PARTS_ORDER_VERDICT_WORDS_150, (
+        "закрытый перечень вердиктов порядка изменился: третье слово обязано оставаться "
+        "достижимым и названным"
     )
-    assert печать > первый_upgrade, (
-        "шаг границ идёт до первой миграции: партиции не заводятся миграцией (`ADR-098` п. 5), "
-        "но отношением `candles` она обязана существовать"
+
+
+def test_мера_порядка_видит_подставные_позиции_150() -> None:
+    """Посылка «позиции сравниваемых узлов различны» заперта подставными парами (`ADR-150`).
+
+    На реальном дереве все позиции попарно различны, поэтому ослабление знака сравнения не меняло
+    вердикт ни на одном ряду. Мера построена на разности и называет равные позиции отдельным
+    словом, а этот контроль обязан уметь произнести все три слова.
+    """
+    подставные = ((5, 3), (3, 5), (4, 4))
+    вердикты = tuple(_pair_verdict_150(левая, правая) for левая, правая in подставные)
+    assert вердикты == ("после", "до", "на_одной_позиции"), (
+        f"мера порядка на подставных позициях {подставные} дала {вердикты!r}: знак сравнения "
+        "вернулся на место разности, и охрана порядка красна не будет"
     )
-    стендовые = [str(st.get("name", "")) for st in _jobs_payload()["compose-smoke"]["steps"]]
-    _, индекс_стенда = _step(*CI_STEPS[3])
-    assert индекс_стенда > стендовые.index(
-        "миграции на стенде"
-    ), "шаг партиций в стенде идёт до миграций: схемы `candles` ещё нет"
+    assert len(вердикты) == MIN_PARTS_PROBE_VERDICTS_150, "подставных пар меньше названных"
+    assert tuple(sorted(set(вердикты))) == tuple(sorted(set(ORDER_VERDICTS_150))), (
+        "одно слово закрытого перечня вердиктов не производится ни одной парой: перечень живёт "
+        "ради охраняемого состояния, а не ради числа"
+    )
+
+
+def test_мера_роли_видит_подставной_дубль_и_пропажу_150() -> None:
+    """Мера роли обязана увидеть и дубль, и переезд в `run`, и пропажу (`ADR-150`).
+
+    На живом дереве роль объявлена ровно у одного шага, и сравнение «реестр ↔ факт» на этом
+    дереве не отличает меру от прежнего литерала `True`. Подставные состояния это различают.
+    """
+    подлог = (
+        ("migrations", 0, "печать границ", {"env": {ROLE_ENV_NAME: "tbot"}, "run": "x"}),
+        ("migrations", 1, "наводка окна", {"env": {ROLE_ENV_NAME: "tbot"}, "run": "x"}),
+        ("migrations", 2, "живые пробы", {"env": {}, "run": f"docker run -e {ROLE_ENV_NAME}=tbot"}),
+        ("migrations", 3, "партии на стенде", {"env": {}, "run": "x"}),
+    )
+    отметки = _role_marks_150(подлог)
+    assert отметки == (
+        ("migrations", 0, True, False),
+        ("migrations", 1, True, False),
+        ("migrations", 2, False, True),
+        ("migrations", 3, False, False),
+    ), (
+        f"мера роли на подставных шагах дала {отметки!r}: отметка `run` или отметка `env` снята, "
+        "и второй DSN-секрет в argv прошёл бы зелёным"
+    )
+    assert (
+        sum(1 for запись in отметки if запись[2]) == MIN_PARTS_PROBE_ROLE_DUP_150
+    ), "мера не видит дубль роли в `env`: второй шаг-владелец означает второй секретный DSN"
+    assert (
+        sum(1 for запись in отметки if запись[3]) == MIN_PARTS_PROBE_ROLE_RUN_150
+    ), "мера не видит роль в исполняемой строке: значение уехало бы в argv прогона"
+
+
+def test_помощники_мер_заперты_объявлениями_и_числом_вызовов_150() -> None:
+    """Ни один помощник меры не становится копией другого: объявления и вызовы — два счёта."""
+    дерево = ast.parse(GATE_FILE.read_text(encoding="utf-8"))
+    имена = list(MEASURE_HELPER_NAMES_150)
+    assert (
+        len(set(имена)) == MIN_PARTS_MEASURE_HELPERS_150
+    ), "перечень помощников меры содержит дубль имени: независимость второго счёта потеряна"
+    объявления = {имя: 0 for имя in имена}
+    вызовы = {имя: 0 for имя in имена}
+    for узел in дерево.body:
+        if isinstance(узел, ast.FunctionDef) and узел.name in объявления:
+            объявления[узел.name] += 1
+    for вызов in ast.walk(дерево):
+        if not (isinstance(вызов, ast.Call) and isinstance(вызов.func, ast.Name)):
+            continue
+        if вызов.func.id in вызовы:
+            вызовы[вызов.func.id] += 1
+    for имя in имена:
+        assert объявления[имя] == 1, (
+            f"помощник {имя} объявлен {объявления[имя]} раз: второй счёт обязан быть независимым "
+            "(приём `ADR-137`)"
+        )
+    for имя, ожидание in MEASURE_CALLS_150.items():
+        assert вызовы[имя] == ожидание, (
+            f"помощник {имя} вызван {вызовы[имя]} раз (ожидание {ожидание}): снятый вызов меры "
+            "означает, что охрана вернулась к знаку сравнения или к литералу"
+        )
+    assert (
+        sum(вызовы[имя] for имя in имена) == MIN_PARTS_MEASURE_CALLS_150
+    ), "сумма вызовов помощников разошлась с суммой поимённых ожиданий"
+    проверки = {
+        узел.name
+        for узел in дерево.body
+        if isinstance(узел, ast.FunctionDef) and узел.name in set(MEASURE_CHECK_NAMES_150)
+    }
+    assert (
+        len(проверки) == MIN_PARTS_MEASURE_CHECKS_150
+    ), "проверок-посылок меньше названных: снятая проверка снимает и запертую посылку"
+    утверждений = 0
+    for узел in дерево.body:
+        if isinstance(узел, ast.FunctionDef) and узел.name in проверки:
+            утверждений += sum(1 for потомок in ast.walk(узел) if isinstance(потомок, ast.Assert))
+    assert утверждений == MIN_PARTS_MEASURE_CHECK_ASSERTS_150, (
+        f"высказываний внутри проверок-посылок {утверждений}: оглушённое или снятое высказывание "
+        "не должно переживать собственное снятие"
+    )
 
 
 def test_шаг_стенда_идёт_сервисом_migrate_и_монтирует_scripts_без_права_записи() -> None:
